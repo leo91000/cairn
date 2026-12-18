@@ -102,9 +102,9 @@ async function main() {
     const antigravityVersion = (await docker('exec', name, 'sh', '-c', 'home=$(mktemp -d) && HOME="$home" agy --version && rm -rf "$home"')).stdout.trim()
     assert.equal(antigravityVersion, version.tools.antigravity, 'official Antigravity CLI is installed')
     assert.equal((await docker('exec', name, 'printenv', 'AGY_CLI_DISABLE_AUTO_UPDATE')).stdout.trim(), 'true', 'Antigravity never updates itself')
-    // Native nodes receive Antigravity in its own bundle, beside the first one.
-    const extraTools = (await docker('exec', name, 'python3', '-c', 'import json,zipfile; print(json.dumps(json.loads(zipfile.ZipFile("/opt/cairn-native-extra-tools.zip").read("manifest.json"))))')).stdout
-    assert.deepEqual(JSON.parse(extraTools).files.map(file => file.path), ['bin/agy'], 'native Antigravity bundle is published')
+    // Native nodes receive every engine, Antigravity included, in one bundle.
+    const nativeTools = (await docker('exec', name, 'python3', '-c', 'import json,zipfile; print(json.dumps(json.loads(zipfile.ZipFile("/opt/cairn-native-tools.zip").read("manifest.json"))))')).stdout
+    assert.deepEqual(JSON.parse(nativeTools).files.map(file => file.path).sort(), ['bin/agy', 'bin/claude', 'bin/codex', 'bin/codex-code-mode-host', 'bin/gh', 'bin/node', 'bin/opencode'], 'native tool bundle is published')
     assert.equal(typeof version.commit, 'string')
     const expectedCommit = process.env.SMOKE_COMMIT || process.env.GITHUB_SHA
     if (expectedCommit)

@@ -157,6 +157,12 @@ impl Authorization {
         Ok(())
     }
 
+    /// Local callbacks only run in the final transaction, so waiting for a lock
+    /// cannot invalidate an asynchronous authorization check for these callers.
+    pub(crate) fn requires_async_recheck(&self) -> bool {
+        self.service.is_some()
+    }
+
     /// Call after preparation/lock waits and before each new effect/publication.
     /// Local checks remain inside the final transaction as well. A legacy
     /// one-shot callback is left for that transaction, never consumed here.

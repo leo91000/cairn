@@ -142,14 +142,23 @@ pub(crate) fn merge(
             ));
         }
     }
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs WHERE json_extract(snapshot,'$.agent.id')=?",
-        [source_id],
-    )?;
+    let run_ids: Vec<String> = db
+        .0
+        .prepare_cached(
+            "SELECT chat_id FROM conversation_snapshots WHERE json_extract(snapshot,'$.agent.id')=?",
+        )?
+        .query_map([source_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut runs = Vec::with_capacity(run_ids.len());
+    for chat_id in &run_ids {
+        if let Some(run) = db.run(chat_id)? {
+            runs.push(run);
+        }
+    }
     if runs.iter().any(|run| {
         crate::run_status::RunStatus::of(run).is_some_and(crate::run_status::RunStatus::is_active)
             || run["recoveryPending"] == true
-            || executing.iter().any(|id| run["id"] == *id)
+            || executing.iter().any(|id| run["chatId"] == *id)
     }) {
         return Err(Error::conflict(
             "The source agent still has active work. Wait for it to finish before merging.",
@@ -177,36 +186,13 @@ pub(crate) fn merge(
     // Keep each run's provider, model, instructions and access snapshot. Only its
     // profile identity changes so recovery and live authorization find the target.
     for run in &runs {
-        let mut snapshot = required(db.run_snapshot(text(run, "id"))?, "Run snapshot not found")?;
-        if snapshot.native_configuration.is_none() {
-            // An empty native document preserves legacy retry behavior. Its old
-            // owner identifies this transfer before the first new-message snapshot.
-            snapshot.native_configuration = Some(cairn_contracts::NativeConfigurationSnapshot {
-                agent_id: Some(source.id),
-                provider: snapshot.agent.settings.provider,
-                document: if snapshot.agent.settings.provider
-                    == cairn_contracts::AgentProvider::Codex
-                {
-                    ""
-                } else {
-                    "{}\n"
-                }
-                .into(),
-                revision: "legacy-transfer".into(),
-                configured_paths: vec![],
-            });
-        }
+        let chat_id = text(run, "chatId");
+        let mut snapshot = required(db.run_snapshot(chat_id)?, "Execution snapshot not found")?;
         snapshot.agent.id = target.id;
         if snapshot.task.agent_id == source_id {
             snapshot.task.agent_id = target_id.to_owned();
         }
-        db.change_run(
-            text(run, "id"),
-            crate::runs::RunChanges {
-                snapshot: Some(snapshot),
-                ..Default::default()
-            },
-        )?;
+        db.change_run(chat_id, crate::runs::RunChanges::snapshot(snapshot))?;
     }
     crate::service::forget_agent(db, source_id)?;
     db.remove_agent(source_id)?;
@@ -299,21 +285,10 @@ mod tests {
     async fn a_prepared_edit_cannot_recreate_an_agent_removed_before_its_commit() {
         let root = tempfile::tempdir().unwrap();
         let s = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
             codex_bin: "codex".into(),
             claude_bin: "claude".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..crate::config::Config::for_test(root.path())
         })
         .await
         .unwrap();

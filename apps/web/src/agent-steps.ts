@@ -1,6 +1,33 @@
 import type { ActivityArtifact } from './activity'
 import { MAX_ACTIVITY_GROUP_SIZE } from './activity'
 
+function settledRead(item: ActivityArtifact) {
+  return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
+}
+
+function endOfStep(artifacts: ActivityArtifact[], start: number) {
+  let end = start + 1
+  if (settledRead(artifacts[start]!)) {
+    while (end < artifacts.length && end - start < MAX_ACTIVITY_GROUP_SIZE && settledRead(artifacts[end]!))
+      end++
+  }
+
+  return end
+}
+
+/** Count collapsed steps without allocating details, file lists or output lines. */
+export function stepCounts(artifacts: ActivityArtifact[]) {
+  let count = 0
+  let failures = 0
+  for (let index = 0; index < artifacts.length; index = endOfStep(artifacts, index)) {
+    count++
+    if (artifacts[index]!.status === 'error')
+      failures++
+  }
+
+  return { count, failures }
+}
+
 /** One line of the agent's timeline; consecutive reads fold into a single step. Mirrors Android's AgentSteps.kt. */
 export interface AgentStep {
   id: string
@@ -27,15 +54,12 @@ export function agentSteps(artifacts: ActivityArtifact[]): AgentStep[] {
   let index = 0
   while (index < artifacts.length) {
     const artifact = artifacts[index]!
-    const settledRead = (item?: ActivityArtifact) => item?.kind === 'read' && item.status !== 'error' && !isRunning(item)
     if (settledRead(artifact)) {
-      let end = index
-      while (end - index + 1 < MAX_ACTIVITY_GROUP_SIZE && settledRead(artifacts[end + 1]))
-        end++
-      const group = artifacts.slice(index, end + 1)
+      const end = endOfStep(artifacts, index)
+      const group = artifacts.slice(index, end)
       const files = [...new Set(group.flatMap(item => item.files.map(file => fileName(file.path))))]
       steps.push(step(group, group.length > 1 ? `Read ${files.length} files` : artifact.title, files.join(' · ')))
-      index = end + 1
+      index = end
       continue
     }
 
@@ -56,20 +80,25 @@ export function agentSteps(artifacts: ActivityArtifact[]): AgentStep[] {
 /** "Read 2 files, searched once, edited 2 files, ran 1 command". */
 export function actionSentence(artifacts: ActivityArtifact[]): string {
   const count = (value: number, one: string, many: string) => value === 1 ? one : many.replace('#', value.toLocaleString())
+  // A folded run of finished calls counts its calls by item type.
+  const folded = (...types: string[]) => artifacts.reduce((total, item) => total + types.reduce((sum, type) => sum + (item.folded?.kinds[type] ?? 0), 0), 0)
   const parts: string[] = []
   const reads = artifacts.filter(item => item.kind === 'read').reduce((total, item) => total + Math.max(1, item.files.length), 0)
   if (reads)
     parts.push(count(reads, 'read 1 file', 'read # files'))
-  const searches = artifacts.filter(item => item.kind === 'search' || item.kind === 'browse').length
+  const browses = artifacts.filter(item => item.kind === 'browse').length
+  if (browses)
+    parts.push(count(browses, 'browsed files', 'browsed files # times'))
+  const searches = artifacts.filter(item => item.kind === 'search').length + folded('web_search')
   if (searches)
     parts.push(count(searches, 'searched once', 'searched # times'))
-  const edits = artifacts.filter(item => item.kind === 'files').reduce((total, item) => total + Math.max(1, item.files.length), 0)
+  const edits = artifacts.filter(item => item.kind === 'files').reduce((total, item) => total + Math.max(1, item.files.length), 0) + folded('file_change')
   if (edits)
     parts.push(count(edits, 'edited 1 file', 'edited # files'))
-  const commands = artifacts.filter(item => item.kind === 'command' || item.kind === 'output').length
+  const commands = artifacts.filter(item => item.kind === 'command' || item.kind === 'output').length + folded('command_execution')
   if (commands)
     parts.push(count(commands, 'ran 1 command', 'ran # commands'))
-  const tools = artifacts.filter(item => item.kind === 'tool').length
+  const tools = artifacts.filter(item => item.kind === 'tool').length + folded('mcp_tool_call', 'collab_tool_call')
   if (tools)
     parts.push(count(tools, 'used 1 tool', 'used # tools'))
   if (artifacts.some(item => item.kind === 'plan'))
@@ -79,5 +108,5 @@ export function actionSentence(artifacts: ActivityArtifact[]): string {
     return sentence[0]!.toUpperCase() + sentence.slice(1)
   }
 
-  return artifacts.some(item => item.kind === 'thinking') ? 'Thought it through' : 'Followed the run'
+  return artifacts.some(item => item.kind === 'thinking' || !!item.folded?.kinds.reasoning) ? 'Thought it through' : 'Followed the run'
 }

@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 const SCREENS: &[&str] = &[
-    "STARTUP", "FIL", "CHAT", "MISSIONS", "RUN", "ATELIER", "SETTINGS", "OTHER",
+    "STARTUP", "FIL", "CHAT", "RUN", "ATELIER", "SETTINGS", "OTHER",
 ];
 
 const OPERATIONS: &[&str] = &[

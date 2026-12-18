@@ -11,6 +11,7 @@ import {
   forgetHistory,
   knownScope,
   peekHistory,
+  prepareHistory,
   readChatList,
   readHistory,
   writeChatList,
@@ -22,11 +23,11 @@ function record(): CachedHistory {
     version: 2,
     cursor: 2,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [{
       id: 2,
-      runId: 'r',
+      chatId: 'c',
       createdAt: 1,
       type: 'item.completed',
       text: 'saved',
@@ -45,26 +46,42 @@ it('isolates sessions and routes, and copies snapshots before retaining them', a
   value.events[0].text = 'mutated'
   expect((await readHistory('session', '/chats/a/stream'))?.events[0].text).toBe('saved')
   expect(await readHistory('other', '/chats/a/stream')).toBeUndefined()
-  expect(await readHistory('session', '/runs/a/stream')).toBeUndefined()
+  expect(await readHistory('session', '/chats/b/stream')).toBeUndefined()
   expect(await cacheScope('session')).not.toContain('session')
 })
-it('saves a conversation without the list and the duplicated chat run, and the list apart', async () => {
-  const run = { id: 'r', status: 'succeeded' }
+it('serializes a history once for both routes and never revives a forgotten alias', async () => {
+  const paths = ['/chats/a/stream', '/chats/alias/stream']
+  const history = record()
+  const encode = vi.fn(() => 'saved')
+  history.events[0]!.payload = { toJSON: encode }
+  await writeHistory('s', paths, history)
+  expect(encode).toHaveBeenCalledTimes(1)
+  const first = peekHistory('s', paths[0]!)!
+  first.events[0]!.text = 'changed'
+  expect(peekHistory('s', paths[1]!)!.events[0]!.text).toBe('saved')
+  await forgetHistory('s', paths[0]!)
+  await writeHistory('s', paths, { ...history, cursor: 9 })
+  expect(peekHistory('s', paths[0]!)).toBeUndefined()
+  expect(peekHistory('s', paths[1]!)?.cursor).toBe(9)
+})
+
+it('saves a conversation without the list and the duplicated chat execution, and the list apart', async () => {
+  const execution = { chatId: 'c', status: 'succeeded' }
   const value = {
     ...record(),
     state: {
-      run,
+      execution,
       chat: { id: 'c', messages: [] },
       chats: [{ id: 'c' }, { id: 'd' }],
       artifacts: [],
     },
   } as unknown as CachedHistory
-  value.state.chat!.run = run as never
+  value.state.chat!.execution = execution as never
   await writeHistory('session', '/chats/c/stream', value)
 
   const saved = await readHistory('session', '/chats/c/stream')
   expect(saved?.state.chats).toBeUndefined()
-  expect(saved?.state.chat?.run).toEqual(run)
+  expect(saved?.state.chat?.execution).toEqual(execution)
 
   expect(await readChatList('session')).toBeUndefined()
   await writeChatList('session', { chats: [{ id: 'c' }] as never, planTurnsEnabled: true, savedAt: Date.now() })
@@ -139,7 +156,7 @@ it('retains a bounded suffix of timeline cards together with their source events
   const events = Array.from({ length: 4 }, (_, i) => ({ ...record().events[0], id: i + 1 }))
   const entries = events.map(event => ({
     id: `reply:${event.id}`,
-    runId: 'r',
+    chatId: 'c',
     position: event.id === 4 ? 1 : event.id,
     source: event.id,
     revision: event.id,
@@ -172,7 +189,7 @@ it('retains an older active background wait when the history suffix is trimmed',
   const events = Array.from({ length: 4 }, (_, i) => ({ ...record().events[0], id: i + 1, text: 'x'.repeat(600 * 1024) }))
   const wait = {
     id: 'wait:1',
-    runId: 'r',
+    chatId: 'c',
     position: 1,
     source: 1,
     revision: 1,
@@ -210,4 +227,58 @@ it('never saves a forgotten conversation again in this page', async () => {
   expect(await readHistory('session', '/chats/gone/stream')).toBeUndefined()
   await writeHistory('session', '/chats/kept/stream', record())
   expect(await readHistory('session', '/chats/kept/stream')).toBeDefined()
+})
+
+it('drops copies saved before calls arrived summarized, keeping summarized copies in their own database', async () => {
+  const opened: string[] = []
+  const deleted: string[] = []
+  vi.stubGlobal('indexedDB', {
+    deleteDatabase: (name: string) => deleted.push(name),
+    open(name: string) {
+      opened.push(name)
+      const request: { error: Error, onerror?: () => void } = { error: new Error('Unavailable') }
+      queueMicrotask(() => request.onerror?.())
+      return request
+    },
+  })
+  try {
+    await clearHistoryCache()
+    expect(deleted).toEqual(['cairn-history-v4'])
+    expect(opened).toEqual(['cairn-history-v5'])
+
+    // Only the first use removes the previous database.
+    const scope = await cacheScope('version-session')
+    await readHistory(scope, '/chats/missing/stream')
+    expect(deleted).toEqual(['cairn-history-v4'])
+    expect(opened).toEqual(['cairn-history-v5', 'cairn-history-v5'])
+  }
+  finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('takes a prepared copy once and invalidates it on replacement, expiry and deletion', async () => {
+  vi.useFakeTimers()
+  const path = '/chats/target/stream'
+  await writeHistory('s', path, record())
+  expect(await prepareHistory('s', path)).toBe(true)
+  const parse = vi.spyOn(JSON, 'parse')
+  try {
+    const first = peekHistory('s', path)!
+    expect(parse).not.toHaveBeenCalled()
+    first.events[0].text = 'reader edit'
+    expect(peekHistory('s', path)?.events[0].text).toBe('saved')
+  }
+  finally { parse.mockRestore() }
+
+  await prepareHistory('s', path)
+  await writeHistory('s', path, { ...record(), cursor: 9 })
+  expect(peekHistory('s', path)?.cursor).toBe(9)
+  await prepareHistory('s', path)
+  vi.advanceTimersByTime(8 * 86400000)
+  expect(peekHistory('s', path)).toBeUndefined()
+  await writeHistory('s', path, record())
+  await prepareHistory('s', path)
+  await forgetHistory('s', path)
+  expect(peekHistory('s', path)).toBeUndefined()
 })

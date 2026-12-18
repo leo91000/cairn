@@ -20,7 +20,7 @@ class HistoryCacheMeasurementTest {
     fun `measure a loaded conversation against the former 200 event window`() = runBlocking {
         val events =
             (1L..1250L).map {
-                RunEvent(
+                ChatEvent(
                     id = it,
                     createdAt = it,
                     type = "item.completed",
@@ -38,7 +38,7 @@ class HistoryCacheMeasurementTest {
                     "v2:measurement:1",
                     LiveState(),
                     events.takeLast(count).map {
-                        if (scoped) it.copy(runId = "12345678-1234-1234-1234-123456789abc") else it
+                        if (scoped) it.copy(chatId = "12345678-1234-1234-1234-123456789abc") else it
                     },
                     oldest = events.takeLast(count).first().id,
                     hasOlder = count < 1250,

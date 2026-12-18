@@ -13,13 +13,15 @@ export interface CurrentInstallation {
   options: SelectOption[]
   email: string
   disabled: boolean
+  returnTo?: string
 }
 
 export interface InstallationControls {
   current: ComputedRef<CurrentInstallation | null>
   select: (id: string) => void
-  add: () => void
-  accountSettings: () => void
+  add: (event: MouseEvent) => Promise<void>
+  accountSettings: (keyboard: boolean) => void
+  returnToWorkspace?: (destination: string, keyboard: boolean) => void
   signOut: () => void
 }
 

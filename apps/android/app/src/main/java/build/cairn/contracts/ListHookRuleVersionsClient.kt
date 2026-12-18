@@ -4,5 +4,16 @@ package build.cairn.contracts
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.segment
 
-suspend fun CairnApi.listHookRuleVersions(input: HookRuleInput): ListHookRuleVersionsOutput =
-    send("GET", "/hook-rules/${segment(input.ruleId)}/versions")
+suspend fun CairnApi.listHookRuleVersions(
+    input: ListHookRuleVersionsInput
+): ListHookRuleVersionsOutput {
+    val query =
+        listOfNotNull(input.cursor?.let { "cursor" to it.toString() }).joinToString("&") {
+            (key, value) ->
+            "$key=${segment(value)}"
+        }
+    return send(
+        "GET",
+        "/hook-rules/${segment(input.ruleId)}/versions${if (query.isEmpty()) "" else "?$query"}",
+    )
+}

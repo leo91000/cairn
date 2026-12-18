@@ -14,6 +14,7 @@ allows it, through its relay otherwise, and does not keep the agents' work.
 
 ## What it does
 
+- [Cairn Live](docs/LIVE.md) connects a conversation to web previews, private or node browsers and Android emulators. Beacon operators configure Live once for connected installations.
 - Choose Light, Dark, or System appearance, with a saved browser preference and automatic device changes.
 - Create agent profiles with model, reasoning, instructions and time limits.
 - Register project directories; run agents in private Firecracker microVMs with persistent workspaces.

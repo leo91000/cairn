@@ -59,8 +59,8 @@ test('selects live models and supported reasoning for agents and queued chat tur
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   const chatKey = new URL(page.url()).pathname.split('/').at(-1)!
   const chatId = (await workspace.api(`/api/chats/${chatKey}`)).id
-  await expect.poll(() => workspace.service.chats.detail(chatId).run?.status, { timeout: 30000 }).toBe('running')
-  expect(workspace.service.chats.detail(chatId).run?.snapshot.agent).toMatchObject({ model: 'fixture-fast', reasoning: 'high' })
+  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.status, { timeout: 30000 }).toBe('running')
+  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-fast', reasoning: 'high' })
   await picker.click()
   await menu.getByRole('radio', { name: 'Deep thinker', exact: true }).click()
   await effort('Ultra').click()
@@ -89,8 +89,8 @@ test('selects live models and supported reasoning for agents and queued chat tur
   // With an empty field during a reply, the composer's round action stops the agent.
   await expect(page.getByRole('button', { name: 'Stop response', exact: true })).toBeInViewport()
   await workspace.api(`/api/chats/${chatId}/messages`, 'POST', { id: crypto.randomUUID(), text: 'finish now', mode: 'steer' })
-  await expect.poll(() => workspace.service.chats.detail(chatId).run?.summary).toContain('Investigate the keyboard shortcuts')
-  expect(workspace.service.chats.detail(chatId).run?.snapshot.agent).toMatchObject({ model: 'fixture-deep', reasoning: 'medium' })
+  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.summary).toContain('Investigate the keyboard shortcuts')
+  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-deep', reasoning: 'medium' })
 })
 
 test('keeps the Codex speed across models, for agents and queued chat turns', async ({ page, workspace }, testInfo) => {
@@ -137,8 +137,8 @@ test('keeps the Codex speed across models, for agents and queued chat turns', as
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   const chatKey = new URL(page.url()).pathname.split('/').at(-1)!
   const chatId = (await workspace.api(`/api/chats/${chatKey}`)).id
-  await expect.poll(() => workspace.service.chats.detail(chatId).run?.status, { timeout: 30000 }).toBe('running')
-  expect(workspace.service.chats.detail(chatId).run?.snapshot.agent).toMatchObject({ model: 'fixture-deep', speed: 'standard' })
+  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.status, { timeout: 30000 }).toBe('running')
+  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-deep', speed: 'standard' })
 
   // A queued message keeps its own speed, shown in the queue and restored when edited.
   await picker.click()
@@ -162,13 +162,13 @@ test('keeps the Codex speed across models, for agents and queued chat turns', as
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await workspace.api(`/api/chats/${chatId}/messages`, 'POST', { id: crypto.randomUUID(), text: 'finish now', mode: 'steer' })
-  await expect.poll(() => workspace.service.chats.detail(chatId).run?.summary, { timeout: 30000 }).toContain('Then go faster')
-  expect(workspace.service.chats.detail(chatId).run?.snapshot.agent).toMatchObject({ model: 'fixture-fast', speed: 'priority' })
+  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.summary, { timeout: 30000 }).toContain('Then go faster')
+  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-fast', speed: 'priority' })
   // Codex and the cached catalog both list Fast: the turn says it asks for it.
   await expect(page.getByText('Selected speed requested for this turn')).toBeVisible({ timeout: 30000 })
 
   // Codex's own list has no Fast for Deep thinker: the turn asks for Standard and says so.
-  await expect.poll(() => workspace.service.chats.detail(chatId).run?.status, { timeout: 30000 }).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await picker.click()
   await menu.getByRole('radio', { name: 'Deep thinker', exact: true }).click()
   await page.keyboard.press('Escape')
@@ -176,7 +176,7 @@ test('keeps the Codex speed across models, for agents and queued chat turns', as
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.getByText('This turn runs at Standard speed')).toBeVisible({ timeout: 30000 })
   await expect(page.getByText('Codex doesn’t list the selected speed for this model here, so Cairn asks for Standard')).toBeVisible()
-  expect(workspace.service.chats.detail(chatId).run?.snapshot.agent).toMatchObject({ model: 'fixture-deep', speed: 'priority' })
+  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-deep', speed: 'priority' })
 })
 
 // A fresh installation, so accounts other journeys of this worker connected cannot offer agents.

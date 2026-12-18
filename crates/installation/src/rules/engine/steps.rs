@@ -1,4 +1,6 @@
 use super::*;
+use crate::store::columns;
+use cairn_contracts::HookRuleTriggering;
 
 /// This path is only for preparation failures, before invocation can have effects.
 pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
@@ -269,6 +271,22 @@ pub(super) fn plan(
         Ok(None) => return Plan::Done,
         Err(error) => return Plan::Fail(error),
     };
+    evaluate_action(node, &evaluator, cursor, None)
+}
+
+pub(super) fn evaluate_action(
+    node: &RuleNode,
+    evaluator: &evaluate::Evaluator,
+    cursor: Cursor,
+    pending: Option<&Pending>,
+) -> Plan {
+    if let Some(pending) = pending {
+        return Plan::Act(Box::new(Acting {
+            node: node.clone(),
+            input: pending.input.clone(),
+            cursor,
+        }));
+    }
     let RuleNode::Action { action, .. } = node else {
         return Plan::Fail("The interpreter stopped on a block.".into());
     };
@@ -285,7 +303,7 @@ pub(super) fn plan(
             ..
         } => evaluator.value(value, &items),
         RuleAction::Wait { seconds } => evaluator.value(seconds, &items),
-        _ => conversation_input(action, &evaluator, &items),
+        _ => conversation_input(action, evaluator, &items),
     };
     let starts_agent = matches!(action, RuleAction::StartAgent { .. });
     let input_limit = if starts_agent {
@@ -327,11 +345,20 @@ pub(super) fn conversation_input(
             prompt,
             key: bound,
             author,
+            if_bound,
+            deduplication_key,
             ..
         } => {
             let mut input = json!({ "prompt": text(prompt, "prompt")? });
             if let Some(bound) = bound {
                 input["key"] = key(bound)?.into();
+                if *if_bound == Some(StartAgentIfBound::Steer) {
+                    input["ifBound"] = "steer".into();
+                }
+                if let Some(deduplication) = deduplication_key {
+                    let value = evaluator.value(deduplication, items)?;
+                    input["deduplicationKey"] = conversations::deduplication_key(&value)?.into();
+                }
             }
             if let Some(author) = author {
                 let value = super::super::interpreter::lenient(author, evaluator, items)?;
@@ -521,29 +548,34 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         return Ok(Step::Done);
     }
 
-    let base = base(&triggering.event, values, triggering.created_at);
-    let (definition, cursor, pending) = (
-        version.definition.clone(),
-        triggering.cursor.clone(),
-        triggering.pending.clone(),
-    );
-    let deadline = std::time::Instant::now() + EVALUATION;
-    let facts = EngineFacts {
-        store: s.store.clone(),
-        runtime: tokio::runtime::Handle::current(),
-        rule: row.id.clone(),
-        creator: row.creator_account_id.clone(),
-        triggering: triggering.id.clone(),
+    let planned = if let Some(handler) = &version.definition.handler {
+        let plan = handler::plan(s, &version.definition, handler, &triggering, values).await;
+        Ok(Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))))
+    } else {
+        let base = base(&triggering.event, values, triggering.created_at);
+        let (definition, cursor, pending) = (
+            version.definition.clone(),
+            triggering.cursor.clone(),
+            triggering.pending.clone(),
+        );
+        let deadline = std::time::Instant::now() + EVALUATION;
+        let facts = EngineFacts {
+            store: s.store.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            rule: row.id.clone(),
+            creator: row.creator_account_id.clone(),
+            triggering: triggering.id.clone(),
+        };
+        tokio::time::timeout(
+            EVALUATION,
+            tokio::task::spawn_blocking(move || {
+                evaluate::with_deadline(deadline, || {
+                    plan(&definition, cursor, pending, base, &facts)
+                })
+            }),
+        )
+        .await
     };
-    let planned = tokio::time::timeout(
-        EVALUATION,
-        tokio::task::spawn_blocking(move || {
-            evaluate::with_deadline(deadline, || {
-                plan(&definition, cursor, pending, base, &facts)
-            })
-        }),
-    )
-    .await;
     let (node, input, cursor) = match planned {
         Err(_) => {
             let error = "Evaluating this step took more than 10 seconds.";
@@ -834,6 +866,18 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
                         return Ok(Step::Done);
                     }
+                    // An older builder version may still be running after conversion.
+                    let current = required(db.hook_rule(&row.id)?, "Rule not found")?;
+                    let needs_snapshot = version.definition.handler.is_some()
+                        || (current.version != triggering.version
+                            && required(db.hook_rule_version(&row.id, current.version)?, "Rule version not found")?
+                                .definition.handler.is_some());
+                    if needs_snapshot
+                        && let Some(problem) = handler_snapshot_problem(db, &row.id, Some((&name, &input)))?
+                    {
+                        return refuse(db, &triggering, &problem.message);
+                    }
+
                     let state_bytes: i64 = db.0.query_row(
                         "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_values WHERE rule_id=?1 AND name<>?2",
                         params![row.id, name], |row| row.get(0),
@@ -927,7 +971,7 @@ pub(super) struct Act {
     pub(super) input: Json,
 }
 
-/// The quick schedule and migrated missions have one guarded launch.
+/// Quick schedules have one guarded launch.
 fn guarded_clock_launch(definition: &cairn_contracts::HookRuleDefinition) -> bool {
     let [
         RuleNode::If {
@@ -1013,6 +1057,12 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 let error = "The rule reached its hourly limit of triggerings.";
                 return Ok((refuse(db, &triggering, error)?, None));
             }
+            // A start its conversation already received, or one holding a conversation
+            // that waits for a person, sends nothing: it does not use the conversation cap.
+            let duplicate = conversations::duplicate(db, &row, &version, depth, &effect, &input)?;
+            let meters = meters
+                && duplicate.is_none()
+                && !conversations::holds(db, &row, &version, depth, &effect, &input)?;
             if meters && !conversations::count_conversation(db, &row, &version)? {
                 let error = "The rule reached its hourly limit of conversations.";
                 return Ok((refuse(db, &triggering, error)?, None));
@@ -1026,7 +1076,12 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 executing: &executing,
             };
             db.0.execute_batch("SAVEPOINT rule_action")?;
-            match conversations::effect(db, &context, &effect, &input) {
+            let mut stopped = Vec::new();
+            let outcome = match duplicate {
+                Some(result) => Ok(result),
+                None => conversations::effect(&mut stopped, db, &context, &effect, &input),
+            };
+            match outcome {
                 Ok(result) => {
                     db.0.execute_batch("RELEASE rule_action")?;
                     if meters {
@@ -1044,7 +1099,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                         .steps
                         .insert(node.id().to_owned(), result.clone());
                     db.save_hook_triggering(&acting, "running", None, None)?;
-                    Ok((Step::Continue, Some(result)))
+                    Ok((Step::Continue, Some((result, stopped))))
                 }
                 Err(error) => {
                     db.0.execute_batch("ROLLBACK TO rule_action; RELEASE rule_action")?;
@@ -1062,14 +1117,17 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             }
         })
         .await?;
-    if let (RuleAction::CancelConversation { .. }, Some(result)) = (&action, &result) {
-        if let Some(chat) = result["conversationId"].as_str() {
+    if let (RuleAction::CancelConversation { .. }, Some((result, stopped))) = (&action, &result) {
+        if result["cancelled"] == false
+            && let Some(chat) = result["conversationId"].as_str()
+        {
             s.accepted_jobs.revoke_chat(chat);
         }
-        if let (Some(active), Some(run)) = (&active, result["runId"].as_str())
-            && let Some(cancel) = active.get(run)
-        {
-            cancel.cancel();
+        for chat in stopped {
+            s.accepted_jobs.revoke_chat(chat);
+            if let Some(cancel) = active.as_ref().and_then(|workers| workers.get(chat)) {
+                cancel.cancel();
+            }
         }
     }
     drop(active);
@@ -1108,215 +1166,113 @@ fn details_visible_for_agent(
     .uses_agent(db, agent)
 }
 
-pub(super) fn view(
-    db: &Db<'_>,
-    id: &str,
-    visible: bool,
-    detail: bool,
-) -> Result<cairn_contracts::HookRuleTriggering> {
-    let (t, status, updated_at, finished_at, next_at, error): (Triggering, String, i64, Option<i64>, Option<i64>, Option<String>) =
-        db.0.prepare_cached(&format!("SELECT {COLUMNS},status,updated_at,finished_at,next_at,error FROM hook_rule_triggerings WHERE id=?"))?
-            .query_row([id], |row| Ok((triggering(row)?, row.get(14)?, row.get(15)?, row.get(16)?, row.get(17)?, row.get(18)?)))?;
-    let status = serde_json::from_value(Json::String(status))?;
-    let event = (visible && detail).then(|| cairn_contracts::HookRuleTriggeringEvent {
-        hook: t.event["hook"].as_str().unwrap_or_default().to_owned(),
-        instance_id: t.event["instanceId"]
-            .as_str()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .map(cairn_contracts::PluginInstanceId),
-        payload: t.event["payload"].clone(),
-        received_at: t.event["receivedAt"].as_i64().unwrap_or_default(),
-    });
-    let steps = if visible && detail {
-        let mut statement = db.0.prepare_cached("SELECT node_id,label,kind,status,input,result,error,attempts,started_at,finished_at FROM hook_rule_steps WHERE triggering_id=? ORDER BY position")?;
-        let rows = statement.query_map([id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, u32>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<i64>>(9)?,
-            ))
-        })?;
-        let mut steps = Vec::new();
-        for row in rows {
-            let (
-                node_id,
-                label,
-                kind,
-                status,
-                input,
-                result,
-                error,
-                attempts,
-                started_at,
-                finished_at,
-            ) = row?;
-            steps.push(cairn_contracts::HookRuleStep {
-                node_id,
-                label,
-                kind,
-                status: serde_json::from_value(Json::String(status))?,
-                input: input
-                    .map(|input| serde_json::from_str(&input))
-                    .transpose()?,
-                result: result
-                    .map(|result| serde_json::from_str(&result))
-                    .transpose()?,
-                error,
-                attempts,
-                started_at,
-                finished_at,
+// History never resumes an execution. Keep checkpoints and pending actions out of
+// both queries, and load the event and step payloads only for authorized details.
+const HISTORY_COLUMNS: &str =
+    "id,rule_id,version,status,actions,created_at,updated_at,finished_at,next_at,error";
+
+fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<(HookRuleTriggering, Option<String>)> {
+    let entry = HookRuleTriggering {
+        id: columns::uuid(row, 0)?,
+        rule_id: cairn_contracts::HookRuleId(columns::uuid(row, 1)?),
+        version: row.get(2)?,
+        status: columns::tag(row, 3)?,
+        actions: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        finished_at: row.get(7)?,
+        resumes_at: row.get(8)?,
+        details_visible: false,
+        error: None,
+        event: None,
+        steps: None,
+    };
+    Ok((entry, row.get(9)?))
+}
+
+// A bad stored field affects just its record. Propagate query and storage failures.
+fn unreadable_field(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+fn load_details(db: &Db<'_>, id: &str, entry: &mut HookRuleTriggering) -> Result<()> {
+    let event =
+        db.0.prepare_cached("SELECT event FROM hook_rule_triggerings WHERE id=?")?
+            .query_row([id], |row| columns::json::<Json>(row, 0));
+    match event {
+        Ok(event) => {
+            entry.event = Some(cairn_contracts::HookRuleTriggeringEvent {
+                hook: event["hook"].as_str().unwrap_or_default().to_owned(),
+                instance_id: event["instanceId"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .map(cairn_contracts::PluginInstanceId),
+                payload: event["payload"].clone(),
+                received_at: event["receivedAt"].as_i64().unwrap_or_default(),
             });
         }
-        Some(steps)
-    } else {
-        None
-    };
-    Ok(cairn_contracts::HookRuleTriggering {
-        id: uuid::Uuid::parse_str(&t.id)
-            .map_err(|_| Error::bad("Invalid triggering identifier."))?,
-        rule_id: cairn_contracts::HookRuleId(
-            uuid::Uuid::parse_str(&t.rule_id)
-                .map_err(|_| Error::bad("Invalid rule identifier."))?,
-        ),
-        version: t.version,
-        status,
-        actions: t.actions,
-        created_at: t.created_at,
-        updated_at,
-        finished_at,
-        resumes_at: next_at,
-        details_visible: visible,
-        error: if visible { error } else { None },
-        event,
-        steps,
-    })
-}
+        Err(error) if unreadable_field(&error) => {
+            tracing::warn!(triggering = id, "Unreadable rule event");
+        }
+        Err(error) => return Err(error.into()),
+    }
 
-pub(super) const PAGE: usize = 50;
-
-/// The old run remains in its conversation. Project it into rule history without
-/// giving the rule executor a new triggering or changing the rule's budget.
-fn migrated_view(
-    db: &Db<'_>,
-    chat_id: &str,
-    rule: &RuleRow,
-    viewer: &super::super::Viewer,
-    detail: bool,
-) -> Result<cairn_contracts::HookRuleTriggering> {
-    use cairn_contracts::{HookRuleTriggering, HookRuleTriggeringEvent, HookRuleTriggeringStatus};
-    let (created_at, finished_at, status, title, slug, agent, wake_at): (
-        i64,
-        Option<i64>,
-        String,
-        String,
-        String,
-        String,
-        Option<i64>,
-    ) = db.0.query_row(
-        "SELECT h.created_at,
-               CASE WHEN json_extract(h.origin,'$.legacyRun.status') IS NOT NULL
-                    THEN json_extract(h.origin,'$.legacyRun.finishedAt')
-                    WHEN w.id IS NOT NULL OR p.id IS NOT NULL THEN NULL ELSE r.finished_at END,
-               coalesce(json_extract(h.origin,'$.legacyRun.status'),
-                    CASE WHEN w.id IS NOT NULL THEN 'waiting'
-                         WHEN p.id IS NOT NULL THEN 'queued' ELSE r.status END,'interrupted'),
-               c.title,c.slug,h.agent_id,w.wake_at
-             FROM hook_rule_conversations h JOIN conversations c ON c.id=h.chat_id
-             LEFT JOIN runs r ON r.id=h.run_id
-             LEFT JOIN durable_wakeups w ON w.chat_id=h.chat_id
-                AND c.run_id=r.id
-                AND json_extract(h.origin,'$.legacyRun.status') IS NULL
-             LEFT JOIN records p ON p.id=r.id AND p.kind='environment-expirations'
-                AND json_extract(p.data,'$.continueTurn')=1
-                AND coalesce(json_extract(p.data,'$.cancelled'),0)=0
-             WHERE h.chat_id=?1",
-        [chat_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        },
+    let mut statement = db.0.prepare_cached(
+        "SELECT node_id,label,kind,status,input,result,error,attempts,started_at,finished_at \
+         FROM hook_rule_steps WHERE triggering_id=? ORDER BY position",
     )?;
-    let visible = details_visible_for_agent(db, rule, &agent, viewer)?;
-    let triggering_status = match status.as_str() {
-        "queued" | "running" => HookRuleTriggeringStatus::Running,
-        "waiting" => HookRuleTriggeringStatus::Waiting,
-        "succeeded" => HookRuleTriggeringStatus::Completed,
-        "cancelled" => HookRuleTriggeringStatus::Stopped,
-        _ => HookRuleTriggeringStatus::Failed,
-    };
-    let (event, error) = if visible && detail {
-        let (history, brief): (String, Option<String>) = db.0.query_row(
-            "SELECT json_extract(h.origin,'$.legacyRun'),json_extract(r.boundary,'$.sourceTaskPrompt')
-             FROM hook_rule_conversations h LEFT JOIN runs r ON r.id=h.run_id WHERE h.chat_id=?1",
-            [chat_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let history: Json = serde_json::from_str(&history)?;
-        let event = HookRuleTriggeringEvent {
-            hook: "clock".into(),
-            instance_id: None,
-            received_at: created_at,
-            payload: json!({
-                "migratedConversation": {
-                    "id": chat_id,
-                    "slug": slug,
-                    "title": title,
-                    "runStatus": status,
-                    "brief": brief,
-                    "summary": history["summary"],
-                    "outcome": history["outcome"],
-                },
-            }),
-        };
-        (Some(event), history["error"].as_str().map(str::to_owned))
-    } else {
-        (None, None)
-    };
-    Ok(HookRuleTriggering {
-        id: uuid::Uuid::parse_str(chat_id).map_err(Error::internal)?,
-        rule_id: cairn_contracts::HookRuleId(
-            uuid::Uuid::parse_str(&rule.id).map_err(Error::internal)?,
-        ),
-        version: 1,
-        status: triggering_status,
-        actions: 1,
-        created_at,
-        updated_at: finished_at.unwrap_or(created_at),
-        finished_at,
-        resumes_at: wake_at,
-        details_visible: visible,
-        error,
-        event,
-        steps: None,
-    })
+    let rows = statement.query_map([id], |row| {
+        Ok(cairn_contracts::HookRuleStep {
+            node_id: row.get(0)?,
+            label: row.get(1)?,
+            kind: row.get(2)?,
+            status: columns::tag(row, 3)?,
+            input: columns::optional_json(row, 4)?,
+            result: columns::optional_json(row, 5)?,
+            error: row.get(6)?,
+            attempts: row.get(7)?,
+            started_at: row.get(8)?,
+            finished_at: row.get(9)?,
+        })
+    })?;
+    let mut steps = Vec::new();
+    for step in rows {
+        match step {
+            Ok(step) => steps.push(step),
+            Err(error) if unreadable_field(&error) => {
+                tracing::warn!(triggering = id, "Unreadable rule step");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    entry.steps = Some(steps);
+    Ok(())
 }
+
+const PAGE: usize = 50;
 
 /// Details follow the execution agent of the version a triggering ran with.
-pub(super) fn visible_for(
+fn visible_for(
     db: &Db<'_>,
     row: &RuleRow,
     version: u32,
     viewer: &super::super::Viewer,
 ) -> Result<bool> {
-    let version = required(
-        db.hook_rule_version(&row.id, version)?,
-        "Rule version not found",
-    )?;
-    details_visible(db, row, &version.definition, viewer)
+    match db.hook_rule_version(&row.id, version) {
+        Ok(Some(saved)) => details_visible(db, row, &saved.definition, viewer),
+        Ok(None) => Ok(false),
+        Err(error) if unreadable_field(&error) => {
+            tracing::warn!(rule = %row.id, version, "Cannot verify rule history access");
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn list(
@@ -1339,36 +1295,39 @@ pub(crate) fn list(
         }
         None => (i64::MAX, String::new()),
     };
-    let ids =
-        db.0.prepare_cached(
-            "SELECT id,created_at,version,0 FROM hook_rule_triggerings WHERE rule_id=?1 \
-             AND (created_at,id)<(?2,?3) \
-             UNION ALL \
-             SELECT chat_id AS id,created_at,1,1 FROM hook_rule_conversations WHERE rule_id=?1 \
-             AND (created_at,chat_id)<(?2,?3) AND json_type(origin,'$.legacyRun')='object' \
-             ORDER BY created_at DESC,id DESC LIMIT ?4",
-        )?
-        .query_map(params![rule, before, after_id, PAGE as i64 + 1], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, u32>(2)?,
-                row.get::<_, bool>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let next_cursor = (ids.len() > PAGE).then(|| {
-        let (id, at, _, _) = &ids[PAGE - 1];
-        format!("{at}:{id}")
-    });
+
+    let mut statement = db.0.prepare_cached(&format!(
+        "SELECT {HISTORY_COLUMNS} FROM hook_rule_triggerings WHERE rule_id=?1 \
+         AND (created_at,id)<(?2,?3) ORDER BY created_at DESC,id DESC"
+    ))?;
+    let mut rows = statement.query(params![rule, before, after_id])?;
     let mut visibility = std::collections::BTreeMap::new();
     let mut triggerings = Vec::new();
-    for (id, _, version, migrated) in ids.into_iter().take(PAGE) {
-        if migrated {
-            triggerings.push(migrated_view(db, &id, &row, viewer, false)?);
-            continue;
+    let mut page_end = None;
+    let mut next_cursor = None;
+
+    while let Some(record) = rows.next()? {
+        let (mut entry, error) = match summary(record) {
+            Ok(entry) => entry,
+            Err(error) if unreadable_field(&error) => {
+                tracing::warn!(%rule, "Skipping unreadable rule history entry");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        // Count only readable entries. Keep SQLite's original sort key for the cursor.
+        if page_end.is_some() {
+            next_cursor = page_end;
+            break;
         }
-        let visible = match visibility.get(&version) {
+        if triggerings.len() + 1 == PAGE {
+            let id: String = record.get(0)?;
+            page_end = Some(format!("{}:{id}", entry.created_at));
+        }
+
+        let version = entry.version;
+        entry.details_visible = match visibility.get(&version) {
             Some(visible) => *visible,
             None => {
                 let visible = visible_for(db, &row, version, viewer)?;
@@ -1376,8 +1335,12 @@ pub(crate) fn list(
                 visible
             }
         };
-        triggerings.push(view(db, &id, visible, false)?);
+        if entry.details_visible {
+            entry.error = error;
+        }
+        triggerings.push(entry);
     }
+
     let without_effect: i64 =
         db.0.prepare_cached(
             "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
@@ -1399,22 +1362,21 @@ pub(crate) fn get(
     id: &str,
     viewer: &super::super::Viewer,
 ) -> Result<cairn_contracts::HookRuleTriggering> {
-    if let Some(t) = db.hook_triggering(id)? {
-        let row = required(db.hook_rule(&t.rule_id)?, "Rule not found")?;
-        let visible = visible_for(db, &row, t.version, viewer)?;
-        return view(db, id, visible, true);
+    let (rule_id, (mut entry, error)) = required(
+        db.0.prepare_cached(&format!(
+            "SELECT {HISTORY_COLUMNS} FROM hook_rule_triggerings WHERE id=?"
+        ))?
+        .query_row([id], |row| Ok((row.get::<_, String>(1)?, summary(row)?)))
+        .optional()?,
+        "Triggering not found",
+    )?;
+    let rule = required(db.hook_rule(&rule_id)?, "Rule not found")?;
+    entry.details_visible = visible_for(db, &rule, entry.version, viewer)?;
+    if entry.details_visible {
+        entry.error = error;
+        load_details(db, id, &mut entry)?;
     }
-    let rule: Option<String> =
-        db.0.query_row(
-            "SELECT rule_id FROM hook_rule_conversations
-         WHERE chat_id=?1 AND json_type(origin,'$.legacyRun')='object'",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let rule = required(rule, "Triggering not found")?;
-    let row = required(db.hook_rule(&rule)?, "Rule not found")?;
-    migrated_view(db, id, &row, viewer, true)
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -1473,16 +1435,15 @@ mod tests {
             };
             db.insert_hook_rule_version(&version, &[])?;
             let triggering = db.insert_rule_triggering(&rule, 1, "clock:1", "{}", now())?.unwrap();
-            let (earlier_run, earlier_chat) = (id(), id());
+            let earlier_chat = id();
+            db.save_conversation_boundary(&json!({ "id": earlier_chat }))?;
             db.add_run_fixture(&json!({
-                "id": earlier_run, "taskId": earlier_chat, "trigger": "chat",
-                "status": "succeeded", "createdAt": 1, "finishedAt": 2,
-            }), None)?;
-            db.save_conversation_boundary(&json!({ "id": earlier_chat, "runId": earlier_run }))?;
+                "chatId": earlier_chat, "status": "succeeded", "createdAt": 1, "finishedAt": 2,
+            }))?;
             db.0.execute(
-                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
-                 VALUES(?1,'owner',?2,?3,'{}',?4,1)",
-                params![earlier_chat, crate::config::MAIN_AGENT_ID, rule, earlier_run],
+                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
+                 VALUES(?1,'owner',?2,?3,'{}',1)",
+                params![earlier_chat, crate::config::MAIN_AGENT_ID, rule],
             )?;
             assert!(!conversations::rule_has_working_conversation(db, &rule)?);
             let row = db.hook_rule(&rule)?.unwrap();
@@ -1495,7 +1456,7 @@ mod tests {
                 position: 0,
                 cursor: Cursor::default(),
                 input: json!({ "agentId": crate::config::MAIN_AGENT_ID, "prompt": "Check in." }),
-            }, earlier_run))
+            }, earlier_chat))
         }).await.unwrap();
         let rule = acting.row.id.clone();
         let triggering = acting.triggering.id.clone();

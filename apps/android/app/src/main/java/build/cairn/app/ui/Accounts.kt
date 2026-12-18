@@ -222,7 +222,7 @@ internal fun AccountRow(account: Account, open: () -> Unit) {
             quota?.stale == true -> "Gemini · Relevé périmé"
             else -> "Gemini"
         }
-    val running = account.activeRunIds.size
+    val running = account.activeChatIds.size
     val stale =
         if (geminiLabel != null) quota?.stale == true || quota?.error != null else account.stale
     val muted = account.status == "paused" || stale
@@ -374,7 +374,7 @@ internal fun CodingAgentCard(
             accounts.sortedWith(compareBy({ it.priority ?: Int.MAX_VALUE }, { it.createdAt ?: 0L }))
         else accounts
     val movable = agent.ordered && reorder != null && accounts.size > 1
-    val running = accounts.sumOf { it.activeRunIds.size }
+    val running = accounts.sumOf { it.activeChatIds.size }
     SignalCard(
         Modifier.fillMaxWidth().testTag("accounts-$provider").semantics {
             contentDescription = "Comptes ${providerLabel(provider)}"
@@ -526,21 +526,22 @@ internal fun AccountSheet(
     vm: CairnViewModel,
     state: Workspace,
     account: Account,
-    openRun: (String) -> Unit,
+    openChat: (String) -> Unit,
     reconnect: () -> Unit,
     changed: suspend () -> Unit,
     close: () -> Unit,
 ) {
     var name by remember(account.id) { mutableStateOf(account.name) }
     var removing by remember { mutableStateOf(false) }
-    var runs by remember { mutableStateOf<List<Run>>(emptyList()) }
-    LaunchedEffect(account.activeRunIds) {
+    var activeChats by remember { mutableStateOf<List<Chat>>(emptyList()) }
+    LaunchedEffect(account.activeChatIds) {
         val active =
-            if (account.activeRunIds.isEmpty()) emptyList()
+            if (account.activeChatIds.isEmpty()) emptyList()
             else
-                runCatching { vm.api.get<List<Run>>("/runs?status=running&limit=100") }
+                runCatching { vm.api.get<List<Chat>>("/chats") }
                     .getOrDefault(emptyList())
-        withContext(Dispatchers.Main) { runs = active }
+                    .filter { it.id in account.activeChatIds }
+        withContext(Dispatchers.Main) { activeChats = active }
     }
     fun update(vararg fields: Pair<String, JsonPrimitive>) = vm.perform {
         val changes = fields.toMap()
@@ -598,7 +599,7 @@ internal fun AccountSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (account.activeRunIds.isNotEmpty())
+                if (account.activeChatIds.isNotEmpty())
                     WorkingAvatar(account.name, account.id, 48.dp)
                 else AgentAvatar(account.name, account.id, 48.dp)
                 Spacer(Modifier.width(14.dp))
@@ -753,47 +754,47 @@ internal fun AccountSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-            Eyebrow("En cours · ${account.activeRunIds.size} sur ${account.maxConcurrentRuns}")
-            if (account.activeRunIds.isEmpty())
+            Eyebrow("En cours · ${account.activeChatIds.size} sur ${account.maxConcurrentRuns}")
+            if (account.activeChatIds.isEmpty())
                 Text(
                     "Rien ne tourne sur ce compte.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            // Other work, such as chat titles, can hold a slot without being a run.
-            runs
-                .filter { it.id in account.activeRunIds }
-                .forEach { run ->
-                    Surface(
-                        onClick = {
-                            close()
-                            openRun(run.id)
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
+            account.activeChatIds.forEach { chatId ->
+                val activeChat = activeChats.find { it.id == chatId }
+                val title = activeChat?.title?.ifBlank { null } ?: "Conversation"
+                val avatarName = activeChat?.agentName?.ifBlank { null } ?: "Agent"
+                Surface(
+                    onClick = {
+                        close()
+                        openChat(chatId)
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            WorkingAvatar(run.title, run.id, 24.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                run.title,
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Icon(
-                                CairnIcons.Right,
-                                null,
-                                Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        WorkingAvatar(avatarName, activeChat?.agentId ?: chatId, 24.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            title,
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            CairnIcons.Right,
+                            null,
+                            Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
+            }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             OutlinedTextField(
@@ -846,7 +847,7 @@ internal fun AccountSheet(
                     content = MaterialTheme.colorScheme.onSurface,
                     border = true,
                     height = 40.dp,
-                    enabled = !state.busy && account.activeRunIds.isEmpty(),
+                    enabled = !state.busy && account.activeChatIds.isEmpty(),
                     onClick = reconnect,
                 )
                 Spacer(Modifier.weight(1f))
@@ -855,7 +856,7 @@ internal fun AccountSheet(
                         vm.clearMessage()
                         removing = true
                     },
-                    enabled = !state.busy && account.activeRunIds.isEmpty(),
+                    enabled = !state.busy && account.activeChatIds.isEmpty(),
                 ) {
                     Text("Retirer", color = signal.attention)
                 }

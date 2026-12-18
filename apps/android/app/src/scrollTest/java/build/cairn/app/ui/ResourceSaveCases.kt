@@ -1,10 +1,14 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -55,6 +59,38 @@ abstract class ResourceSaveCases {
 
     @Test
     fun projectBaseBranchCanBeReplaced() = saveAfterFailure("projects", false, editBranch = true)
+
+    @Test
+    fun editorRevealsTheSameErrorOnRetry() {
+        val message = "Échec de l’enregistrement."
+        compose.setContent {
+            var error by remember { mutableStateOf<String?>(null) }
+            CairnTheme {
+                Editor(
+                    "Modifier",
+                    busy = false,
+                    error = error,
+                    close = {},
+                    save = { error = message },
+                ) {
+                    Spacer(Modifier.height(1200.dp))
+                    Field("Nom", "Projet", {})
+                }
+            }
+        }
+
+        val field = compose.onNodeWithText("Nom")
+        val feedback = compose.onNodeWithText(message)
+        val save = compose.onNodeWithText("Enregistrer")
+        field.performScrollTo().assertIsDisplayed()
+        save.performClick()
+        feedback.assertIsDisplayed()
+
+        field.performScrollTo().assertIsDisplayed()
+        feedback.assertIsNotDisplayed()
+        save.performClick()
+        feedback.assertIsDisplayed()
+    }
 
     private fun saveAfterFailure(
         kind: String,
@@ -183,7 +219,7 @@ abstract class ResourceSaveCases {
                                 path.endsWith("/plugins/github/projects") ->
                                     """{"items":[{"id":"owner/repository","name":"owner/repository","description":"","defaultBranch":"main","badges":["Private"],"imported":false}],"nextPage":null}"""
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/agents") ->
                                     """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","instructions":"","model":"","name":"Agent","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
                                 else ->
@@ -198,11 +234,6 @@ abstract class ResourceSaveCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -293,22 +324,27 @@ abstract class ResourceSaveCases {
                         .onNodeWithText("Saisissez un nom de branche de base valide.")
                         .assertExists()
                     assertTrue(mutations.isEmpty())
-                    compose.onNodeWithText("Branche de base").performTextReplacement("develop")
+                    compose
+                        .onNodeWithText("Branche de base")
+                        .performScrollTo()
+                        .performClick()
+                        .performTextReplacement("develop")
                 }
                 compose
                     .onNode(hasScrollAction() and hasAnyDescendant(hasText("Nom")))
                     .performTouchInput { swipeUp() }
+                if (editBranch) compose.onNodeWithText("Branche de base").assertIsFocused()
                 compose.onNodeWithText("Enregistrer").performClick()
                 waitFor { mutations.isNotEmpty() && !vm.state.value.busy }
                 assertFalse(closed.get())
                 if (!uncertainResponse) {
-                    val label = if (kind == "tasks") "Mission" else "Projet"
                     compose
                         .onNodeWithText(
-                            "$label enregistré${if (kind == "tasks") "e" else ""}, mais le rechargement a échoué. Réessayez."
+                            "Projet enregistré, mais le rechargement a échoué. Réessayez."
                         )
                         .assertIsDisplayed()
                 }
+                if (editBranch) compose.onNodeWithText("Branche de base").assertIsNotFocused()
                 if (uncertainResponse)
                     compose.onNodeWithText("Sauvegarde", substring = true).assertIsDisplayed()
                 captureFailure("$kind-${if (uncertainResponse) "uncertain" else "reload"}")
@@ -390,7 +426,7 @@ abstract class ResourceSaveCases {
                 assertEquals(expected, mutations.map { it.first })
                 assertEquals(
                     "Modifié",
-                    (if (resourceKind == "projects" || resourceKind == "tasks")
+                    (if (resourceKind == "projects")
                             mutations.last().second["settings"]!!.jsonObject
                         else mutations.last().second)["name"]!!
                         .jsonPrimitive

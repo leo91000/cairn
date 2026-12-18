@@ -5,9 +5,13 @@ import kotlinx.serialization.Serializable
 
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
-data class ConversationRetention(val inactivityDays: Int) {
-
+data class ConversationRetention(
+    val inactivityDays: Int,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val nativeStartReserve: Int? = null,
+) {
     init {
         require(inactivityDays in 0..36500)
+        nativeStartReserve?.let { require(it in 0..4) }
     }
 }

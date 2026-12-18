@@ -25,8 +25,8 @@ fn enqueue_event(db: &Db<'_>, event: &NotificationEvent) -> Result<()> {
 /// A question reaches only the people who may answer it (ADR-0075).
 pub fn enqueue(db: &Db<'_>, question: &Question) -> Result<()> {
     let question_recipients = match db.conversation(&question.chat_id)? {
-        Some(chat) => Some(crate::agent_access::chat_members(db, &chat)?),
-        None => Some(Vec::new()),
+        Some(chat) => crate::agent_access::chat_members(db, &chat)?,
+        None => Vec::new(),
     };
     enqueue_event(
         db,
@@ -35,10 +35,9 @@ pub fn enqueue(db: &Db<'_>, question: &Question) -> Result<()> {
             chat_id: question.chat_id.clone(),
             kind: NotificationKind::Question {
                 question_id: question.id.clone(),
+                question_recipients,
             },
-            // Older Beacon versions fail closed because this restriction is empty.
-            members: Some(Vec::new()),
-            question_recipients,
+            members: None,
         },
     )
 }
@@ -65,7 +64,6 @@ pub(crate) fn enqueue_alert_to(
                 rule_id: None,
             },
             members,
-            question_recipients: None,
         },
     )
 }
@@ -91,7 +89,6 @@ pub(crate) fn enqueue_rule_alert(
                 rule_id: Some(rule.to_owned()),
             },
             members: Some(vec![account.to_owned()]),
-            question_recipients: None,
         },
     )
 }
@@ -119,8 +116,8 @@ pub async fn pending(
             pending.rotate_left(start);
 
             for (key, value) in pending {
-                // Old local deliveries are not registrations on the Beacon.
-                let Ok(mut event) = serde_json::from_value::<NotificationEvent>(value) else {
+                // Discard invalid outbox entries and keep processing the queue.
+                let Ok(event) = serde_json::from_value::<NotificationEvent>(value) else {
                     db.delete(&key)?;
                     continue;
                 };
@@ -130,16 +127,13 @@ pub async fn pending(
                     continue;
                 }
 
-                if let NotificationKind::Question { question_id } = &event.kind {
+                if let NotificationKind::Question { question_id, .. } = &event.kind {
                     let question = db.question(&event.chat_id, question_id)?;
                     if !question.is_some_and(|question| question.status == QuestionStatus::Pending)
                     {
                         db.delete(&key)?;
                         continue;
                     }
-                    // Older Beacons can use this account-only field as a delivery
-                    // restriction, but it cannot authorize the membership snapshot.
-                    event.members = Some(Vec::new());
                 }
                 events.push(event);
                 if events.len() == limit {

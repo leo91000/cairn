@@ -1,9 +1,7 @@
-import { Buffer } from 'node:buffer'
 import { appendFileSync } from 'node:fs'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 import { parse } from 'yaml'
-import { firecrackerRunnerCompose } from './runner-compose.mjs'
 
 export async function deploy(config, { timeoutMs = 600000, intervalMs = 2000 } = {}) {
   const {
@@ -11,6 +9,7 @@ export async function deploy(config, { timeoutMs = 600000, intervalMs = 2000 } =
     serviceUuid,
     token,
     image,
+    installationImage,
     commit,
     publicUrl,
   } = config
@@ -44,84 +43,63 @@ export async function deploy(config, { timeoutMs = 600000, intervalMs = 2000 } =
 
   const started = Date.now()
   const service = await api(servicePath, 'GET', undefined, true)
-  const beacon = !!config.installationImage
-  if (beacon) {
-    let document
-    try {
-      document = parse(service.docker_compose_raw)
-    }
-    catch {
-      throw new Error('Coolify returned invalid beacon production Compose')
-    }
-
-    const beaconService = document?.services?.beacon
-    // Reject the old manager target before changing any environment values.
-    // eslint-disable-next-line no-template-curly-in-string -- Coolify must retain these Compose expressions.
-    if (!beaconService || document.services.manager || document.services.runner || beaconService.image !== '${CAIRN_BEACON_IMAGE:?Set the validated beacon image digest}'
-      || Number(beaconService.deploy?.replicas) !== 1 || beaconService.deploy?.update_config?.order !== 'stop-first'
-      // eslint-disable-next-line no-template-curly-in-string -- This must be operator-configured, not baked into Compose.
-      || beaconService.environment?.CAIRN_INSTALLATION_IMAGE !== '${CAIRN_INSTALLATION_IMAGE:?Set the paired installation digest}') {
-      throw new Error('Coolify must target the single-process beacon production Compose, not the old manager')
-    }
+  let document
+  try {
+    document = parse(service.docker_compose_raw)
+  }
+  catch {
+    throw new Error('Coolify returned invalid beacon production Compose')
   }
 
-  const compose = beacon ? service.docker_compose_raw : firecrackerRunnerCompose(service.docker_compose_raw)
-  if (compose !== service.docker_compose_raw) {
-    await api(servicePath, 'PATCH', { docker_compose_raw: Buffer.from(compose).toString('base64') })
-    const updatedService = await api(servicePath, 'GET', undefined, true)
-    if (firecrackerRunnerCompose(updatedService.docker_compose_raw) !== updatedService.docker_compose_raw)
-      throw new Error('Coolify did not persist the runner configuration.')
+  const beaconService = document?.services?.beacon
+  // eslint-disable-next-line no-template-curly-in-string -- Coolify must retain these Compose expressions.
+  if (!beaconService || beaconService.image !== '${CAIRN_BEACON_IMAGE:?Set the validated beacon image digest}'
+    || Number(beaconService.deploy?.replicas) !== 1 || beaconService.deploy?.update_config?.order !== 'stop-first'
+    // eslint-disable-next-line no-template-curly-in-string -- This must be operator-configured, not baked into Compose.
+    || beaconService.environment?.CAIRN_INSTALLATION_IMAGE !== '${CAIRN_INSTALLATION_IMAGE:?Set the paired installation digest}') {
+    throw new Error('Coolify must target the single-process Beacon production Compose')
   }
 
-  if (beacon) {
-    const data = [
-      { key: 'CAIRN_BEACON_IMAGE', value: image, is_literal: true },
-      { key: 'CAIRN_INSTALLATION_IMAGE', value: config.installationImage, is_literal: true },
-    ]
-    const previousEnvironment = await api(`${servicePath}/envs`, 'GET', undefined, true)
-    const previous = data.map(({ key }) => {
-      const entry = previousEnvironment.find(env => env.key === key)
-      if (!entry || typeof entry.value !== 'string' || !/^ghcr\.io\/[a-z0-9_.\-/]+@sha256:[a-f0-9]{64}$/.test(entry.value))
-        throw new Error('Coolify must expose both previous image values (read:sensitive permission); refusing update')
-      return { key, value: entry.value, is_literal: entry.is_literal === true }
-    })
+  const data = [
+    { key: 'CAIRN_BEACON_IMAGE', value: image, is_literal: true },
+    { key: 'CAIRN_INSTALLATION_IMAGE', value: installationImage, is_literal: true },
+  ]
+  const previousEnvironment = await api(`${servicePath}/envs`, 'GET', undefined, true)
+  const previous = data.map(({ key }) => {
+    const entry = previousEnvironment.find(env => env.key === key)
+    if (!entry || typeof entry.value !== 'string' || !/^ghcr\.io\/[a-z0-9_.\-/]+@sha256:[a-f0-9]{64}$/.test(entry.value))
+      throw new Error('Coolify must expose both previous image values (read:sensitive permission); refusing update')
+    return { key, value: entry.value, is_literal: entry.is_literal === true }
+  })
 
-    async function persistPair(pair) {
-      await api(`${servicePath}/envs/bulk`, 'PATCH', { data: pair })
-      const environment = await api(`${servicePath}/envs`, 'GET', undefined, true)
-      const persisted = pair.every(expected => environment.some(actual => actual.key === expected.key
-        && actual.value === expected.value && actual.is_literal === expected.is_literal))
-      if (!persisted)
-        throw new Error('Coolify did not persist the paired image environment; refusing restart')
-    }
+  async function persistPair(pair) {
+    await api(`${servicePath}/envs/bulk`, 'PATCH', { data: pair })
+    const environment = await api(`${servicePath}/envs`, 'GET', undefined, true)
+    const persisted = pair.every(expected => environment.some(actual => actual.key === expected.key
+      && actual.value === expected.value && actual.is_literal === expected.is_literal))
+    if (!persisted)
+      throw new Error('Coolify did not persist the paired image environment; refusing restart')
+  }
 
+  try {
+    await persistPair(data)
+  }
+  catch {
+    // A bulk request can fail after persisting one field, or lose its response.
+    // Repair the candidate pair before any restart, even when rerunning a deploy.
     try {
       await persistPair(data)
     }
-    catch {
-      // A bulk request can fail after persisting one field, or lose its response.
-      // Repair the candidate pair before any restart, even when rerunning a deploy.
+    catch (error) {
       try {
-        await persistPair(data)
+        await persistPair(previous)
       }
-      catch (error) {
-        try {
-          await persistPair(previous)
-        }
-        catch {
-          throw new Error(`Coolify image pair could not be repaired or restored; freeze restarts and repair both values manually: ${error.message}`)
-        }
+      catch {
+        throw new Error(`Coolify image pair could not be repaired or restored; freeze restarts and repair both values manually: ${error.message}`)
+      }
 
-        throw new Error(`Previous image pair restored; no restart: ${error.message}`)
-      }
+      throw new Error(`Previous image pair restored; no restart: ${error.message}`)
     }
-  }
-  else {
-    await api(`${servicePath}/envs`, 'PATCH', {
-      key: 'CAIRN_IMAGE',
-      value: image,
-      is_literal: true,
-    })
   }
 
   const updated = Date.now()
@@ -141,14 +119,14 @@ export async function deploy(config, { timeoutMs = 600000, intervalMs = 2000 } =
       if (response.ok) {
         const health = await response.json()
         if (health.status === 'ok' && health.commit === commit && (!config.runtimeId || health.runtimeId === config.runtimeId)) {
-          const releaseResponse = await fetch(new URL(beacon ? '/install/release' : '/internal/nodes/release', publicUrl), {
+          const releaseResponse = await fetch(new URL('/install/release', publicUrl), {
             cache: 'no-store',
             redirect: 'error',
             signal: AbortSignal.timeout(10000),
           })
           if (releaseResponse.ok) {
             const release = await releaseResponse.json()
-            if (beacon ? release.image === config.installationImage : release.protocol === 2 && release.commit === commit && release.image === image) {
+            if (release.image === installationImage) {
               return {
                 updateMs: updated - started,
                 restartMs: restarted - updated,
@@ -174,7 +152,7 @@ export async function deploy(config, { timeoutMs = 600000, intervalMs = 2000 } =
     await setTimeout(intervalMs)
   }
 
-  throw new Error(`Deployment did not serve commit ${commit} with ${beacon ? 'installation' : 'node'} image ${config.installationImage || image} before the timeout`)
+  throw new Error(`Deployment did not serve commit ${commit} with installation image ${installationImage} before the timeout`)
 }
 
 function configuration() {

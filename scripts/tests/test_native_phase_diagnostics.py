@@ -54,6 +54,7 @@ def replay_readiness_boundary(source, role, observed=True, failed=False, local=F
             (root / 'attempt.log').write_text(json.dumps(dict(data=base64.b64encode((private_text + ' failure').encode()).decode())) + '\n')
         namespace = dict(start_diagnostics=lambda selected: observer, progress=phases.append,
                          supervisor='fixture-supervisor.service', attempt='attempt', state=root,
+                         completed_short_turns=set(), long=True,
                          read_controller_result=lambda path: json.loads(path.read_text()),
                          base64=base64, json=json, SECRET=runtime.SECRET, token='test-private-token',
                          redact_fixture_diagnostics=runtime.redact_fixture_diagnostics,

@@ -14,10 +14,14 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::{EventKind, PluginContributionKind as Kind};
+use cairn_contracts::PluginContributionKind as Kind;
 use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// How often a waiting condition is observed, unless its package asks for later.
 const POLL_MS: i64 = 30_000;
@@ -274,6 +278,83 @@ pub struct Observed {
     pub result: Option<Value>,
     pub display: Option<Value>,
     pub check_after: Option<i64>,
+    pub(crate) source: Option<ObservationSource>,
+}
+
+/// All instances that the handler could read, with the exact grants and project
+/// origin used for the observation. This is Cairn-owned, installation-private data.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ObservationSource {
+    agent: String,
+    project_origin: Option<String>,
+    instances: Vec<InstanceSource>,
+    package: Option<ObservedPackage>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstanceSource {
+    id: String,
+    revision: String,
+    grant: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ObservedPackage {
+    version: String,
+    digest: String,
+}
+
+fn source_changed() -> Error {
+    Error::forbidden("The source permissions of this wait result changed.")
+}
+
+fn condition_grant(db: &Db<'_>, agent: &str, instance: &str, name: &str) -> Result<String> {
+    let grant = db
+        .plugin_contribution(agent, instance, Kind::Condition, name)?
+        .ok_or_else(source_changed)?;
+    Ok(crate::auth::hex_digest(&serde_json::to_string(&grant)?))
+}
+
+impl ObservationSource {
+    pub(crate) fn authorize(&self, db: &Db<'_>, run: &Value, condition: &Value) -> Result<()> {
+        if self.agent != text(&run["snapshot"]["agent"], "id") || self.instances.is_empty() {
+            return Err(source_changed());
+        }
+        let project_origin = if condition.get("projectId").is_some() {
+            let project = project(db, run, condition)?;
+            Some(crate::auth::hex_digest(text(&project, "origin")))
+        } else {
+            None
+        };
+        if project_origin != self.project_origin {
+            return Err(source_changed());
+        }
+        let plugin = text(condition, "pluginId");
+        if let Some(expected) = &self.package {
+            let package = db.plugin_package(plugin)?;
+            if package.active.as_deref() != Some(&expected.version)
+                || package.approvals.get(&expected.version) != Some(&expected.digest)
+            {
+                return Err(source_changed());
+            }
+        }
+        let name = text(condition, "type")
+            .strip_prefix(&format!("{plugin}_"))
+            .ok_or_else(source_changed)?;
+        for expected in &self.instances {
+            let instance = db
+                .plugin_instance(&expected.id)?
+                .ok_or_else(source_changed)?;
+            if !instance.enabled
+                || instance.plugin_id != plugin
+                || instance.revision != expected.revision
+                || condition_grant(db, &self.agent, &expected.id, name)? != expected.grant
+            {
+                return Err(source_changed());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn observe(s: &Service, run: &Value, condition: &Value) -> Result<Observed> {
@@ -337,6 +418,40 @@ async fn observe_with(
     )
     .await?;
     let scope = Arc::new(scope);
+    let versions = scope.instance_versions();
+    let source_agent = agent_id.clone();
+    let name = declared.name.clone();
+    let project_origin = project
+        .as_ref()
+        .map(|project| crate::auth::hex_digest(text(project, "origin")));
+    let source_scope = scope.clone();
+    let active_package = (!package.builtin).then(|| ObservedPackage {
+        version: package.manifest.version.clone(),
+        digest: package.digest.clone(),
+    });
+    let observation_source = s
+        .store
+        .read(move |db| {
+            scope::authorize_in(db, &source_scope)?;
+            let instances = versions
+                .into_iter()
+                .map(|(id, revision)| {
+                    let grant = condition_grant(db, &source_agent, &id, &name)?;
+                    Ok(InstanceSource {
+                        id,
+                        revision,
+                        grant,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ObservationSource {
+                agent: source_agent,
+                project_origin,
+                instances,
+                package: active_package,
+            })
+        })
+        .await?;
     let local = scope.clone();
     let asynchronous = scope.clone();
     let publication = crate::capabilities::plugin_packages::Authority::default()
@@ -381,6 +496,7 @@ async fn observe_with(
                 result: None,
                 display: waiting_display(&value["display"]),
                 check_after,
+                source: Some(observation_source),
             },
             publication,
         ));
@@ -404,6 +520,7 @@ async fn observe_with(
             result: Some(Value::Object(result)),
             display: None,
             check_after,
+            source: Some(observation_source),
         },
         publication,
     ))
@@ -438,7 +555,7 @@ fn progress_of(
     }
 }
 
-fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
+fn pending_slots(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
     let Some(wakeup) = owner
         .wakeup
         .as_ref()
@@ -455,18 +572,147 @@ fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
     slots
         .into_iter()
         .filter(|slot| {
-            let progress = match slot {
-                Some(index) => wakeup.members.as_ref().and_then(|m| m.get(*index)),
-                None => Some(&wakeup.progress),
-            };
             matches!(
                 condition_of(wakeup, *slot),
                 Some(cairn_contracts::WaitCondition::Plugin { .. })
-            ) && progress.is_some_and(|p| {
-                p.observation.is_none() && p.next_check_at.is_none_or(|at| at <= time)
-            })
+            ) && progress(wakeup, *slot).is_some_and(|p| p.observation.is_none())
         })
         .collect()
+}
+
+fn progress(
+    wakeup: &cairn_contracts::ChatWakeup,
+    slot: Slot,
+) -> Option<&cairn_contracts::WaitMemberProgress> {
+    match slot {
+        Some(index) => wakeup.members.as_ref()?.get(index),
+        None => Some(&wakeup.progress),
+    }
+}
+
+fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
+    pending_slots(owner, run, time)
+        .into_iter()
+        .filter(|slot| {
+            progress(owner.wakeup.as_ref().unwrap(), *slot)
+                .is_some_and(|p| p.next_check_at.is_none_or(|at| at <= time))
+        })
+        .collect()
+}
+
+fn github_repository(origin: &str) -> Option<String> {
+    let path = if origin.contains("://") {
+        let url = url::Url::parse(origin).ok()?;
+        if url.host_str() != Some("github.com")
+            || url.port().is_some()
+            || !matches!(url.scheme(), "http" | "https" | "ssh" | "git")
+        {
+            return None;
+        }
+        url.path().strip_prefix('/')?.to_owned()
+    } else {
+        let (host, path) = origin.split_once(':')?;
+        if host.rsplit('@').next()? != "github.com" {
+            return None;
+        }
+        path.to_owned()
+    };
+    let path = path.trim_end_matches('/');
+    Some(
+        path.strip_suffix(".git")
+            .unwrap_or(path)
+            .to_ascii_lowercase(),
+    )
+}
+
+fn github_hint(condition: &Value, name: &str, payload: &Value) -> bool {
+    let sha = match name {
+        "workflow_run" => &payload["workflow_run"]["head_sha"],
+        "check_run" => &payload["check_run"]["head_sha"],
+        "check_suite" => &payload["check_suite"]["head_sha"],
+        "status" => &payload["sha"],
+        _ => &Value::Null,
+    };
+    let same_sha = sha
+        .as_str()
+        .zip(condition["headSha"].as_str())
+        .is_some_and(|(received, wanted)| received.eq_ignore_ascii_case(wanted));
+    match condition["type"].as_str() {
+        Some("github_workflow") => {
+            name == "workflow_run"
+                && same_sha
+                && payload["workflow_run"]["id"].as_u64().is_some()
+                && payload["workflow_run"]["id"] == condition["runId"]
+        }
+        Some("github_pr_checks") if name == "pull_request" => {
+            payload["number"].as_u64().is_some() && payload["number"] == condition["prNumber"]
+        }
+        Some("github_pr_checks") => same_sha,
+        _ => false,
+    }
+}
+
+/// Move only matching waits forward. The same scheduler still resolves the wait
+/// under its existing live project, connection and authorization checks.
+pub(super) fn github_webhook(
+    db: &Db<'_>,
+    repository: &str,
+    name: &str,
+    payload: &Value,
+) -> Result<bool> {
+    if !matches!(
+        name,
+        "workflow_run" | "pull_request" | "check_run" | "check_suite" | "status"
+    ) {
+        return Ok(false);
+    }
+    let now = now();
+    let repository = repository.to_ascii_lowercase();
+    let mut changed = false;
+    for record in db.conversations()? {
+        let mut owner = crate::waits::Owner::conversation(record);
+        let Some(run) = db.run(owner.run_id())? else {
+            continue;
+        };
+        let mut dirty = false;
+        for slot in pending_slots(&owner, &run, now) {
+            let wakeup = owner.wakeup.as_mut().unwrap();
+            let wire = crate::waits::condition_wire(condition_of(wakeup, slot).unwrap());
+            if wire["pluginId"] != "github" || !github_hint(&wire, name, payload) {
+                continue;
+            }
+            let project_matches =
+                crate::project_workspaces::catalog(&run)
+                    .into_iter()
+                    .any(|project| {
+                        project["id"] == wire["projectId"]
+                            && project["origin"]
+                                .as_str()
+                                .and_then(github_repository)
+                                .as_deref()
+                                == Some(&repository)
+                    });
+            if project_matches
+                && let Some(progress) = progress_of(wakeup, slot)
+                && progress.next_check_at.is_none_or(|at| at <= now + POLL_MS)
+            {
+                // Move even an already-due marker. A probe that started under the
+                // previous marker cannot postpone this hint with a pending result.
+                progress.next_check_at = match progress.next_check_at {
+                    Some(0) => None,
+                    Some(at) if at <= now => Some(at - 1),
+                    _ => Some(now),
+                };
+                dirty = true;
+            }
+        }
+        if dirty {
+            owner.touch(now);
+            owner.save(db)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 pub async fn poll_once(s: &Service) -> Result<()> {
@@ -493,7 +739,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                         .find(|p| &p["id"] == project_id)
                         .map(|p| p["origin"].clone());
                     let requester = db
-                        .conversation_for_run(text(&run, "id"))?
+                        .conversation(text(&run, "chatId"))?
                         .and_then(|chat| chat.requested_by);
                     let key = json!({
                         "agentId": run["snapshot"]["agent"]["id"],
@@ -531,7 +777,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
         .map(|group| async move {
             let (first, run, slot) = &group[0];
             let condition = condition_of(first.wakeup.as_ref().unwrap(), *slot).unwrap();
-            let observer = text(run, "id").to_owned();
+            let observer = text(run, "chatId").to_owned();
             let observed = observe_with(
                 s,
                 run,
@@ -539,6 +785,23 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                 Some(first.clone()),
             )
             .await;
+            // A grouped plugin result and its winning snapshot are one write.
+            // Coalesced observations may cover multiple runs, so acquire their
+            // receipt locks in the same order across concurrent observers.
+            let receipt_owners = group
+                .iter()
+                .filter(|(owner, _, _)| {
+                    owner
+                        .wakeup
+                        .as_ref()
+                        .is_some_and(crate::waits::waits_for_job)
+                })
+                .map(|(owner, _, _)| owner.run_id())
+                .collect::<BTreeSet<_>>();
+            let mut receipt_guards = Vec::with_capacity(receipt_owners.len());
+            for run in receipt_owners {
+                receipt_guards.push(s.worker.lock_job_receipts(run).await.0);
+            }
             s.store
                 .transaction(move |db| record_authorized(db, group, observed, &observer))
                 .await
@@ -557,18 +820,48 @@ fn unchanged(
     current: Option<&cairn_contracts::ChatWakeup>,
     expected: Option<&cairn_contracts::ChatWakeup>,
     slot: Slot,
+    terminal: bool,
 ) -> bool {
     let (Some(current), Some(expected)) = (current, expected) else {
         return false;
     };
+    if current == expected {
+        return true;
+    }
+    let (Some(current_progress), Some(expected_progress)) =
+        (progress(current, slot), progress(expected, slot))
+    else {
+        return false;
+    };
+    let is_github = matches!(condition_of(expected, slot),
+        Some(cairn_contracts::WaitCondition::Plugin { plugin_id, .. }) if plugin_id == "github");
+    let only_hint_moved_check = terminal
+        && is_github
+        && match (
+            current_progress.next_check_at,
+            expected_progress.next_check_at,
+        ) {
+            (None, Some(0)) => true,
+            (Some(current), None) => current <= now(),
+            (Some(current), Some(expected)) => current < expected && current <= now(),
+            _ => false,
+        };
     match slot {
-        Some(index) => {
+        Some(_) => {
             current.id == expected.id
                 && current.condition == expected.condition
-                && current.members.as_ref().and_then(|m| m.get(index))
-                    == expected.members.as_ref().and_then(|m| m.get(index))
+                && (current_progress == expected_progress
+                    || (only_hint_moved_check
+                        && current_progress.observation == expected_progress.observation
+                        && current_progress.display == expected_progress.display
+                        && current_progress.last_error == expected_progress.last_error))
         }
-        None => current == expected,
+        None if only_hint_moved_check => {
+            let mut original = expected.clone();
+            original.progress.next_check_at = current_progress.next_check_at;
+            current == &original
+        }
+        None => false,
     }
 }
 
@@ -591,6 +884,7 @@ fn record(
     observed: &Result<Observed>,
     observer: &str,
 ) -> Result<()> {
+    let terminal = observed.as_ref().is_ok_and(|value| value.result.is_some());
     for (expected, observed_run, slot) in group {
         let Some(mut owner) = expected.reload(db)? else {
             continue;
@@ -598,9 +892,14 @@ fn record(
         let Some(run) = db.run(owner.run_id())? else {
             continue;
         };
-        if run["id"] != observed_run["id"]
+        if run["chatId"] != observed_run["chatId"]
             || run["snapshot"]["agent"] != observed_run["snapshot"]["agent"]
-            || !unchanged(owner.wakeup.as_ref(), expected.wakeup.as_ref(), slot)
+            || !unchanged(
+                owner.wakeup.as_ref(),
+                expected.wakeup.as_ref(),
+                slot,
+                terminal,
+            )
             || !watched(&owner, &run, now()).contains(&slot)
         {
             continue;
@@ -609,6 +908,15 @@ fn record(
             .unwrap()
             .clone();
         let authorized = crate::waits::access(db, &run, &crate::waits::condition_wire(&condition));
+        let wakeup_id = owner.wakeup.as_ref().unwrap().id.clone();
+        let authorized = authorized.and_then(|()| {
+            if let Ok(observed) = &observed {
+                crate::waits::record_observation_source(
+                    db, &run, &wakeup_id, &condition, observed,
+                )?;
+            }
+            Ok(())
+        });
         let result = match (&authorized, observed) {
             (Err(error), _) => Some(json!({"state":"unavailable","message":error.message})),
             (Ok(()), Ok(value)) => value.result.clone(),
@@ -634,21 +942,25 @@ fn record(
         } else {
             progress.last_error = None;
         }
-        if let Ok(observed) = observed {
-            if let Some(display) = &observed.display {
-                progress.display = Some(serde_json::from_value(display.clone())?);
-            }
+        if let (Ok(()), Ok(observed)) = (&authorized, observed) {
+            progress.display = observed
+                .display
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()?;
             delay = observed.check_after.unwrap_or(POLL_MS);
         }
         progress.next_check_at = Some(now() + delay);
         if slot.is_some() {
             crate::waits::record_members(db, &mut owner, &run)?;
         } else if let Some(result) = result {
-            db.event(
-                text(&run, "id"),
-                &EventKind::ChatWaitReady,
+            crate::waits::record_ready_event(
+                db,
+                text(&run, "chatId"),
+                &wakeup_id,
                 "Wait condition resolved",
-                Some(&serde_json::to_value(result)?),
+                serde_json::to_value(result)?,
+                Some(&condition),
             )?;
         }
         owner.touch(now());
@@ -664,6 +976,7 @@ pub(crate) async fn maintain(s: Arc<Service>) {
         tokio::select! {
             () = s.shutdown.cancelled() => break,
             _ = timer.tick() => {},
+            () = s.plugins.conditions_changed.notified() => {},
         }
         tokio::select! {
             () = s.shutdown.cancelled() => break,
@@ -683,6 +996,32 @@ use crate::run_fixture::DbRunFixture;
 mod tests {
     use super::*;
 
+    #[test]
+    fn github_hints_match_only_the_requested_workflow_run_or_pull_request_check() {
+        let sha = "a".repeat(40);
+        let workflow = json!({"type":"github_workflow","runId":7,"headSha":sha});
+        let pr = json!({"type":"github_pr_checks","prNumber":4,"headSha":sha});
+        let event = json!({"workflow_run":{"id":7,"head_sha":sha.to_uppercase()}});
+        assert!(github_hint(&workflow, "workflow_run", &event));
+        assert!(github_hint(&pr, "workflow_run", &event));
+        assert!(!github_hint(
+            &workflow,
+            "workflow_run",
+            &json!({"workflow_run":{"id":8,"head_sha":sha}})
+        ));
+        assert!(!github_hint(
+            &pr,
+            "check_run",
+            &json!({"check_run":{"head_sha":"b".repeat(40)}})
+        ));
+        assert!(github_hint(&pr, "pull_request", &json!({"number":4})));
+        assert_eq!(
+            github_repository("git@github.com:Owner/Repo.git").as_deref(),
+            Some("owner/repo")
+        );
+        assert!(github_repository("https://github.com.evil.example/Owner/Repo").is_none());
+    }
+
     #[tokio::test]
     async fn observations_captured_before_a_merge_are_retried_under_the_destination() {
         let root = tempfile::tempdir().unwrap();
@@ -700,13 +1039,8 @@ mod tests {
                 db.save_plugin_version("fixture", "1", &"0".repeat(64))?;
                 db.save_plugin_instance(&instance)?;
                 db.save_agent(&profile)?;
-                let captured_run = json!({
-                    "id": "run", "taskId": "task", "status": "succeeded", "createdAt": now(),
-                    "snapshot": { "agent": source }, "chatExecution": { "messageId": "message" },
-                });
-                db.add_run_fixture(&captured_run, None)?;
                 let chat = db.save_conversation_boundary(&json!({
-                        "id": "chat", "agentId": "00000000-0000-4000-8000-000000000011", "runId": "run",
+                        "id": "chat", "agentId": "00000000-0000-4000-8000-000000000011",
                         "wakeup": {
                             "id":"fixture-wait", "messageId": "message", "wakeAt": now() + 60_000,
                             "reason":"Fixture", "seconds":60,"createdAt":now(),
@@ -714,9 +1048,14 @@ mod tests {
                         },
                     }),
                 )?;
-                let current_run = { db.0.execute("UPDATE runs SET snapshot=json_set(snapshot, '$.agent', json(?)) WHERE id='run'", [target.to_string()])?; db.run("run")?.unwrap() };
+                let captured_run = json!({
+                    "chatId": "chat", "status": "succeeded", "createdAt": now(),
+                    "snapshot": { "agent": source }, "chatExecution": { "messageId": "message" },
+                });
+                db.add_run_fixture(&captured_run)?;
+                let current_run = { db.0.execute("UPDATE conversation_snapshots SET snapshot=json_set(snapshot, '$.agent', json(?)) WHERE chat_id='chat'", [target.to_string()])?; db.run("chat")?.unwrap() };
                 let stale_denial =
-                    crate::waits::access(db, &captured_run, &crate::waits::condition_wire(db.wakeup(true,"chat")?.unwrap().condition.as_ref().unwrap()))
+                    crate::waits::access(db, &captured_run, &crate::waits::condition_wire(db.wakeup("chat")?.unwrap().condition.as_ref().unwrap()))
                         .unwrap_err();
                 record(
                     db,
@@ -727,15 +1066,16 @@ mod tests {
                         None,
                     )],
                     &Err(stale_denial),
-                    "run",
+                    "chat",
                 )?;
                 assert_eq!(db.conversation_boundary("chat")?.unwrap(), chat);
-                assert!(db.events_fixture("run", 0, 10)?.is_empty());
+                assert!(db.events_fixture("chat", 0, 10)?.is_empty());
 
                 let fresh = Ok(Observed {
                     result: Some(json!({ "state": "completed" })),
                     display: None,
                     check_after: None,
+                    source: None,
                 });
                 record(
                     db,
@@ -746,13 +1086,13 @@ mod tests {
                         None,
                     )],
                     &fresh,
-                    "run",
+                    "chat",
                 )?;
                 assert_eq!(
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],
                     "completed"
                 );
-                assert_eq!(db.events_fixture("run", 0, 10)?.len(), 1);
+                assert_eq!(db.events_fixture("chat", 0, 10)?.len(), 1);
                 Ok(())
             })
             .await
@@ -783,20 +1123,9 @@ mod tests {
                     }
                 }
                 db.save_agent(&profile)?;
-                let run = json!({
-                    "id": "run",
-                    "taskId": "task",
-                    "status": "succeeded",
-                    "createdAt": now(),
-                    "snapshot": { "agent": { "id": agent } },
-                    "chatExecution": { "messageId": "message" },
-                });
-                db.add_run_fixture(&run, None)?;
-                let run = db.run("run")?.unwrap();
                 db.save_conversation_boundary(&json!({
                     "id": "chat",
                     "agentId": agent,
-                    "runId": "run",
                     "wakeup": {
                         "id": "fixture-wait",
                         "messageId": "message",
@@ -812,6 +1141,15 @@ mod tests {
                         },
                     },
                 }))?;
+                let run = json!({
+                    "chatId": "chat",
+                    "status": "succeeded",
+                    "createdAt": now(),
+                    "snapshot": { "agent": { "id": agent } },
+                    "chatExecution": { "messageId": "message" },
+                });
+                db.add_run_fixture(&run)?;
+                let run = db.run("chat")?.unwrap();
                 let instance = observed_instance.unwrap();
                 let scope = scope::Scope::Agent {
                     agent_id: agent.into(),
@@ -839,15 +1177,122 @@ mod tests {
                             result: Some(json!({ "state": "completed" })),
                             display: None,
                             check_after: None,
+                            source: None,
                         },
                         publication,
                     )),
-                    "run",
+                    "chat",
                 )?;
                 assert_eq!(
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],
                     "unavailable"
                 );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_custom_observation_requires_its_active_approved_package() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let agent = crate::config::id();
+                let id = crate::config::id();
+                let digest = "1".repeat(64);
+                db.activate_plugin_version("fixture", "1", &digest, true)?;
+                let mut instance = Connection::draft(&id, "fixture", json!({}), vec![]);
+                instance.name = "Fixture".into();
+                instance.revision = "original".into();
+                instance.enabled = true;
+                db.save_plugin_instance(&instance)?;
+                let mut profile = crate::agent_fixture::profile(json!({ "id": agent }))?;
+                profile.settings.plugins = vec![id.clone()];
+                db.save_agent(&profile)?;
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "running",
+                    "snapshot": { "agent": { "id": agent } },
+                    "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+                    "waitInputId": "wake",
+                }))?;
+                let condition = json!({ "type": "fixture_ready", "pluginId": "fixture" });
+                let source = ObservationSource {
+                    agent: agent.clone(),
+                    project_origin: None,
+                    instances: vec![InstanceSource {
+                        grant: condition_grant(db, &agent, &id, "ready")?,
+                        id,
+                        revision: instance.revision,
+                    }],
+                    package: Some(ObservedPackage {
+                        version: "1".into(),
+                        digest,
+                    }),
+                };
+                source.authorize(db, &run, &condition)?;
+                let source_condition = crate::waits::condition_from_wire(&condition)?;
+                let observed = Observed {
+                    result: Some(json!({
+                        "type": "fixture_ready", "pluginId": "fixture", "state": "completed",
+                        "data": "private fixture result",
+                    })),
+                    display: None,
+                    check_after: None,
+                    source: Some(source),
+                };
+                crate::waits::record_observation_source(
+                    db,
+                    &run,
+                    "wake",
+                    &source_condition,
+                    &observed,
+                )?;
+                let observation =
+                    crate::waits::observed_from_wire(observed.result.as_ref().unwrap())?;
+                db.event(
+                    "run",
+                    &cairn_contracts::EventKind::ChatWakeup,
+                    "",
+                    Some(&json!({
+                        "id": "wake", "messageId": "previous", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001, "condition": source_condition,
+                        "observation": observation,
+                    })),
+                )?;
+                let mut prepared = run.clone();
+                let authorization =
+                    crate::chats::continuation::append_wait_input(db, &mut prepared)?.unwrap();
+                assert!(
+                    text(&prepared["chatExecution"], "text").contains("private fixture result")
+                );
+                authorization.authorize(db, &run)?;
+                db.activate_plugin_version("fixture", "2", &"2".repeat(64), true)?;
+                assert!(
+                    access(db, &run, &condition).is_ok(),
+                    "full instance grant remains"
+                );
+                assert_eq!(
+                    observed
+                        .source
+                        .as_ref()
+                        .unwrap()
+                        .authorize(db, &run, &condition)
+                        .unwrap_err()
+                        .status,
+                    403
+                );
+                assert_eq!(authorization.authorize(db, &run).unwrap_err().status, 409);
+                let mut refreshed = run.clone();
+                let current =
+                    crate::chats::continuation::append_wait_input(db, &mut refreshed)?.unwrap();
+                assert!(
+                    !text(&refreshed["chatExecution"], "text").contains("private fixture result")
+                );
+                current.authorize(db, &run)?;
                 Ok(())
             })
             .await

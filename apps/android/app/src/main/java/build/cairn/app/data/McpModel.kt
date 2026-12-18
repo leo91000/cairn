@@ -5,6 +5,7 @@ import build.cairn.contracts.McpReplacementInput
 import java.text.Collator
 import java.util.Locale
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 // How the MCP screens read a connection: its state, its tools and the agents that may call it.
 // The web follows the same rules (mcp-tools.ts).
@@ -145,15 +146,30 @@ enum class McpFix(val label: String, val section: McpSection = McpSection.SignIn
 private fun issuerChanged(connection: Mcp) =
     connection.error.startsWith("The OAuth issuer changed.")
 
+private fun slackScopesRequired(connection: Mcp) =
+    connection.error == "Enter the Slack user scopes approved for your app under OAuth settings."
+
+private fun slackClientRequired(connection: Mcp) =
+    connection.error == "Enter the Client ID from your Slack app under OAuth settings."
+
+fun isSlackMcpEndpoint(url: String) =
+    url.toHttpUrlOrNull()?.toString() == "https://mcp.slack.com/mcp"
+
 fun oauthSettingsRequired(connection: Mcp) =
     connection.auth == "oauth" &&
         (issuerChanged(connection) ||
+            slackScopesRequired(connection) ||
+            slackClientRequired(connection) ||
             connection.error.startsWith("The provider rejected Cairn's OAuth client metadata."))
 
 fun oauthSignInReason(connection: Mcp, fallback: String) =
     when {
         issuerChanged(connection) ->
             "L’émetteur OAuth a changé. Vérifiez le fournisseur, puis remplacez ou retirez les identifiants avant de vous reconnecter."
+        slackScopesRequired(connection) ->
+            "Saisissez les scopes utilisateur approuvés pour votre app Slack dans les réglages OAuth."
+        slackClientRequired(connection) ->
+            "Saisissez l’identifiant du client de votre app Slack dans les réglages OAuth."
         oauthSettingsRequired(connection) ->
             "Le fournisseur a refusé le client OAuth de Cairn. Saisissez un identifiant client enregistré dans les réglages OAuth."
         else -> connection.error.ifBlank { fallback }
@@ -173,12 +189,7 @@ fun connectionFix(connection: Mcp): McpFix? {
         if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
         if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
     }
-    if (
-        connection.auth == "oauth" &&
-            (connection.signedIn == false ||
-                (connection.signedIn == null && connection.state != "connected"))
-    )
-        return McpFix.SIGN_IN
+    if (connection.auth == "oauth" && !connection.signedIn) return McpFix.SIGN_IN
     if (health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)) return null
     return when {
         connection.auth == "oauth" -> McpFix.SIGN_IN
@@ -210,7 +221,6 @@ fun accountState(connection: Mcp): String =
             if (connection.signedIn == true) "Le fournisseur demande de se reconnecter."
             else "Connexion requise."
         connection.signedIn == false -> "Pas encore connecté."
-        connection.signedIn == null -> "Testez la connexion pour la vérifier."
         connection.state == "error" -> "Connecté, mais le dernier test a échoué."
         else -> "Connecté. Testez pour vérifier la connexion."
     }

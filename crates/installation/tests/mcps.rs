@@ -111,15 +111,21 @@ fn result(response: &Value) -> &Value {
     &response["result"]["structuredContent"]["result"]
 }
 
-/// Pages through every event of `run` and returns the cursor after the last one.
-async fn read_every_page(mcp: &Mcp, run: &str, output: &str) -> i64 {
-    let mut after = 0;
+/// Pages through every event of `chat` via `read_chat_history`.
+async fn read_every_page(mcp: &Mcp, chat: &str, output: &str) {
+    let detail = mcp.bounded("get_chat", json!({ "chatId": chat })).await;
+    assert_ne!(detail["result"]["isError"], true, "{detail}");
+    let history = result(&detail)["history"].as_str().unwrap().to_owned();
+    let mut before = 9_007_199_254_740_991_i64;
     let mut seen = Vec::new();
     loop {
         let response = mcp
-            .bounded("get_run", json!({ "runId": run, "after": after }))
+            .bounded(
+                "read_chat_history",
+                json!({ "chatId": chat, "before": before, "history": history }),
+            )
             .await;
-        assert_ne!(response["result"]["isError"], true);
+        assert_ne!(response["result"]["isError"], true, "{response}");
         let page = result(&response);
         assert!(serde_json::to_vec(&page["events"]).unwrap().len() <= 256 * 1024);
         for record in page["events"].as_array().unwrap() {
@@ -129,29 +135,29 @@ async fn read_every_page(mcp: &Mcp, run: &str, output: &str) -> i64 {
                 seen.push(event["payload"]["item"]["id"].as_i64().unwrap());
             }
         }
-        let next = page["nextAfter"].as_i64().unwrap();
-        assert!(next > after, "pagination must make progress");
-        after = next;
-        if page["hasMore"] == false {
+        let next = page["oldest"].as_i64().unwrap();
+        assert!(next < before, "pagination must make progress");
+        before = next;
+        if page["hasOlder"] == false {
             break;
         }
         assert!(seen.len() <= 40, "pagination repeated events");
     }
+    seen.sort_unstable();
     assert_eq!(seen, (0..40).collect::<Vec<_>>());
-    after
 }
 
 /// Reads a truncated event back in chunks, and returns its content and digest.
-async fn read_whole_event(mcp: &Mcp, run: &str, event: i64) -> (String, Value) {
+async fn read_whole_event(mcp: &Mcp, chat: &str, event: i64) -> (String, Value) {
     let mut offset = 0;
     let mut digest = Value::Null;
     let mut original = String::new();
     loop {
-        let mut arguments = json!({ "runId": run, "eventId": event, "offset": offset });
+        let mut arguments = json!({ "chatId": chat, "eventId": event, "offset": offset });
         if !digest.is_null() {
             arguments["sha256"] = digest.clone();
         }
-        let response = mcp.bounded("read_run_content", arguments).await;
+        let response = mcp.bounded("read_chat_content", arguments).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         let chunk = result(&response);
         assert!(chunk["data"].is_string(), "{response}");
@@ -166,17 +172,13 @@ async fn read_whole_event(mcp: &Mcp, run: &str, event: i64) -> (String, Value) {
     }
 }
 
-/// Run metadata (for example a snapshot of many skills) needs the same escape
-/// hatch. A changing run must never silently mix two versions across chunks.
-async fn assert_large_metadata_is_chunked_consistently(
-    s: &Service,
-    mcp: &Mcp,
-    run: &str,
-    cursor: &Value,
-) {
+/// Oversized conversation metadata (for example a huge execution summary) falls
+/// back to `read_chat_content`. A changing record must never silently mix two
+/// versions across chunks.
+async fn assert_large_metadata_is_chunked_consistently(s: &Service, mcp: &Mcp, chat: &str) {
     s.store
         .change_run(
-            run,
+            chat,
             cairn_installation::runs::RunChanges {
                 summary: Some(("\0".repeat(800_000)).to_owned()),
                 ..Default::default()
@@ -184,22 +186,17 @@ async fn assert_large_metadata_is_chunked_consistently(
         )
         .await
         .unwrap();
+    let response = mcp.bounded("get_chat", json!({ "chatId": chat })).await;
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    assert!(result(&response)["chat"]["execution"].is_null());
     let response = mcp
-        .bounded("get_run", json!({ "runId": run, "after": cursor }))
-        .await;
-    let empty = result(&response);
-    assert_eq!(empty["events"], json!([]));
-    assert_eq!(empty["nextAfter"], *cursor);
-    assert_eq!(empty["hasMore"], false);
-    assert_eq!(empty["run"]["kind"], "truncated");
-    let response = mcp
-        .call("read_run_content", json!({ "runId": run, "offset": 0 }))
+        .call("read_chat_content", json!({ "chatId": chat, "offset": 0 }))
         .await;
     let chunk = result(&response);
     assert!(chunk["nextOffset"].as_u64().unwrap() > 0);
     s.store
         .change_run(
-            run,
+            chat,
             cairn_installation::runs::RunChanges {
                 summary: Some(("Updated result").to_owned()),
                 ..Default::default()
@@ -208,26 +205,25 @@ async fn assert_large_metadata_is_chunked_consistently(
         .await
         .unwrap();
     let continuation = json!({
-        "runId": run,
+        "chatId": chat,
         "offset": chunk["nextOffset"],
         "sha256": chunk["sha256"],
     });
     assert_eq!(
-        mcp.call("read_run_content", continuation).await["result"]["isError"],
+        mcp.call("read_chat_content", continuation).await["result"]["isError"],
         true,
         "changed metadata must require a fresh read"
     );
 }
 
 #[tokio::test]
-async fn run_and_chat_tools_report_the_same_current_wakeup() {
+async fn chat_tools_report_the_current_wakeup() {
     let root = TempDir::new().unwrap();
     std::fs::create_dir(root.path().join("home")).unwrap();
     let (s, origin, server) = served(&root).await;
     let token = common::relay_fixture::grant(&s, &["read"]).await;
     let run = manual_run(&s, "Waiting", "Wait for a check").await;
-    let run_id = run["id"].as_str().unwrap();
-    let chat_id = run["taskId"].as_str().unwrap().to_owned();
+    let chat_id = run["chatId"].as_str().unwrap().to_owned();
     let wakeup = json!({
         "id": "current-wait",
         "messageId": run["chatExecution"]["messageId"],
@@ -253,24 +249,25 @@ async fn run_and_chat_tools_report_the_same_current_wakeup() {
         endpoint: format!("{origin}/mcp"),
         token,
     };
-    let get_run = mcp.call("get_run", json!({ "runId": run_id })).await;
-    assert_eq!(result(&get_run)["run"]["run"]["wakeup"]["id"], wakeup["id"]);
-    assert_eq!(
-        result(&get_run)["run"]["run"]["wakeup"]["condition"],
-        wakeup["condition"]
-    );
-    let list_runs = mcp.call("list_runs", json!({ "taskId": chat_id })).await;
-    assert_eq!(result(&list_runs)[0]["wakeup"]["id"], wakeup["id"]);
     let get_chat = mcp.call("get_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&get_chat)["chat"]["wakeup"]["id"], wakeup["id"]);
     assert!(result(&get_chat)["chat"]["wakeup"]["condition"].is_null());
+    assert_eq!(
+        result(&get_chat)["chat"]["execution"]["wakeup"]["id"],
+        wakeup["id"]
+    );
+    assert_eq!(
+        result(&get_chat)["chat"]["execution"]["wakeup"]["condition"],
+        wakeup["condition"]
+    );
     let chat = chat_id.clone();
     s.store
         .transaction(move |db| db.save_wakeup(&chat, None))
         .await
         .unwrap();
-    let get_run = mcp.call("get_run", json!({ "runId": run_id })).await;
-    assert!(result(&get_run)["run"]["run"]["wakeup"].is_null());
+    let get_chat = mcp.call("get_chat", json!({ "chatId": chat_id })).await;
+    assert!(result(&get_chat)["chat"]["wakeup"].is_null());
+    assert!(result(&get_chat)["chat"]["execution"]["wakeup"].is_null());
     server.abort();
 }
 
@@ -281,7 +278,7 @@ async fn run_history_includes_the_engine_retries_limits_and_notices() {
     let (s, origin, server) = served(&root).await;
     let token = common::relay_fixture::grant(&s, &["read"]).await;
     let run = manual_run(&s, "Engine", "Engine reports").await;
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     let reports = [
         json!({ "type": "engine.retry", "attempt": 1, "maxRetries": 10, "delayMs": 500, "reason": "overloaded" }),
         json!({
@@ -310,8 +307,19 @@ async fn run_history_includes_the_engine_retries_limits_and_notices() {
         endpoint: format!("{origin}/mcp"),
         token,
     };
-    let response = mcp.call("get_run", json!({ "runId": run_id })).await;
-    let payloads: Vec<_> = result(&response)["events"]
+    let response = mcp.call("get_chat", json!({ "chatId": run_id })).await;
+    let revision = result(&response)["history"].as_str().unwrap().to_owned();
+    let window = mcp
+        .call(
+            "read_chat_history",
+            json!({"chatId":run_id,"history":revision}),
+        )
+        .await;
+    assert_ne!(window["result"]["isError"], true);
+    let page = result(&window);
+    assert_eq!(page["history"], revision);
+    assert_eq!(page["events"].as_array().unwrap().len(), reports.len());
+    let payloads: Vec<_> = page["events"]
         .as_array()
         .unwrap()
         .iter()
@@ -319,25 +327,12 @@ async fn run_history_includes_the_engine_retries_limits_and_notices() {
         .map(|record| record["event"]["payload"].clone())
         .collect();
     assert_eq!(payloads, reports);
-    let first = result(&response)["events"][0]["event"]["id"]
-        .as_i64()
-        .unwrap();
-    let revision = result(&response)["history"].as_str().unwrap().to_owned();
+    let first = page["events"][0]["event"]["id"].as_i64().unwrap();
     assert_eq!(revision, format!("v2:{run_id}:{first}"));
-    let window = mcp
-        .call(
-            "read_run_history",
-            json!({"runId":run_id,"history":revision}),
-        )
-        .await;
-    assert_ne!(window["result"]["isError"], true);
-    let page = result(&window);
-    assert_eq!(page["history"], revision);
-    assert_eq!(page["events"].as_array().unwrap().len(), reports.len());
     let stale = mcp
         .call(
-            "read_run_history",
-            json!({"runId":run_id,"history":"stale"}),
+            "read_chat_history",
+            json!({"chatId":run_id,"history":"stale"}),
         )
         .await;
     assert_eq!(stale["result"]["isError"], true);
@@ -351,7 +346,7 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
     let (s, origin, server) = served(&root).await;
     let token = common::relay_fixture::grant(&s, &["read"]).await;
     let run = manual_run(&s, "History", "Read history").await;
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     let output = "x".repeat(128 * 1024);
     for index in 0..40 {
         let item = json!({
@@ -367,7 +362,7 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
         endpoint: format!("{origin}/mcp"),
         token: token.clone(),
     };
-    let after = read_every_page(&mcp, run_id, &output).await;
+    read_every_page(&mcp, run_id, &output).await;
 
     // One event can exceed the transport ceiling on its own. Its original content
     // must remain available, including escaped characters and multi-byte Unicode.
@@ -387,13 +382,6 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
         .event(run_id, &EventKind::TurnCompleted, "Done", None)
         .await
         .unwrap();
-    let response = mcp
-        .bounded("get_run", json!({ "runId": run_id, "after": after }))
-        .await;
-    let page = result(&response);
-    let event = &page["events"][0];
-    assert_eq!(event["kind"], "truncated");
-    let event_id = event["preview"]["id"].as_i64().unwrap();
     let expected_run = run_id.to_owned();
     let expected = s
         .store
@@ -406,16 +394,18 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
         })
         .await
         .unwrap();
-    let revision = page["history"].as_str().unwrap().to_owned();
+    let detail = mcp.bounded("get_chat", json!({ "chatId": run_id })).await;
+    let revision = result(&detail)["history"].as_str().unwrap().to_owned();
     assert_eq!(revision, format!("v2:{run_id}:{}", expected[0]));
     let mut before = 9_007_199_254_740_991_i64;
     let mut backwards = Vec::new();
-    let mut saw_preview = false;
+    let mut truncated_event_id = None;
+    let mut saw_turn_completed = false;
     loop {
         let response = mcp
             .bounded(
-                "read_run_history",
-                json!({"runId":run_id,"before":before,"history":revision}),
+                "read_chat_history",
+                json!({"chatId":run_id,"before":before,"history":revision}),
             )
             .await;
         assert_ne!(response["result"]["isError"], true);
@@ -423,9 +413,12 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
         assert!(serde_json::to_vec(&page["events"]).unwrap().len() <= 256 * 1024);
         for record in page["events"].as_array().unwrap() {
             let event = if record["kind"] == "truncated" {
-                saw_preview = true;
+                truncated_event_id = record["preview"]["id"].as_i64();
                 &record["preview"]
             } else {
+                if record["event"]["type"] == "turn.completed" {
+                    saw_turn_completed = true;
+                }
                 &record["event"]
             };
             backwards.push(event["id"].as_i64().unwrap());
@@ -437,20 +430,21 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
             break;
         }
     }
-    assert!(saw_preview);
+    let event_id = truncated_event_id.expect("large event must be returned as a truncated preview");
+    assert!(saw_turn_completed);
     backwards.sort_unstable();
     assert_eq!(backwards, expected);
     // The same answer is one timeline card, readable in chunks as interpreted data.
     let timeline = mcp
-        .bounded("read_run_timeline", json!({ "runId": run_id }))
+        .bounded("read_chat_timeline", json!({ "chatId": run_id }))
         .await;
     assert_ne!(timeline["result"]["isError"], true);
     let timeline_page = result(&timeline);
     let change_cursor = timeline_page["changeCursor"].clone();
     let older = mcp
         .bounded(
-            "read_run_timeline",
-            json!({"runId":run_id, "before":timeline_page["oldest"], "snapshot":change_cursor}),
+            "read_chat_timeline",
+            json!({"chatId":run_id, "before":timeline_page["oldest"], "snapshot":change_cursor}),
         )
         .await;
     assert_ne!(older["result"]["isError"], true, "{older}");
@@ -473,8 +467,8 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
     assert!(entry_id.len() > 1024 && entry_id.chars().count() <= 1024);
     let mismatched = mcp
         .bounded(
-            "read_run_content",
-            json!({"runId":run_id,"entryId":"other","timelineSnapshot":snapshot}),
+            "read_chat_content",
+            json!({"chatId":run_id,"entryId":"other","timelineSnapshot":snapshot}),
         )
         .await;
     assert_eq!(mismatched["result"]["isError"], true, "{mismatched}");
@@ -482,11 +476,11 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
     let mut digest = Value::Null;
     let mut contents = String::new();
     loop {
-        let mut input = json!({"runId": run_id, "entryId": entry_id, "timelineSnapshot": snapshot, "offset": offset});
+        let mut input = json!({"chatId": run_id, "entryId": entry_id, "timelineSnapshot": snapshot, "offset": offset});
         if !digest.is_null() {
             input["sha256"] = digest.clone();
         }
-        let response = mcp.bounded("read_run_content", input).await;
+        let response = mcp.bounded("read_chat_content", input).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         let chunk = result(&response);
         digest = chunk["sha256"].clone();
@@ -512,8 +506,8 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
     assert_eq!(complete["content"]["text"], payload["item"]["text"]);
     let older_during_stream = mcp
         .bounded(
-            "read_run_timeline",
-            json!({"runId":run_id, "before":timeline_page["oldest"], "snapshot":change_cursor}),
+            "read_chat_timeline",
+            json!({"chatId":run_id, "before":timeline_page["oldest"], "snapshot":change_cursor}),
         )
         .await;
     assert_ne!(
@@ -532,8 +526,8 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
         .unwrap();
     let changes = mcp
         .bounded(
-            "read_run_timeline",
-            json!({"runId":run_id, "changes":change_cursor}),
+            "read_chat_timeline",
+            json!({"chatId":run_id, "changes":change_cursor}),
         )
         .await;
     assert_ne!(changes["result"]["isError"], true, "{changes}");
@@ -565,34 +559,25 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
         payload
     );
     let inside_character = json!({
-        "runId": run_id,
+        "chatId": run_id,
         "eventId": event_id,
         "offset": original.find('🦊').unwrap() + 1,
         "sha256": digest,
     });
     assert_eq!(
-        mcp.call("read_run_content", inside_character).await["result"]["isError"],
+        mcp.call("read_chat_content", inside_character).await["result"]["isError"],
         true,
         "offset inside UTF-8 must be rejected"
     );
-    let response = mcp
-        .call(
-            "get_run",
-            json!({ "runId": run_id, "after": page["nextAfter"] }),
-        )
-        .await;
-    let last = result(&response);
-    assert_eq!(last["events"][0]["event"]["type"], "turn.completed");
-    assert_eq!(last["hasMore"], false);
 
     let other_run = manual_run(&s, "Other history", "Other run").await;
-    let foreign = json!({ "runId": other_run["id"], "eventId": event_id, "offset": 0 });
+    let foreign = json!({ "chatId": other_run["chatId"], "eventId": event_id, "offset": 0 });
     assert_eq!(
-        mcp.call("read_run_content", foreign).await["result"]["isError"],
+        mcp.call("read_chat_content", foreign).await["result"]["isError"],
         true,
-        "events must belong to the requested run"
+        "events must belong to the requested conversation"
     );
-    assert_large_metadata_is_chunked_consistently(&s, &mcp, run_id, &last["nextAfter"]).await;
+    assert_large_metadata_is_chunked_consistently(&s, &mcp, run_id).await;
     server.abort();
 }
 
@@ -809,11 +794,8 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
     for run in [&broad, &restricted] {
         s.store
             .change_run(
-                run["id"].as_str().unwrap(),
-                cairn_installation::runs::RunChanges {
-                    status: Some(RunStatus::Running),
-                    ..Default::default()
-                },
+                run["chatId"].as_str().unwrap(),
+                cairn_installation::runs::RunChanges::status(RunStatus::Running),
             )
             .await
             .unwrap();
@@ -873,7 +855,7 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
     drop(guard);
 
     s.mcps
-        .revoke_run(&s, restricted["id"].as_str().unwrap())
+        .revoke_run(&s, restricted["chatId"].as_str().unwrap())
         .await
         .unwrap();
     let revoked: Value = list(&tokens[1]).send().await.unwrap().json().await.unwrap();
@@ -930,6 +912,239 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
     upstream.wait().await.unwrap();
 }
 
+/// A legacy-only server that, like Slack's, rejects a request whose `_meta`
+/// announces a protocol version other than the one its session negotiated.
+const LEGACY_SESSION_SERVER: &str = r#"
+const { createServer } = require('node:http');
+const VERSION = '2025-11-25';
+const server = createServer(async (incoming, response) => {
+    let body = '';
+    for await (const chunk of incoming) body += chunk;
+    if (incoming.method !== 'POST') {
+        response.writeHead(incoming.method === 'DELETE' ? 200 : 405).end();
+        return;
+    }
+    const request = JSON.parse(body);
+    const announced = request.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+    if (request.method === 'server/discover' || (announced !== undefined && announced !== VERSION)) {
+        response.writeHead(400).end();
+        return;
+    }
+    if (request.id === undefined) {
+        response.writeHead(202).end();
+        return;
+    }
+    let result;
+    if (request.method === 'initialize') {
+        result = {
+            protocolVersion: VERSION,
+            capabilities: { tools: {}, resources: {} },
+            serverInfo: { name: 'legacy-session-fixture', version: '1' },
+        };
+    } else if (request.method === 'tools/list') {
+        result = { tools: [{ name: 'legacy_fixture', inputSchema: { type: 'object' } }] };
+    } else if (request.method === 'resources/list') {
+        result = { resources: [] };
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'unauthorized') {
+        response.writeHead(401).end();
+        return;
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'forbidden') {
+        response.writeHead(403).end();
+        return;
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'rpc_error') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32602, message: 'Invalid arguments' } }));
+        return;
+    } else if (request.method === 'tools/call') {
+        const forwarded = Object.keys(request.params._meta ?? {}).join(',');
+        result = { content: [{ type: 'text', text: forwarded }] };
+    } else {
+        result = {};
+    }
+    response.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'legacy-session' });
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }));
+});
+server.listen(0, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/mcp`));
+"#;
+
+#[tokio::test]
+async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_the_connection_state()
+ {
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("home")).unwrap();
+    let mut upstream = tokio::process::Command::new("node")
+        .args(["-e", LEGACY_SESSION_SERVER])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let upstream_url = BufReader::new(upstream.stdout.take().unwrap())
+        .lines()
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap();
+    let (s, origin, server) = served(&root).await;
+    let connection = s
+        .mcp_fixture(
+            json!({
+                "name": "Legacy session fixture",
+                "url": upstream_url,
+                "allowPrivateNetwork": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let connection_id = connection["id"].as_str().unwrap();
+    let state = || async {
+        let server = s.mcps.server(&s, connection_id).await.unwrap();
+        let server = serde_json::to_value(server).unwrap();
+        (server["state"].clone(), server["error"].clone())
+    };
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    let run = manual_run(&s, "Legacy gateway", "Fixture only").await;
+    s.store
+        .change_run(
+            run["chatId"].as_str().unwrap(),
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    let config = s.mcps.run_configuration(&s, &run).await.unwrap();
+    let token = config["env"]["CAIRN_MCP_RUN_TOKEN"].as_str().unwrap();
+
+    // Requests shaped like Claude Code's: the modern version in headers and `_meta`.
+    let http = reqwest::Client::new();
+    let endpoint = format!("{origin}/mcp-gateway/{connection_id}");
+    let modern = |method: &str, mut params: Value| {
+        params["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2026-07-28".into();
+        params["_meta"]["io.modelcontextprotocol/clientInfo"] = json!({
+            "name": "claude-code",
+            "version": "1",
+        });
+        params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+        http.post(&endpoint)
+            .bearer_auth(token)
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            }))
+    };
+
+    let listed: Value = modern("resources/list", json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["result"]["resources"], json!([]), "{listed}");
+
+    let called: Value = modern(
+        "tools/call",
+        json!({
+            "name": "legacy_fixture",
+            "arguments": {},
+            "_meta": { "progressToken": "fixture-progress" },
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        called["result"]["content"][0]["text"], "progressToken",
+        "{called}"
+    );
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // A request the upstream answered with an error is that request's outcome.
+    let refused: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "rpc_error" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        refused["error"]["message"],
+        "MCP server could not complete the request."
+    );
+    let unknown: Value = modern("logging/setLevel", json!({ "level": "info" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown["error"]["message"], "Method not found");
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // Withdrawn access after connecting still belongs to the connection.
+    let forbidden: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "forbidden" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(forbidden.get("result").is_none(), "{forbidden}");
+    assert_eq!(
+        state().await,
+        (json!("error"), json!("The MCP server refused access."))
+    );
+
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+    let unauthorized: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "unauthorized" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(unauthorized.get("result").is_none(), "{unauthorized}");
+    assert_eq!(state().await.0, json!("needs-auth"));
+
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // Losing the upstream is still a connection failure.
+    upstream.kill().await.unwrap();
+    upstream.wait().await.unwrap();
+    let unreachable: Value = modern("resources/list", json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unreachable.get("result").is_none(), "{unreachable}");
+    assert_eq!(state().await.0, json!("error"));
+
+    server.abort();
+}
+
 #[tokio::test]
 async fn gateway_bounds_completed_results_without_changing_schemas_grants_or_effect_count() {
     let root = TempDir::new().unwrap();
@@ -951,14 +1166,11 @@ async fn gateway_bounds_completed_results_without_changing_schemas_grants_or_eff
     let canonical = s.mcps.server(&s, connection_id).await.unwrap().tools;
     assert!(canonical[0]["outputSchema"].is_object());
     let run = manual_run(&s, "Bounded model results", "Fixture only").await;
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1114,7 +1326,7 @@ async fn plan_omits_third_party_mcp_even_when_effectful_tool_claims_read_only() 
     assert_eq!(discovered.tools[0]["annotations"]["readOnlyHint"], true);
 
     let mut run = manual_run(&s, "Plan without external MCP", "Explore safely").await;
-    let run_id = run["id"].as_str().unwrap().to_owned();
+    let run_id = run["chatId"].as_str().unwrap().to_owned();
     run["chatExecution"] = json!({ "messageId": "plan-request", "plan": true });
     s.store
         .change_run(
@@ -1205,14 +1417,11 @@ async fn malformed_advertisement_scope(restricted: bool) {
         .chat_run_fixture(agent_id.as_str().unwrap(), None, "Fixture only")
         .await
         .unwrap();
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1367,14 +1576,11 @@ async fn agents_manage_connections_through_the_self_gateway_without_deadlocks_or
     });
     let connection = s.mcp_fixture(self_connection, None).await.unwrap();
     let run = manual_run(&s, "Manage", "Manage connections").await;
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1634,7 +1840,8 @@ async fn oauth_validates_advertised_and_well_known_resources() {
         ("root-fallback", "/mcp", Some("")),
         ("root-fallback-slash", "/mcp", Some("/")),
         ("root-query", "?tenant=fixture", Some("?tenant=fixture")),
-        ("wrong-resource", "/mcp", None),
+        ("enclosing-resource", "/mcp", Some("")),
+        ("sibling-resource", "/mcp", None),
         ("different-spelling", "/mcp", None),
         ("different-authority", "/mcp", None),
         ("canonical-authority", "/mcp", Some("/mcp")),
@@ -1657,9 +1864,9 @@ async fn oauth_validates_advertised_and_well_known_resources() {
         ("unadvertised-root-bare", "/", Some("")),
         ("401-unadvertised-root-bare", "/", Some("")),
         ("401-unadvertised-root-fallback", "/mcp", Some("")),
-        ("401-root-fallback", "/mcp", None),
+        ("401-root-fallback", "/mcp", Some("")),
         ("401-unadvertised-path-slash", "/mcp/", Some("/mcp/")),
-        ("401-unadvertised-path-alias", "/mcp/", None),
+        ("401-unadvertised-path-alias", "/mcp/", Some("/mcp")),
         ("double-path-slash", "/mcp//", Some("/mcp//")),
         (
             "401-unadvertised-query",
@@ -1936,14 +2143,14 @@ async fn public_questionnaire_answers_preserve_choices_comments_and_withdrawal_a
         endpoint: format!("{origin}/mcp"),
         token: reader,
     };
-    let (chat, run) = s
+    let (chat, _run) = s
         .chat_run_fixture(MAIN_AGENT_ID, None, "Ask about platforms")
         .await
         .unwrap();
     let chat_id = chat["id"].as_str().unwrap().to_owned();
     let question = "e".repeat(64);
     s.question_receive(
-        run["id"].as_str().unwrap(),
+        &chat_id,
         json!({
             "id": question,
             "blocking": false,
@@ -2037,7 +2244,7 @@ async fn public_questionnaire_answers_preserve_choices_comments_and_withdrawal_a
     );
     let pending = "f".repeat(64);
     s.question_receive(
-        run["id"].as_str().unwrap(),
+        &chat_id,
         json!({
             "id": pending,
             "blocking": false,

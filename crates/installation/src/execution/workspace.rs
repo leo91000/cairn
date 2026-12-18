@@ -104,7 +104,7 @@ async fn add_worktree(
     let suffix = generation.map(|g| format!("-{g}")).unwrap_or_default();
     let branch = format!(
         "feat/run-{}-{}{suffix}",
-        &text(run, "id")[..8],
+        &text(run, "chatId")[..8],
         &text(project, "id")[..8],
     );
     let arguments = args(&[
@@ -124,6 +124,7 @@ async fn add_worktree(
 #[derive(Clone, Copy)]
 pub(super) struct ProjectContext<'a> {
     pub(super) config: &'a Config,
+    pub(super) seed: Option<&'a super::UnpublishedSeed>,
     pub(super) authorization: Option<&'a crate::plugins::run_credentials::Authorization>,
 }
 
@@ -162,6 +163,16 @@ pub(super) async fn prepare_project(
     } else {
         root.join(&project_id)
     };
+    if run["delegatedProject"]["project"] == project_id {
+        let revision =
+            crate::delegation::snapshot::materialize(config, run, &target, project).await?;
+        return Ok(Workspace {
+            project_id,
+            path: target,
+            kind: WorkspaceKind::Clone,
+            revision,
+        });
+    }
     let kind = if !source.join(".git").exists() {
         context.recheck().await?;
         copy_tree(&source, &target, false).await?;
@@ -197,6 +208,13 @@ pub(super) async fn prepare_project(
         }
         context.recheck().await?;
         add_worktree(run, project, &source, &target, generation).await?;
+        if let Some(seed) = context.seed {
+            seed.worktrees.lock().unwrap().push(serde_json::json!({
+                "kind": "worktree",
+                "projectId": project_id,
+                "path": target,
+            }));
+        }
         WorkspaceKind::Worktree
     };
     let revision = if kind.has_git() {
@@ -246,6 +264,7 @@ pub(super) async fn seed(
         project,
         ProjectContext {
             config,
+            seed: None,
             authorization: None,
         },
         root,
@@ -267,6 +286,7 @@ pub(super) async fn seed_authorized(
         project,
         ProjectContext {
             config,
+            seed: None,
             authorization: Some(authorization),
         },
         root,

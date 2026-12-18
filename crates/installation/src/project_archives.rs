@@ -316,7 +316,7 @@ pub(crate) async fn reclaim_for_foreground(
             state: crate::native::state_dir(),
             identity: (0, 0),
             #[cfg(test)]
-            build_entered: None,
+            build_fixture: crate::native::bases::BuildFixture::Real,
         };
         return Ok(freed.saturating_add(bases.trim(u64::MAX, needed - freed, None).await?));
     }

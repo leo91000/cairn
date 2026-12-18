@@ -12,21 +12,11 @@ async fn service(root: &Path) -> Arc<Service> {
 
 async fn service_with_runner(root: &Path, runner_url: String) -> Arc<Service> {
     Service::new(crate::config::Config {
-        data_dir: root.join("data"),
-        home: root.join("home"),
-        workspace_roots: vec![root.into()],
-        public_url: "http://localhost:4310".into(),
-        host: "127.0.0.1".into(),
-        port: 0,
         codex_bin: "false".into(),
         claude_bin: "false".into(),
         opencode_bin: "false".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
         runner_url,
+        ..crate::config::Config::for_test(root)
     })
     .await
     .unwrap()
@@ -39,136 +29,85 @@ async fn peer(app: Router) -> (String, tokio::task::AbortHandle) {
     (url, server.abort_handle())
 }
 
-#[tokio::test]
-async fn a_no_start_fence_preserves_a_newer_volume_measurement() {
-    use crate::{
-        attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture, run_fixture::DbRunFixture,
-    };
-
-    let root = tempfile::tempdir().unwrap();
-    let store = crate::store::Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let (node, run, owner, attempt) = (id(), id(), id(), id());
-            db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
-            db.add_run_fixture(
-                &json!({"id": run, "taskId": run, "status": "queued", "nodeId": node}),
-                None,
-            )?;
-            db.put_attempt_fixture(&json!({
-                "id": attempt, "runId": run, "nodeId": node,
-                "additionalDiskMiB": 64, "diskMaterialized": true,
-            }))?;
-            let key = format!("{run}:{node}");
-            db.put(
-                "node-volumes",
-                &json!({
-                    "id": key, "runId": run, "nodeId": node, "storageMode": "native",
-                    "diskMiB": 128, "activeDiskMiB": 128, "materialized": true,
-                    "materializedBy": owner,
-                    (crate::nodes::placement::NATIVE_DISK_BEFORE_ATTEMPT): {
-                        "attemptId": attempt, "diskMiB": 64, "activeDiskMiB": 64,
-                    },
-                }),
-            )?;
-            record_volume(
-                db,
-                &run,
-                &node,
-                &json!({
-                    "mode": "native", "localBytes": 72 * 1_048_576,
-                    "activeLocalBytes": 48 * 1_048_576,
-                }),
-            )?;
-            crate::nodes::placement::release_with_start_fence(db, &attempt, true)?;
-            let volume = db.get("node-volumes", &key)?.unwrap();
-            assert_eq!(volume["diskMiB"], 72);
-            assert_eq!(volume["activeDiskMiB"], 48);
-            assert_eq!(volume["materializedBy"], owner);
-            assert!(volume[crate::nodes::placement::NATIVE_DISK_BEFORE_ATTEMPT].is_null());
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
 #[test]
-fn missing_native_journal_marks_last_good_metrics_stale_without_zeroing_them() {
+fn missing_native_directory_marks_last_good_metrics_stale_without_zeroing_them() {
     let previous = json!({
         "mode": "native",
-        "dirtyBytes": 4096,
         "localBytes": 8192,
-        "activeLocalBytes": 1024,
     });
-    let response = json!({
-        "mode": "native",
-        "availability": "unavailable",
-        "reason": crate::native::MISSING_NATIVE_JOURNAL_CODE
-    });
+    let response = DiskStatus::missing_native_directory();
 
-    let recorded = storage_with_missing_native_journal(&previous, &response, 123);
+    let recorded = storage_with_missing_native_directory(&previous, &response, 123);
 
-    assert_eq!(recorded["dirtyBytes"], 4096);
     assert_eq!(recorded["localBytes"], 8192);
-    assert_eq!(recorded["activeLocalBytes"], 1024);
     assert_eq!(recorded["availability"], "unavailable");
-    assert_eq!(recorded["availabilityReason"], "missing_native_journal");
+    assert_eq!(recorded["availabilityReason"], "missing_native_directory");
     assert_eq!(recorded["metricsAvailability"], "stale");
     assert_eq!(recorded["availabilityObservedAt"], 123);
 }
 
 #[tokio::test]
-async fn a_stopped_native_chat_refreshes_missing_journal_evidence_on_boot_change() {
-    use crate::{node_fixture::DbNodeFixture, run_fixture::DbRunFixture};
+async fn storage_freeze_and_thaw_protect_a_turn_with_a_ready_wait() {
+    use crate::{config::now, run_fixture::DbRunFixture, worker::control::resume_chat_wait_in};
 
     let root = tempfile::tempdir().unwrap();
-    let store = crate::store::Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let (node_id, run_id) = (id(), id());
-            let mut node = json!({
-                "id": node_id, "runtimeId": crate::nodes::component_runtime(),
-                "capabilities": { "backend": "native" },
-            });
-            db.put_node_fixture(&node)?;
-            db.add_run_fixture(
-                &json!({
-                    "id": run_id, "taskId": run_id, "trigger": "chat",
-                    "status": "failed", "nodeId": node_id,
-                    "storage": { "mode": "native", "availability": "unavailable", "dirtyBytes": 0 },
-                }),
-                None,
-            )?;
-            let mut report = json!({
-                "protocol": 1, "capturedAt": crate::config::now(),
-                "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
-                "stamp": { "bootId": "fixture-boot", "bootMs": 12 },
-                "retainedWorkspaceAttempts": {},
-            });
-            crate::nodes::disk_capacity::report(db, &mut node, &report)?;
-            db.put_node_fixture(&node)?;
-            assert_eq!(monitored_runs(db)?.len(), 1);
+    let s = service(root.path()).await;
+    for mode in ["native", "vm-image"] {
+        let (run, chat) = s
+            .store
+            .transaction(|db| {
+                let chat = id();
+                let run = chat.clone();
+                let time = now();
+                db.save_conversation_boundary(&json!({
+                    "id": chat,
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 800_000, "wakeAt": time - 799_000,
+                    },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "running", "createdAt": time - 900_000,
+                    "chatExecution": { "messageId": "turn", "text": "Finish the job" },
+                }))?;
+                Ok((run, chat))
+            })
+            .await
+            .unwrap();
 
-            record_missing_native_journal(
-                db,
-                &run_id,
-                &node_id,
-                &json!({
-                    "reason": crate::native::MISSING_NATIVE_JOURNAL_CODE,
-                    "availabilityStamp": { "bootId": "fixture-boot", "bootMs": 13 },
-                }),
-                crate::config::now(),
-            )?;
-            assert!(monitored_runs(db)?.is_empty());
-
-            report["stamp"]["bootId"] = "new-boot".into();
-            crate::nodes::disk_capacity::report(db, &mut node, &report)?;
-            db.put_node_fixture(&node)?;
-            assert_eq!(monitored_runs(db)?.len(), 1);
-            Ok(())
-        })
-        .await
-        .unwrap();
+        assert_eq!(
+            s.chat_detail(&chat).await.unwrap()["waitResume"]["state"],
+            "blocked"
+        );
+        for paused in [true, false] {
+            let previous = s.store.run(&run).await.unwrap();
+            let status = json!({
+                "mode": mode, "availability": "available", "localBytes": 8192, "paused": paused,
+            });
+            refresh_with_status(&s, &previous, async { Ok(status) })
+                .await
+                .unwrap();
+            let detail = s.chat_detail(&chat).await.unwrap();
+            assert_eq!(detail["execution"]["storage"]["paused"], paused);
+            if paused {
+                assert!(detail["waitResume"].is_null());
+            } else {
+                assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
+            }
+            let chat = chat.clone();
+            s.store
+                .transaction(move |db| {
+                    let result =
+                        resume_chat_wait_in(db, &chat, "wake", &std::collections::HashSet::new());
+                    assert_eq!(result.unwrap_err().status, 409);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(s.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+        }
+    }
+    s.shutdown.cancel();
 }
 
 #[tokio::test]
@@ -194,15 +133,14 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
                     json!({
                         "mode": "native",
                         "availability": "unavailable",
-                        "reason": "missing_native_journal",
-                        "availabilityStamp": { "bootId": "fixture-boot", "bootMs": 12 }
+                        "reason": "missing_native_directory"
                     })
                 } else {
                     json!({
                         "mode": "native",
-                        "dirtyBytes": 0,
+                        "availability": "available",
                         "localBytes": 16384,
-                        "activeLocalBytes": 2048
+                        "paused": false
                     })
                 };
                 axum::Json(status).into_response()
@@ -224,26 +162,22 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     );
     s.store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": saved_run,
-                    "taskId": id(),
-                    "status": "cancelled",
-                    "createdAt": 0,
-                    "nodeId": saved_node,
-                    "isolated": true,
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
-                    "storage": {
-                        "mode": "native",
-                        "availability": "unavailable",
-                        "availabilityReason": "missing_native_journal",
-                        "metricsAvailability": "stale",
-                        "dirtyBytes": 4096,
-                        "localBytes": 8192
-                    }
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": saved_run,
+                "taskId": id(),
+                "status": "cancelled",
+                "createdAt": 0,
+                "nodeId": saved_node,
+                "isolated": true,
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
+                "storage": {
+                    "mode": "native",
+                    "availability": "unavailable",
+                    "availabilityReason": "missing_native_directory",
+                    "metricsAvailability": "stale",
+                    "localBytes": 8192
+                }
+            }))?;
             db.save_checkpoint_boundary(
                 &saved_checkpoint_run,
                 &json!({
@@ -259,31 +193,21 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     let missing = s.store.run(&run_id).await.unwrap();
     refresh(&s, &missing).await.unwrap();
     let recorded = s.store.run(&run_id).await.unwrap();
-    assert_eq!(recorded["storage"]["dirtyBytes"], 4096);
     assert_eq!(recorded["storage"]["localBytes"], 8192);
     assert_eq!(recorded["storage"]["metricsAvailability"], "stale");
     assert_eq!(
         recorded["storage"]["availabilityReason"],
-        "missing_native_journal"
-    );
-    assert!(recorded["storage"].get("availabilityStamp").is_none());
-    let stamp_key = missing_native_journal_key(&run_id);
-    let receipt = s.store.kv(&stamp_key).await.unwrap().unwrap();
-    assert_eq!(receipt["nodeId"], node_id);
-    assert_eq!(receipt["stamp"]["bootMs"], 12);
-    assert_eq!(
-        receipt["observedAt"],
-        recorded["storage"]["availabilityObservedAt"]
+        "missing_native_directory"
     );
 
     missing_journal.store(false, Ordering::Relaxed);
     refresh(&s, &recorded).await.unwrap();
     let recovered = s.store.run(&run_id).await.unwrap();
-    assert_eq!(recovered["storage"]["dirtyBytes"], 0);
     assert_eq!(recovered["storage"]["localBytes"], 16384);
-    assert!(recovered["storage"].get("availability").is_none());
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
+    assert_eq!(recovered["storage"]["availability"], "available");
     assert!(recovered["storage"].get("metricsAvailability").is_none());
-    assert!(s.store.kv(&stamp_key).await.unwrap().is_none());
 
     server.abort();
     s.shutdown.cancel();
@@ -343,26 +267,22 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
     let node_id = crate::nodes::LOCAL_NODE_ID;
     s.store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": saved_run,
-                    "taskId": id(),
-                    "status": "cancelled",
-                    "createdAt": 0,
-                    "nodeId": node_id,
-                    "isolated": true,
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
-                    "storage": {
-                        "mode": "native",
-                        "availability": "unavailable",
-                        "availabilityReason": "missing_native_journal",
-                        "metricsAvailability": "stale",
-                        "dirtyBytes": 4096,
-                        "localBytes": 8192
-                    }
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": saved_run,
+                "taskId": id(),
+                "status": "cancelled",
+                "createdAt": 0,
+                "nodeId": node_id,
+                "isolated": true,
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
+                "storage": {
+                    "mode": "native",
+                    "availability": "unavailable",
+                    "availabilityReason": "missing_native_directory",
+                    "metricsAvailability": "stale",
+                    "localBytes": 8192
+                }
+            }))?;
             Ok(())
         })
         .await
@@ -375,19 +295,21 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         json!({
             "mode": "native",
             "availability": "unavailable",
-            "reason": "missing_native_journal"
+            "reason": "missing_native_directory"
         }),
         json!({
             "mode": "native",
-            "dirtyBytes": 0,
+            "availability": "available",
             "localBytes": 16384,
-            "activeLocalBytes": 2048
+            "paused": false
         }),
     )
     .await;
     let recovered = s.store.run(&run_id).await.unwrap();
     assert_eq!(recovered["storage"]["localBytes"], 16384);
-    assert!(recovered["storage"].get("availability").is_none());
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
+    assert_eq!(recovered["storage"]["availability"], "available");
     assert!(recovered["storage"].get("metricsAvailability").is_none());
 
     apply_delayed_storage_refresh_pair(
@@ -395,14 +317,14 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         &run,
         json!({
             "mode": "native",
-            "dirtyBytes": 0,
+            "availability": "available",
             "localBytes": 32768,
-            "activeLocalBytes": 4096
+            "paused": false
         }),
         json!({
             "mode": "native",
             "availability": "unavailable",
-            "reason": "missing_native_journal"
+            "reason": "missing_native_directory"
         }),
     )
     .await;

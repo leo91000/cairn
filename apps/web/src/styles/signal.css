@@ -90,6 +90,21 @@
   to { background-position: 0% 0; }
 }
 
+/* The working indicator's row opens and closes its height, so the conversation never jumps when
+   the agent starts or finishes. */
+.working-slot { display: grid; grid-template-rows: 1fr; }
+.working-slot > * { overflow: hidden; }
+.working-slot-enter-active, .working-slot-leave-active {
+  transition: grid-template-rows 0.26s var(--ease-signal), opacity 0.2s var(--ease-signal);
+}
+.working-slot-enter-from, .working-slot-leave-to { grid-template-rows: 0fr; opacity: 0; }
+/* The working indicator's detail line opens under its centred title. */
+.souffle-detail { grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 0.22s var(--ease-signal), opacity 0.18s var(--ease-signal); }
+.souffle-detail.open { grid-template-rows: 1fr; opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .working-slot-enter-active, .working-slot-leave-active, .souffle-detail { transition: none; }
+}
+
 /* « Veille »: an idle agent waiting for its background tasks. A slow dashed ring and a calm dot,
    never the breath, so a long wait reads as a process running rather than an agent thinking. */
 .veille-ring { position: relative; display: grid; place-items: center; }

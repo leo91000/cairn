@@ -25,7 +25,7 @@ class HistoryCacheCostDiagnosisTest {
         val events =
             (1L..count.toLong()).map { id ->
                 val text = "Synthetic cache output. ".repeat(8)
-                RunEvent(
+                ChatEvent(
                     id = id,
                     createdAt = id,
                     type = "item.completed",
@@ -42,7 +42,7 @@ class HistoryCacheCostDiagnosisTest {
                                     }
                             )
                         ),
-                    runId = "fixture",
+                    chatId = "fixture",
                 )
             }
         return CachedHistory(count.toLong(), "v2:fixture:1", LiveState(), events)

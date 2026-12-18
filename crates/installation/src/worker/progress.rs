@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 const MAX_ITEMS: usize = 128;
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE run_progress(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));";
+pub(crate) const SCHEMA: &str = "CREATE TABLE conversation_progress(chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,21 +49,39 @@ pub enum Phase {
 
 impl Progress {
     pub fn bound_in(&self, db: &Db<'_>, run_id: &str) -> Result<bool> {
-        Ok(db.0.prepare_cached("SELECT 1 FROM runs r JOIN run_checkpoints k ON k.run_id=r.id
-            WHERE r.id=? AND coalesce(json_extract(k.state,'$.turnPending'),0)!=1
-            AND coalesce(json_extract(r.boundary,'$.chatExecution.messageId'),json_extract(r.boundary,'$.missionTurnId')) IS ?
+        Ok(db
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM conversation_executions r JOIN conversation_checkpoints k ON k.chat_id=r.chat_id
+            WHERE r.chat_id=? AND coalesce(json_extract(k.state,'$.turnPending'),0)!=1
+            AND json_extract(r.boundary,'$.chatExecution.messageId') IS ?
             AND ((? IS NOT NULL AND json_extract(k.state,'$.runnerId') IS ?)
               OR (? IS NULL AND json_extract(k.state,'$.runnerId') IS NULL
                 AND json_extract(k.state,'$.process.pid') IS ?
                 AND json_extract(k.state,'$.process.start') IS ?
-                AND json_extract(k.state,'$.process.boot') IS ?))")?
-            .query_row(params![run_id, self.turn_id, self.runner_id, self.runner_id, self.runner_id,
-                self.process.as_ref().and_then(|p| i64::try_from(p.pid).ok()), self.process.as_ref().map(|p| &p.start), self.process.as_ref().map(|p| &p.boot)], |_| Ok(true))
-            .optional()?.unwrap_or(false))
+                AND json_extract(k.state,'$.process.boot') IS ?))",
+            )?
+            .query_row(
+                params![
+                    run_id,
+                    self.turn_id,
+                    self.runner_id,
+                    self.runner_id,
+                    self.runner_id,
+                    self.process
+                        .as_ref()
+                        .and_then(|p| i64::try_from(p.pid).ok()),
+                    self.process.as_ref().map(|p| &p.start),
+                    self.process.as_ref().map(|p| &p.boot)
+                ],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     pub fn store_in(&self, db: &Db<'_>, run_id: &str) -> Result<()> {
-        db.0.prepare_cached("INSERT INTO run_progress(run_id,state) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state")?
+        db.0.prepare_cached("INSERT INTO conversation_progress(chat_id,state) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state")?
             .execute(params![run_id, serde_json::to_string(self)?])?;
         Ok(())
     }
@@ -107,6 +125,15 @@ impl Progress {
         }
     }
 
+    pub(super) fn mark_finalizing(&mut self, at: i64) -> bool {
+        if self.phase == Phase::Finalizing {
+            return false;
+        }
+        self.phase = Phase::Finalizing;
+        self.phase_at = at;
+        true
+    }
+
     /// Only canonical adapter frames from this worker's execution enter here.
     /// Unknown frames and replayed/unchanged snapshots cannot refresh the clock.
     pub fn observe(&mut self, event: &Value, at: i64) -> bool {
@@ -126,12 +153,7 @@ impl Progress {
             return false;
         }
         if matches!(kind, "turn.completed" | "turn.failed" | "runner.failed") {
-            if self.phase == Phase::Finalizing {
-                return false;
-            }
-            self.phase = Phase::Finalizing;
-            self.phase_at = at;
-            return true;
+            return self.mark_finalizing(at);
         }
         // Provider ending is sticky for this execution. A late item/turn marker
         // cannot make controller/storage finalization appear healthy again.
@@ -178,13 +200,9 @@ impl Progress {
             return self.mark_incomplete();
         };
         let item_type = item["type"].as_str().unwrap_or("");
-        if !valid_item(item) {
+        let Some(fingerprint) = item_fingerprint(item) else {
             return self.mark_incomplete();
-        }
-        let detail = semantic_detail(item);
-        // Event marker, elapsed time, retries and transport metadata are excluded.
-        let fingerprint =
-            digest(&json!({ "type": item_type, "status": item["status"], "detail": detail }));
+        };
         let key = digest(&json!([item["parent_id"], id]));
         if item_type == "todo_list"
             && item["items"].as_array().is_some_and(Vec::is_empty)
@@ -192,18 +210,15 @@ impl Progress {
         {
             return false;
         }
-        // Completing a spawn tool does not complete its still-running child.
-        let completed = if item_type == "subagent" {
-            matches!(
-                item["status"].as_str(),
-                Some("completed" | "failed" | "stopped")
-            )
-        } else {
-            kind == "item.completed" || item["status"] == "completed" || item["status"] == "failed"
-        };
+        let completed = item_completed(kind, item);
         let tool = matches!(
             item_type,
-            "command_execution" | "mcp_tool_call" | "web_search" | "subagent" | "collab_tool_call"
+            "command_execution"
+                | "mcp_tool_call"
+                | "web_search"
+                | "subagent"
+                | "collab_tool_call"
+                | "context_compaction"
         );
         if tool
             && !completed
@@ -250,6 +265,32 @@ impl Progress {
             self.phase_at = at;
         }
         true
+    }
+}
+
+/// A digest of the semantic fields of a canonical item. Transport-only updates
+/// and unchanged snapshots cannot advance the clock.
+pub(crate) fn item_fingerprint(item: &Value) -> Option<String> {
+    valid_item(item).then(|| {
+        digest(&json!({
+            "type": item["type"],
+            "status": item["status"],
+            "detail": semantic_detail(item),
+        }))
+    })
+}
+
+pub(crate) fn item_completed(event_kind: &str, item: &Value) -> bool {
+    // Completing a spawn tool does not complete its still-running child.
+    if item["type"] == "subagent" {
+        matches!(
+            item["status"].as_str(),
+            Some("completed" | "failed" | "stopped")
+        )
+    } else {
+        event_kind == "item.completed"
+            || item["status"] == "completed"
+            || item["status"] == "failed"
     }
 }
 
@@ -319,7 +360,7 @@ fn valid_item(item: &Value) -> bool {
             optional("aggregated_output", Value::is_string)
                 && optional("exit_code", |v| v.as_i64().is_some())
         }
-        "mcp_tool_call" | "collab_tool_call" => true,
+        "mcp_tool_call" | "collab_tool_call" | "context_compaction" => true,
         "subagent" => {
             matches!(
                 item["status"].as_str(),
@@ -441,6 +482,7 @@ fn semantic_fields(kind: &str) -> Option<&'static [&'static str]> {
         "subagent" => &["result"],
         "file_change" => &["changes"],
         "web_search" => &["action"],
+        "context_compaction" => &[],
         _ => return None,
     })
 }
@@ -827,7 +869,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod compatibility_tests {
+mod collector_tests {
     use super::*;
 
     #[test]
@@ -836,10 +878,11 @@ mod compatibility_tests {
         drop(crate::store::Store::open(root.path()).unwrap());
         let database = root.path().join("manager.db");
         let connection = rusqlite::Connection::open(&database).unwrap();
-        connection.execute("INSERT INTO runs(id,task_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('progress-compat','progress-task','running',1,0,1,0,?)", [json!({"missionTurnId":"turn"}).to_string()]).unwrap();
+        connection.execute("INSERT INTO conversations(id,slug,title,agent_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at) VALUES('collector-run','collector-run','Collector','agent',0,'active',1,1,'r1',0,0,1)", []).unwrap();
+        connection.execute("INSERT INTO conversation_executions(chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('collector-run','running',1,0,1,0,?)", [json!({"chatExecution":{"messageId":"turn"}}).to_string()]).unwrap();
         connection
             .execute(
-                "INSERT INTO run_checkpoints(run_id,state) VALUES('progress-compat',?)",
+                "INSERT INTO conversation_checkpoints(chat_id,state) VALUES('collector-run',?)",
                 [json!({"runnerId":"attempt","completed":false}).to_string()],
             )
             .unwrap();
@@ -848,7 +891,7 @@ mod compatibility_tests {
             .canonicalize()
             .unwrap();
         let script = format!(
-            "import {{DatabaseSync}} from 'node:sqlite';const m=await import({});const db=new DatabaseSync(process.argv[1],{{readOnly:true}});const row=m.decodeRunProgress(m.prepareRunProgress(db).get('progress-compat'));if(m.observeRunProgress(row,Number(process.argv[3])).status!==process.argv[2])process.exit(1);db.close();",
+            "import {{DatabaseSync}} from 'node:sqlite';const m=await import({});const db=new DatabaseSync(process.argv[1],{{readOnly:true}});const row=m.decodeRunProgress(m.prepareRunProgress(db).get('collector-run'));if(m.observeRunProgress(row,Number(process.argv[3])).status!==process.argv[2])process.exit(1);db.close();",
             serde_json::to_string(&helper.to_string_lossy()).unwrap()
         );
         let check_at = |expected: &str, at: i64| {
@@ -876,12 +919,12 @@ mod compatibility_tests {
         );
         progress.observe(&json!({"type":"turn.started"}), 2);
         progress
-            .store_in(&Db(&connection), "progress-compat")
+            .store_in(&Db(&connection), "collector-run")
             .unwrap();
         check("good");
         progress.observe(&json!({"type":"item.completed","item":{"id":"child","type":"subagent","status":"in_progress"}}),2);
         progress
-            .store_in(&Db(&connection), "progress-compat")
+            .store_in(&Db(&connection), "collector-run")
             .unwrap();
         check_at("expected", 2_000_003);
         progress.observe(
@@ -889,7 +932,7 @@ mod compatibility_tests {
             3,
         );
         progress
-            .store_in(&Db(&connection), "progress-compat")
+            .store_in(&Db(&connection), "collector-run")
             .unwrap();
         check_at("unknown", 2_000_003);
     }

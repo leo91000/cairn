@@ -465,15 +465,15 @@ function revoke() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-240 px-8 py-8 phone:px-4">
-    <header class="page-heading mb-6 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
-      <div>
+  <div class="@container mx-auto max-w-240 px-8 py-8 phone:px-4">
+    <header class="page-heading mb-6 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
+      <div class="min-w-0">
         <h1>Nodes</h1>
         <p class="mt-2 text-[13px] text-muted phone:hidden">
           Machines that run your agents’ conversations.
         </p>
       </div>
-      <div class="flex shrink-0 gap-2 phone:flex-none!">
+      <div class="flex flex-wrap items-center gap-2 phone:flex-none!">
         <UiButton aria-label="Runtime settings" title="Runtime settings" @click="configureRecovery">
           <Icon :name="Settings2" :size="15" /><span class="phone:hidden">Runtime settings</span>
         </UiButton>
@@ -504,7 +504,7 @@ function revoke() {
           <dt class="text-xs text-muted">
             {{ summary.attention === 1 ? 'needs attention' : 'need attention' }}
           </dt>
-          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-coral': summary.attention }">
+          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-danger': summary.attention }">
             {{ summary.attention }}
           </dd>
         </div>
@@ -543,7 +543,7 @@ function revoke() {
             ]"
           />
           <p v-if="enrollmentBackend === 'native'" class="text-sm text-muted">
-            Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and the ublk kernel driver.
+            Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and a project-quota filesystem.
           </p>
           <label>Machine name<input
             v-model="name"
@@ -571,7 +571,7 @@ function revoke() {
         </form>
         <div v-if="enrollment" class="mt-4 grid gap-2">
           <template v-if="enrollment.installCommand">
-            <p><strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, e2fsprogs and the ublk_drv kernel module' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:</p>
+            <p><strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, and e2fsprogs' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:</p>
             <code class="block break-all select-all" aria-label="Node installation command">{{ enrollment.installCommand }}</code>
             <p><strong>2.</strong> When prompted, enter this single-use code. It expires {{ new Date(enrollment.expiresAt).toLocaleString() }}.</p>
           </template>
@@ -603,9 +603,9 @@ function revoke() {
     >
       Machines
     </h2>
-    <section class="overflow-hidden rounded-2xl border border-line bg-surface shadow-arcade" aria-labelledby="machines-heading">
-      <div class="grid grid-cols-[minmax(0,1fr)_7rem_5.5rem_8.5rem_5rem_1rem] gap-4 bg-inset px-4.5 py-2 text-[10.5px] tracking-[.06em] text-muted uppercase max-[1024px]:grid-cols-[minmax(0,1fr)_7rem_5.5rem_1rem] phone:hidden" aria-hidden="true">
-        <span>Machine</span><span>Runtime</span><span>Slots</span><span class="max-[1024px]:hidden">Usage</span><span class="max-[1024px]:hidden">Agents</span><span />
+    <section class="@container/machines overflow-hidden rounded-2xl border border-line bg-surface shadow-arcade" aria-labelledby="machines-heading">
+      <div class="node-grid node-grid-heading bg-inset py-2 text-[10.5px] tracking-[.06em] text-muted uppercase" aria-hidden="true">
+        <span>Machine</span><span>Runtime</span><span>Slots</span><span class="node-usage">Usage</span><span class="node-agents">Agents</span><span />
       </div>
       <ul aria-label="Machines" class="[&>li:first-child>button]:border-t-0">
         <li v-for="node in visible" :key="node.id">
@@ -749,10 +749,9 @@ function revoke() {
       @close="cleaning = null"
     >
       <div class="node-form">
-        <p>These disks belong to conversations that now run on another machine, or are older copies set aside when a recovery point replaced a disk.</p>
-        <p>After a failover, an old disk can hold changes newer than the recovery point the conversation resumed from. Deleting it is permanent.</p>
+        <p>These disks belong to conversations that were deleted or now run on another machine. Deleting them is permanent.</p>
         <p class="text-sm text-muted">
-          The machine must be online. Disks of conversations that are running or moving are kept.
+          The machine must be online. Disks of running conversations are kept.
         </p>
         <UiAlert v-if="error">
           {{ error }}
@@ -850,9 +849,6 @@ function revoke() {
           <p>{{ editing.agents?.length ? `${editing.agents.length} ${editing.agents.length === 1 ? 'agent can' : 'agents can'} run here: ${editing.agents.map(agent => agent.name).join(', ')}` : 'No agent can run here yet.' }}</p>
           <p v-if="editing.exclusiveAgents?.length">
             {{ editing.exclusiveAgents.length }} can reserve it exclusively: {{ agentNames(editing.exclusiveAgents) }}
-          </p>
-          <p v-if="!editing.exclusiveReservations">
-            This runtime needs an update before exclusive reservations can be acquired.
           </p>
           <p class="text-xs">
             Access is set on each agent’s page. <RouterLink to="/agents" class="text-accent hover:underline">

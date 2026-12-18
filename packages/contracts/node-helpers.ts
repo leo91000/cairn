@@ -181,6 +181,13 @@ function runnerSilence(node: ExecutionNode, clock: number | null) {
   return lag != null && lag >= HEARTBEAT_TIMEOUT_MS ? relativeAge(node.lastSeen!, clock!) : null
 }
 
+const SUPERVISOR_RECOVERY = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+
+// The first sentence also identifies the warning saved by the previous manager.
+function supervisorOutdated(node: ExecutionNode) {
+  return node.capabilities.backend === 'native' && node.updateError?.startsWith('The native supervisor on this node cannot install this Cairn release.')
+}
+
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins.
  * Online follows the server's 60-second heartbeat timeout; placement wants a heartbeat within 30 seconds,
@@ -200,17 +207,14 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
   }
 
   const native = node.capabilities.backend === 'native'
+  if (supervisorOutdated(node))
+    return { state: 'attention', label: 'Needs attention', detail: SUPERVISOR_RECOVERY }
   if (!native && !node.capabilities.kvm)
     return { state: 'attention', label: 'Needs attention', detail: 'KVM is unavailable' }
-  if (native && !node.capabilities.ublk)
-    return { state: 'attention', label: 'Needs attention', detail: 'ublk is unavailable' }
   // A privilege change blocks placements until the supervisor confirms it. The server reports
   // a failure only for the current request; an older failed attempt is still pending.
   if (native && node.nativeModeStatus === 'failed')
     return { state: 'attention', label: 'Needs attention', detail: 'The privilege change failed' }
-  // Supervisors without the privilege protocol never confirm a mode: the status stays pending.
-  if (native && node.capabilities.nativeModeProtocol !== 1)
-    return { state: 'attention', label: 'Needs attention', detail: 'Update the supervisor to confirm privileges' }
   if (native && node.nativeModeStatus === 'pending')
     return { state: 'updating', label: 'Updating', detail: 'Privilege change in progress' }
   // Optional fields are tested for presence, as in the Kotlin contract.
@@ -290,7 +294,7 @@ function privilegeReason(node: ExecutionNode) {
   if (node.nativeModeStatus === 'failed')
     return 'The privilege change failed: retry it or return to Native protected in Access.'
   if (node.nativeModeStatus === 'pending')
-    return node.capabilities.nativeModeProtocol === 1 ? 'A privilege change waits for the supervisor to confirm it.' : 'Update the supervisor to confirm privileges.'
+    return 'A privilege change waits for the supervisor to confirm it.'
   return null
 }
 
@@ -309,10 +313,19 @@ export function nodeDiagnostics(node: ExecutionNode, now = Date.now(), clock: nu
     reasons.push(node.lastSeen != null ? `No contact since ${offlineAge(node.lastSeen, reference)}: check that the machine is on, online and that the ${node.capabilities.backend === 'native' ? 'cairn-native-node' : 'cairn-node'} service is running.` : 'The machine has never connected: run the installation command on it.')
   if (node.capabilities.backend !== 'native' && !node.capabilities.kvm)
     reasons.push('KVM is unavailable: enable virtualization in the BIOS and load the kvm module.')
-  if (node.capabilities.backend === 'native' && !node.capabilities.ublk)
-    reasons.push('ublk is unavailable: this node needs a current native runtime and the ublk_drv kernel module (/dev/ublk-control) to mount local conversation disks.')
-  if ((node.local || node.status === 'online') && !node.executionReady)
-    reasons.push(privilegeReason(node) ?? (node.budgetError != null ? `The shared budget could not be applied: ${node.budgetError}` : node.updateError != null ? `The runtime is not ready: ${node.updateError}` : 'The runtime is not ready yet or does not match the version approved by the master.'))
+  if ((node.local || node.status === 'online') && !node.executionReady) {
+    const readiness = privilegeReason(node) ?? (node.budgetError != null ? `The shared budget could not be applied: ${node.budgetError}` : null)
+    if (readiness != null)
+      reasons.push(readiness)
+    if (node.updateError != null && !supervisorOutdated(node))
+      reasons.push(`The runtime is not ready: ${node.updateError}`)
+    else if (readiness == null && node.updateError == null)
+      reasons.push('The runtime is not ready yet or does not match the version approved by the master.')
+  }
+  else if (node.status !== 'online' && supervisorOutdated(node)) {
+    reasons.push(SUPERVISOR_RECOVERY)
+  }
+
   if (node.maintenance != null)
     reasons.push('Maintenance in progress: new work waits until the update finishes.')
   if (node.exclusiveReservation)

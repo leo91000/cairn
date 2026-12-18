@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -16,10 +18,8 @@ async fn detach_revokes_the_tunnel_and_keeps_installation_data() {
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let chat: Value = response.json().await.unwrap();
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let endpoint = format!("{}/api/installations/{id}/detach", relay.app.url);
@@ -44,26 +44,21 @@ async fn detach_revokes_the_tunnel_and_keeps_installation_data() {
             .header("origin", &relay.app.url)
             .header("cookie", cookie)
             .header("x-csrf-token", csrf)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), expected);
     }
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     let session: Value = relay
         .app
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(session["installations"], json!([]));
     tokio::time::timeout(Duration::from_secs(5), async {
         while !relay.connector.is_finished() {
@@ -89,10 +84,10 @@ async fn deleting_the_owner_revokes_the_active_tunnel_without_losing_the_install
         .execute(&relay.app.pool)
         .await
         .unwrap();
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     tokio::time::timeout(Duration::from_secs(35), async {
         while !relay.connector.is_finished() {
             tokio::time::sleep(Duration::from_millis(20)).await;

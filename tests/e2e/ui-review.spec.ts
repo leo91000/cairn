@@ -1,15 +1,59 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
+import { limits, seedCodexAccount } from './accounts'
 import {
   signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
   initializeRepository,
+  isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { showWholeFil } from './navigation'
+
+isolatedWorkspaceTest('workspace lists keep their content and actions inside the pane at 1100px', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1100, height: 844 })
+  await seedCodexAccount(workspace, 'Laptop account', limits())
+  await workspace.api('/api/mcps', 'POST', {
+    name: 'Laptop tools',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+
+  await page.goto(workspacePath('/plugins'))
+  await authenticateWorkspace(page)
+  const main = page.getByRole('main')
+  const assertFits = async () => {
+    await expect.poll(() => main.evaluate(pane => pane.scrollWidth - pane.clientWidth)).toBe(0)
+    await expectSingleScroll(page)
+  }
+
+  const installed = page.getByRole('region', { name: 'Installed' })
+  await expect(installed.getByText('Built-in').first()).toBeInViewport({ ratio: 1 })
+  await expect(installed.getByText('Set up', { exact: true }).first()).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
+  await tabs.getByRole('link', { name: 'Connections', exact: true }).click()
+  const account = main.getByRole('button', { name: /^Laptop account,/ })
+  await expect(account).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  await tabs.getByRole('link', { name: 'MCPs', exact: true }).click()
+  const mcp = main.locator('.mcp-row').filter({ hasText: 'Laptop tools' })
+  await expect(mcp.getByRole('link', { name: 'Laptop tools', exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(mcp.getByRole('button', { name: 'Test', exact: true }).filter({ visible: true })).toBeInViewport({ ratio: 1 })
+  await assertFits()
+
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+  const project = main.locator('.resource-card').filter({ hasText: 'Design system' })
+  await expect(project.getByRole('link', { name: 'Start chat' })).toBeInViewport({ ratio: 1 })
+  await assertFits()
+})
 
 test('reviews the open workspace layout and compact chat controls across themes and sizes', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
@@ -71,7 +115,7 @@ test('reviews the open workspace layout and compact chat controls across themes 
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Stop response' }).click()
 
-  for (const route of ['/rules', '/agents', '/projects', '/skills', '/runs', '/mcps', '/connections', '/settings']) {
+  for (const route of ['/rules', '/agents', '/projects', '/skills', '/mcps', '/connections', '/settings']) {
     await page.goto(workspacePath(route))
     await expect(page.locator('.page h1').first()).toBeVisible()
     for (const theme of ['dark', 'light'] as const) {
@@ -110,7 +154,7 @@ test('keeps projects compact and agent summaries readable with several resources
     await expect(page.locator('.resource-card')).toHaveCount(4)
     for (const colorScheme of ['dark', 'light'] as const) {
       await page.emulateMedia({ colorScheme })
-      for (const width of [1440, 390, 320]) {
+      for (const width of [1440, 1100, 390, 320]) {
         await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 })
         await expectSingleScroll(page)
         if (width === 1440 && resource === 'projects') {
@@ -173,9 +217,11 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
   await page.emulateMedia({ reducedMotion: 'reduce' })
   // The server rate-limits each client; the previous journey spends this worker's budget.
   await workspace.restart()
-  // The latest completed run; earlier journeys in this worker also leave conversation runs.
-  const run = workspace.service.store.runs().filter(item => item.status === 'succeeded').sort((a, b) => b.createdAt - a.createdAt)[0]!
-  workspace.service.store.updateRun(run.id, {
+  // The latest completed conversation; earlier journeys in this worker also leave conversations.
+  const chat = (await workspace.api('/api/chats'))
+    .filter((item: { status: string }) => item.status === 'succeeded')
+    .sort((a: { createdAt: number }, b: { createdAt: number }) => b.createdAt - a.createdAt)[0]!
+  workspace.service.store.updateRun(chat.id, {
     status: 'succeeded',
     summary: 'Validated locally. Delivery is blocked by the missing GitHub workflow permission.',
     outcome: {
@@ -199,10 +245,10 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
   await expect(mode).toHaveValue('Local branch snapshot')
   await page.screenshot({ animations: 'disabled', path: testInfo.outputPath('project-source.png') })
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await page.goto(workspacePath(`/runs/${run.id}`))
-  await expect(page.getByText('Execution finished', { exact: true })).toBeVisible()
-  // The run header and the reply's outcome both say it; the header expands the evidence.
-  await page.locator('.run-title-meta').getByText('Blocked', { exact: true }).click()
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const outcome = page.getByRole('region', { name: 'Task outcome', exact: true })
+  await expect(outcome).toContainText('Blocked')
+  await outcome.getByRole('button', { name: 'View evidence', exact: true }).click()
   await expect(page.getByText('Push refused: missing workflow permission', { exact: true }).first()).toBeVisible()
   for (const colorScheme of ['dark', 'light'] as const) {
     await page.emulateMedia({ colorScheme })
@@ -212,6 +258,6 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
   }
 
   await page.goto(workspacePath('/'))
-  await page.getByRole('tab', { name: 'Tout' }).click()
-  await expect(page.locator(`[data-fil-key="chat:${run.taskId}"]`)).toContainText('Blocked')
+  await showWholeFil(page)
+  await expect(page.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Blocked')
 })

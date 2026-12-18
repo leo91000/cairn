@@ -1,14 +1,14 @@
 //! Kernel project quotas for native directories, including their managed tmp and Docker data.
 use crate::{
     error::{Error, Result},
-    nodes::disk_capacity::WorkQuotaGeometry,
+    nodes::disk_capacity::{WorkQuotaGeometry, XfsStartBudget},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::File,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
@@ -16,6 +16,63 @@ use std::{
 };
 
 pub(super) mod migration;
+
+// A retained turn needs space for launch files and the provider's first local writes.
+pub(super) const RESUME_HEADROOM_BYTES: u64 = super::disk::MIB;
+pub(super) const RESUME_HEADROOM_INODES: u64 = 4;
+
+/// A read-only bind of an empty directory lets the workload see unrestricted
+/// filesystem capacity without gaining access to any other workspace.
+pub(super) fn prepare_startup_pool_view(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let directory = open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.dev()
+            != path
+                .parent()
+                .ok_or_else(|| Error::bad("Missing pool directory."))?
+                .metadata()?
+                .dev()
+        || project_io(&directory)? != 0
+        || std::fs::read_dir(path)?.next().is_some()
+    {
+        return Err(Error::unavailable(
+            "Native capacity view is not an empty unrestricted pool directory.",
+        ));
+    }
+    directory.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// A project-inheriting directory reports its quota-limited capacity on ext4
+/// and XFS. The forked provider child can recheck it without allocating.
+pub(crate) fn starting_headroom(fd: RawFd, reserve: u64, minimum: u64) -> Option<bool> {
+    let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(fd, status.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let status = unsafe { status.assume_init() };
+    let unit = if status.f_frsize > 0 {
+        status.f_frsize
+    } else {
+        status.f_bsize
+    };
+    let available = status
+        .f_bavail
+        .saturating_mul(u64::try_from(unit).unwrap_or(0));
+    Some(
+        available.saturating_sub(reserve) >= RESUME_HEADROOM_BYTES.max(minimum)
+            && status.f_ffree >= RESUME_HEADROOM_INODES,
+    )
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -41,6 +98,22 @@ struct Quota {
     inode_time: u64,
     valid: u32,
     id: u32,
+}
+
+impl Quota {
+    fn exhausted(&self, allocation_unit: u64, minimum_free_inodes: u64, now: u64) -> bool {
+        let blocks_reached = |limit: u64| {
+            let remaining = limit.saturating_mul(1024).saturating_sub(self.space);
+            limit > 0 && (remaining == 0 || remaining < allocation_unit)
+        };
+        let inodes_reached =
+            |limit: u64| limit > 0 && limit.saturating_sub(self.inodes) < minimum_free_inodes;
+        let expired = |deadline| deadline > 0 && deadline <= now;
+        blocks_reached(self.block_hard)
+            || inodes_reached(self.inode_hard)
+            || (expired(self.block_time) && blocks_reached(self.block_soft))
+            || (expired(self.inode_time) && inodes_reached(self.inode_soft))
+    }
 }
 
 #[repr(C)]
@@ -132,21 +205,34 @@ fn xfs_geometry(file: &File) -> Result<XfsGeometry> {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct QuotaFile {
+    inode: u64,
+    blocks_512: u64,
+    extents: u32,
+    pad: u32,
+}
+
+#[repr(C)]
 struct QuotaState {
     version: i8,
     padding: u8,
     flags: u16,
-    remainder: [u8; 156],
+    cached: u32,
+    files: [QuotaFile; 3],
+    remainder: [u8; 80],
 }
 
 /// Accounting alone is not enough: XFS can account project usage without
 /// enforcing it (`pqnoenforce`), which ext4 mounts never report as enforced.
-fn project_enforced(file: &File) -> bool {
+fn quota_state(file: &File) -> Option<QuotaState> {
     let mut state = QuotaState {
         version: 1,
         padding: 0,
         flags: 0,
-        remainder: [0; 156],
+        cached: 0,
+        files: Default::default(),
+        remainder: [0; 80],
     };
     let queried = unsafe {
         libc::syscall(
@@ -157,9 +243,14 @@ fn project_enforced(file: &File) -> bool {
             &mut state,
         )
     } == 0;
-    queried
+    (queried
         && state.flags & (PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT)
-            == PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT
+            == PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT)
+        .then_some(state)
+}
+
+fn project_enforced(file: &File) -> bool {
+    quota_state(file).is_some()
 }
 
 /// XFS reports its block device number as `f_fsid`, which a loop or device
@@ -453,46 +544,15 @@ pub(in crate::native) fn owned_project(root: &Path, file: &File) -> Result<u32> 
     Ok(quota_owner(root, file)?.project)
 }
 
-fn recorded_owner(root: &Path, file: &File) -> Result<Ownership> {
+fn quota_owner(root: &Path, file: &File) -> Result<Ownership> {
     let parent = super::workspace::control_for_workload(root)?;
     let owner: Ownership =
         serde_json::from_slice(&std::fs::read(parent.join("quota-owner.json"))?)?;
     owner.validate(&parent, file)?;
-    Ok(owner)
-}
-
-fn quota_owner(root: &Path, file: &File) -> Result<Ownership> {
-    let owner = recorded_owner(root, file)?;
     if project_io(file)? != owner.project {
         return Err(Error::conflict("Native workload quota ownership changed."));
     }
     Ok(owner)
-}
-
-pub(super) fn require_retained_owner(workload: &Path) -> Result<()> {
-    let parent = super::workspace::control_for_workload(workload)?;
-    if parent.join("quota-retirement.json").try_exists()? {
-        return Err(Error::conflict(
-            "Native quota retirement must finish before admission.",
-        ));
-    }
-    let file = open(workload)?;
-    quota_owner(workload, &file)
-        .map(|_| ())
-        .map_err(|_| Error::conflict("The original native quota record is unavailable."))
-}
-
-#[cfg(test)]
-pub(super) fn write_retained_owner_fixture(workload: &Path) -> Result<()> {
-    let parent = super::workspace::control_for_workload(workload)?;
-    let owner = Ownership::bind(&parent, &open(workload)?, 1)?;
-    std::fs::write(parent.join("quota-owner.json"), serde_json::to_vec(&owner)?)?;
-    Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn require_retained_owner_record_fixture(workload: &Path) -> Result<()> {
-    recorded_owner(workload, &open(workload)?).map(|_| ())
 }
 
 fn set_project(file: &File, project: u32) -> Result<()> {
@@ -547,13 +607,106 @@ fn current(file: &File, project: u32) -> Result<Quota> {
     }
 }
 
-/// Collect ext4 project usage without subtracting mutable active backing
-/// from an independent inventory of retained work. Charge the physical
-/// bytes used by filesystem bookkeeping to the shared pool.
+/// Even empty files require inode chunks outside the project block quota.
+/// Bound all possible grants together, including starts not in the sample.
+/// For G bytes of grants and r inode bytes per granted byte, the pool must
+/// fit G + r*G as well as existing chunks and exceptional migrated limits.
+/// Thus at most r/(1+r) of the remaining pool can be spent on new chunks.
+/// Do not assume that currently allocated chunks can be reused.
+fn inode_reserve(
+    work: WorkQuotaGeometry,
+    inode_size: u64,
+    allocated: u64,
+    exceptional: u64,
+) -> u64 {
+    let fixed = allocated
+        .saturating_add(exceptional)
+        .saturating_mul(inode_size);
+    let remaining = work.total_bytes.saturating_sub(fixed);
+    let maximum = u128::from(work.workload_inodes.saturating_mul(inode_size));
+    let growth = (u128::from(remaining) * maximum).div_ceil(u128::from(work.total_bytes) + maximum);
+    fixed.saturating_add(growth as u64)
+}
+
+/// Project quotas omit the inode chunks, allocation group indexes and
+/// internal quota files. Never infer those costs by subtracting quota totals
+/// from statvfs on XFS: shared extents can hide the entire difference.
+fn xfs_overhead(
+    pool: &File,
+    quotas: &QuotaState,
+    attributed: u64,
+    work: WorkQuotaGeometry,
+    exceptional: u64,
+) -> Result<Option<(u64, XfsStartBudget)>> {
+    const XFS_IOC_FSCOUNTS: libc::c_ulong = 0x8020_5871;
+    let geometry = xfs_geometry(pool)?;
+    let block = u64::from(geometry.block_size);
+    let mut counts = [0u64; 4];
+    if block < 4096
+        || geometry.realtime_blocks != 0
+        || unsafe { libc::ioctl(pool.as_raw_fd(), XFS_IOC_FSCOUNTS, &mut counts) } != 0
+    {
+        return Ok(None);
+    }
+
+    let quota_files = quotas.files.iter().fold(0u64, |total, file| {
+        total.saturating_add(file.blocks_512.saturating_mul(512))
+    });
+    let (reserved, mut start) =
+        xfs_metadata_reserve(&geometry, work, counts[3], exceptional, attributed);
+    start.fixed_bytes = start.fixed_bytes.saturating_add(quota_files);
+    Ok(Some((reserved.saturating_add(quota_files), start)))
+}
+
+fn xfs_metadata_reserve(
+    geometry: &XfsGeometry,
+    work: WorkQuotaGeometry,
+    allocated: u64,
+    exceptional: u64,
+    attributed: u64,
+) -> (u64, XfsStartBudget) {
+    let block = u64::from(geometry.block_size);
+    let inode_size = u64::from(geometry.inode_size);
+    // Keep the pool-wide bound for growth, copies and older observations.
+    let inodes = inode_reserve(work, inode_size, allocated, exceptional);
+    let groups = u64::from(geometry.group_count).saturating_mul(super::disk::MIB);
+    // Reverse mappings can overlap on reflink. Charge every logical block.
+    let common = groups.saturating_add(attributed.div_ceil(block).saturating_mul(128));
+    let reserved = common
+        .saturating_add(inodes)
+        .saturating_add(geometry.data_blocks.saturating_mul(128));
+
+    // A physical block cannot be both free (two 8-byte records) and
+    // refcounted (one 12-byte record). Keep 96 bytes per block for those
+    // trees including splits, internal nodes and alignment. The separate
+    // reverse mapping allowance above still includes all shared copies.
+    // Charge all allocated chunks, including free inodes, plus exceptional
+    // migrated limits. Add ordinary future chunks once the grants are known.
+    let fixed_bytes = common
+        .saturating_add(geometry.data_blocks.saturating_mul(96))
+        .saturating_add(
+            allocated
+                .saturating_add(exceptional)
+                .saturating_mul(inode_size),
+        );
+    (
+        reserved,
+        XfsStartBudget {
+            fixed_bytes,
+            pool_bytes: work.total_bytes,
+            inode_bytes: work.workload_inodes.saturating_mul(inode_size),
+        },
+    )
+}
+
+/// Inventory every other project, including project zero, independently of
+/// mutable active counters. XFS charges shared blocks to each referencing
+/// project, so this bounds the cost even after every active clone diverges.
 pub(super) fn exclusive_usage(
     state: &Path,
     active: impl Iterator<Item = (String, String)>,
     sampled_pool_bytes: u64,
+    observe_active: impl FnMut(&str, u64),
 ) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
     let _guard = super::disk::try_storage_lock(
         state,
@@ -561,7 +714,7 @@ pub(super) fn exclusive_usage(
         "",
         "Native storage is busy.",
     )?;
-    exclusive_usage_with_storage(state, active, sampled_pool_bytes)
+    exclusive_usage_with_storage(state, active, sampled_pool_bytes, observe_active)
 }
 
 /// The caller holds the storage gate throughout this sample.
@@ -569,15 +722,16 @@ pub(super) fn exclusive_usage_with_storage(
     state: &Path,
     active: impl Iterator<Item = (String, String)>,
     sampled_pool_bytes: u64,
+    mut observe_active: impl FnMut(&str, u64),
 ) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
     use crate::nodes::disk_capacity::ExclusivePoolUsage;
     use std::collections::{HashMap, HashSet};
 
     let path = super::workspace::data_root(state);
     let pool = open(&path)?;
-    if Pool::of(&pool)? != Some(Pool::Ext4) || !project_enforced(&pool) {
+    let (Some(kind), Some(quotas)) = (Pool::of(&pool)?, quota_state(&pool)) else {
         return Ok(None);
-    }
+    };
     let pool_device = pool.metadata()?.dev();
     let mut owners = HashMap::new();
     for (attempt, run) in active {
@@ -602,6 +756,10 @@ pub(super) fn exclusive_usage_with_storage(
     if owners.is_empty() {
         return Ok(None);
     }
+    let work = (kind == Pool::Xfs)
+        .then(|| project_quota_geometry(&path))
+        .transpose()?;
+    let mut exceptional = 0u64;
     let mut requested = 0;
     let mut attributed = 0u64;
     let mut unowned = 0u64;
@@ -615,7 +773,14 @@ pub(super) fn exclusive_usage_with_storage(
             Ok(()) => {}
         }
         attributed = attributed.saturating_add(quota.space);
+        if let Some(work) = work {
+            // Migrated projects can retain a higher inode limit at the same
+            // byte grant, including projects not yet resumed in this sample.
+            let ordinary = work.inode_limit(quota.block_hard.saturating_mul(1024));
+            exceptional = exceptional.saturating_add(quota.inode_hard.saturating_sub(ordinary));
+        }
         if let Some(attempt) = owners.remove(&quota.id) {
+            observe_active(&attempt, quota.space);
             matched.insert(attempt);
         } else {
             unowned = unowned.saturating_add(quota.space);
@@ -625,11 +790,34 @@ pub(super) fn exclusive_usage_with_storage(
         };
         requested = next;
     }
-    let Some(unattributed) = sampled_pool_bytes
-        .checked_sub(attributed)
-        .filter(|bytes| *bytes <= super::disk::METADATA_RESERVE)
-    else {
-        return Ok(None);
+    let mut xfs_start = None;
+    let unattributed = match kind {
+        Pool::Ext4 => {
+            let Some(extra) = sampled_pool_bytes
+                .checked_sub(attributed)
+                .filter(|bytes| *bytes <= super::disk::METADATA_RESERVE)
+            else {
+                return Ok(None);
+            };
+            extra
+        }
+        Pool::Xfs => {
+            if !reflink(&pool)? {
+                return Ok(None);
+            }
+            let Some(work) = work else {
+                return Ok(None);
+            };
+            let Some((overhead, mut start)) =
+                xfs_overhead(&pool, &quotas, attributed, work, exceptional)?
+            else {
+                return Ok(None);
+            };
+            let unknown = sampled_pool_bytes.saturating_sub(attributed);
+            start.fixed_bytes = unowned.saturating_add(start.fixed_bytes.max(unknown));
+            xfs_start = Some(start);
+            overhead.max(unknown)
+        }
     };
     if matched.is_empty() || !owners.is_empty() {
         return Ok(None);
@@ -644,6 +832,7 @@ pub(super) fn exclusive_usage_with_storage(
         unowned_pool_bytes: unowned.saturating_add(unattributed),
         usable_pool_bytes: usable,
         matched_attempts: matched,
+        xfs_start,
         outside_pool_bytes: 0,
     }))
 }
@@ -737,6 +926,71 @@ pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     }
     let usage = current(&root, project)?;
     Ok((usage.space, usage.inodes))
+}
+
+pub(super) struct RecoveryQuota {
+    pub limit_bytes: u64,
+    pub minimum_bytes: u64,
+    pub soft_quota_may_mask_headroom: bool,
+}
+
+pub(super) fn recovery_pressure(
+    state: &Path,
+    run: &str,
+    minimum_free_bytes: u64,
+    minimum_free_inodes: u64,
+) -> Result<(super::disk_recovery::Pressure, Option<RecoveryQuota>)> {
+    use super::disk_recovery::Pressure;
+
+    // Stat the pool root, outside the project's quota-restricted view.
+    let pool = super::workspace::filesystem(&super::workspace::data_root(state))?;
+    let pool_free = pool.f_bavail.saturating_mul(pool.f_frsize);
+    if pool_free == 0
+        || pool_free < minimum_free_bytes
+        || (pool.f_files > 0 && pool.f_favail < minimum_free_inodes)
+    {
+        return Ok((Pressure::PoolFull, None));
+    }
+
+    let path = super::workspace::workload(state, run)?;
+    let root = open(&path)?;
+    let project = owned_project(&path, &root)?;
+    if project == 0 {
+        return Ok((Pressure::Unconfirmed, None));
+    }
+    let quota = current(&root, project)?;
+    let limit = quota.block_hard.saturating_mul(1024);
+    // Use the mounted filesystem's geometry without allocating a probe in the
+    // possibly full workspace. An ext4 cluster can exceed the statfs fragment.
+    let allocation_unit = root
+        .metadata()
+        .ok()
+        .zip(pool_identity(&root).ok())
+        .and_then(|(metadata, identity)| read_allocation_unit(&root, metadata.dev(), &identity))
+        .unwrap_or(pool.f_frsize);
+    let minimum_bytes = allocation_unit.max(minimum_free_bytes);
+    let at = crate::config::now().max(0) as u64 / 1000;
+    let active_grace = |soft: u64, hard: u64, deadline: u64| {
+        soft > 0 && (hard == 0 || soft < hard) && (deadline == 0 || deadline > at)
+    };
+    Ok((
+        Pressure::Available {
+            quota_reached: quota.exhausted(minimum_bytes, minimum_free_inodes, at),
+        },
+        (limit > 0).then_some(RecoveryQuota {
+            limit_bytes: limit,
+            minimum_bytes,
+            soft_quota_may_mask_headroom: active_grace(
+                quota.block_soft,
+                quota.block_hard,
+                quota.block_time,
+            ) || active_grace(
+                quota.inode_soft,
+                quota.inode_hard,
+                quota.inode_time,
+            ),
+        }),
+    ))
 }
 
 pub(super) fn retained_usage(
@@ -837,8 +1091,15 @@ pub(super) async fn prepare(state: &Path, root: &Path, bytes: u64) -> Result<()>
         Err(error) => return Err(error.into()),
     };
     owner.validate(&parent, &file)?;
+    let run = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::bad("Invalid native workload."))?;
+    let published = crate::storage::environment::directory(state, run)?
+        .join("directory.json")
+        .exists();
     match attributes(&file)?.project {
-        0 if parent.join("directory.json").exists() => {
+        0 if published => {
             return Err(Error::conflict(
                 "Retained native quota identity is missing; recover it before resuming.",
             ));
@@ -1093,6 +1354,123 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titan_has_room_for_the_new_grant_even_with_xfs_metadata() {
+        let gib = 1024 * super::super::disk::MIB;
+        let gb = 1_000_000_000;
+        let geometry = XfsGeometry {
+            block_size: 4096,
+            inode_size: 512,
+            group_count: 4,
+            inode_max_percent: 25,
+            data_blocks: 512 * gib / 4096,
+            ..XfsGeometry::default()
+        };
+        let maximum = xfs_inode_capacity(&geometry);
+        let work = WorkQuotaGeometry {
+            total_bytes: 512 * gib,
+            workload_inodes: maximum - maximum / 100,
+            allocation_unit: 4096,
+        };
+        // Assume a million allocated inodes, 100 GB of other projects,
+        // 2 GB outside, and another 100 MB for internal quota files.
+        let (overhead, _) = xfs_metadata_reserve(&geometry, work, 1_000_000, 0, 291 * gb);
+        let reserved = 100 * gb + 100_000_000 + overhead;
+        assert!(reserved + 2 * gb + (248 + 32) * gib <= 512 * gib);
+        assert!(291 * gb - reserved >= 44 * gb);
+    }
+
+    #[test]
+    fn titan_start_accounts_for_all_chunks_and_grants_on_both_pool_reads() {
+        use crate::nodes::disk_capacity::ExclusivePoolUsage;
+        let gib = 1024 * super::super::disk::MIB;
+        let geometry = XfsGeometry {
+            block_size: 4096,
+            inode_size: 512,
+            group_count: 4,
+            data_blocks: 700 * gib / 4096,
+            ..XfsGeometry::default()
+        };
+        let work = WorkQuotaGeometry {
+            total_bytes: 751_350_841_344,
+            workload_inodes: 363_331_584,
+            allocation_unit: 4096,
+        };
+        // Replay the observed aggregate with a combined ten million allocated
+        // and exceptional inodes. The old heartbeat did not split those terms.
+        let (old, mut start) =
+            xfs_metadata_reserve(&geometry, work, 9_000_000, 1_000_000, 630 * gib);
+        let unowned_pool_bytes = 745_300_083_000;
+        start.fixed_bytes += unowned_pool_bytes - old;
+        let basis = ExclusivePoolUsage {
+            matched_attempts: ["one".into()].into(),
+            unowned_pool_bytes,
+            outside_pool_bytes: 2_916_741_607,
+            usable_pool_bytes: 751_349_792_768,
+            xfs_start: Some(start),
+        };
+
+        let used = 637_628_596_711;
+        let free = 116_637_937_664;
+        let grants = (96 + 32) * gib;
+        let credit = basis.start_backing(used, free, grants);
+        assert_eq!(basis.backed_bytes(used, free), 0);
+        assert!(credit > 4_430_000_000);
+        assert!(credit < 81_200_324_608);
+        assert_eq!(basis.start_backing(used - gib, free, grants), credit - gib);
+        assert_eq!(basis.start_backing(used, free + gib, grants), credit - gib);
+        assert_eq!(basis.start_backing(used, free, work.total_bytes), 0);
+        let (_, without_exception) = xfs_metadata_reserve(&geometry, work, 9_000_000, 0, 630 * gib);
+        assert_eq!(
+            start.fixed_bytes - (unowned_pool_bytes - old) - without_exception.fixed_bytes,
+            512_000_000
+        );
+    }
+
+    #[test]
+    fn xfs_reserves_future_inode_chunks_even_at_zero_current_usage() {
+        let gib = 1024 * super::super::disk::MIB;
+        let work = WorkQuotaGeometry {
+            total_bytes: 128 * gib,
+            workload_inodes: 32 * gib / 512,
+            allocation_unit: 4096,
+        };
+        let reserve = inode_reserve(work, 512, 0, 0);
+        // Two 32 GiB projects can each allocate 8 GiB of inode chunks.
+        assert!(reserve >= 16 * gib);
+        assert!(reserve >= work.inode_limit(work.total_bytes - reserve) * 512);
+        let migrated = inode_reserve(work, 512, gib / 512, 2 * gib / 512);
+        assert!(migrated >= 3 * gib + work.inode_limit(work.total_bytes - migrated) * 512);
+    }
+
+    #[test]
+    fn expired_soft_grace_can_exhaust_a_migrated_project_below_the_hard_limit() {
+        let mut quota = Quota {
+            block_hard: 4096,
+            block_soft: 2048,
+            space: 2048 * 1024,
+            block_time: 10,
+            inode_hard: 500,
+            inode_soft: 100,
+            ..Default::default()
+        };
+        assert!(!quota.exhausted(4096, 1, 9));
+        assert!(quota.exhausted(4096, 1, 10));
+        quota.space -= 32 << 10;
+        assert!(!quota.exhausted(4096, 1, 10));
+        assert!(!quota.exhausted(32 << 10, 1, 10));
+        assert!(quota.exhausted(64 << 10, 1, 10));
+        quota.space = 1 << 20;
+        quota.inodes = 100;
+        assert!(!quota.exhausted(4096, 1, 10));
+        quota.inode_time = 9;
+        assert!(quota.exhausted(4096, 1, 10));
+        quota.inodes = 99;
+        assert!(!quota.exhausted(4096, 1, 10));
+        assert!(quota.exhausted(4096, RESUME_HEADROOM_INODES, 10));
+    }
+
     use std::{fs::OpenOptions, io::Write};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -1270,6 +1648,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the dedicated disposable ext4 quota fixture; scripts/ci/qualify-native-quota.mjs"]
     async fn kernel_quota_lifecycle_qualification() {
+        use super::super::disk_recovery::{
+            Allowance, JobStatus, Observation, Pressure, Recovery, failed_receipt,
+        };
+        use crate::background_jobs::DiskRecovery;
+        use std::io::{Seek, SeekFrom};
+        use std::time::Instant;
+
         assert_eq!(
             std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
             Ok("1")
@@ -1381,8 +1766,28 @@ mod tests {
             let project = attributes(&open(&workload).unwrap()).unwrap().project;
             assert!(projects.last().is_none_or(|old| project > *old));
             projects.push(project);
+            let run = root.file_name().unwrap().to_str().unwrap();
+            if cycle == 0 {
+                let preallocation = workload.join("preallocate");
+                let file = std::fs::File::create(&preallocation).unwrap();
+                let result = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, 8 * 1024 * 1024) };
+                assert_eq!(
+                    result, -1,
+                    "an allocation larger than the project quota must fail"
+                );
+                assert!(matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EDQUOT | libc::ENOSPC)
+                ));
+                // Some filesystems commit partial extents even on failure.
+                // Start the sequential-write case with its own empty file.
+                drop(file);
+                std::fs::remove_file(preallocation).unwrap();
+            }
             let mut file = std::fs::File::create(workload.join("build-output")).unwrap();
-            let buffer = [42; 65536];
+            let pool = super::super::workspace::data_root(&state);
+            let fragment = super::super::workspace::filesystem(&pool).unwrap().f_frsize;
+            let buffer = vec![42; usize::try_from(fragment).unwrap()];
             let failure = loop {
                 match file.write_all(&buffer) {
                     Ok(()) => {}
@@ -1394,12 +1799,137 @@ mod tests {
                 matches!(failure.raw_os_error(), Some(libc::EDQUOT | libc::ENOSPC)),
                 "{failure}"
             );
+            let observe = || {
+                let (pressure, quota) = recovery_pressure(&state, run, 0, 1).unwrap();
+                Observation {
+                    pressure,
+                    quota_bytes: quota.map(|quota| quota.limit_bytes),
+                    sampled_at: Instant::now(),
+                }
+            };
+            let full = observe();
+            let pool_view = pool.join(".cairn-provider-capacity");
+            prepare_startup_pool_view(&pool_view).unwrap();
+            let unrestricted = open(&pool_view).unwrap();
+            assert_eq!(
+                starting_headroom(unrestricted.as_raw_fd(), 0, 0),
+                Some(true)
+            );
+            let (free, _) = super::super::directory::work_pool_headroom(&state).unwrap();
+            let reserve = free.saturating_sub(RESUME_HEADROOM_BYTES / 2);
+            assert_eq!(
+                starting_headroom(unrestricted.as_raw_fd(), reserve, 0),
+                Some(false)
+            );
+            let (_, stock_limit) =
+                recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                    .unwrap();
+            assert!(!stock_limit.unwrap().soft_quota_may_mask_headroom);
+            let project_directory = open(&workload).unwrap();
+            assert_eq!(
+                starting_headroom(project_directory.as_raw_fd(), 0, 0),
+                Some(false)
+            );
+            assert!(matches!(
+                (full.pressure, full.quota_bytes),
+                (
+                    Pressure::Available {
+                        quota_reached: true
+                    },
+                    Some(4_194_304)
+                )
+            ));
+            if cycle == 0 {
+                let full_len = file.metadata().unwrap().len();
+                file.set_len(full_len - (RESUME_HEADROOM_BYTES / 2))
+                    .unwrap();
+                assert!(matches!(
+                    observe().pressure,
+                    Pressure::Available {
+                        quota_reached: false
+                    }
+                ));
+                assert!(matches!(
+                    recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                        .unwrap()
+                        .0,
+                    Pressure::Available {
+                        quota_reached: true
+                    }
+                ));
+                // Restore the allocation before checking disk-failure recovery.
+                file.seek(SeekFrom::End(0)).unwrap();
+                file.write_all(&vec![42; (RESUME_HEADROOM_BYTES / 2) as usize])
+                    .unwrap();
+                assert!(matches!(
+                    observe().pressure,
+                    Pressure::Available {
+                        quota_reached: true
+                    }
+                ));
+            }
+            let mut denied = Recovery::default();
+            denied.record(Some(("denied", &failed_receipt())));
+            let at_limit = Allowance {
+                bytes: 4_194_304,
+                max: 4_194_304,
+                configured: true,
+                deferred_grant: false,
+                ordinary_request: false,
+                process_exited: false,
+            };
+            assert!(!denied.observe(observe(), at_limit).0);
+            assert!(matches!(
+                denied.job_status("denied"),
+                Some(JobStatus::Finished(DiskRecovery::TaskLimit))
+            ));
             // Controller metadata remains writable at byte/inode exhaustion.
             super::super::atomic_write(&root.join("attempt"), cycle.to_string().as_bytes())
                 .await
                 .unwrap();
             drop(file);
+            let mut recovery = Recovery::default();
+            recovery.record(Some(("build", &failed_receipt())));
+            let granted = Allowance {
+                bytes: 8_388_608,
+                max: 8_388_608,
+                ..at_limit
+            };
+            assert!(!recovery.observe(observe(), granted).0);
+            assert!(matches!(
+                recovery.job_status("build"),
+                Some(JobStatus::Pending(_))
+            ));
             prepare(&state, &workload, 8 * 1024 * 1024).await.unwrap();
+            let grown = observe();
+            assert_eq!(
+                starting_headroom(project_directory.as_raw_fd(), 0, 0),
+                Some(true)
+            );
+            assert!(matches!(
+                (grown.pressure, grown.quota_bytes),
+                (
+                    Pressure::Available {
+                        quota_reached: false
+                    },
+                    Some(8_388_608)
+                )
+            ));
+            assert!(matches!(
+                recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                    .unwrap()
+                    .0,
+                Pressure::Available {
+                    quota_reached: false
+                }
+            ));
+            assert!(!recovery.observe(grown, granted).0);
+            assert!(matches!(
+                recovery.job_status("build"),
+                Some(JobStatus::Finished(DiskRecovery::QuotaApplied {
+                    quota_bytes: 8_388_608
+                }))
+            ));
             let mut file = std::fs::OpenOptions::new()
                 .append(true)
                 .open(workload.join("build-output"))
@@ -1408,25 +1938,26 @@ mod tests {
             file.sync_all().unwrap();
             peak = peak.max(usage(&workload).unwrap());
             if cycle == 0 {
-                let pool = super::super::workspace::data_root(&state);
-                if Pool::of(&open(&pool).unwrap()).unwrap() == Some(Pool::Ext4) {
-                    let attempt = crate::config::id();
-                    super::super::atomic_write(&root.join("attempt"), attempt.as_bytes())
-                        .await
-                        .unwrap();
-                    let data = state.join("unused-manager");
-                    let usage = super::super::disk::actual_usage_parts(&data, &state).unwrap();
-                    let run = root.file_name().unwrap().to_str().unwrap().to_owned();
-                    let basis = exclusive_usage(
-                        &state,
-                        std::iter::once((attempt.clone(), run)),
-                        usage.dedicated_pool.unwrap(),
-                    )
-                    .unwrap()
-                    .expect("exclusive project quota accounts for this quiescent pool");
-                    assert!(basis.matched_attempts.contains(&attempt));
-                    assert!(basis.unowned_pool_bytes >= self::usage(&foreign_data).unwrap());
-                }
+                let attempt = crate::config::id();
+                super::super::atomic_write(&root.join("attempt"), attempt.as_bytes())
+                    .await
+                    .unwrap();
+                let data = state.join("unused-manager");
+                let usage = super::super::disk::actual_usage_parts(&data, &state).unwrap();
+                let run = root.file_name().unwrap().to_str().unwrap().to_owned();
+                let basis = exclusive_usage(
+                    &state,
+                    std::iter::once((attempt.clone(), run)),
+                    usage.dedicated_pool.unwrap(),
+                    |id, bytes| {
+                        assert_eq!(id, attempt);
+                        assert!(bytes >= buffer.len() as u64);
+                    },
+                )
+                .unwrap()
+                .expect("exclusive project quota accounts for this quiescent pool");
+                assert!(basis.matched_attempts.contains(&attempt));
+                assert!(basis.unowned_pool_bytes >= self::usage(&foreign_data).unwrap());
             }
             // An unlinked but open file retains quota. Persisted retirement
             // cannot acknowledge success until that last consumer is gone.

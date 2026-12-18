@@ -8,7 +8,9 @@ import {
   useId,
   watch,
 } from 'vue'
-import { X } from '../icons'
+import { useArtifactDetail } from '../activity-details'
+import { LoaderCircle, X } from '../icons'
+import { useSubagentSteps } from '../subagent-steps'
 import {
   subagentDots as dots,
   subagentDetails,
@@ -25,7 +27,8 @@ import SubagentAvatar from './SubagentAvatar.vue'
 import SubagentTeam from './SubagentTeam.vue'
 
 // A subagent's full activity beside the conversation: its prompt, every step with its output,
-// and its report. Subagents started together share the panel as tabs.
+// and its report. Subagents started together share the panel as tabs. Its steps are read when
+// the panel opens, and again every two seconds while it works.
 const props = defineProps<{ team: ActivityArtifact[], selected: string, active: boolean }>()
 const emit = defineEmits<{ select: [id: string], close: [] }>()
 const now = ref(Date.now())
@@ -37,12 +40,18 @@ const panelId = useId()
 const content = ref<HTMLElement>()
 const tabId = (index: number) => `${panelId}-tab-${index}`
 
-const agent = computed(() => props.team.find(item => item.id === props.selected) ?? props.team[0]!)
+const selectedAgent = computed(() => props.team.find(item => item.id === props.selected) ?? props.team[0]!)
+// Its prompt and report arrive shortened with the conversation: the panel reads them whole.
+const agent = useArtifactDetail(() => selectedAgent.value, () => true).artifact
 const subagent = computed(() => agent.value.subagent!)
 const state = computed(() => subagentState(agent.value, props.active))
+const reader = useSubagentSteps(() => [selectedAgent.value], item => subagentState(item, props.active) === 'running')
+const loaded = computed(() => reader.of(selectedAgent.value))
+const steps = computed(() => loaded.value?.steps ?? [])
+// Before its steps are read, only the engine's count of tool uses says how many there are.
 const meta = computed(() => [
   subagentElapsed(agent.value, props.active, now.value),
-  subagent.value.steps.length === 1 ? '1 step' : `${subagent.value.steps.length} steps`,
+  loaded.value?.loaded ? steps.value.length === 1 ? '1 step' : `${steps.value.length} steps` : '',
   subagentDetails(subagent.value),
 ].filter(Boolean).join(' · '))
 
@@ -120,7 +129,7 @@ function tabKey(event: KeyboardEvent, index: number) {
       ref="content"
       class="min-h-0 flex-1 overflow-auto overscroll-contain px-4 pt-4 pb-6 [scrollbar-width:thin]"
       :role="team.length > 1 ? 'tabpanel' : undefined"
-      :aria-labelledby="team.length > 1 ? tabId(team.indexOf(agent)) : undefined"
+      :aria-labelledby="team.length > 1 ? tabId(team.indexOf(selectedAgent)) : undefined"
       :tabindex="team.length > 1 ? 0 : undefined"
     >
       <header class="flex items-start gap-3">
@@ -149,12 +158,12 @@ function tabKey(event: KeyboardEvent, index: number) {
         </button>
       </div>
       <ol
-        v-if="subagent.steps.length"
+        v-if="steps.length"
         class="m-0! mt-2! list-none p-0"
         aria-label="Steps"
         data-testid="subagent-steps"
       >
-        <li v-for="step in subagent.steps" :key="step.id" class="border-b border-line/70 last:border-b-0">
+        <li v-for="step in steps" :key="step.id" class="border-b border-line/70 last:border-b-0">
           <SubagentTeam v-if="step.subagent" :agents="[step]" :active="active" />
           <ActivityArtifactCard
             v-else
@@ -165,8 +174,28 @@ function tabKey(event: KeyboardEvent, index: number) {
           />
         </li>
       </ol>
+      <p v-else-if="loaded?.error" class="mt-4! mb-0! flex flex-wrap items-center gap-2 text-xs" role="alert">
+        <span class="text-coral">{{ loaded.error }}</span>
+        <button class="font-semibold text-accent" @click="reader.retry(selectedAgent)">
+          Retry
+        </button>
+      </p>
+      <p
+        v-else-if="loaded && !loaded.loaded"
+        class="mt-4! mb-0! flex items-center gap-2 text-xs text-muted"
+        role="status"
+        data-testid="subagent-steps-loading"
+      >
+        <Icon :name="LoaderCircle" class="[animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]" :size="13" />Loading steps…
+      </p>
       <p v-else class="mt-4! mb-0! text-xs text-muted">
         {{ state === 'running' ? 'No steps yet.' : 'This subagent reported no steps.' }}
+      </p>
+      <p v-if="steps.length && loaded?.error" class="mt-2! mb-0! flex flex-wrap items-center gap-2 text-xs" role="alert">
+        <span class="text-coral">{{ loaded.error }}</span>
+        <button class="font-semibold text-accent" @click="reader.retry(selectedAgent)">
+          Retry
+        </button>
       </p>
       <div v-if="subagent.result || subagent.message" class="mt-4 rounded-xl border border-line px-3 py-2">
         <p class="m-0! text-2xs font-semibold text-muted">

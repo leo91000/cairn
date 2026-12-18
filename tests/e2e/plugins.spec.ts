@@ -97,8 +97,8 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await page.goto(workspacePath('/plugins'))
   await signIn(page)
 
-  const atelierSections = page.getByRole('navigation', { name: 'Atelier sections' })
-  const pluginsSection = atelierSections.getByRole('link', { name: 'Plugins', exact: true })
+  const pluginsSection = page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Plugins', exact: true })
+  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(pluginsSection).toHaveAttribute('aria-current', 'page')
   await expect(page.getByRole('link', { name: '1Password · Set up' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Discord · Set up' }).getByText('Paste a token')).toBeVisible()

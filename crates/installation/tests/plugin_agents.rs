@@ -62,7 +62,7 @@ async fn bearer_for_agent(s: &Service, agent: &str) -> String {
     let (_, run) = s.chat_run_fixture(agent, None, "Hello").await.unwrap();
     s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 boundary: Some(serde_json::json!({"isolated": true})),
@@ -71,7 +71,7 @@ async fn bearer_for_agent(s: &Service, agent: &str) -> String {
         )
         .await
         .unwrap();
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let config = s.mcps.run_configuration(s, &run).await.unwrap();
     text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned()
 }
@@ -1391,7 +1391,10 @@ async fn errors_never_echo_secrets_and_revocation_beats_slow_programs() {
     let run_record = cairn_installation::project_workspaces::authorize(s, &f.bearer)
         .await
         .unwrap();
-    s.mcps.revoke_run(s, text(&run_record, "id")).await.unwrap();
+    s.mcps
+        .revoke_run(s, text(&run_record, "chatId"))
+        .await
+        .unwrap();
     assert_eq!(run(&f, command("accounts", &[])).await, Err(401));
 }
 

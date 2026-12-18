@@ -1,3 +1,4 @@
+use axum::{extract::Request, middleware::Next, response::IntoResponse};
 use cairn_installation::{
     config::Config,
     error::{Error, Result},
@@ -5,7 +6,9 @@ use cairn_installation::{
     validation::text,
 };
 use serde_json::{Value, json};
-use std::{io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    future::IntoFuture, io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration,
+};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -118,18 +121,6 @@ where
         return ExitCode::FAILURE;
     }
 
-    // VM disks use direct files. Legacy journal export is ordinary file IO;
-    // only native legacy block serving needs IO_FLUSHER/CAP_SYS_RESOURCE.
-    let native_storage_process = args.first().is_some_and(|arg| {
-        arg == "native-controller"
-            || (arg == "node-daemon" && cairn_installation::native::enabled())
-    });
-    if native_storage_process
-        && let Err(error) = cairn_installation::native::prepare_storage_process()
-    {
-        eprintln!("Could not initialize native storage: {error}");
-        return ExitCode::FAILURE;
-    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -144,17 +135,16 @@ where
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| *n > 0 && *n <= 32)
         .unwrap_or(2);
-    let bounded_service_shutdown = args
-        .first()
-        .is_none_or(|arg| matches!(arg.as_str(), "serve" | "native-controller"));
+    let native_controller = args.first().is_some_and(|arg| arg == "native-controller");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_all()
         .build()
         .expect("Tokio runtime");
     let result = runtime.block_on(entry(args, router));
-    if bounded_service_shutdown {
-        // A blocked filesystem operation can outlast the completed service shutdown.
+    if native_controller {
+        // Run-local owners live on retained native workers. A blocked host
+        // metadata read must not make node shutdown join an unkillable thread.
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
     match result {
@@ -314,7 +304,6 @@ where
             )
             .await?;
         }
-        "runner-entry" => return runner_entry(stop).await,
         "environment-entry" => return environment_entry(stop).await,
         "serve" => serve(stop, router).await?,
         _ => {
@@ -339,18 +328,6 @@ async fn chat_command(binary: Option<&String>, stop: CancellationToken) -> Resul
         provider.adapter().set_binary(&mut config, binary.clone());
     }
     chat(&config, plan, stop).await
-}
-
-async fn runner_entry(stop: CancellationToken) -> Result<i32> {
-    let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    let launch = provider_launch(&plan, false).await?;
-    let command = cairn_installation::process::command(
-        &launch.program,
-        &launch.args,
-        &launch.environment,
-        Some(&launch.cwd),
-    );
-    agent_command(command, launch.prompt, stop).await
 }
 
 async fn environment_entry(stop: CancellationToken) -> Result<i32> {
@@ -418,9 +395,8 @@ async fn provider_launch(
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
     let home = Path::new("/home/node");
     let inherited = std::env::vars().collect();
-    let resumes_firecracker_session = plan["backend"] == "firecracker"
-        && plan["environmentProtocol"] == 1
-        && !text(&plan["chat"], "sessionId").is_empty();
+    let resumes_firecracker_session =
+        plan["backend"] == "firecracker" && !text(&plan["chat"], "sessionId").is_empty();
     let mut env = if resumes_firecracker_session {
         cairn_installation::toolkit::environment_for_resume(home, inherited, environment_ready)
             .await?
@@ -457,12 +433,28 @@ async fn provider_launch(
     let binary = binary
         .to_str()
         .ok_or_else(|| Error::bad("Invalid executable path."))?;
+    let mut prompt = plan["chat"].clone();
+    env.remove(cairn_installation::run_output::NATIVE_ATTEMPT_ENV);
+    if plan["backend"] == "native" {
+        prompt["backend"] = "native".into();
+        if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
+            env.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
+            env.insert(
+                "GRADLE_OPTS".into(),
+                format!("-Dorg.gradle.workers.max={jobs}"),
+            );
+        }
+        env.insert(
+            cairn_installation::run_output::NATIVE_ATTEMPT_ENV.into(),
+            text(plan, "id").into(),
+        );
+    }
     Ok(cairn_installation::background_jobs::environment::Launch {
         program: binary.into(),
         args,
         cwd: cwd.to_owned(),
         environment: env,
-        prompt: plan["chat"].to_string(),
+        prompt: prompt.to_string(),
     })
 }
 
@@ -490,6 +482,30 @@ fn spawn_periodic(
     })
 }
 
+fn restart_receipt_transport(path: &str) -> bool {
+    matches!(path, "/internal/nodes/poll" | "/internal/nodes/reply")
+        || (path.starts_with("/internal/execution/") && path.ends_with("/disk-receipts"))
+}
+
+/// The node still fetches the runtime seed and plan for a retained
+/// admission already in flight, and can report its final result. Each
+/// callback keeps the ordinary node and attempt authorization.
+fn drain_transport(path: &str) -> bool {
+    restart_receipt_transport(path)
+        || path == "/internal/nodes/heartbeat"
+        || path.starts_with("/internal/execution/")
+        || path
+            .strip_prefix("/internal/node-workspace/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(attempt, operation)| {
+                !attempt.is_empty()
+                    && matches!(
+                        operation,
+                        "lease" | "plan" | "seed" | "archive" | "inbox" | "auth" | "result"
+                    )
+            })
+}
+
 async fn serve<F, Fut>(stop: CancellationToken, make_router: F) -> Result<()>
 where
     F: FnOnce(Arc<Service>) -> Fut,
@@ -508,7 +524,28 @@ where
     };
     let listener =
         tokio::net::TcpListener::bind((service.config.host.as_str(), service.config.port)).await?;
-    let router = make_router(service.clone()).await?;
+    let ready = CancellationToken::new();
+    let router_ready = ready.clone();
+    let draining = service.shutdown.clone();
+    let router = make_router(service.clone())
+        .await?
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let ready = router_ready.clone();
+                let closing = draining.is_cancelled();
+                async move {
+                    let path = request.uri().path();
+                    if closing && !drain_transport(path) {
+                        return Error::unavailable("Cairn is restarting.").into_response();
+                    }
+                    if ready.is_cancelled() || restart_receipt_transport(request.uri().path()) {
+                        next.run(request).await
+                    } else {
+                        Error::unavailable("Cairn is restoring pending work.").into_response()
+                    }
+                }
+            },
+        ));
     let mut background = Vec::new();
     let relay_directory = service.config.data_dir.join("installation-relay");
     let identity_exists = tokio::fs::try_exists(relay_directory.join("identity.json")).await?;
@@ -529,9 +566,13 @@ where
         }
     }
 
+    // Gateway-backed nodes carry execution traffic through the installation
+    // relay. Their WebSocket and direct channels must outlive the worker drain.
+    let relay_shutdown = CancellationToken::new();
+    let _relay_guard = relay_shutdown.clone().drop_guard();
     if identity_exists || tokio::fs::try_exists(relay_directory.join("identity.json")).await? {
         let relay_router = router.clone();
-        let relay_stop = service.shutdown.clone();
+        let relay_stop = relay_shutdown.clone();
         let relay_service = service.clone();
         background.push(tokio::spawn(async move {
             if cairn_installation::relay::connect(
@@ -550,35 +591,54 @@ where
         }));
     }
 
-    if service.config.worker_enabled {
-        // Resumed runs mask plugin token formats from their first line of output.
-        cairn_installation::plugins::runtime::load_secret_patterns(&service).await;
-        service.worker.start(service.clone()).await?;
-        background.push(tokio::spawn(service.plugins.clone().start(service.clone())));
-        background.push(tokio::spawn(cairn_installation::rules::engine::start(
-            service.clone(),
-        )));
-        background.push(spawn_periodic(
-            &service,
-            "accounts",
-            Duration::from_secs(15),
-        ));
-    }
-    println!("Listening on http://{}", listener.local_addr()?);
+    let address = listener.local_addr()?;
     let s = service.clone();
     let closing = async move {
         stop.cancelled().await;
         s.shutdown.cancel();
+        // Keep the authenticated node relay listening while workers cancel
+        // their exact turns, drain their output and fence the environments.
+        s.worker.close().await;
     };
-    axum::serve(
+    let serving = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(closing)
-    .await?;
+    .into_future();
+    tokio::pin!(serving);
+    let initialization = async {
+        if service.config.worker_enabled {
+            // Resumed runs mask plugin token formats from their first line of output.
+            cairn_installation::plugins::runtime::load_secret_patterns(&service).await;
+            service.worker.start(service.clone()).await?;
+            background.push(tokio::spawn(service.plugins.clone().start(service.clone())));
+            background.push(tokio::spawn(cairn_installation::rules::engine::start(
+                service.clone(),
+            )));
+            background.push(spawn_periodic(
+                &service,
+                "accounts",
+                Duration::from_secs(15),
+            ));
+        }
+        ready.cancel();
+        println!("Listening on http://{address}");
+        Ok::<(), Error>(())
+    };
+    // Enrolled controllers use this server's authenticated relay to supply
+    // cached job receipts before worker restart invalidates old holds.
+    let stopped_during_startup = tokio::select! {
+        result = initialization => { result?; false }
+        result = &mut serving => { result?; true }
+    };
+    if !stopped_during_startup {
+        serving.await?;
+    }
     service.shutdown.cancel();
     service.avatars.close().await;
     service.worker.close().await;
+    relay_shutdown.cancel();
     if let Err(error) = service.accounts.cancel(&service).await {
         tracing::warn!(error = %error, "Account shutdown failed");
     }
@@ -590,6 +650,7 @@ where
 }
 
 async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i32> {
+    let native = plan["backend"] == "native";
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(32);
     let run_id = cairn_installation::performance::identity(text(&plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(&plan, "attemptId"));
@@ -605,8 +666,9 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
             // A turn fails once. A later failure of the same turn, such as the
             // adapter's own error after the provider reported why, repeats it.
             let mut failed = false;
+            let mut reported_disk_failures = std::collections::HashSet::new();
             loop {
-                let value = tokio::select! {
+                let mut value = tokio::select! {
                     value = rx.recv() => match value {
                         Some(value) => value,
                         None => break,
@@ -616,9 +678,25 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
                         continue;
                     }
                 };
+                let terminal = value["type"] == "turn.failed";
+                let new_disk_failure = native
+                    && cairn_installation::run_output::native_disk_failure_hint(&value)
+                    && reported_disk_failures
+                        .insert((terminal, text(&value["item"], "id").to_owned()));
+                if new_disk_failure {
+                    stdout
+                        .write_all(cairn_installation::run_output::NATIVE_DISK_FAILURE_HINT)
+                        .await?;
+                    if terminal {
+                        value["runtimeDiskFailure"] = true.into();
+                    }
+                }
                 match value["type"].as_str() {
-                    Some("turn.started") => failed = false,
-                    Some("turn.failed") if failed => continue,
+                    Some("turn.started") => {
+                        failed = false;
+                        reported_disk_failures.clear();
+                    }
+                    Some("turn.failed") if failed && !new_disk_failure => continue,
                     Some("turn.failed") => failed = true,
                     _ => {}
                 }
@@ -671,56 +749,41 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
     }
     drop(tx);
     output.await.map_err(Error::internal)??;
-    Ok(i32::from(result.is_err()))
-}
-
-fn signal_group(pid: u32, signal: libc::c_int) {
-    unsafe {
-        libc::kill(-(pid as i32), signal);
+    if native
+        && stop.is_cancelled()
+        && result.as_ref().is_err_and(|error| {
+            error.code.as_deref()
+                == Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+        })
+    {
+        return Ok(cairn_installation::background_jobs::environment::NATIVE_TURN_PAUSED);
     }
-}
-
-async fn agent_command(
-    mut command: tokio::process::Command,
-    prompt: String,
-    stop: CancellationToken,
-) -> Result<i32> {
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .process_group(0);
-    let mut child = command.spawn()?;
-    let pid = child.id().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    tokio::spawn(async move {
-        // The agent may exit before reading its whole prompt.
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-    });
-    let code = tokio::select! {
-        result = child.wait() => result?.code().unwrap_or(1),
-        () = stop.cancelled() => {
-            signal_group(pid, libc::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-                signal_group(pid, libc::SIGKILL);
-                let _ = child.wait().await;
-            }
-            143
-        }
-    };
-    signal_group(pid, libc::SIGKILL);
-    Ok(code)
+    Ok(i32::from(result.is_err()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn planned_native_drain_keeps_in_flight_workspace_callbacks() {
+        for operation in ["seed", "plan", "lease", "auth", "result"] {
+            let path = format!("/internal/node-workspace/attempt/{operation}");
+            assert!(drain_transport(&path));
+            assert!(!restart_receipt_transport(&path));
+        }
+        assert!(drain_transport("/internal/nodes/reply"));
+        assert!(!drain_transport("/api/chats"));
+        assert!(!drain_transport("/internal/node-workspace/attempt/mcp"));
+    }
+
     #[tokio::test]
     async fn isolated_antigravity_launch_uses_the_runner_executable_configuration() {
         let launch = provider_launch(
             &json!({
                 "cwd": "/workspace",
+                "backend": "native",
+                "nativeBuildJobs": 4,
                 "chat": { "provider": "antigravity" },
             }),
             false,
@@ -731,7 +794,13 @@ mod tests {
         // A second argument to `chat` overrides the configured executable.
         // Antigravity's provider ID differs from its executable name (`agy`).
         assert_eq!(launch.args, ["chat"]);
+        assert_eq!(launch.environment["CARGO_BUILD_JOBS"], "4");
+        assert_eq!(
+            launch.environment["GRADLE_OPTS"],
+            "-Dorg.gradle.workers.max=4"
+        );
         let plan: Value = serde_json::from_str(&launch.prompt).unwrap();
         assert_eq!(plan["provider"], "antigravity");
+        assert_eq!(plan["backend"], "native");
     }
 }

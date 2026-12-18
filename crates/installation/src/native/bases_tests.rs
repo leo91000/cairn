@@ -14,7 +14,7 @@ async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Polic
         data: root.path().join("data"),
         state: root.path().join("state"),
         identity: (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
-        build_entered: None,
+        build_fixture: BuildFixture::Real,
     };
     private_dir(&bases.data.join("project-archives"))
         .await
@@ -45,105 +45,6 @@ async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Polic
     };
     let policy = serde_json::from_value(json!({ "reserveMiB": 64, "reservePercent": 1 })).unwrap();
     (root, bases, archive, policy)
-}
-
-#[tokio::test]
-async fn retained_only_start_refuses_a_missing_or_incomplete_workspace() {
-    let (_root, bases, _archive, _policy) = fixture().await;
-    let run = crate::config::id();
-    let expected = crate::config::id();
-    let plan = json!({ "runId": run, "requireRetainedWorkspaceAttempt": expected });
-    let stop = CancellationToken::new();
-    let root = super::workspace::directory(&bases.state, &run).unwrap();
-    let directory = storage::environment::directory(&bases.state, &run).unwrap();
-    let error = bases.initialize(&plan, &stop).await.unwrap_err();
-    assert!(error.is_conflict());
-    assert!(!root.exists());
-
-    private_dir(&root).await.unwrap();
-    private_dir(&directory).await.unwrap();
-    super::workspace::record_attempt(&root, &expected, None)
-        .await
-        .unwrap();
-    tokio::fs::write(directory.join("directory.json"), b"{}")
-        .await
-        .unwrap();
-    assert!(
-        bases
-            .initialize(&plan, &stop)
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
-
-    tokio::fs::write(root.join("block-initialized"), b"1")
-        .await
-        .unwrap();
-    assert!(
-        bases
-            .initialize(&plan, &stop)
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
-    let workload = super::workspace::workload(&bases.state, &run).unwrap();
-    for subdir in ["home", "workspaces", "output"] {
-        private_dir(&workload.join("data").join(subdir))
-            .await
-            .unwrap();
-    }
-    let held = workload.join("data/workspaces/retained");
-    tokio::fs::write(&held, b"saved files").await.unwrap();
-    assert!(
-        bases
-            .initialize(&plan, &stop)
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
-    tokio::fs::write(
-        directory.join("directory.json"),
-        serde_json::to_vec(&super::directory::format(&plan)).unwrap(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        bases
-            .initialize(&plan, &stop)
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
-    super::quota::write_retained_owner_fixture(&workload).unwrap();
-    require_retained_workspace_with(
-        &bases.state,
-        &run,
-        &[],
-        super::quota::require_retained_owner_record_fixture,
-    )
-    .unwrap();
-    assert!(
-        bases
-            .initialize(&plan, &stop)
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
-    assert_eq!(tokio::fs::read(held).await.unwrap(), b"saved files");
-    let successor = crate::config::id();
-    super::workspace::require_attempt(&root, &expected).unwrap();
-    super::workspace::record_attempt(&root, &successor, Some(&expected))
-        .await
-        .unwrap();
-    super::workspace::require_attempt(&root, &expected).unwrap();
-    super::workspace::record_attempt(&root, &successor, None)
-        .await
-        .unwrap();
-    assert!(
-        super::workspace::require_attempt(&root, &expected)
-            .unwrap_err()
-            .is_conflict()
-    );
 }
 
 #[tokio::test]
@@ -242,6 +143,124 @@ async fn prepared_directory_base_is_verified_and_private_copies_survive_cache_re
         std::fs::read(private.join(relative)).unwrap(),
         b"initial project"
     );
+}
+
+#[tokio::test]
+async fn interrupted_cold_directory_still_extracts_archives_after_the_base_warms() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let state = &bases.state;
+    let run = crate::config::id();
+    let control = super::workspace::directory(state, &run).unwrap();
+    let data = super::directory::view(state, &run).unwrap().data;
+    let stage = bases.data.join("runs").join(&run);
+    let archives = vec![archive.clone()];
+    let plan = json!({
+        "id": crate::config::id(),
+        "runId": run,
+        "resources": { "diskMiB": 128 },
+        "nativeProjectArchives": archives,
+        "projectRoot": "/work",
+        "imports": [{ "source": stage.join("workspace"), "target": "/work" }],
+    });
+    let stop = CancellationToken::new();
+    assert_eq!(
+        super::directory::archive_seed(state, &run).await.unwrap(),
+        super::directory::ArchiveSeed::New
+    );
+    assert!(bases.lookup(&archives, 128).await.unwrap().is_none());
+
+    private_dir(&control).await.unwrap();
+    private_dir(&data).await.unwrap();
+    let disk = crate::storage::environment::directory(state, &run).unwrap();
+    private_dir(&disk).await.unwrap();
+    super::directory::publish_format(&disk, &control, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    std::fs::write(control.join("block-seeding"), b"1").unwrap();
+    bases
+        .warm(&archives, 128, 16 * 1024 * 1024 * 1024, &policy, &stop)
+        .await
+        .unwrap();
+    assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
+
+    assert_eq!(
+        super::directory::archive_seed(state, &run).await.unwrap(),
+        super::directory::ArchiveSeed::Extract
+    );
+    assert!(!bases.initialize(&plan, &stop).await.unwrap());
+    private_dir(&stage.join("project-archives")).await.unwrap();
+    std::fs::hard_link(
+        bases
+            .data
+            .join("project-archives")
+            .join(format!("{}.zip", archive.hash)),
+        stage
+            .join("project-archives")
+            .join(format!("{}.zip", archive.project_id)),
+    )
+    .unwrap();
+    super::directory::initialize(state, &run, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    let file = data
+        .join("workspaces")
+        .join(archive.project_id)
+        .join("file");
+    assert_eq!(std::fs::read(file).unwrap(), b"initial project");
+    assert!(control.join("block-initialized").exists());
+}
+
+#[tokio::test]
+async fn published_clone_needs_no_archives_before_its_first_boot() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let state = &bases.state;
+    let run = crate::config::id();
+    let control = super::workspace::directory(state, &run).unwrap();
+    let data = super::directory::view(state, &run).unwrap().data;
+    let disk = crate::storage::environment::directory(state, &run).unwrap();
+    let archives = vec![archive.clone()];
+    let stop = CancellationToken::new();
+    bases
+        .warm(&archives, 128, 16 * 1024 * 1024 * 1024, &policy, &stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(&archives, 128).await.unwrap().unwrap();
+    private_dir(&control).await.unwrap();
+    private_dir(&disk).await.unwrap();
+    private_dir(&data).await.unwrap();
+    super::directory::copy_unbudgeted(&bases.contents(&ready.key), &data, &stop, false)
+        .await
+        .unwrap();
+    let plan = json!({
+        "id": crate::config::id(),
+        "runId": run,
+        "resources": { "diskMiB": 128 },
+        "nativeProjectArchives": archives,
+    });
+    super::directory::publish_format(&disk, &control, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    std::fs::write(control.join("block-seeding"), b"1").unwrap();
+    std::fs::remove_file(
+        bases
+            .data
+            .join("project-archives")
+            .join(format!("{}.zip", archive.hash)),
+    )
+    .unwrap();
+    assert!(!control.join("block-initialized").exists());
+    assert_eq!(
+        super::directory::archive_seed(state, &run).await.unwrap(),
+        super::directory::ArchiveSeed::Retained,
+    );
+    super::directory::initialize(state, &run, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    let file = data
+        .join("workspaces")
+        .join(archive.project_id)
+        .join("file");
+    assert_eq!(std::fs::read(file).unwrap(), b"initial project");
 }
 
 #[tokio::test]
@@ -398,7 +417,8 @@ async fn background_preparation_discards_missing_and_evicted_archives_while_stor
 async fn one_unreadable_warming_group_does_not_block_later_projects() {
     use std::{sync::Arc, time::Duration};
 
-    let (_root, bases, archive, policy) = fixture().await;
+    let (_root, mut bases, archive, policy) = fixture().await;
+    bases.build_fixture = BuildFixture::DirectorySync;
     super::atomic_write(
         &bases.state.join("storage-policy.json"),
         &serde_json::to_vec(&policy).unwrap(),
@@ -506,7 +526,8 @@ fn warming_acknowledgement_does_not_wait_for_filesystem_workers() {
 async fn background_preparation_yields_to_foreground_intent_and_then_finishes_child() {
     use std::{sync::Arc, time::Duration};
 
-    let (_root, bases, archive, policy) = fixture().await;
+    let (_root, mut bases, archive, policy) = fixture().await;
+    bases.build_fixture = BuildFixture::DirectorySync;
     super::atomic_write(
         &bases.state.join("storage-policy.json"),
         &serde_json::to_vec(&policy).unwrap(),
@@ -532,7 +553,12 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        warmer.foreground_deferred.notified(),
+    )
+    .await
+    .expect("native base warmer did not defer to foreground intent");
     assert!(!bases.state.join("environments").exists());
     assert!(
         crate::file_lock::exclusive(
@@ -542,9 +568,6 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
         .is_ok()
     );
     drop(foreground);
-    // Wait for the actual worker lifecycle, not filesystem metadata: an
-    // in-flight sync can make no visible changes. The ceiling allows for the
-    // measured 27-second slow-sync build while still bounding a stuck worker.
     tokio::time::timeout(Duration::from_secs(60), warmer.wait_idle())
         .await
         .expect("native base warmer did not finish");
@@ -565,7 +588,7 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
     use std::{sync::Arc, time::Duration};
     let (_root, mut bases, archive, policy) = fixture().await;
     let entered = Arc::new(tokio::sync::Notify::new());
-    bases.build_entered = Some(entered.clone());
+    bases.build_fixture = BuildFixture::WaitForCancellation(entered.clone());
     super::atomic_write(
         &bases.state.join("storage-policy.json"),
         &serde_json::to_vec(&policy).unwrap(),
@@ -594,18 +617,20 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), entered.notified())
-            .await
-            .is_err()
-    );
-    capacity.lock().await.attempts.clear();
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            () = entered.notified() => panic!("a background build started with an active allowance"),
+            () = warmer.allowance_deferred.notified() => {},
+        }
+        capacity.lock().await.attempts.clear();
+        entered.notified().await;
+    })
+    .await
+    .expect("native base warmer stalled during allowance deferral or build entry");
     let foreground = tokio::time::timeout(Duration::from_secs(5), super::disk::lock(&bases.state))
         .await
-        .unwrap()
+        .expect("foreground admission stalled while cancelling the background build")
         .unwrap();
     assert!(
         bases
@@ -789,7 +814,7 @@ async fn measure_prepared_native_bases() {
         super::workspace::own_tree(&extracted, bases.identity.0, bases.identity.1)
             .await
             .unwrap();
-        super::block::sync(&extracted).await.unwrap();
+        super::directory::sync(&extracted).await.unwrap();
         let zip_sample =
             json!({ "wallMs": begin.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu });
         let baseline_io = file_io(&extracted, &random);
@@ -866,7 +891,7 @@ async fn measure_prepared_native_bases() {
             .unwrap();
         mounted.close().await.unwrap();
         drop(mounted);
-        super::directory::action(&state, &run, true).await.unwrap();
+        super::directory::delete(&state, &run).await.unwrap();
         super::quota::retire(&baseline_control).await.unwrap();
     }
     println!(
@@ -1057,13 +1082,6 @@ async fn kernel_prepared_base_admission_and_recovery() {
         // must clean them even if no conversation ever resumes afterward.
         private_dir(&workload.join("tmp")).await.unwrap();
         private_dir(&control.join("docker-runtime")).await.unwrap();
-        private_dir(&control.join("tmp")).await.unwrap();
-        tokio::fs::write(
-            control.join("tmp/legacy-interrupted-output"),
-            b"old temporary",
-        )
-        .await
-        .unwrap();
         tokio::fs::write(workload.join("tmp/interrupted-output"), b"temporary")
             .await
             .unwrap();
@@ -1073,7 +1091,7 @@ async fn kernel_prepared_base_admission_and_recovery() {
         )
         .await
         .unwrap();
-        let peer_temporary = state.join("foreign-legacy-tmp");
+        let peer_temporary = state.join("native-data/foreign-tmp");
         private_dir(&peer_temporary).await.unwrap();
         tokio::fs::write(peer_temporary.join("peer-work"), b"foreign temporary")
             .await
@@ -1086,34 +1104,26 @@ async fn kernel_prepared_base_admission_and_recovery() {
             .unwrap();
         let mut consumer = tokio::process::Command::new("sleep")
             .arg("30")
-            .current_dir(control.join("tmp"))
+            .current_dir(workload.join("tmp"))
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         assert!(
-            super::directory::recover_completed(&state, &run, Some(&attempt))
+            super::directory::recover_completed(&state, &run, &attempt)
                 .await
                 .is_err()
         );
-        assert!(control.join("tmp/legacy-interrupted-output").is_file());
+        assert!(workload.join("tmp/interrupted-output").is_file());
         consumer.kill().await.unwrap();
         consumer.wait().await.unwrap();
-        super::directory::recover_completed(&state, &run, None)
+        super::directory::recover_completed(&state, &run, &attempt)
             .await
             .unwrap();
-        assert_eq!(
-            super::workspace::attempt_marker(&control, "attempt").as_deref(),
-            Some(attempt.as_str())
-        );
-        super::directory::recover_completed(&state, &run, Some(&attempt))
-            .await
-            .unwrap();
-        super::directory::recover_completed(&state, &run, Some(&attempt))
+        super::directory::recover_completed(&state, &run, &attempt)
             .await
             .unwrap();
         assert!(!workload.join("tmp").exists());
         assert!(!control.join("docker-runtime").exists());
-        assert!(!control.join("tmp").exists());
         assert_eq!(
             tokio::fs::read(peer_temporary.join("peer-work"))
                 .await
@@ -1134,7 +1144,7 @@ async fn kernel_prepared_base_admission_and_recovery() {
             .unwrap(),
             b"initial project"
         );
-        super::directory::action(&state, &run, true).await.unwrap();
+        super::directory::delete(&state, &run).await.unwrap();
         assert!(!workload.exists());
     }
     assert_eq!(std::fs::metadata(source.join("pin")).unwrap().nlink(), 1);
@@ -1304,7 +1314,7 @@ async fn trimming_uses_recorded_sizes_and_unpublishes_before_removing_contents()
 }
 
 #[tokio::test]
-async fn startup_cleanup_removes_orphans_and_unpinned_legacy_entries() {
+async fn startup_cleanup_removes_orphans_and_unsealed_entries() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = vec![archive];
     bases
@@ -1355,28 +1365,6 @@ async fn startup_cleanup_removes_orphans_and_unpinned_legacy_entries() {
     tokio::fs::write(controls.join(key(2)).join("pin"), b"")
         .await
         .unwrap();
-    // Legacy entries: inline contents, or an older ready format.
-    let mut legacy = record.clone();
-    legacy["inputs"]["format"] = 2.into();
-    for index in [3, 4, 5] {
-        let control = controls.join(key(index));
-        private_dir(&control.join("contents/workspaces"))
-            .await
-            .unwrap();
-        tokio::fs::write(control.join("pin"), b"").await.unwrap();
-        legacy["key"] = key(index).into();
-        tokio::fs::write(
-            control.join("ready.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .await
-        .unwrap();
-    }
-    std::fs::remove_dir_all(controls.join(key(4)).join("contents")).unwrap();
-    // An environment's durable intent still pins this legacy entry.
-    let intent = bases.state.join("legacy-intent.pin");
-    std::fs::hard_link(controls.join(key(5)).join("pin"), &intent).unwrap();
-
     recover_cache(&bases.state).await.unwrap();
 
     let mut remaining = std::fs::read_dir(&pool)
@@ -1390,18 +1378,6 @@ async fn startup_cleanup_removes_orphans_and_unpinned_legacy_entries() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     records.sort();
-    let mut expected = vec![ready.key.clone(), key(5)];
-    expected.sort();
-    assert_eq!(records, expected);
-    assert!(controls.join(key(5)).join("contents").is_dir());
-    assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
-
-    // Once released, the legacy entry is an ordinary trim candidate.
-    std::fs::remove_file(intent).unwrap();
-    bases
-        .trim(u64::MAX, u64::MAX, Some(&ready.key))
-        .await
-        .unwrap();
-    assert!(!controls.join(key(5)).exists());
+    assert_eq!(records, vec![ready.key.clone()]);
     assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
 }

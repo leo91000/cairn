@@ -609,28 +609,20 @@ internal fun NodesSection(
                     change { it.withNodeRun(node.id, on) }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                val supported = node.exclusiveReservations
                 SwitchRow(
                     "Réserver en exclusivité",
-                    when {
-                        !supported -> "Indisponible sur ce runtime"
-                        !runs -> "Nécessite le droit d’exécuter"
-                        else -> "Suspend les autres conversations"
-                    },
+                    if (runs) "Suspend les autres conversations"
+                    else "Nécessite le droit d’exécuter",
                     exclusive,
-                    enabled = editable && runs && supported,
+                    enabled = editable && runs,
                     power = true,
                     description = "Réserver ${node.name} en exclusivité",
                 ) { on ->
                     change { it.withExclusive(node.id, on) }
                 }
-                if (exclusive && (!runs || !supported))
+                if (exclusive && !runs)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Note(
-                            if (!runs) "Inactif : ne peut pas s’exécuter ici."
-                            else "Inactif tant que le runtime n’est pas mis à jour.",
-                            Modifier.weight(1f),
-                        )
+                        Note("Inactif : ne peut pas s’exécuter ici.", Modifier.weight(1f))
                         TextButton(onClick = { change { it.withExclusive(node.id, false) } }) {
                             Text("Retirer")
                         }
@@ -717,7 +709,7 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Déléguer des tâches",
-            "Confier des tâches d’une conversation à de nouvelles conversations qui lui rendent compte, sur tout agent de code et modèle. Chacune s’exécute en tant que cet agent, ou qu’un agent dont il couvre les accès, dans son propre espace de travail. Une conversation déléguée ne délègue pas à son tour, et 5 au plus travaillent en même temps.",
+            "Confier des tâches d’une conversation à de nouvelles conversations qui lui rendent compte, sur tout agent de code et modèle. Chacune s’exécute en tant que cet agent, ou qu’un agent dont il couvre les accès, dans son propre espace de travail. Les agents autorisés peuvent déléguer à leur tour. Par défaut, tout l’arbre partage une limite de 5 tâches déléguées simultanées. Arrêter une tâche arrête aussi ses sous-tâches actives.",
             access.delegation == true,
             power = true,
         ) { on ->

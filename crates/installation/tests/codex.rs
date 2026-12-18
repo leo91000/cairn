@@ -616,16 +616,21 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
             "content": [{ "type": "text", "text": text }],
         })
     };
-    let mut items = vec![
-        user("u", "original", "Old request"),
+    let mut items = vec![user("u", "original", "Old request")];
+    // Item pagination recovers a large turn without loading all tool output at once,
+    // and each request is a guest round trip: a resume reads pages, not single items.
+    for index in 0..16 {
+        items.push(command(format!("command-{index}")));
+        for read in 0..99 {
+            items.push(json!({ "id": format!("read-{index}-{read}"), "type": "commandExecution", "aggregatedOutput": "ok" }));
+        }
+    }
+    items.extend([
         command("c".into()),
         user("s", "steered", "Steer request"),
         json!({ "id": "a", "type": "agentMessage", "text": "Completed once" }),
-    ];
-    // Item pagination recovers a large turn without loading all tool output at once.
-    for index in 0..16 {
-        items.insert(1, command(format!("command-{index}")));
-    }
+    ]);
+    let item_count = items.len();
     let mut turns = (0..101)
         .rev()
         .map(|index| json!({ "id": format!("older-{index}"), "status": "completed", "items": [] }))
@@ -660,6 +665,10 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
             delivered |= event["type"] == "chat.delivered" && event["messageId"] == message_id;
         }
         assert!(delivered);
+        let pages = home.join("fixture-item-pages.jsonl");
+        let requests = std::fs::read_to_string(&pages).unwrap();
+        assert_eq!(requests.lines().count(), item_count.div_ceil(100));
+        std::fs::remove_file(&pages).unwrap();
         let history: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(history["turns"].as_array().unwrap().len(), expected_turns);
         if message_id == "steered" {
@@ -729,7 +738,7 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
         std::fs::write(&file, history.to_string()).unwrap();
 
         let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-        let plan = json!({
+        let mut plan = json!({
             "args": [],
             "cwd": root.path(),
             "model": "fixture",
@@ -746,15 +755,69 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
                 "recovery": recovery,
             },
         });
+        if message_id == "new-message" {
+            // Identical history is safe for a new message, but not for a
+            // message that was already acknowledged before a planned pause.
+            let mut paused = plan.clone();
+            paused["backend"] = "native".into();
+            paused["execution"]["recovery"] = true.into();
+            paused["codexRequireSavedInput"] = true.into();
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let error = chat_process::run(&config, &home, paused, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("does not confirm the paused input"));
+            let unchanged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(unchanged["turns"], history["turns"]);
+        }
+        if listed_status == "inProgress" && recovery {
+            // A rejected replacement must not open the native steering gate
+            // merely because the previous turn acknowledged the same input.
+            let mut refused = plan.clone();
+            refused["backend"] = "native".into();
+            refused["execution"]["text"] = "fixture:early-plan-rejected".into();
+            std::fs::write(home.join("fixture-early-plan-release"), "release").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let error = chat_process::run(&config, &home, refused, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 502);
+            let rejected: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(
+                rejected["turns"].as_array().unwrap().last().unwrap()["status"],
+                "failed"
+            );
+            let mut historical = false;
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "chat.delivered" {
+                    assert_ne!(event["messageId"], message_id);
+                    historical |= event["messageId"] == "steered";
+                }
+            }
+            assert!(historical);
+            std::fs::write(&file, history.to_string()).unwrap();
+            plan["backend"] = "native".into();
+            plan["planning"] = true.into();
+            plan["codexRequireSavedInput"] = true.into();
+            plan["execution"]["text"] = "fixture:plan-item Pending request".into();
+        }
+
         chat_process::run(&config, &home, plan, events, CancellationToken::new())
             .await
             .unwrap();
 
+        let mut proposal = None;
         let mut receipts = Vec::new();
         while let Some(event) = receiver.recv().await {
+            if event["item"]["type"] == "proposed_plan" && event["type"] == "item.completed" {
+                proposal = Some(event["item"]["request_id"].clone());
+            }
             if event["type"] == "chat.delivered" {
                 receipts.push(event["messageId"].as_str().unwrap().to_owned());
             }
+        }
+        if listed_status == "inProgress" && recovery {
+            assert_eq!(proposal, Some(json!("steered")));
         }
         for id in ["original", "steered", message_id] {
             assert_eq!(receipts.iter().filter(|receipt| *receipt == id).count(), 1);
@@ -771,7 +834,13 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
             continue;
         }
 
-        let input = &turns.last().unwrap()["items"][0];
+        // A plan item can precede the input in native history.
+        let input = turns.last().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "userMessage")
+            .unwrap();
         if message_id == "new-message" {
             assert_eq!(input["clientId"], message_id);
             assert_eq!(input["content"][0]["text"], "Pending request");
@@ -1454,7 +1523,7 @@ async fn queued_speed_is_kept_and_planned_as_asked() {
 
     service.chat_tick(&HashSet::new()).await.unwrap();
     let detail = service.chat_detail(chat_id).await.unwrap();
-    let run = detail["run"].clone();
+    let run = detail["execution"].clone();
     assert_eq!(run["snapshot"]["agent"]["speed"], "priority");
     assert_eq!(run["snapshot"]["agent"]["model"], "fixture-deep");
     let steer = json!({ "id": id(), "text": "Faster", "mode": "steer", "speed": "standard" });
@@ -1466,7 +1535,7 @@ async fn queued_speed_is_kept_and_planned_as_asked() {
     // Planning asks for the chosen tier; the turn checks it with the Codex process that runs
     // it. Without a chosen speed the turn asks for Standard: Codex's app server neither applies
     // the model's catalog default nor resets a thread that ran at another speed.
-    let run_id = run["id"].as_str().unwrap().to_owned();
+    let run_id = run["chatId"].as_str().unwrap().to_owned();
     let configure = async |model: &str, speed: &str| {
         let mut plan = json!({
             "runId": run_id,
@@ -1638,7 +1707,7 @@ async fn queued_reasoning_is_idempotent_editable_and_part_of_the_run_snapshot() 
     service.chat_tick(&HashSet::new()).await.unwrap();
     let detail = service.chat_detail(chat_id).await.unwrap();
     assert!(
-        detail["run"].is_object(),
+        detail["execution"].is_object(),
         "{:?}",
         service
             .store
@@ -1646,8 +1715,14 @@ async fn queued_reasoning_is_idempotent_editable_and_part_of_the_run_snapshot() 
             .await
             .unwrap()
     );
-    assert_eq!(detail["run"]["snapshot"]["agent"]["reasoning"], "medium");
-    assert_eq!(detail["run"]["snapshot"]["agent"]["model"], "fixture-deep");
+    assert_eq!(
+        detail["execution"]["snapshot"]["agent"]["reasoning"],
+        "medium"
+    );
+    assert_eq!(
+        detail["execution"]["snapshot"]["agent"]["model"],
+        "fixture-deep"
+    );
     let steer = json!({ "id": id(), "text": "More detail", "mode": "steer", "reasoning": "ultra" });
     assert_eq!(
         service.chat_send(chat_id, steer).await.unwrap_err().status,
@@ -1981,7 +2056,7 @@ async fn parallel_capacity_prefers_usage_and_lowering_limits_does_not_stop_runs(
     let view = common::account_fixture::update_account_fixture(&service, &ids[0], &limit(json!(1)))
         .await
         .unwrap();
-    assert_eq!(view["activeRunIds"].as_array().unwrap().len(), 2);
+    assert_eq!(view["activeChatIds"].as_array().unwrap().len(), 2);
     let third = acquire(&service, "33333333-3333-4333-8333-333333333333", "").await;
     assert_eq!(third.account_id, ids[1]);
     for invalid in [json!(0), json!(-1), json!(1.5), json!("2"), Value::Null] {

@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import {
   signIn as authenticateWorkspace,
   createAgent,
@@ -6,18 +7,48 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { openSettings, signOutFromMenu } from './navigation'
 import { runSchedule, startConversation } from './schedule-fixture'
 
 test.describe.configure({ mode: 'serial' })
 
+async function waitForRender(page: Page) {
+  // WebKit exposes first contentful paint, which may never occur with the app blocked.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
 // One fresh application exercises persistence between screens and real child execution.
 test('sign in, author skills, schedule work, inspect results, and sign out', async ({
+  browserName,
   page,
   workspace,
 }) => {
   test.setTimeout(120000)
   const errors: string[] = []
-  page.on('pageerror', error => errors.push(error.message))
+  let departingChat: string | undefined
+  const navigateFromChat = async (slug: string, navigate: () => Promise<unknown>) => {
+    departingChat = `/${new URL(workspace.url).host}/api/installations/${workspace.installationId}/api/chats/${slug}`
+    try {
+      await navigate()
+    }
+    finally {
+      departingChat = undefined
+    }
+  }
+
+  page.on('pageerror', (error) => {
+    // WebKit can report cancelled reads as access-control diagnostics when
+    // Playwright replaces the document. Match only this chat during that navigation.
+    if (browserName === 'webkit' && departingChat) {
+      const suffix = ' due to access control checks.'
+      if (error.name === 'Fetch API cannot load http' && error.message === departingChat + suffix)
+        return
+      if (error.name === 'EventSource cannot load http' && error.message.startsWith(`${departingChat}/stream?`) && error.message.endsWith(suffix))
+        return
+    }
+
+    errors.push(error.message)
+  })
   page.on('console', (message) => {
     if (
       message.type() === 'error'
@@ -32,15 +63,14 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   })
   await page.goto(workspacePath('/'))
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.waitForFunction(() => performance.getEntriesByType('paint').some(entry => entry.name === 'first-paint'))
+  await waitForRender(page)
   await page.screenshot({ path: 'test-results/theme-setup-desktop.png', fullPage: true, animations: 'disabled' })
   await page.setViewportSize({ width: 320, height: 568 })
   await page.screenshot({ path: 'test-results/theme-setup-mobile.png', fullPage: true, animations: 'disabled' })
   await page.setViewportSize({ width: 1280, height: 720 })
   await page.emulateMedia({ colorScheme: 'light' })
   await authenticateWorkspace(page)
-  await page.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+  await openSettings(page, 'Agents')
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Release engineer')
   await createAgent(page)
@@ -78,6 +108,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await expect(page.getByRole('dialog').getByText('All changes saved')).toBeVisible()
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   await page.getByRole('link', { name: 'Rules', exact: true }).click()
   await page.getByRole('button', { name: 'Schedule an agent' }).click()
   await page.getByLabel('Name', { exact: true }).fill('Weekly dependency review')
@@ -90,9 +121,9 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
-  await page.reload()
+  await navigateFromChat(chat.slug, () => page.reload())
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await navigateFromChat(chat.slug, () => page.goto(workspacePath(`/rules?rule=${rule.id}`)))
   await page.getByRole('button', { name: 'Disable', exact: true }).click()
   await expect(page.getByText('Disabled', { exact: true }).first()).toBeVisible()
   await page.setViewportSize({ width: 1440, height: 1000 })
@@ -117,8 +148,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   const ruleSheet = page.getByRole('dialog', { name: 'Weekly dependency review', exact: true })
   await ruleSheet.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(ruleSheet).toHaveCount(0)
-  await page.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+  await signOutFromMenu(page)
   await expect(
     page.getByLabel('Email address'),
   ).toBeVisible()
@@ -131,8 +161,7 @@ test('edits supporting files and cancels work without losing history', async ({
 }) => {
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
-  await page.getByRole('link', { name: 'Atelier', exact: true }).click()
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Skills', exact: true }).click()
+  await openSettings(page, 'Skills')
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
   await page.getByRole('button', { name: 'New file', exact: true }).click()
   await page.getByLabel('New file path').fill('references/checks.md')
@@ -154,14 +183,19 @@ test('edits supporting files and cancels work without losing history', async ({
     page.getByRole('heading', { name: 'Checks', exact: true }),
   ).toBeVisible()
   await page.keyboard.press('Escape')
-  const { run } = await startConversation(workspace, 'Keep prior runs', 'fixture:chat-hang')
-  await page.goto(workspacePath(`/runs/${run.id}`))
-  await expect(page.getByRole('button', { name: 'Stop run', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Stop run', exact: true }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Stop run', exact: true }).click()
-  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('cancelled')
-  await page.getByRole('link', { name: 'Back to runs' }).click()
-  await expect(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`).first()).toBeVisible()
+  const { chat } = await startConversation(workspace, 'Keep prior conversations', 'fixture:chat-hang')
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await expect(page.getByRole('button', { name: 'Stop response', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Stop response', exact: true }).click()
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('cancelled')
+  await page.goto(workspacePath('/'))
+  const row = page.locator(`[data-fil-key="chat:${chat.id}"]:visible`).first()
+  await expect(async () => {
+    const recentToggle = page.locator('[data-fil-section="recent"] [data-fil-section-control="toggle"]:visible')
+    if (!await row.isVisible() && await recentToggle.count() && await recentToggle.first().getAttribute('aria-expanded') === 'false')
+      await recentToggle.first().click()
+    await expect(row).toBeVisible({ timeout: 1000 })
+  }).toPass({ timeout: 10000 })
 })
 
 test('approves a scoped OAuth connector and revokes its grant', async ({
@@ -248,7 +282,7 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
   await expect(root).toHaveAttribute('data-theme', 'dark')
   await expect(root).toHaveAttribute('data-theme-preference', 'system')
   await expect(page.locator('#app')).toBeEmpty()
-  await page.waitForFunction(() => performance.getEntriesByType('paint').some(entry => entry.name === 'first-paint'))
+  await waitForRender(page)
   expect(await root.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(15, 15, 20)')
   const beforeApp = await page.screenshot({ path: testInfo.outputPath('dark-before-app.png'), fullPage: true, animations: 'disabled' })
   const canvasPixel = await page.evaluate(async (png) => {
@@ -268,6 +302,10 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
   await page.screenshot({ path: testInfo.outputPath('login-dark-desktop.png'), fullPage: true, animations: 'disabled' })
   await page.setViewportSize({ width: 320, height: 568 })
   await page.screenshot({ path: testInfo.outputPath('login-dark-mobile.png'), fullPage: true, animations: 'disabled' })
+  await page.getByRole('button', { name: 'Appearance: system', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.theme-popover')).not.toBeVisible()
+  await expect(page.getByRole('button', { name: 'Appearance: system', exact: true })).toBeFocused()
   await page.getByRole('button', { name: 'Appearance: system', exact: true }).click()
   await page.screenshot({ path: testInfo.outputPath('theme-menu-mobile.png'), fullPage: false, animations: 'disabled' })
   await expect(page.getByRole('radio', { name: /System/ })).toBeFocused()
@@ -314,11 +352,7 @@ test('dark appearance settings, empty states and connection sign-in feedback', a
   await page.locator('.theme-control:not(.theme-compact) label').filter({ hasText: 'Light' }).click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
   await page.locator('.theme-control:not(.theme-compact) label').filter({ hasText: 'Dark' }).click()
-  await expect(page.getByRole('button', { name: 'Appearance: dark', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Appearance: dark', exact: true }).click()
-  await page.keyboard.press('Escape')
-  await expect(page.locator('.theme-popover')).not.toBeVisible()
-  await expect(page.getByRole('button', { name: 'Appearance: dark', exact: true })).toBeFocused()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await page.route('**/api/hook-rules', route => route.fulfill({ json: { rules: [] } }))
   await page.goto(workspacePath('/rules'))
   await expect(page.getByRole('heading', { name: 'No rules yet', exact: true })).toBeVisible()

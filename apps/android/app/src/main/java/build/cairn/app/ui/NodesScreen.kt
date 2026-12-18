@@ -32,7 +32,7 @@ private fun uninstallCommand(node: ExecutionNode) =
 fun NodesScreen(
     vm: CairnViewModel,
     state: Workspace,
-    openRun: (String) -> Unit = {},
+    openChat: (String) -> Unit = {},
     openAgents: () -> Unit = {},
 ) {
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
@@ -239,14 +239,9 @@ fun NodesScreen(
                                 Text(
                                     "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
                                 )
+                                Text("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
                                 Text(
-                                    "${formatBytes(disk.hostFreeBytes)} libres sur l’hôte · ${formatBytes(disk.hostReserveBytes)} réservés à l’hôte · ${formatBytes(disk.poolReserveBytes)} de réserve du pool"
-                                )
-                                Text(
-                                    "${formatBytes(disk.unconsolidatedBytes)} de journal durable en attente de consolidation locale."
-                                )
-                                Text(
-                                    "Ces mesures se recoupent. Les disques restent sur cette node ; consolidation, expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
+                                    "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
@@ -261,7 +256,7 @@ fun NodesScreen(
                                     Text(exclusiveReservationState(reservation.state))
                                     Text(reservation.reason)
                                     Text(
-                                        "${reservation.pausedRunIds.size} tâche${if (reservation.pausedRunIds.size == 1) "" else "s"} suspendue${if (reservation.pausedRunIds.size == 1) "" else "s"}"
+                                        "${reservation.pausedChatIds.size} conversation${if (reservation.pausedChatIds.size == 1) "" else "s"} suspendue${if (reservation.pausedChatIds.size == 1) "" else "s"}"
                                     )
                                     Text(
                                         reservation.expiresAt?.let { "Expire le ${date(it)}" }
@@ -276,8 +271,10 @@ fun NodesScreen(
                                         Text(it, color = MaterialTheme.colorScheme.error)
                                     }
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TextButton(onClick = { openRun(reservation.ownerRunId) }) {
-                                            Text("Ouvrir l’exécution")
+                                        TextButton(
+                                            onClick = { openChat(reservation.ownerChatId) }
+                                        ) {
+                                            Text("Ouvrir la conversation")
                                         }
                                         OutlinedButton(
                                             enabled =
@@ -330,7 +327,7 @@ fun NodesScreen(
                             }
                             if (technical) {
                                 Text(
-                                    "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque · ${if (node.capabilities.backend == NATIVE_BACKEND) "ublk ${if (node.capabilities.ublk) "disponible" else "indisponible"}" else "KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
+                                    "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.capabilities.backend == NATIVE_BACKEND) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 node.usage?.let {
@@ -448,7 +445,7 @@ fun NodesScreen(
                 }
             if (backend == "native")
                 Text(
-                    "Linux x86-64 avec systemd et le pilote noyau ublk. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
+                    "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
                 )
             val address = directAddress
             if (address == null)
@@ -494,7 +491,7 @@ fun NodesScreen(
                 if (command != null) {
                     Text(
                         if (it.backend == "native")
-                            "1. Sur la machine Linux x86-64 avec Python 3, curl, systemd, e2fsprogs et le module noyau ublk_drv, lancez :"
+                            "1. Sur la machine Linux x86-64 avec Python 3, curl, systemd et e2fsprogs, lancez :"
                         else
                             "1. Sur la machine Linux (x86-64 avec KVM, Docker, curl et systemd), lancez :"
                     )
@@ -609,7 +606,7 @@ fun NodesScreen(
     cleaning?.let { node ->
         Confirm(
             "Libérer les anciens disques de ${node.name} ?",
-            "Ces disques appartiennent à des conversations qui tournent maintenant sur une autre machine, ou sont d’anciennes copies mises de côté lors d’une reprise. Après une bascule, un ancien disque peut contenir des changements plus récents que le point de reprise utilisé. La suppression est définitive. La machine doit être en ligne ; les disques des conversations en cours ou en déplacement sont conservés.",
+            "Ces disques appartiennent à des conversations supprimées ou qui tournent maintenant sur une autre machine. La suppression est définitive. La machine doit être en ligne ; les disques des conversations en cours sont conservés.",
             state.busy,
             state.error,
             { cleaning = null },
@@ -996,11 +993,6 @@ internal fun NodeEditor(
                     }
                 }
             }
-        if (!node.exclusiveReservations)
-            Text(
-                "Mettez à jour le runtime de cette machine pour activer les réservations exclusives.",
-                style = MaterialTheme.typography.bodySmall,
-            )
         Toggle("Accepter de nouveaux travaux", accepting, { if (!state.busy) accepting = it })
     }
 }
@@ -1083,7 +1075,6 @@ private fun NodeStorageEditor(
     save: (NodeStoragePolicy) -> Unit,
 ) {
     val policy = node.storage
-    var memoryCache by remember { mutableStateOf(policy.memoryCacheMiB.toString()) }
     var reserve by remember { mutableStateOf(policy.reserveMiB.toString()) }
     var percent by remember { mutableStateOf(policy.reservePercent.toString()) }
     Editor(
@@ -1091,16 +1082,12 @@ private fun NodeStorageEditor(
         state.busy,
         state.error,
         close = dismiss,
-        valid =
-            memoryCache.toLongOrNull() in 4L..4096L &&
-                reserve.toLongOrNull() in 64L..16777216L &&
-                percent.toIntOrNull() in 1..50,
+        valid = reserve.toLongOrNull() in 64L..16777216L && percent.toIntOrNull() in 1..50,
         save = {
             save(
                 NodeStoragePolicy(
                     reserveMiB = reserve.toLong(),
                     reservePercent = percent.toLong(),
-                    memoryCacheMiB = memoryCache.toLong(),
                 )
             )
         },
@@ -1108,13 +1095,6 @@ private fun NodeStorageEditor(
         Text("Les fichiers de travail restent sur cette node.")
         Panel {
             Text("Disque local", style = MaterialTheme.typography.titleSmall)
-            Field(
-                "Cache mémoire partagé (Mio)",
-                memoryCache,
-                { memoryCache = it },
-                enabled = !state.busy,
-                keyboardOptions = InputKeyboards.Number,
-            )
             Field(
                 "Espace libre minimum (Mio)",
                 reserve,
@@ -1130,7 +1110,7 @@ private fun NodeStorageEditor(
                 keyboardOptions = InputKeyboards.Number,
             )
             Text(
-                "La plus grande réserve s’applique aux transferts du contrôleur et aux nodes sans agrandissement natif négocié. Un volume de travail natif négocié réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
+                "La plus grande réserve s’applique aux transferts du contrôleur et aux nodes de machines virtuelles. Un volume de travail natif réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

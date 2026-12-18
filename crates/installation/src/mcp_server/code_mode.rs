@@ -32,17 +32,12 @@ pub(crate) enum Authorization {
 }
 
 impl Authorization {
-    async fn operations(&self, s: &Service) -> Result<Vec<Value>> {
-        match self {
-            Self::Public(..) => Ok(operations()),
-            Self::Installation(token) => crate::installation_mcp::operations(s, token).await,
-        }
-    }
-
     async fn invoke(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
         match self {
             Self::Public(scopes, credential) => {
-                super::operation(s, scopes, credential.as_deref(), name, args).await
+                let context =
+                    crate::capabilities::ResumeContext::Public(scopes.clone(), credential.clone());
+                super::operation(s, context, name, args).await
             }
             Self::Installation(token) => {
                 crate::installation_mcp::operation(s, token, name, args).await
@@ -66,25 +61,111 @@ impl Default for CodeMode {
     }
 }
 
+fn exceeds_safe_range(number: &serde_json::Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0)
+}
+
+/// Compare a stored value with a checked JS argument in the representation
+/// visible to the handler. Legacy rules can store 1.0 or a large numeric ID.
+pub(crate) fn rule_value_equals(stored: &Value, expected: &Value) -> bool {
+    match (stored, expected) {
+        (Value::Number(n), Value::String(s)) if exceeds_safe_range(n) => n.to_string() == *s,
+        (Value::Number(a), Value::Number(b)) => !exceeds_safe_range(a) && a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rule_value_equals(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| rule_value_equals(v, other)))
+        }
+        _ => stored == expected,
+    }
+}
+
+/// Keep exact large integer IDs across the JavaScript boundary. An unsafe
+/// number produced inside JS may already have rounded, so refuse that call.
+fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                rule_numbers(item, incoming)?;
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                rule_numbers(field, incoming)?;
+            }
+        }
+        Value::Number(number) if exceeds_safe_range(number) => {
+            if !incoming {
+                return Err(Error::bad(
+                    "Use a string for numbers outside JavaScript’s safe range.",
+                ));
+            }
+            *value = Value::String(number.to_string());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reply to a replayed call or a read. None yields control to the action executor.
+/// The worker never receives an MCP authorization.
+#[async_trait::async_trait]
+pub(crate) trait RuleReplay: Send {
+    async fn call(&mut self, name: String, args: Value) -> Result<Option<Value>>;
+}
+
 impl CodeMode {
+    pub(crate) async fn plan_rule(
+        &self,
+        code: &str,
+        mut data: Value,
+        replay: &mut dyn RuleReplay,
+    ) -> Result<()> {
+        rule_numbers(&mut data, true)?;
+        Box::pin(self.execute(None, code, data, &mut None, Some(replay))).await?;
+        Ok(())
+    }
+
     /// Tests run from a harness binary; production uses its current executable.
     #[doc(hidden)]
     pub fn use_worker(&self, executable: PathBuf) {
         *self.executable.lock().unwrap() = Some(executable);
     }
 
+    /// A compiler has no installation identity. Even an explicit cairn.call
+    /// request cannot leave the worker through an authorized host operation.
+    pub(crate) async fn compile_rule(&self, code: &str) -> Result<Value> {
+        match Box::pin(self.execute(None, code, Value::Null, &mut None, None)).await? {
+            Completed::Value(value) => Ok(value),
+            Completed::Truncated { .. } => Err(Error::bad("Compiled rule is too large.")),
+        }
+    }
+
     async fn execute(
         &self,
-        s: &Arc<Service>,
-        auth: &Authorization,
+        host: Option<(&Arc<Service>, &Authorization)>,
         code: &str,
         data: Value,
         denied_scope: &mut Option<String>,
+        mut replay: Option<&mut dyn RuleReplay>,
     ) -> Result<Completed> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::too_many_requests("Code workers are busy. Retry shortly."))?;
+        // Admitted events must not fail just because editors or MCP callers
+        // currently occupy the pool. At most PARALLEL handlers can queue here.
+        let _slot = if replay.is_some() {
+            self.slots
+                .acquire()
+                .await
+                .map_err(|_| Error::internal("Worker pool closed."))?
+        } else {
+            self.slots
+                .try_acquire()
+                .map_err(|_| Error::too_many_requests("Code workers are busy. Retry shortly."))?
+        };
         let executable = self
             .executable
             .lock()
@@ -111,10 +192,14 @@ impl CodeMode {
                 .take()
                 .ok_or_else(|| Error::internal("Code worker output unavailable."))?,
         );
-        let names = operations()
-            .iter()
-            .map(|op| text(op, "name").to_owned())
-            .collect();
+        let names = if host.is_some() {
+            operations()
+                .iter()
+                .map(|op| text(op, "name").to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let execution = async {
             write(
@@ -129,7 +214,19 @@ impl CodeMode {
             let mut calls = 0;
             loop {
                 match read(&mut output).await? {
-                    Frame::Call { name, args } => {
+                    Frame::Call { name, mut args } => {
+                        if let Some(replay) = replay.as_mut() {
+                            rule_numbers(&mut args, false)?;
+                            let Some(mut value) = replay.call(name, args).await? else {
+                                return Ok(Completed::Value(Value::Null));
+                            };
+                            rule_numbers(&mut value, true)?;
+                            write(&mut input, &Frame::Reply { value }).await?;
+                            continue;
+                        }
+                        let Some((s, auth)) = host else {
+                            return Err(Error::bad("Rule code cannot call the installation."));
+                        };
                         calls += 1;
                         if calls > MAX_CALLS {
                             return Err(Error::too_many_requests(
@@ -178,9 +275,19 @@ impl CodeMode {
                 }
             }
         };
-        let result = tokio::time::timeout(DEADLINE, execution)
+        let deadline = if host.is_some() {
+            DEADLINE
+        } else {
+            Duration::from_secs(3)
+        };
+        let result = tokio::time::timeout(deadline, execution)
             .await
-            .unwrap_or_else(|_| Err(Error::timeout("Code deadline exceeded (30 seconds).")));
+            .unwrap_or_else(|_| {
+                Err(Error::timeout(format!(
+                    "Code deadline exceeded ({} seconds).",
+                    deadline.as_secs()
+                )))
+            });
         // Normal completion, failure and timeout all reap the worker. Dropping a
         // cancelled HTTP request also kills it through kill_on_drop.
         let _ = child.kill().await;
@@ -215,15 +322,16 @@ async fn read(output: &mut BufReader<tokio::process::ChildStdout>) -> Result<Fra
     serde_json::from_slice(&bytes).map_err(|_| Error::bad_gateway("Invalid code worker frame."))
 }
 
-fn search(tools: Vec<Value>, args: &Value) -> Value {
+fn search(run: Option<&Value>, args: &Value) -> Value {
     let words: Vec<_> = text(args, "query")
         .to_lowercase()
         .split_whitespace()
         .map(str::to_owned)
         .collect();
     let selected = args["names"].as_array().unwrap();
-    let matches: Vec<_> = tools
-        .into_iter()
+    let matches: Vec<_> = operations()
+        .iter()
+        .filter(|tool| run.is_none_or(|run| crate::installation_mcp::allowed_in_turn(run, tool)))
         .filter(|tool| {
             let content =
                 format!("{} {}", text(tool, "name"), text(tool, "description")).to_lowercase();
@@ -238,9 +346,13 @@ fn search(tools: Vec<Value>, args: &Value) -> Value {
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|tool| {
+        .map(|&tool| {
             if args["detail"] == "schema" {
-                return tool.clone();
+                let mut schema = tool.clone();
+                if let Some(run) = run {
+                    crate::installation_mcp::describe(run, &mut schema);
+                }
+                return schema;
             }
 
             let mut result = json!({
@@ -248,7 +360,9 @@ fn search(tools: Vec<Value>, args: &Value) -> Value {
                 "description": tool["description"],
                 "annotations": tool["annotations"],
             });
-            if let Some(meta) = tool.get("_meta") {
+            if run.is_none()
+                && let Some(meta) = tool.get("_meta")
+            {
                 result["_meta"] = meta.clone();
             }
             result
@@ -278,15 +392,23 @@ pub(crate) async fn call(
     let operation = async {
         let args = parse(&format!("mcp:{name}"), args)?;
         match name {
-            "search" => Ok(Completed::Value(search(auth.operations(s).await?, &args))),
+            "search" => {
+                let run = match &auth {
+                    Authorization::Public(..) => None,
+                    Authorization::Installation(token) => {
+                        Some(crate::installation_mcp::authorize(s, token).await?)
+                    }
+                };
+                Ok(Completed::Value(search(run.as_ref(), &args)))
+            }
             "execute" => {
                 s.code_mode
                     .execute(
-                        s,
-                        &auth,
+                        Some((s, &auth)),
                         text(&args, "code"),
                         args["input"].clone(),
                         &mut denied_scope,
+                        None,
                     )
                     .await
             }
@@ -313,4 +435,35 @@ pub(crate) async fn call(
         }));
     }
     Ok(serde_json::to_value(result)?)
+}
+
+#[test]
+fn search_keeps_execution_defaults_out_of_public_and_other_agents_schemas() {
+    let mut args = json!({
+        "query": "",
+        "names": ["create_chat"],
+        "offset": 0,
+        "limit": 1,
+        "detail": "schema",
+    });
+    let public = search(None, &args);
+    assert!(public["operations"][0]["_meta"].is_object());
+
+    for agent in ["first", "second"] {
+        let run = json!({ "snapshot": { "agent": { "id": agent } } });
+        let result = search(Some(&run), &args);
+        let tool = &result["operations"][0];
+        assert_eq!(
+            tool["inputSchema"]["properties"]["agentId"]["default"],
+            agent
+        );
+        assert!(tool.get("_meta").is_none());
+    }
+    assert_eq!(search(None, &args), public);
+
+    args["detail"] = json!("summary");
+    let summary = search(Some(&json!({})), &args);
+    let tool = &summary["operations"][0];
+    assert!(tool.get("_meta").is_none());
+    assert!(tool.get("inputSchema").is_none());
 }

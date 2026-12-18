@@ -156,10 +156,9 @@ async fn transient_agent_failure_resumes_same_session_and_workspace_after_restar
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -212,10 +211,9 @@ async fn startup_disconnect_before_first_turn_retries_without_losing_the_pending
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -290,10 +288,9 @@ async fn first_start_recovery_remains_manually_resumable_after_stop_or_exhaustio
                     .store
                     .change_run(
                         &run_id,
-                        cairn_installation::runs::RunChanges {
-                            retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                            ..Default::default()
-                        },
+                        cairn_installation::runs::RunChanges::retry(Some(
+                            serde_json::from_value(retry.clone()).unwrap(),
+                        )),
                     )
                     .await
                     .unwrap();
@@ -327,7 +324,7 @@ async fn first_start_recovery_remains_manually_resumable_after_stop_or_exhaustio
             let response = fixture
                 .service
                 .http
-                .post(format!("{}/api/runs/{run_id}/resume", fixture.url))
+                .post(format!("{}/api/chats/{chat}/resume", fixture.url))
                 .header("x-test-relay-token", text(&context, "value"))
                 .json(&json!({}))
                 .send()
@@ -418,10 +415,9 @@ async fn native_recovery_preflight_disconnect_consumes_the_same_retry_budget() {
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -444,10 +440,9 @@ async fn native_recovery_preflight_disconnect_consumes_the_same_retry_budget() {
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -479,10 +474,9 @@ async fn an_expired_retry_window_does_not_admit_another_agent() {
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -564,10 +558,9 @@ async fn agent_retries_stop_after_five_attempts_or_when_the_error_becomes_termin
                 .store
                 .change_run(
                     &run_id,
-                    cairn_installation::runs::RunChanges {
-                        retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::retry(Some(
+                        serde_json::from_value(retry.clone()).unwrap(),
+                    )),
                 )
                 .await
                 .unwrap();
@@ -683,7 +676,7 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     let run = fixture
         .enqueue("fixture:agent-failures:[{\"message\":\"workspace routing discovery timed out\"}]")
         .await;
-    let run_id = text(&run, "id");
+    let run_id = text(&run, "chatId");
     let waiting = fixture
         .until(run_id, |run| run["retry"].is_object() || finished(run))
         .await;
@@ -693,17 +686,16 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
     let other = fixture
         .enqueue("Inspect another workspace during backoff")
         .await;
-    let completed = fixture.until_finished(text(&other, "id")).await;
+    let completed = fixture.until_finished(text(&other, "chatId")).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["accountId"], account_id);
     assert_eq!(
@@ -714,10 +706,9 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -745,7 +736,7 @@ async fn preparing_runs_keep_their_original_cancellation_reservation() {
         .chat_run_fixture(MAIN_AGENT_ID, None, "Inspect the workspace.")
         .await
         .unwrap();
-    let run_id = text(&run, "id");
+    let run_id = text(&run, "chatId");
     service.worker.initialize(&service).await.unwrap();
 
     // Admission reserves the run before asynchronous preparation marks it running.
@@ -896,7 +887,10 @@ async fn chat_switches_codex_claude_and_back_without_losing_workspace_or_replayi
     assert!(text(&last, "summary").contains("Claude fixture completed"));
     assert!(text(&last, "summary").contains("Keep the existing design"));
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "completed work");
-    assert_eq!(s.chat_detail(&chat_id).await.unwrap()["runId"], run_id);
+    assert_eq!(
+        s.chat_detail(&chat_id).await.unwrap()["execution"]["chatId"],
+        run_id
+    );
     fixture.stop(false).await;
 }
 
@@ -1008,11 +1002,179 @@ async fn usage_exhaustion_switches_accounts_and_preserves_the_conversation() {
         .unwrap();
     fixture.start().await;
     let run = fixture.enqueue("fixture:exhaust").await;
-    let completed = fixture.until_finished(text(&run, "id")).await;
+    let completed = fixture.until_finished(text(&run, "chatId")).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["accountId"], accounts[1]);
     assert_eq!(completed["accountName"], "Backup");
     assert_eq!(completed["sessionId"], "fixture-chat");
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
+async fn ready_wait_tracks_the_replacement_account_attempt() {
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    let service = fixture.service.clone();
+    let original_account = claude_account(&service, 1).await;
+    fixture.start().await;
+
+    let mut sent = message("fixture:wait-through-account-rotation");
+    sent["provider"] = "claude".into();
+    let turn = text(&sent, "id").to_owned();
+    let chat = fixture.start_chat(sent).await;
+    let run = fixture.chat_run(&chat).await;
+    let active = fixture
+        .until(&run, |run| {
+            run["accountId"] == original_account
+                && run["sessionId"].is_string()
+                && run["workspace"].is_string()
+        })
+        .await;
+    fixture
+        .until_chat(&chat, async |detail| {
+            detail["messages"][0]["status"] == "delivered"
+        })
+        .await;
+    let created = fixture.clock.as_ref().unwrap().millis;
+    let wakeup = serde_json::from_value(json!({
+        "id": id(), "messageId": turn, "reason": "Wait during account rotation", "seconds": 1,
+        "createdAt": created, "wakeAt": created + 1_000,
+    }))
+    .unwrap();
+    let waiting_chat = chat.clone();
+    service
+        .store
+        .transaction(move |db| db.save_wakeup(&waiting_chat, Some(&wakeup)))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        Path::new(text(&active, "workspace")).join("fixture-account-rotation"),
+        "",
+    )
+    .await
+    .unwrap();
+    fixture
+        .until(&run, |run| {
+            run["providerTurnTerminal"] == true && run["accountWaitReason"].is_string()
+        })
+        .await;
+
+    // Let the expired wait be older than the ordinary idle bound before a
+    // replacement account is acquired. This wait must get a fresh quiet period.
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    let backup = claude_account(&service, 1).await;
+    let replacement = fixture.until(&run, |run| run["accountId"] == backup).await;
+    assert_eq!(replacement["status"], RunStatus::Running);
+    assert_eq!(replacement["sessionId"], active["sessionId"]);
+    assert_eq!(replacement["workspace"], active["workspace"]);
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(30),
+        async || {
+            (fixture.checkpoint(&run).await["lastMessage"] == "Replacement account is working")
+                .then_some(())
+        },
+    )
+    .await;
+
+    let relay = common::relay_fixture::context(&service).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/chats/{chat}", fixture.url);
+    let read = async || {
+        client
+            .get(&url)
+            .header("x-test-relay-token", text(&relay, "value"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(read().await["waitResume"]["state"], "waiting_for_turn");
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    let detail = read().await;
+    assert_eq!(detail["waitResume"]["state"], "blocked", "{detail}");
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
+async fn exhausted_account_does_not_resubmit_an_already_started_wait() {
+    let mut fixture = Fixture::new().await;
+    let service = fixture.service.clone();
+    let original = claude_account(&service, 1).await;
+    let mut sent = message("Prepare the workspace and finish.");
+    sent["provider"] = "claude".into();
+    let chat = fixture.start_chat(sent.clone()).await;
+    let run = fixture.chat_run(&chat).await;
+    let completed = fixture.until_finished(&run).await;
+    assert_eq!(completed["status"], RunStatus::Succeeded);
+    assert_eq!(completed["accountId"], original);
+    let backup = claude_account(&service, 1).await;
+
+    let (wake, job) = (id(), id());
+    let created = now();
+    let wakeup = serde_json::from_value(json!({
+        "id": wake, "messageId": sent["id"], "reason": "fixture:spend-limit-in-wait",
+        "seconds": 30, "createdAt": created, "wakeAt": created + 30_000,
+        "condition": { "type": "job_finished", "jobId": job },
+    }))
+    .unwrap();
+    let (job_run, job_chat, job_id) = (run.clone(), chat.clone(), job.clone());
+    service
+        .store
+        .transaction(move |db| {
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": now(),
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 500, "stopped": false, "timedOut": false,
+                    "logTail": "measurement-complete", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES(?,?,'fixture-attempt',?,'fixture',?)",
+                rusqlite::params![id(), job_run, job_id, outcome.to_string()],
+            )?;
+            db.save_wakeup(&job_chat, Some(&wakeup))
+        })
+        .await
+        .unwrap();
+
+    let ended = fixture
+        .until(&run, |state| {
+            state["chatExecution"]["messageId"] == wake && finished(state)
+        })
+        .await;
+    let effects = Path::new(text(&completed, "workspace")).join("fixture-wait-effects");
+    assert_eq!(std::fs::read_to_string(effects).unwrap(), "effect\n");
+    assert_eq!(ended["status"], RunStatus::Failed, "{ended}");
+    assert_eq!(ended["resumeAvailable"], false);
+    assert_eq!(ended["workspace"], completed["workspace"]);
+    assert_eq!(ended["sessionId"], completed["sessionId"]);
+    let exhausted = text(&ended, "accountId");
+    assert!(exhausted == original || exhausted == backup);
+    let exhausted = service
+        .store
+        .account_fixture(exhausted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exhausted["exhausted"].is_object(), "{exhausted}");
+    let events = service
+        .store
+        .read(move |db| db.event_page(&run, 0, 100))
+        .await
+        .unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == cairn_contracts::EventKind::ChatWakeup
+            && event
+                .payload
+                .as_ref()
+                .is_some_and(|payload| payload.get().contains(&job))
+    }));
     fixture.stop(false).await;
 }
 
@@ -1039,7 +1201,7 @@ async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellabl
     assert!(saved["exhausted"].is_object(), "{saved}");
     let session = common::relay_fixture::context(&s).await;
     reqwest::Client::new()
-        .post(format!("{}/api/runs/{run_id}/cancel", fixture.url))
+        .post(format!("{}/api/chats/{chat}/stop", fixture.url))
         .header("x-test-relay-token", text(&session, "value"))
         .json(&json!({}))
         .send()

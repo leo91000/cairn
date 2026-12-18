@@ -2,7 +2,7 @@
   "entries": [
     {
       "id": "user:12",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 12,
       "revision": 12,
       "source": 12,
@@ -34,7 +34,7 @@
     },
     {
       "id": "message:3:msg_1",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 14,
       "revision": 9007199254740991,
       "source": 9007199254740991,
@@ -52,7 +52,7 @@
     },
     {
       "id": "message:20",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 20,
       "revision": 20,
       "source": 20,
@@ -64,7 +64,7 @@
     },
     {
       "id": "notice:23",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 23,
       "revision": 25,
       "source": 23,
@@ -86,7 +86,7 @@
     },
     {
       "id": "notice:28",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 28,
       "revision": 28,
       "source": 28,
@@ -101,7 +101,7 @@
     },
     {
       "id": "notice:30",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 30,
       "revision": 31,
       "source": 30,
@@ -122,7 +122,7 @@
     },
     {
       "id": "notice:32",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 32,
       "revision": 32,
       "source": 32,
@@ -142,7 +142,7 @@
     },
     {
       "id": "notice:33",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 33,
       "revision": 33,
       "source": 33,
@@ -157,7 +157,7 @@
     },
     {
       "id": "notice:34",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 34,
       "revision": 34,
       "source": 34,
@@ -172,7 +172,7 @@
     },
     {
       "id": "notice:30",
-      "runId": "00000000-0000-4000-8000-000000000001",
+      "chatId": "00000000-0000-4000-8000-000000000001",
       "position": 30,
       "revision": 31,
       "source": 30,
@@ -199,7 +199,7 @@
       "kind": "upsert",
       "entry": {
         "id": "notice:35",
-        "runId": "00000000-0000-4000-8000-000000000001",
+        "chatId": "00000000-0000-4000-8000-000000000001",
         "position": 35,
         "revision": 35,
         "source": 35,
@@ -213,12 +213,12 @@
   ],
   "window": {
     "entries": [
-      { "kind": "truncated", "preview": { "id": "message:4:answer", "position": 40, "revision": 41, "source": 41, "kind": "agentMessage", "text": "Début", "snapshot": { "id": "message:4:answer", "runId": "00000000-0000-4000-8000-000000000001", "position": 40, "revision": 41, "source": 41, "turn": 4, "attempt": 0, "createdAt": 1700000000040, "updatedAt": 1700000000041, "content": { "kind": "agentMessage", "itemId": "", "text": "", "state": "running" } } }, "totalBytes": 2000000 },
+      { "kind": "truncated", "preview": { "id": "message:4:answer", "position": 40, "revision": 41, "source": 41, "kind": "agentMessage", "text": "Début", "snapshot": { "id": "message:4:answer", "chatId": "00000000-0000-4000-8000-000000000001", "position": 40, "revision": 41, "source": 41, "turn": 4, "attempt": 0, "createdAt": 1700000000040, "updatedAt": 1700000000041, "content": { "kind": "agentMessage", "itemId": "", "text": "", "state": "running" } } }, "totalBytes": 2000000 },
       {
         "kind": "complete",
         "entry": {
           "id": "notice:42",
-          "runId": "00000000-0000-4000-8000-000000000001",
+          "chatId": "00000000-0000-4000-8000-000000000001",
           "position": 42,
           "revision": 42,
           "source": 42,
@@ -235,11 +235,11 @@
     "changeCursor": { "revision": 42, "id": null, "history": "v2:00000000-0000-4000-8000-000000000001:1" },
     "hasMoreChanges": false
   },
-  "input": { "runId": "00000000-0000-4000-8000-000000000001", "before": 9007199254740991 },
+  "input": { "chatId": "00000000-0000-4000-8000-000000000001", "before": 9007199254740991 },
   "invalidEntries": [
-    { "id": "user:1", "runId": "r", "position": 1, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1, "content": { "kind": "toolCall" } },
-    { "id": "user:1", "runId": "r", "position": 9007199254740992, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1, "content": { "kind": "userMessage", "text": "", "sentAt": 1, "attachments": [] } },
-    { "id": "notice:1", "runId": "r", "position": 1, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1, "content": { "kind": "notice", "notice": { "code": "unknownCode", "state": "done", "prominent": false } } },
-    { "id": "notice:1", "runId": "r", "position": 1, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1 }
+    { "id": "user:1", "chatId": "r", "position": 1, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1, "content": { "kind": "toolCall" } },
+    { "id": "user:1", "chatId": "r", "position": 9007199254740992, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1, "content": { "kind": "userMessage", "text": "", "sentAt": 1, "attachments": [] } },
+    { "id": "notice:1", "chatId": "r", "position": 1, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1, "content": { "kind": "notice", "notice": { "code": "unknownCode", "state": "done", "prominent": false } } },
+    { "id": "notice:1", "chatId": "r", "position": 1, "revision": 1, "source": 1, "turn": 0, "attempt": 0, "createdAt": 1, "updatedAt": 1 }
   ]
 }

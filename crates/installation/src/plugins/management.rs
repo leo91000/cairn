@@ -512,6 +512,7 @@ pub(crate) async fn invoke(
                         &plugin,
                         instance.as_deref().unwrap(),
                         authority.clone(),
+                        owner,
                     )
                     .await?;
                     Output::View {
@@ -525,6 +526,7 @@ pub(crate) async fn invoke(
                         instance.as_deref().unwrap(),
                         &data,
                         authority.clone(),
+                        owner,
                     )
                     .await?;
                     Output::Action { result }

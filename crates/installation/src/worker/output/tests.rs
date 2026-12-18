@@ -12,48 +12,244 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
-async fn a_retained_native_capacity_refusal_preserves_the_retry_proof() {
+async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() {
     let mut f = Fixture::new().await;
-    f.checkpoint
-        .update(|saved| {
-            saved.runner_id = Some(Some("candidate-attempt".into()));
-            saved.prepared = Some(Some(json!({ "backend": "native" })));
-            saved.required_native_workspace_node = Some("fixture-node".into());
-            saved.record_launch(Some("fixture-turn".into()));
+    f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let time = crate::config::now();
+    chat["wakeup"] = json!({
+        "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+
+    f.event(json!({ "type": "chat.background_tasks", "active": true }))
+        .await;
+    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    f.service
+        .store
+        .read(move |db| {
+            let run = db.run(&run)?.unwrap();
+            let chat = db.conversation(&chat)?.unwrap();
+            let state = |age| -> Result<_> {
+                Ok(
+                    crate::chats::continuation::resume_state(db, &chat, Some(&run), time + age)?
+                        .unwrap()
+                        .state,
+                )
+            };
+            assert_eq!(
+                state(11 * 60_000)?,
+                cairn_contracts::ChatWaitResumeState::WaitingForTurn
+            );
+            assert_eq!(
+                state(61 * 60_000)?,
+                cairn_contracts::ChatWaitResumeState::Blocked
+            );
+            Ok(())
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_exits() {
+    for kind in ["turn.completed", "turn.failed", "runner.failed"] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                let process = crate::recovery::ProcessIdentity {
+                    pid: 321,
+                    start: "fixture-start".into(),
+                    boot: "fixture-boot".into(),
+                };
+                saved.runner_id = Some(None);
+                saved.process = Some(Some(process.clone()));
+                let progress = saved.progress.as_mut().unwrap();
+                progress.runner_id = None;
+                progress.process = Some(process);
+            })
+            .await
+            .unwrap();
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+            )
+            .await
+            .unwrap();
+        let time = crate::config::now();
+        let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+        chat["wakeup"] = json!({
+            "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+            "createdAt": time - 11 * 60_000, "wakeAt": time - 10 * 60_000,
+        });
+        f.service
+            .store
+            .save_conversation_boundary(chat)
+            .await
+            .unwrap();
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": kind,
+                    "error": { "message": "Fixture terminal frame" },
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt::default(),
+            &[kind.into()],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let progress = f.checkpoint.snapshot().await.progress.unwrap();
+        assert_eq!(
+            progress.phase,
+            crate::worker::progress::Phase::Finalizing,
+            "{kind}"
+        );
+        assert!(
+            !f.events()
+                .await
+                .iter()
+                .any(|event| event.to_string().contains(kind))
+        );
+        f.checkpoint
+            .update(|saved| saved.process = Some(None))
+            .await
+            .unwrap();
+        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        f.service
+            .store
+            .transaction(move |db| {
+                assert!(!progress.bound_in(db, &run_id)?);
+                let run = db.run(&run_id)?.unwrap();
+                let chat = db.conversation(&chat_id)?.unwrap();
+                let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?
+                    .unwrap()
+                    .state;
+                assert_eq!(
+                    state,
+                    cairn_contracts::ChatWaitResumeState::WaitingForTurn,
+                    "{kind}"
+                );
+                let error = super::super::control::resume_chat_wait_in(
+                    db,
+                    &chat_id,
+                    "wait",
+                    &std::collections::HashSet::from([run_id]),
+                )
+                .unwrap_err();
+                assert_eq!(error.status, 409);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+
     record(
         &f.service,
         &Output::new(
             false,
             json!({
-                "type": "runner.start_rejected",
-                "message": "The node refused admission.",
-                "capacityRejection": true,
-                "nativePreparationRefusal": true,
+                "type": "item.started",
+                "item": { "id": "tool", "type": "mcp_tool_call", "status": "in_progress" },
             })
             .to_string(),
         ),
         &f.checkpoint,
         Attempt::default(),
-        &[],
+        &["mcp_tool_call".into()],
         &mut f.log_total,
         &mut f.activity,
     )
     .await
     .unwrap();
-    let saved = f.checkpoint.snapshot().await;
-    assert_eq!(saved.start_rejected, Some(true));
-    assert_eq!(saved.retained_workspace_refused, Some(true));
-    assert!(!saved.launched());
+    let events = f.events().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["payload"]["waitToolStructureLost"] == true)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.to_string().contains("mcp_tool_call"))
+    );
+
+    // The redacted tool was already open when the turn scheduled its wait.
+    // Its structural uncertainty survives seeding from the journal.
+    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let time = crate::config::now();
+    chat["wakeup"] = json!({
+        "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    let state =
+        f.service
+            .store
+            .read(move |db| {
+                let run = db.run(&run)?.unwrap();
+                let chat = db.conversation(&chat)?.unwrap();
+                Ok(crate::chats::continuation::resume_state(
+                    db,
+                    &chat,
+                    Some(&run),
+                    time + 11 * 60_000,
+                )?
+                .unwrap()
+                .state)
+            })
+            .await
+            .unwrap();
+    assert_eq!(state, cairn_contracts::ChatWaitResumeState::WaitingForTurn);
 }
 
 #[tokio::test]
 async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
     for capacity_rejection in [false, true] {
-        check_antigravity_probe_rejection(capacity_rejection).await;
+        check_antigravity_probe_rejection(capacity_rejection, false).await;
     }
+    check_antigravity_probe_rejection(true, true).await;
 }
 
 #[tokio::test]
@@ -160,6 +356,9 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
             saved.record_launch(Some("progress-turn".into()));
             saved.antigravity_controller_turn = Some("controller-turn".into());
             saved.antigravity_paid_turn = Some("progress-turn".into());
+            saved.native_resume = Some(crate::worker::checkpoint::NativeResume::Dispatched {
+                deadline: Some(now() + 30_000),
+            });
         })
         .await
         .unwrap();
@@ -193,6 +392,7 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(saved.start_rejected == Some(true), restored);
         assert_eq!(saved.antigravity_paid_turn.is_none(), restored);
+        assert_eq!(saved.native_resume_uncertain(), !restored);
         let run = f.service.store.run_state(&f.id).await.unwrap();
         assert_eq!(run.resume_available, restored);
         assert!(run.retry.is_none());
@@ -339,6 +539,248 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
 }
 
 #[tokio::test]
+async fn admission_refusal_during_retirement_releases_only_the_current_wait_launch() {
+    use crate::environment_expiration::{Expiration, request_in};
+
+    for (prior, backend, refusal) in [
+        ("earlier-input", "native", "capacity"),
+        ("wake", "native", "capacity"),
+        ("earlier-input", "native", "lease"),
+        ("wake", "native", "lease"),
+        ("earlier-input", "firecracker", "capacity"),
+        ("earlier-input", "firecracker", "revoked"),
+        ("wake", "firecracker", "revoked"),
+        ("earlier-input", "native", "revoked"),
+        ("earlier-input", "native", "ambiguous"),
+    ] {
+        let proved_unsent = refusal != "ambiguous";
+        let mut f = Fixture::new().await;
+        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        f.service.store.transaction(move |db| {
+            let time = crate::config::now();
+            db.change_run(&run_id, crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                session_id: Some(Some("saved-session".into())),
+                boundary: Some(json!({
+                    "chatExecution": { "messageId": "earlier-input", "text": "Finish the job" },
+                })),
+                ..Default::default()
+            })?;
+            let previous = db.run(&run_id)?.unwrap();
+            let mut chat = db.conversation(&chat_id)?.unwrap();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "wake", "messageId": "earlier-input", "reason": "Wait", "seconds": 1,
+                "createdAt": time - 2_000, "wakeAt": time - 1_000,
+            }))?);
+            chat = db.save_conversation(&chat)?;
+            crate::chats::continuation::request_takeover(db, &chat, &previous, time)?;
+
+            let mut scheduled = serde_json::to_value(chat.wakeup.take().unwrap())?;
+            scheduled["observation"] = json!({ "state": "completed", "type": "time" });
+            db.save_conversation(&chat)?;
+            db.update_run_boundary(&run_id, &json!({
+                "waitInputId": "wake", "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+            }))?;
+            db.event(&run_id, &cairn_contracts::EventKind::ChatWakeup, "", Some(&scheduled))?;
+            Ok(())
+        }).await.unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some("capacity-attempt".into()));
+                saved.prepared = Some(Some(json!({ "backend": backend, "isolated": true })));
+                saved.record_launch(Some(prior.into()));
+                saved.record_launch(Some("wake".into()));
+            })
+            .await
+            .unwrap();
+        let run_id = f.id.clone();
+        f.service
+            .store
+            .transaction(move |db| {
+                assert!(request_in(
+                    db,
+                    &run_id,
+                    &Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeChange),
+                    true,
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "runner.start_rejected",
+                        "message": match refusal {
+                            "lease" => "Execution lease is missing or expired.",
+                            "revoked" => "Node revoked.",
+                            "ambiguous" => "Execution already stopped.",
+                            _ if backend == "native" => crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                            _ => "All VM slots are occupied.",
+                        },
+                        "capacityRejection": refusal == "capacity",
+                        "nativePreparationRefusal": refusal == "capacity" && backend == "native",
+                        "inputNotDispatched": proved_unsent,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: true,
+                    antigravity_adapter: false,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+            let saved = f.checkpoint.snapshot().await;
+            assert_eq!(saved.start_rejected, Some(proved_unsent));
+            let expected = if proved_unsent { prior } else { "wake" };
+            assert_eq!(
+                saved.launched_turn.as_deref(),
+                Some(expected),
+                "{backend} {refusal}"
+            );
+        }
+        if !proved_unsent {
+            continue;
+        }
+        f.service.detach_stopped_environments().await.unwrap();
+        let retired = f.service.chat_detail(&f.chat_id).await.unwrap();
+        if prior == "wake" {
+            assert!(retired["wakeup"].is_null());
+        } else {
+            assert_eq!(retired["wakeup"]["id"], "wake");
+            assert_eq!(retired["waitResume"]["state"], "environment_lost");
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_refusal_restores_the_prior_launch_once() {
+    use crate::{
+        background_jobs::protocol::NativeRecoveryRefusal,
+        runner::{ControllerResult, TerminalReason},
+        worker::checkpoint::NativeResume,
+    };
+    let message = "current-input";
+    let attempt = "workspace-replacement";
+    for (prior, relay, recovered) in [
+        ("earlier-input", false, false),
+        ("earlier-input", true, false),
+        (message, true, false),
+        ("earlier-input", true, true),
+        (message, true, true),
+    ] {
+        let mut f = Fixture::new().await;
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.service.store.update_run_boundary(&f.id, json!({
+            "chatExecution": { "messageId": message, "text": "Keep this input.", "recovery": true },
+        })).await.unwrap();
+        let deadline = crate::config::now() + 60_000;
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some(attempt.into()));
+                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                saved.record_launch(Some(prior.into()));
+                saved.record_launch(Some(message.into()));
+                if recovered {
+                    saved.antigravity_controller_turn = Some("recovered-turn".into());
+                    saved.native_recovery_turn = Some("recovered-turn".into());
+                    saved.native_resume = Some(NativeResume::Dispatched {
+                        deadline: Some(deadline),
+                    });
+                }
+            })
+            .await
+            .unwrap();
+        if relay {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "runner.start_rejected",
+                        "message": crate::worker::held::native_workspace_wait_error().message,
+                        "capacityRejection": true, "nativePreparationRefusal": true,
+                        "nativeWorkspaceRefusal": true,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: true,
+                    antigravity_adapter: recovered,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+        }
+        let id = f.id.clone();
+        f.checkpoint
+            .decide(move |saved, db| {
+                if recovered {
+                    saved.record_native_recovery_refusal(&NativeRecoveryRefusal {
+                        attempt_id: attempt.into(),
+                        turn_id: "recovered-turn".into(),
+                        message: crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE.into(),
+                        capacity: true,
+                    });
+                }
+                saved.record_controller_result(
+                    db,
+                    &id,
+                    attempt,
+                    Some(ControllerResult {
+                        code: crate::runner::CONTROLLER_INTERRUPTED,
+                        finalization_failed: false,
+                        physical_finalized: false,
+                        terminal_reason: Some(TerminalReason::NativeWorkspaceBusy),
+                        native_cleanup: None,
+                    }),
+                )
+            })
+            .await
+            .unwrap();
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.launched_turn.as_deref(),
+            Some(prior),
+            "relay={relay}, recovered={recovered}"
+        );
+        if recovered {
+            assert_eq!(
+                saved.native_resume,
+                Some(NativeResume::Preparing { deadline })
+            );
+            assert_eq!(
+                saved.antigravity_turn_never_started(message),
+                prior != message
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
     let message = "current-input";
     for (prior, canonical) in [
@@ -437,7 +879,7 @@ async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
     }
 }
 
-async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
+async fn check_antigravity_probe_rejection(capacity_rejection: bool, controller_receipt: bool) {
     let mut f = Fixture::new().await;
     let message = "probe-turn";
     f.service
@@ -452,6 +894,7 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
         .update(|saved| {
             saved.runner_id = Some(Some("candidate-attempt".into()));
             saved.prepared = Some(Some(json!({ "backend": "native" })));
+            saved.antigravity_controller_turn = Some("wire-turn".into());
             saved.launched = Some(true);
             saved.launched_turn = Some(message.into());
             saved.antigravity_probe_retry =
@@ -466,28 +909,42 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
     let started = f.checkpoint.snapshot().await;
     assert!(!started.retries_antigravity_without_session(Some(message)));
 
-    record(
-        &f.service,
-        &Output::new(
-            false,
-            json!({
-                "type": "runner.start_rejected",
-                "message": "No authorized node can accept this execution right now.",
-                "capacityRejection": capacity_rejection,
-            })
-            .to_string(),
-        ),
-        &f.checkpoint,
-        Attempt {
-            previously_launched: true,
-            ..Attempt::default()
-        },
-        &[],
-        &mut f.log_total,
-        &mut f.activity,
-    )
-    .await
-    .unwrap();
+    if controller_receipt {
+        let id = f.id.clone();
+        f.checkpoint.decide(move |saved, db| {
+            let attempt = "candidate-attempt";
+            let receipt = crate::runner::native_start_refusal(&json!({
+                "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                "NativeStartupRefusal": {
+                    "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                },
+            }), attempt).unwrap();
+            saved.record_controller_result(db, &id, attempt, Some(receipt))
+        }).await.unwrap();
+    } else {
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": "No authorized node can accept this execution right now.",
+                    "capacityRejection": capacity_rejection,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                previously_launched: true,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+    }
 
     let durable = RunCheckpoint::load(&f.service.store, &f.id)
         .await
@@ -587,44 +1044,25 @@ impl Fixture {
         let root = TempDir::new().unwrap();
         std::fs::create_dir(root.path().join("home")).unwrap();
         let service = Service::new(Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "unused".into(),
-            claude_bin: "unused".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..Config::for_test(root.path())
         })
         .await
         .unwrap();
-        let mut chat = service
+        let chat = service
             .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
             .await
             .unwrap();
         let chat_id = text(&chat, "id").to_owned();
-        let id = crate::config::id();
-        chat["runId"] = id.clone().into();
+        let id = chat_id.clone();
         let record = json!({
-            "id": id,
-            "taskId": chat_id,
+            "chatId": chat_id,
             "status": "queued",
-            "trigger": "chat",
             "snapshot": { "task": { "id": chat_id, "prompt": "Fixture only" } },
         });
         service
             .store
-            .transaction(move |db| {
-                db.add_run_fixture(&record, None)?;
-                db.save_conversation_boundary(&chat)
-            })
+            .transaction(move |db| db.add_run_fixture(&record).map(|_| ()))
             .await
             .unwrap();
         let checkpoint = Checkpoint::new(
@@ -747,10 +1185,9 @@ async fn side_compaction_controls_update_transient_state_without_entering_histor
 }
 
 #[tokio::test]
-async fn runtime_disk_notice_preserves_publication_metadata_and_redacts_all_payloads() {
+async fn runtime_disk_notice_preserves_storage_status_and_redacts_all_payloads() {
     let mut fixture = Fixture::new().await;
-    let storage = json!({ "mode": "on-demand", "grantId": "retained-grant", "dirtyBytes": 123,
-        "published": { "generation": 7, "backupId": "retained-backup" }, "policy": { "cacheMiB": 64 } });
+    let storage = json!({ "mode": "vm-image", "localBytes": 123 });
     fixture
         .service
         .store
@@ -773,7 +1210,7 @@ async fn runtime_disk_notice_preserves_publication_metadata_and_redacts_all_payl
         .store
         .update_run_boundary(
             &fixture.id,
-            json!({ "storage": { "mode": "on-demand", "dirtyBytes": 0 } }),
+            json!({ "storage": { "mode": "vm-image", "localBytes": 0 } }),
         )
         .await
         .unwrap();
@@ -951,6 +1388,68 @@ async fn controller_cleanup_does_not_replace_a_provider_failure_or_its_retry() {
     assert_eq!(
         saved.retry_cause.unwrap().unwrap().kind,
         crate::run_retry::FailureKind::Server
+    );
+}
+
+#[tokio::test]
+async fn terminal_native_disk_failure_clears_a_previous_provider_retry() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .event(json!({
+            "type": "turn.failed",
+            "error": { "message": "Provider unavailable", "code": "server_error" },
+        }))
+        .await;
+    assert!(
+        fixture
+            .checkpoint
+            .snapshot()
+            .await
+            .retry_cause
+            .flatten()
+            .is_some()
+    );
+
+    let bytes = run_output::event_line(&json!({
+        "type": "turn.failed",
+        "runtimeDiskFailure": true,
+        "error": { "message": "ENOSPC", "requiresFreshInput": true, "details": "x".repeat(LINE_LIMIT + 1) },
+    }));
+    assert!(bytes.len() < ITEM_DETAIL_LIMIT);
+    fixture
+        .service
+        .store
+        .change_run(
+            &fixture.id,
+            crate::runs::RunChanges {
+                resume_available: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    record(
+        &fixture.service,
+        &Output::line(&bytes, &[]),
+        &fixture.checkpoint,
+        Attempt {
+            antigravity_adapter: true,
+            ..Attempt::default()
+        },
+        &[],
+        &mut fixture.log_total,
+        &mut fixture.activity,
+    )
+    .await
+    .unwrap();
+    let saved = fixture.checkpoint.snapshot().await;
+    assert!(saved.provider_failed());
+    assert_eq!(saved.last_error(), "ENOSPC");
+    assert!(saved.retry_cause.flatten().is_none());
+    assert_eq!(saved.terminal_disk_failure_in_budget, Some(true));
+    assert_eq!(
+        fixture.service.store.run(&fixture.id).await.unwrap()["resumeAvailable"],
+        false
     );
 }
 
@@ -1685,10 +2184,7 @@ async fn side_answers_are_stored_redacted() {
             .store
             .change_run(
                 &run,
-                crate::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -2229,13 +2725,14 @@ async fn antigravity_recovery_honors_the_provider_delay() {
             service
                 .store
                 .transaction(move |db| {
-                    let run = db.run_state(&id)?.unwrap();
+                    let run = db.run_record(&id)?.unwrap();
                     let mut durable = durable;
                     assert!(super::super::retry::schedule_in(
                         db,
                         &id,
                         &mut durable,
-                        &run,
+                        &run.state,
+                        &run.boundary,
                         cause,
                     )?);
                     assert!(
@@ -2253,6 +2750,90 @@ async fn antigravity_recovery_honors_the_provider_delay() {
                 .unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn native_codex_quota_parks_the_lease_and_requires_a_confirmed_turn_and_clean_close() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.checkpoint
+        .update(|saved| {
+            saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+            saved.native_codex_turn = Some("native-turn".into());
+        })
+        .await
+        .unwrap();
+    let account_id =
+        crate::accounts::broker::tests::add_account(&f.service, Provider::Codex, "Codex").await;
+    let lease = crate::accounts::Lease {
+        account_id: account_id.clone(),
+        provider: Provider::Codex,
+        run_id: f.id.clone(),
+        model: "fixture-model".into(),
+        home: f.service.config.home.join("quota-fixture"),
+    };
+    f.service
+        .store
+        .transaction(move |db| db.reserve_account_lease(&lease))
+        .await
+        .unwrap();
+    let stale = f
+        .service
+        .accounts
+        .account(&f.service, &account_id)
+        .await
+        .unwrap();
+    f.event(json!({
+        "type": "turn.failed",
+        "error": {
+            "codexErrorInfo": "usageLimitExceeded",
+            "message": "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+        },
+    })).await;
+
+    // A concurrent refresh that started before the failure cannot clear it.
+    f.service.store.save_coding_account(&stale).await.unwrap();
+    let account = f
+        .service
+        .accounts
+        .account(&f.service, &account_id)
+        .await
+        .unwrap();
+    assert_eq!(account.exhausted.unwrap().model, "fixture-model");
+    let mut saved = RunCheckpoint::load(&f.service.store, &f.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.needs_codex_close_recovery());
+    assert_eq!(saved.provider_receipt_to_observe(), Some("native-turn"));
+    assert!(!saved.confirmed_codex_quota());
+    let mut receipt = crate::background_jobs::controller::TurnReceipt {
+        attempt_id: "progress-attempt".into(),
+        generation: "generation".into(),
+        turn_id: "stale-turn".into(),
+        code: 1,
+        log_start: 0,
+        log_end: 1,
+    };
+    assert!(!saved.record_provider_retry_receipt(&receipt));
+    receipt.turn_id = "native-turn".into();
+    assert!(saved.record_provider_retry_receipt(&receipt));
+    assert_eq!(
+        saved.codex_failure_close_attempt(),
+        Some("progress-attempt")
+    );
+    assert!(!saved.confirmed_codex_quota());
+    saved.terminal_code = Some(Some(1));
+    assert!(!saved.confirmed_codex_quota());
+    saved.terminal_code = Some(Some(0));
+    assert!(saved.confirmed_codex_quota());
+    saved.native_resume = Some(crate::worker::checkpoint::NativeResume::Dispatched {
+        deadline: Some(crate::config::now() + 60_000),
+    });
+    saved.native_recovery_turn = Some("previous-turn".into());
+    assert!(!saved.confirmed_codex_quota());
+    saved.native_recovery_turn = Some("native-turn".into());
+    assert!(saved.confirmed_codex_quota());
 }
 
 #[tokio::test]

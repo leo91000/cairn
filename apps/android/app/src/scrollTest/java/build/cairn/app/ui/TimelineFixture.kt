@@ -1,7 +1,7 @@
 package build.cairn.app.ui
 
+import build.cairn.app.data.ChatEvent
 import build.cairn.app.data.ChatWakeup
-import build.cairn.app.data.RunEvent
 import build.cairn.app.data.TimelineCard
 import build.cairn.contracts.TimelineContent
 import build.cairn.contracts.TimelineNotice
@@ -19,11 +19,11 @@ import kotlinx.serialization.json.longOrNull
  * lifecycle notices. The server's own folding is qualified by the Rust reducer tests and the shared
  * `timeline-corpus.json`, never re-derived here.
  */
-internal fun withTimeline(input: List<RunEvent>): Pair<List<RunEvent>, List<TimelineCard>> {
-    val events = mutableListOf<RunEvent>()
+internal fun withTimeline(input: List<ChatEvent>): Pair<List<ChatEvent>, List<TimelineCard>> {
+    val events = mutableListOf<ChatEvent>()
     val cards = linkedMapOf<String, TimelineCard>()
     var turn = 0L
-    fun card(event: RunEvent, id: String, content: TimelineContent) =
+    fun card(event: ChatEvent, id: String, content: TimelineContent) =
         TimelineCard(
             attempt = 0,
             content = content,
@@ -31,12 +31,12 @@ internal fun withTimeline(input: List<RunEvent>): Pair<List<RunEvent>, List<Time
             id = id,
             position = event.id,
             revision = event.id,
-            runId = event.runId,
+            chatId = event.chatId,
             source = event.id,
             turn = turn,
             updatedAt = event.createdAt,
         )
-    fun notice(event: RunEvent, notice: TimelineNotice) {
+    fun notice(event: ChatEvent, notice: TimelineNotice) {
         cards["notice:${event.id}"] = card(event, "notice:${event.id}", TimelineContent.C(notice))
     }
     val covered =
@@ -172,7 +172,7 @@ internal fun withTimeline(input: List<RunEvent>): Pair<List<RunEvent>, List<Time
 
 /** `timelineEntries` over raw test events, with the stand-in cards above. */
 internal fun fixtureEntries(
-    input: List<RunEvent>,
+    input: List<ChatEvent>,
     chat: Boolean = false,
     pendingWakeup: ChatWakeup? = null,
 ): List<TimelineEntry> {
@@ -185,7 +185,7 @@ private fun timelineOrder(cards: Collection<TimelineCard>) =
 
 /** A live batch as the server sends it: the given events with the cards they produce. */
 internal fun timelineBatch(
-    events: List<RunEvent>,
+    events: List<ChatEvent>,
     state: build.cairn.app.data.LiveState? = null,
     reset: Boolean,
     more: Boolean,
@@ -211,7 +211,7 @@ internal fun timelineCache(
     cursor: Long,
     history: String,
     state: build.cairn.app.data.LiveState,
-    events: List<RunEvent>,
+    events: List<ChatEvent>,
     position: build.cairn.app.data.ReadingPosition? = null,
     oldest: Long = 0,
     hasOlder: Boolean = false,
@@ -231,7 +231,7 @@ internal fun timelineCache(
 
 /** An older history page with the cards that first appeared in it. */
 internal fun timelinePage(
-    events: List<RunEvent>,
+    events: List<ChatEvent>,
     history: String,
     oldest: Long,
     hasOlder: Boolean,

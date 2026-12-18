@@ -1,11 +1,12 @@
 import type { ChatDetail, ChatMessage } from '../../../packages/contracts/chats'
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { describe, expect, it } from 'vitest'
 import {
   chatDelivery,
   chatWaitNotice,
   failureReason,
+  optimisticMessage,
   restoredComposer,
   resumesOnSend,
   returnedMessages,
@@ -30,15 +31,14 @@ function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage 
   }
 }
 
-function chat(messages: ChatMessage[], run: Partial<Run> | null = null, paused = false): ChatDetail {
+function chat(messages: ChatMessage[], execution: Partial<ConversationExecution> | null = null, paused = false): ChatDetail {
   return {
     slug: '',
     revision: '',
     lifecycle: 'active',
     personParticipated: false,
-    sessionRestartRequested: false,
-    canRequestNewSession: false,
     unread: false,
+    environmentExpired: false,
 
     id: 'chat',
     title: 'Chat',
@@ -46,23 +46,22 @@ function chat(messages: ChatMessage[], run: Partial<Run> | null = null, paused =
     agentName: 'Agent',
     projectId: null,
     projectName: null,
-    runId: run?.id ?? null,
     paused,
     createdAt: 1,
     updatedAt: 1,
-    status: run?.status ?? 'idle',
+    status: execution?.status ?? 'idle',
     pendingQuestions: 0,
     pendingSideQuestions: 0,
     canAskSideQuestion: false,
     sideQuestions: [],
     questions: [],
     messages,
-    run: run as Run | null,
+    execution: execution as ConversationExecution | null,
   }
 }
 
 const running = {
-  id: 'run',
+  chatId: 'chat',
   status: 'running' as const,
   chatExecution: {
     attachments: [],
@@ -86,9 +85,9 @@ describe('chat delivery presentation', () => {
     expect(scheduledWakeup(detail)).toBe(detail.wakeup)
     expect(chatDelivery(detail, []).sending).toEqual([])
     for (const status of ['running', 'queued', 'failed'] as const)
-      expect(scheduledWakeup({ ...detail, run: { ...detail.run!, status } })).toBeNull()
+      expect(scheduledWakeup({ ...detail, execution: { ...detail.execution!, status } })).toBeNull()
     expect(scheduledWakeup({ ...detail, paused: true })).toBeNull()
-    expect(scheduledWakeup({ ...detail, lifecycle: 'trash' })).toBeNull()
+    expect(scheduledWakeup({ ...detail, lifecycle: 'deleted' })).toBeNull()
     expect(scheduledWakeup({ ...detail, wakeup: null })).toBeNull()
   })
   it('keeps follow-ups queued behind a scheduled wait', () => {
@@ -104,6 +103,27 @@ describe('chat delivery presentation', () => {
     expect(chatDelivery(detail, [])).toEqual({ sending: [], queued: [detail.messages[0]] })
     expect(chatDelivery({ ...detail, wakeup: null }, []).sending[0].message.id).toBe('next')
   })
+  it('keeps follow-ups editable while a stopped wait still owns the queue', () => {
+    const detail = chat([message('next')], { ...running, status: 'cancelled' })
+    detail.wakeup = {
+      id: 'wake',
+      messageId: 'first',
+      seconds: 420,
+      reason: 'Wait for CI',
+      createdAt: 1,
+      wakeAt: 420001,
+    }
+    for (const state of ['stopping', 'environment_lost'] as const) {
+      const waitResume = {
+        wakeupId: detail.wakeup.id,
+        state,
+        idleSince: 1,
+        requestedAt: 2,
+      }
+      expect(chatDelivery({ ...detail, waitResume }, [])).toEqual({ sending: [], queued: detail.messages })
+      expect(chatDelivery({ ...detail, waitResume: { ...waitResume, wakeupId: 'other' } }, []).sending[0].message.id).toBe('next')
+    }
+  })
   it('explains a required Claude reconnection without claiming the queued agent has started', () => {
     const detail = chat([message('first', { status: 'sending' })], {
       ...running,
@@ -111,32 +131,71 @@ describe('chat delivery presentation', () => {
       accountWaitReason: 'Reconnect your Claude Code account in Connections to continue.',
       accountRequired: 'claude',
     })
-    expect(chatWaitNotice(detail.run)).toEqual({ account: 'Claude Code', message: 'Reconnect your Claude Code account in Connections to continue. Your message is saved and will be sent then.' })
-    expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for a Claude Code account')
-    detail.run!.status = 'running'
-    expect(chatWaitNotice(detail.run)).toBeNull()
-    expect(chatDelivery(detail, []).sending[0].label).toBe('Starting agent…')
+    expect(chatWaitNotice(detail.execution)).toEqual({ account: 'Claude Code', message: 'Reconnect your Claude Code account in Connections to continue. Your message is saved and will be sent then.' })
+    expect(chatDelivery(detail, []).sending[0]).toMatchObject({ label: 'Waiting for a Claude Code account', held: true })
+    detail.execution!.status = 'running'
+    expect(chatWaitNotice(detail.execution)).toBeNull()
+    expect(chatDelivery(detail, []).sending[0]).toEqual({ message: detail.messages[0], label: '' })
   })
   it('preserves other waiting reasons without offering an unrelated reconnection', () => {
     const detail = chat([message('first')], { ...running, status: 'queued', accountWaitReason: 'Waiting for the previous execution to stop before recovery.' })
-    expect(chatWaitNotice(detail.run)).toEqual({ account: null, message: detail.run!.accountWaitReason })
-    expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for the agent…')
-    expect(chatWaitNotice({ ...detail.run!, accountWaitReason: '' })).toBeNull()
+    expect(chatWaitNotice(detail.execution)).toEqual({ account: null, message: detail.execution!.accountWaitReason })
+    expect(chatDelivery(detail, []).sending[0]).toEqual({ message: detail.messages[0], label: '', held: true })
+    expect(chatWaitNotice({ ...detail.execution!, accountWaitReason: '' })).toBeNull()
   })
   it('puts the first idle send in the transcript while later messages wait', () => {
     const result = chatDelivery(chat([message('first'), message('next')]), [])
-    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['first', 'Sending…']])
+    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['first', '']])
     expect(result.queued.map(item => item.id)).toEqual(['next'])
   })
   it('keeps a dispatched initial message out of the queue while starting the agent', () => {
     const result = chatDelivery(chat([message('first', { status: 'sending' }), message('next')], running), [])
-    expect(result.sending[0].label).toBe('Starting agent…')
+    expect(result.sending[0].label).toBe('')
     expect(result.queued.map(item => item.id)).toEqual(['next'])
   })
   it('keeps normal follow-ups queued but shows steering delivery in the transcript', () => {
     const result = chatDelivery(chat([message('first', { status: 'delivered' }), message('next'), message('steer', { mode: 'steer', status: 'sending' })], running), [])
-    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['steer', 'Sending to agent…']])
+    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['steer', 'Waiting for the agent']])
     expect(result.queued.map(item => item.id)).toEqual(['next'])
+  })
+  it('does not re-add a send resolved on another device while disconnected', () => {
+    for (const status of ['queued', 'sending'] as const) {
+      const outgoing = message('s')
+      const pending = optimisticMessage(outgoing, chat([message('s', { status })], running))
+      expect(pending).toBeNull()
+      expect(chatDelivery(chat([], running), [], pending).sending).toEqual([])
+    }
+  })
+  it('retires a local send even when reconnect skips every intermediate row', () => {
+    const outgoing = message('s')
+    const snapshot = chat([], running)
+    expect(optimisticMessage(outgoing, snapshot)).toBe(outgoing)
+    const resolved = { ...snapshot, resolvedDeliveryIds: [outgoing.id] }
+    expect(optimisticMessage(outgoing, resolved)).toBeNull()
+    expect(chatDelivery(resolved, [], outgoing).sending).toEqual([])
+  })
+  it('shows Stop even while waiting to fence a disconnected node', () => {
+    const stopping = chat([], {
+      ...running,
+      status: 'queued',
+      recoveryPending: true,
+      cancelRequestedAt: 1,
+    }).execution!
+    expect(chatWaitNotice({ ...stopping, nodeState: 'waiting-for-node' })?.message).toContain('Stop requested')
+    expect(chatWaitNotice({ ...stopping, accountWaitReason: 'Cairn will retry automatically.' })?.message).toContain('Stop requested')
+  })
+  it('explains a pending steer until the agent acknowledges it', () => {
+    const steer = message('s', { mode: 'steer', status: 'sending' })
+    const detail = chat([steer], { ...running, provider: 'claude' })
+    expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for Claude Code')
+    expect(chatDelivery(detail, [], null, true).sending[0].label).toContain('subagent')
+    expect(chatDelivery(detail, [{ content: { kind: 'userMessage', messageId: 's' } } as TimelineEntry]).sending).toEqual([])
+    const offline = { ...detail.execution!, status: 'queued', nodeState: 'waiting-for-node' } as const
+    expect(chatWaitNotice(offline)?.message).toContain('automatically')
+    const expired = chatWaitNotice({ ...offline, recoveryPending: true, accountWaitReason: 'Time limit reached.' })
+    expect(expired?.message).toContain('Time limit reached.')
+    expect(expired?.message).not.toContain('retry')
+    expect(chatWaitNotice({ ...offline, recoveryPending: true, accountWaitReason: 'Waiting for the previous VM to stop.' })?.message).toContain('automatically')
   })
   it('does not present paused messages as an ongoing send', () => {
     const detail = chat([message('next')], null, true)
@@ -156,7 +215,7 @@ describe('chat delivery presentation', () => {
     expect(chatDelivery(chat([message('first', { status: 'sending' })], running), [], outgoing).sending).toHaveLength(1)
     const cards: TimelineEntry[] = [{
       id: 'user:1',
-      runId: 'run',
+      chatId: 'chat',
       position: 1,
       revision: 1,
       source: 1,

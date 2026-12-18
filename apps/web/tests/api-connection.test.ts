@@ -5,6 +5,7 @@ import {
   it,
   vi,
 } from 'vitest'
+import { effectScope } from 'vue'
 
 vi.mock('../src/installation-transport', () => ({
   InstallationTransport: class {
@@ -14,12 +15,14 @@ vi.mock('../src/installation-transport', () => ({
     request(_path: string, url: string, options: RequestInit) { return fetch(url, options) }
   },
 }))
-vi.mock('../src/history-cache', () => ({ clearHistoryCache: async () => {}, clearEarlierHistory: () => {} }))
+vi.mock('../src/history-cache', () => ({ clearHistoryCache: async () => {} }))
 
 const request = vi.fn()
+let workspace: ReturnType<typeof effectScope>
 let client: typeof import('../src/api')
 
 beforeEach(async () => {
+  workspace = effectScope()
   vi.resetModules()
   vi.useFakeTimers()
   request.mockReset()
@@ -34,6 +37,7 @@ beforeEach(async () => {
   })
 })
 afterEach(() => {
+  workspace.stop()
   client.state.authenticated = false
   vi.clearAllTimers()
   vi.useRealTimers()
@@ -45,6 +49,14 @@ function json(value: unknown, status = 200) {
 }
 
 function successful(url: string) {
+  if (url.endsWith('/agents'))
+    return json({ agents: [] })
+  if (url.endsWith('/projects'))
+    return json({ projects: [] })
+  if (url.endsWith('/mcps'))
+    return json({ mcps: [] })
+  if (url.endsWith('/usable-agents'))
+    return json({ agentIds: [] })
   return json(url.endsWith('/overview') || url.endsWith('/settings') ? {} : [])
 }
 
@@ -175,7 +187,7 @@ it('keeps retries bounded when one list stays unavailable while probes succeed',
   expect(request.mock.calls.filter(([url]) => url.endsWith('/projects'))).toHaveLength(0)
   down = false
   await vi.advanceTimersByTimeAsync(1000)
-  await expect(result).resolves.toEqual([])
+  await expect(result).resolves.toEqual({ agents: [] })
 })
 
 it('reconciles an uncertain mutation once even if a list needs several recovery probes', async () => {
@@ -346,4 +358,334 @@ it('does not request owner MCP connections for a member', async () => {
   await client.refreshMcps()
   expect(request).not.toHaveBeenCalled()
   expect(client.state.mcps).toEqual([])
+})
+
+it('shows recovered agents even if another workspace list failed during the outage', async () => {
+  const agents = [{ id: 'existing' }]
+  let down = true
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/agents'))
+      return down ? json({ error: 'Installation unavailable' }, 503) : json({ agents })
+    if (url.endsWith('/mcps'))
+      return json({ error: 'Too many requests' }, 429)
+    return successful(url)
+  })
+
+  await expect(client.refresh()).rejects.toMatchObject({ status: 429 })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.connectionLost).toBe(true)
+  down = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.connectionLost).toBe(false)
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/agents'))).toHaveLength(2)
+  expect(client.state.agents).toEqual(agents)
+})
+
+it('reloads a mounted workspace after reauthentication and ignores the previous session’s late replies', async () => {
+  const previous = Promise.withResolvers<Response>()
+  const agents = [{ id: 'new' }]
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/agents'))
+      return client.state.csrf === 'fixture' ? previous.promise : json({ agents })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.agents.phase).toBe('loading')
+  client.state.csrf = 'renewed'
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.agents).toEqual(agents)
+  expect(client.listStatus.agents.phase).toBe('ready')
+
+  previous.resolve(json({ error: 'Old session' }, 401))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.authenticated).toBe(true)
+  expect(client.listStatus.agents.phase).toBe('ready')
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('reloads all lists after an offline installation comes back and keeps newer results', async () => {
+  const previous = Promise.withResolvers<Response>()
+  let online = false
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/projects') && !online)
+      return previous.promise
+    if (online) {
+      for (const key of ['agents', 'projects', 'mcps']) {
+        if (url.endsWith(`/${key}`))
+          return json({ [key]: [{ id: key }] })
+      }
+
+      if (url.endsWith('/skills'))
+        return json([{ name: 'review' }])
+    }
+
+    return successful(url)
+  })
+
+  client.state.installationOnline = false
+  workspace.run(client.useWorkspaceRefresh)
+  client.state.installationOnline = true
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.agents.phase).toBe('ready')
+  expect(client.state.agents).toEqual([])
+  client.state.installationOnline = false
+  await vi.advanceTimersByTimeAsync(0)
+  client.checkResourceList('agents')
+  expect(client.listStatus.agents.phase).toBe('loading')
+  online = true
+  client.state.installationOnline = true
+  await vi.advanceTimersByTimeAsync(0)
+  previous.resolve(json({ projects: [] }))
+  await vi.advanceTimersByTimeAsync(0)
+
+  expect(client.state.agents).toEqual([{ id: 'agents' }])
+  expect(client.state.projects).toEqual([{ id: 'projects' }])
+  expect(client.state.mcps).toEqual([{ id: 'mcps' }])
+  expect(client.state.skills).toEqual([{ name: 'review' }])
+})
+
+it('refreshes settled lists once when a probe succeeds and joins the pending reads', async () => {
+  let down = true
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/agents') && down)
+      return json({ error: 'Installation unavailable' }, 503)
+    return successful(url)
+  })
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/agents'))).toHaveLength(4)
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/projects'))).toHaveLength(2)
+  expect(client.state.connectionLost).toBe(true)
+  expect(client.listStatus.agents.phase).toBe('loading')
+  expect(client.listStatus.projects.phase).toBe('ready')
+  expect(client.listStatus.mcps.phase).toBe('ready')
+  down = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('clears the previous account’s lists and only reloads those available to a member', async () => {
+  request.mockImplementation((url: string) => url.endsWith('/mcps') ? json({ mcps: [{ id: 'private' }] }) : successful(url))
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.mcps).toHaveLength(1)
+
+  client.state.authenticated = false
+  expect(client.state.mcps).toEqual([])
+  expect(client.state.workspaceLoaded).toBe(false)
+  request.mockClear()
+  client.state.accountId = 'member'
+  client.state.installationRole = 'member'
+  client.state.authenticated = true
+  await vi.advanceTimersByTimeAsync(0)
+  expect(request.mock.calls.some(([url]) => url.endsWith('/mcps'))).toBe(false)
+  expect(client.state.usableAgents).toEqual([])
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('checks a cached empty list on entry and shares the read until it succeeds', async () => {
+  const agents = [{ id: 'existing' }]
+  request.mockResolvedValueOnce(json({ agents: [] })).mockResolvedValueOnce(json({ agents }))
+  await client.refreshAgentList()
+  expect(client.listStatus.agents.phase).toBe('ready')
+  client.checkResourceList('agents')
+  client.checkResourceList('agents')
+  expect(client.listStatus.agents.phase).toBe('loading')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.agents).toEqual(agents)
+  expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('still signs out on a current session’s 401', async () => {
+  request.mockResolvedValueOnce(json({ error: 'Expired' }, 401))
+  await expect(client.refreshAgentList()).rejects.toMatchObject({ status: 401 })
+  expect(client.state.authenticated).toBe(false)
+})
+
+it('keeps the retry prompt when a pre-outage empty response arrives after a failed reload', async () => {
+  const previous = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(previous.promise)
+  request.mockResolvedValueOnce(json({ error: 'Could not load agents' }, 500))
+  const pending = client.refreshAgentList()
+  await expect(client.refreshAgentList()).rejects.toMatchObject({ status: 500 })
+  previous.resolve(json({ agents: [] }))
+  await pending
+  expect(client.listStatus.agents).toEqual({ phase: 'error', message: 'Could not load agents' })
+})
+
+it('replaces an outstanding pre-outage read when a different list reconnects', async () => {
+  const previous = Promise.withResolvers<Response>()
+  const agents = [{ id: 'existing' }]
+  let down = true
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/agents'))
+      return down ? previous.promise : json({ agents })
+    if (url.endsWith('/projects') && down)
+      return json({ error: 'Installation unavailable' }, 503)
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.connectionLost).toBe(true)
+  down = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.agents).toEqual(agents)
+
+  previous.resolve(json({ agents: [] }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.agents).toEqual(agents)
+})
+
+it('rechecks settled lists after another outage during recovery', async () => {
+  let probes = 0
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/overview'))
+      probes++
+    if (url.endsWith('/projects') && probes < 2)
+      return json({ error: 'Installation unavailable' }, 503)
+    if (url.endsWith('/agents'))
+      return probes < 2 ? json({ error: 'Try later' }, 500) : json({ agents: [{ id: 'existing' }] })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(client.state.connectionLost).toBe(false)
+  expect(client.state.agents).toEqual([{ id: 'existing' }])
+  expect(client.listStatus.agents.phase).toBe('ready')
+})
+
+it('refreshes healthy lists on a second outage even while one endpoint keeps retrying', async () => {
+  let available = false
+  let projectsDown = true
+  request.mockImplementation((url: string) => {
+    if ((url.endsWith('/projects') && projectsDown) || (url.endsWith('/settings') && !available))
+      return json({ error: 'Installation unavailable' }, 503)
+    if (url.endsWith('/agents') && available)
+      return json({ agents: [{ id: 'existing' }] })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(1000)
+  const settings = client.api('/settings')
+  await vi.advanceTimersByTimeAsync(0)
+  available = true
+  await vi.advanceTimersByTimeAsync(1000)
+  await settings
+  expect(client.state.agents).toEqual([{ id: 'existing' }])
+
+  projectsDown = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('keeps the open MCP visible during session renewal even when reloading fails', async () => {
+  const mcps = [{ id: 'editing' }]
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/mcps'))
+      return client.state.csrf === 'fixture' ? json({ mcps }) : json({ error: 'Try later' }, 500)
+    return successful(url)
+  })
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  client.state.csrf = 'renewed'
+  expect(client.state.mcps).toEqual(mcps)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.mcps.phase).toBe('error')
+  expect(client.state.mcps).toEqual(mcps)
+})
+
+it('refreshes after a successful probe even when the original read was cancelled', async () => {
+  let available = false
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/settings'))
+      return json({ error: 'Installation unavailable' }, 503)
+    if (url.endsWith('/agents') && available)
+      return json({ agents: [{ id: 'existing' }] })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  const controller = new AbortController()
+  const pending = client.api('/settings', { signal: controller.signal })
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  await vi.advanceTimersByTimeAsync(0)
+  controller.abort()
+  await rejected
+  available = true
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.agents).toEqual([{ id: 'existing' }])
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/settings'))).toHaveLength(1)
+})
+
+it('bounds retries when two lists are unavailable at different speeds', async () => {
+  let down = true
+  request.mockImplementation(async (url: string) => {
+    if (url.endsWith('/projects'))
+      await new Promise(resolve => setTimeout(resolve, 1500))
+    if (down && (url.endsWith('/projects') || url.endsWith('/agents')))
+      return json({ error: 'Installation unavailable' }, 503)
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(10000)
+  const reads = (path: string) => request.mock.calls.filter(([url]) => url.endsWith(path)).length
+  expect(reads('/projects')).toBeLessThanOrEqual(7)
+  expect(reads('/agents')).toBe(11)
+  expect(reads('/skills')).toBeLessThanOrEqual(3)
+  down = false
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('lets a post-save refresh follow the successful replacement after going back online', async () => {
+  let down = false
+  request.mockImplementation((url: string) => down
+    ? json({ error: 'Installation unavailable' }, 503)
+    : successful(url))
+  client.state.installationOnline = true
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+
+  down = true
+  const saved = expect(client.refresh()).resolves.toBeUndefined()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.connectionLost).toBe(true)
+  client.state.installationOnline = false
+  await vi.advanceTimersByTimeAsync(0)
+  down = false
+  client.state.installationOnline = true
+  await Promise.all([saved, vi.advanceTimersByTimeAsync(1000)])
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('checks reachable lists even when the browser still reports offline', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('window', events)
+  vi.stubGlobal('navigator', { onLine: false })
+  client.state.installationOnline = true
+  request.mockImplementation(successful)
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.agents.phase).toBe('ready')
+
+  events.dispatchEvent(new Event('offline'))
+  expect(client.listStatus.agents.phase).toBe('error')
+  client.checkResourceList('agents')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.agents.phase).toBe('ready')
+
+  client.state.installationOnline = false
+  await vi.advanceTimersByTimeAsync(0)
+  client.state.installationOnline = true
+  await vi.advanceTimersByTimeAsync(0)
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/agents'))).toHaveLength(3)
+  expect(client.listStatus.agents.phase).toBe('ready')
 })

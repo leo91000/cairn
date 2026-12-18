@@ -80,6 +80,14 @@ destination reservations while preserving retained disks and source fencing.
 This includes preparation failures after a move transferred its reservation but
 before the destination worker claimed it; cleanup still requires confirmed fencing.
 
+When investigating a failed wait, check the timeline before the final error.
+An interruption during job observation can trigger environment closure. If the
+controller then reports a finalization failure for that same attempt, recovery
+gives it precedence over the earlier outcome. “Native disk cleanup is still in
+progress; ownership retained.” is the controller’s pending cleanup receipt.
+Ownership remains fenced until retirement is confirmed. The earlier event
+identifies what interrupted the wait.
+
 ## Diagnostics
 
 The default `cairn_performance=info` filter records `operation=node_heartbeat`
@@ -96,4 +104,4 @@ budget and native mode scenarios. Cursor tests cover reconnect boundaries,
 partial records and explicit completion. Worker tests cover durable observations,
 confirmed completion, cancellation, deadlines and replay ceilings. These synthetic
 checks do not establish production recovery; native runtime qualification requires
-disposable KVM/ublk infrastructure.
+a disposable systemd host with a project-quota filesystem.

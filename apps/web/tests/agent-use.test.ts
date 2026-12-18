@@ -5,6 +5,7 @@ import {
   accessSummary,
   canDirectChat,
   canUseAgent,
+  chatAccessList,
   defaultAgent,
   readOnlyNotice,
   withAccess,
@@ -27,6 +28,17 @@ it('directs a delegated task through its requesting conversation while it exists
   expect(canDirectChat([reviewer], delegated, [])).toBe(false)
   expect(canDirectChat([writer], delegated, [])).toBe(true)
   expect(canDirectChat([], { agentId: writer, requestedBy: null }, [requesting])).toBe(false)
+})
+
+it('directs a delegated opening through its current requester before the list arrives', () => {
+  const delegated = { agentId: writer, requestedBy: { chatId: 'parent', requestId: null } }
+  const saved = [{ id: 'parent', agentId: reviewer, agentName: 'Reviewer' }]
+  const current = chatAccessList([], 'parent', { listPending: true, requesterAgentId: reviewer })
+  expect(canDirectChat([reviewer], delegated, current)).toBe(true)
+  expect(canDirectChat([], delegated, current)).toBe(false)
+  const removed = chatAccessList(saved, undefined, { listPending: true })
+  expect(canDirectChat([reviewer], delegated, removed)).toBe(false)
+  expect(chatAccessList(saved, 'parent', {})).toBe(saved)
 })
 
 it('starts new conversations on Main only when it is usable', () => {

@@ -19,7 +19,7 @@ installation grant inside the merge transaction, after waiting for worker and
 database locks. There is no new web or Android control in this change.
 
 The transaction transfers every source task, including archived tasks, and every
-conversation, including trash. It changes stored run profile IDs so failed or
+conversation, including deleted ones awaiting cleanup. It changes stored run profile IDs so failed or
 stopped sessions can still resume. Run IDs, messages, events, workspaces, selected
 engine, model, instructions and effective access are preserved. Legacy access
 snapshots are made explicit before changing their identity. The destination
@@ -62,5 +62,5 @@ The audit records the original
 profile identity, while saved snapshots keep the original name and settings.
 
 Integration coverage exercises the owner API, both MCP interfaces and their
-authorization, archived and trash references, session resumption and reopening
+authorization, archived and deleted references, session resumption and reopening
 the database, retained live grants, blocked cases and transaction rollback.

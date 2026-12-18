@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Account } from '../../../../packages/contracts/accounts'
-import type { RunListItem } from '../../../../packages/contracts/contracts'
+import type { Chat } from '../../../../packages/contracts/chats'
 import type { AccountsState } from '../accounts'
 import { computed, ref, watch } from 'vue'
 import { generalWindows, providers, remainingPercent } from '../../../../packages/contracts/accounts'
@@ -28,7 +28,7 @@ const props = defineProps<{ account: Account, accounts: AccountsState }>()
 const emit = defineEmits<{ close: [], reconnect: [] }>()
 const name = ref(props.account.name)
 const removing = ref(false)
-const runs = ref<RunListItem[]>([])
+const activeChats = ref<Chat[]>([])
 const quota = computed(() => props.account.antigravityQuota)
 const quotaPrerequisite = computed(() => {
   if (props.account.state === 'error')
@@ -51,17 +51,17 @@ const general = computed(() => generalWindows(props.account.usage))
 const others = computed(() => (props.account.usage?.windows ?? []).filter(window => window.models.length))
 const paused = computed(() => props.account.status === 'paused')
 const busy = computed(() => props.accounts.busy.value)
-const running = computed(() => props.account.activeRunIds)
+const running = computed(() => props.account.activeChatIds)
 const provider = computed(() => providers[props.account.provider])
 watch(() => props.account.name, value => (name.value = value))
 watch(() => running.value.join(), async () => {
   if (!running.value.length) {
-    runs.value = []
+    activeChats.value = []
     return
   }
 
-  const active = await api<RunListItem[]>('/runs?status=running&limit=100').catch(() => [])
-  runs.value = active.filter(run => running.value.includes(run.id))
+  const chats = await api<Chat[]>('/chats').catch(() => [])
+  activeChats.value = chats.filter(chat => running.value.includes(chat.id))
 }, { immediate: true })
 
 async function rename() {
@@ -192,13 +192,13 @@ const note = computed(() => {
         <RouterLink
           v-for="id in running"
           :key="id"
-          :to="`/runs/${id}`"
+          :to="`/chats/${activeChats.find(chat => chat.id === id)?.slug || id}`"
           class="mt-2 flex items-center gap-2.5 rounded-xl bg-inset px-3 py-2.5 text-sm text-ink hover:bg-hover"
           @click="emit('close')"
         >
-          <AgentAvatar :name="runs.find(run => run.id === id)?.agentName || 'Agent'" :size="24" working />
-          <span class="min-w-0 flex-1 truncate">{{ runs.find(run => run.id === id)?.taskName || 'Run' }}</span>
-          <span class="shrink-0 text-2xs text-muted">{{ runs.find(run => run.id === id)?.agentName }}</span>
+          <AgentAvatar :name="activeChats.find(chat => chat.id === id)?.agentName || 'Agent'" :size="24" working />
+          <span class="min-w-0 flex-1 truncate">{{ activeChats.find(chat => chat.id === id)?.title || 'Conversation' }}</span>
+          <span class="shrink-0 text-2xs text-muted">{{ activeChats.find(chat => chat.id === id)?.agentName }}</span>
         </RouterLink>
       </section>
 

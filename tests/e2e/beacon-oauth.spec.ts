@@ -120,7 +120,7 @@ test('Google and GitHub reuse an account, manage sign-in methods and preserve cl
     denyNextAuthorization = true
     await page.getByRole('button', { name: 'Continue with Google' }).click()
     await expect(page.getByRole('alert')).toContainText('Sign-in was cancelled')
-    expect((await page.context().cookies(url)).some(cookie => cookie.name === 'cairn_oauth')).toBe(false)
+    expect((await page.context().cookies(url)).some(cookie => cookie.name.startsWith('cairn_oauth'))).toBe(false)
     failNextToken = true
     await page.getByRole('button', { name: 'Continue with Google' }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in provider unavailable' })).toBeVisible()

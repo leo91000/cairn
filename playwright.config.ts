@@ -107,8 +107,19 @@ export default defineConfig({
     { name: 'layout-chromium-scrolling', testMatch: 'scrolling.spec.ts' },
     // Opt-in measurement (CAIRN_MEASURE_OPENING=1), outside the CI groups.
     { name: 'measure-opening', testMatch: 'opening-measurement.spec.ts' },
+    {
+      name: process.env.CAIRN_MEASURE_WEB === '1' ? 'measure-web' : 'journeys-web-latency',
+      testMatch: 'web-latency.spec.ts',
+      metadata: { emptyWorkspace: true },
+      use: { viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' },
+    },
     { name: 'layout-webkit-scrolling', testMatch: 'scrolling.spec.ts', use: { browserName: 'webkit' } },
-    { name: 'journeys', testMatch: ['workspace.spec.ts', 'local-login-retirement.spec.ts'], grepInvert: /appearance follows|dark appearance settings/ },
+    {
+      name: 'journeys',
+      testMatch: ['workspace.spec.ts', 'local-login-retirement.spec.ts'],
+      grepInvert: /appearance follows|dark appearance settings/,
+      metadata: { emptyWorkspace: true },
+    },
     { name: 'journeys-appearance', testMatch: 'workspace.spec.ts', grep: /appearance follows|dark appearance settings/ },
     { name: 'journeys-accounts', testMatch: 'accounts.spec.ts' },
     { name: 'layout-webkit-accounts', testMatch: 'accounts.spec.ts', use: { browserName: 'webkit', isMobile: true, hasTouch: true } },

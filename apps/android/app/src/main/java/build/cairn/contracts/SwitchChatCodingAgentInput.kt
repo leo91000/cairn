@@ -9,13 +9,11 @@ data class SwitchChatCodingAgentInput(
     val chatId: String,
     val provider: String,
     val requestId: String,
-    val runId: String,
     val turnId: String,
 ) {
     init {
         java.util.UUID.fromString(chatId)
         require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
         java.util.UUID.fromString(requestId)
-        java.util.UUID.fromString(runId)
     }
 }

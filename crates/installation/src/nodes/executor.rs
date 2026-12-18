@@ -244,7 +244,7 @@ impl Executor {
         }
         let root = data.join("runs").join(text(&plan, "runId"));
         timing.next("lease");
-        grant_lease(&session, &data, &plan, &stop).await?;
+        grant_lease(&session, &data, &stop).await?;
         let home = root
             .join("home")
             .join(super::workspace::provider_home(&plan));
@@ -325,7 +325,6 @@ impl Executor {
         path: &str,
         body: &[u8],
     ) -> Result<Option<super::coordination::Operation>> {
-        // The relay validates the query and forwards it separately to the controller.
         let path = path.split_once('?').map_or(path, |(path, _)| path);
         let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
         if let ["runs", attempt, "projects", project] = parts.as_slice() {
@@ -358,19 +357,25 @@ impl Executor {
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()
         {
-            let request: crate::background_jobs::protocol::Request = serde_json::from_slice(body)?;
-            if matches!(
-                request,
-                crate::background_jobs::protocol::Request::ResumeTurn { .. }
-            ) {
+            use crate::background_jobs::protocol::{Request, resume_paused_by_storage};
+            let request: Request = serde_json::from_slice(body)?;
+            if let Request::ResumeTurn {
+                plan: continuation, ..
+            } = request
+            {
+                let staging_error = |error: Error| {
+                    if self.native
+                        && error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL)
+                    {
+                        // This refusal precedes the local controller request.
+                        resume_paused_by_storage()
+                    } else {
+                        error
+                    }
+                };
                 let plan: Value = serde_json::from_slice(
                     &tokio::fs::read(plan_path(&self.data, attempt)).await?,
                 )?;
-                if plan["environmentProtocol"] != 1 {
-                    return Err(Error::conflict(
-                        "Environment does not support continuation.",
-                    ));
-                }
                 let _guard = self.preparation.lock(text(&plan, "runId")).await;
                 let home = self
                     .data
@@ -385,7 +390,45 @@ impl Executor {
                     json!({"kind":"runtime"}),
                     &home,
                 )
-                .await?;
+                .await
+                .map_err(staging_error)?;
+                // The first input travels in ResumeTurn, outside messages.json.
+                // The regular steer poll may never observe a change for this turn.
+                if self.native
+                    && let Some(files) = continuation["chat"]["execution"]["attachments"].as_array()
+                    && !files.is_empty()
+                {
+                    let inbox = self
+                        .data
+                        .join("runs")
+                        .join(text(&plan, "runId"))
+                        .join("chat-input");
+                    seed(
+                        client,
+                        master,
+                        token,
+                        attempt,
+                        json!({"kind":"inbox", "turnAttachments": files}),
+                        &inbox,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
+                            return resume_paused_by_storage();
+                        }
+                        tracing::warn!(attempt, %error, "Attachment staging refused before dispatch");
+                        Error::coded(
+                            502,
+                            crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE,
+                            "Attachments could not be prepared before starting the turn.",
+                        )
+                    })?;
+                    tracing::debug!(
+                        attempt,
+                        files = files.len(),
+                        "Retained turn attachments ready"
+                    );
+                }
                 let descriptor = fetch(
                     client,
                     master,
@@ -394,7 +437,8 @@ impl Executor {
                     "plan",
                     &json!({"credentialsOnly":true}),
                 )
-                .await?
+                .await
+                .map_err(staging_error)?
                 .json::<Value>()
                 .await
                 .map_err(Error::internal)?;
@@ -613,17 +657,11 @@ async fn stage_plan(
     plan["nodeLeaseRequired"] = true.into();
 
     check_preparing(stop)?;
-    let path = plan_path(data, &session.attempt);
-    let bytes = serde_json::to_vec(&plan)?;
-    if plan["backend"] == "native" && plan["requireRetainedWorkspaceAttempt"].is_string() {
-        // A guarded launch can be stopped after preparation is acknowledged
-        // but before registration. Keep its binding across power loss, even
-        // when this is the first plan in the node's import directory.
-        crate::native::atomic_write(&path, &bytes).await?;
-        tokio::fs::File::open(data).await?.sync_all().await?;
-    } else {
-        crate::skills::atomic_write(&path, &bytes).await?;
-    }
+    crate::skills::atomic_write(
+        &plan_path(data, &session.attempt),
+        &serde_json::to_vec(&plan)?,
+    )
+    .await?;
     drop(publish);
     timing.finish();
     Ok(plan)
@@ -694,18 +732,9 @@ async fn resume_import_directories(plan: &Value, root: &Path) -> Result<()> {
 }
 
 /// Hands the master's first lease to the local controller, minus the time already spent.
-async fn grant_lease(
-    session: &Session,
-    data: &Path,
-    plan: &Value,
-    stop: &CancellationToken,
-) -> Result<()> {
-    let proof = plan.get("requireRetainedWorkspaceAttempt").map_or_else(
-        || json!({}),
-        |attempt| json!({ "retainedWorkspaceAttempt": attempt }),
-    );
+async fn grant_lease(session: &Session, data: &Path, stop: &CancellationToken) -> Result<()> {
     let started = super::boot_ms();
-    let grant = await_preparation(stop, session.json("lease", &proof)).await?;
+    let grant = await_preparation(stop, session.json("lease", &json!({}))).await?;
     let remaining = grant["remainingMs"]
         .as_u64()
         .unwrap_or(0)

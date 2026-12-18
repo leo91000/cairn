@@ -17,7 +17,6 @@ const storage = parse(readFileSync(new URL('../../.github/workflows/ci-storage.y
 const android = parse(readFileSync(new URL('../../.github/workflows/android.yaml', import.meta.url), 'utf8'))
 const pr = parse(readFileSync(new URL('../../.github/workflows/pr.yaml', import.meta.url), 'utf8'))
 const webkitRegression = parse(readFileSync(new URL('../../.github/workflows/webkit-dependency-regression.yaml', import.meta.url), 'utf8'))
-const chatJourneySource = readFileSync(new URL('../../tests/e2e/chats.spec.ts', import.meta.url), 'utf8')
 
 describe('parallel CI coverage', () => {
   it('rejects invalid direct storage qualification inputs before setup', () => {
@@ -140,13 +139,6 @@ describe('parallel CI coverage', () => {
       expect(workflow.on.workflow_dispatch).toBeDefined()
     }
 
-    expect(Object.keys(pr.on).sort()).toEqual(['pull_request', 'push'])
-    expect(pr.on.push.branches).toEqual(['main'])
-    expect(pr.jobs.required.if).toBe('always()')
-    expect(pr.jobs.required.needs).toEqual(['scope', 'quality', 'contracts', 'android', 'browser'])
-    expect(pr.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr quality')).toBe(true)
-    expect(pr.jobs.contracts.steps.some(step => step.run === 'pnpm validate:pr contracts')).toBe(true)
-    expect(pr.jobs.android.steps.some(step => step.run === 'pnpm validate:pr android')).toBe(true)
     expect(quality.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr quality')).toBe(true)
     expect(quality.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr contracts')).toBe(true)
   })
@@ -508,78 +500,23 @@ describe('parallel CI coverage', () => {
     }
   })
 
-  it('keeps the PR browser job conditional, read-only and bounded', () => {
-    const browser = pr.jobs.browser
-    expect(browser.needs).toBe('scope')
-    expect(browser.if).toBe('needs.scope.outputs.browser == \'true\'')
-    expect(browser.permissions).toEqual({ contents: 'read' })
-    expect(browser['timeout-minutes']).toBe(45)
-    const dependencies = browser.steps.find(step => step.name === 'Install the pinned Rust toolchain and build dependencies')
-    expect(dependencies.run).toContain('node scripts/ci/prepare-browser-build-dependencies.mjs')
-    expect(dependencies.run).toContain('--default-toolchain 1.97.1')
-    expect(dependencies.run).not.toContain('apt-get')
-    expect(browser.services.postgres.image).toBe('postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24')
-    expect(browser.services.postgres.env).toEqual({
-      POSTGRES_USER: 'cairn',
-      POSTGRES_PASSWORD: 'test-only',
-      POSTGRES_DB: 'cairn_beacon_test',
+  it('keeps mandatory PR jobs limited to quality and selected contract and Android checks', () => {
+    expect(pr.permissions).toEqual({ contents: 'read' })
+    expect(pr.on).toEqual({ pull_request: null, push: { branches: ['main'] } })
+    expect(Object.keys(pr.jobs).sort()).toEqual(['android', 'contracts', 'quality', 'required', 'scope'])
+    expect(Object.keys(pr.jobs.scope.outputs).sort()).toEqual(['android', 'contracts'])
+    expect(pr.jobs.required).toMatchObject({
+      name: 'PR validation required',
+      needs: ['scope', 'quality', 'contracts', 'android'],
+      if: 'always()',
     })
-    expect(browser.container.image).toBe('mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f')
-
-    const build = browser.steps.find(step => step.name === 'Build the manager fixtures and web assets')
-    expect(build.run.trim().split('\n').map(line => line.trim())).toEqual([
-      'cargo build --locked -p cairn-installation --bin cairn --example worker_fixture --example browser_fixture',
-      'cargo build --locked -p cairn-beacon --bin cairn-beacon --example beacon_sql_fixture',
-      'VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm exec vite build --config apps/web/vite.config.ts',
-    ])
-
-    const ruleHistoryJourneys = browser.steps.find(step => step.name === 'Run rule editor and history journeys')
-    expect(ruleHistoryJourneys['timeout-minutes']).toBe(7)
-
-    const existingRuleEditorJourneys = browser.steps.find(step => step.name === 'Run existing rule editor journeys')
-    expect(existingRuleEditorJourneys['timeout-minutes']).toBe(7)
-
-    const deliverableJourneys = browser.steps.find(step => step.name === 'Run deliverable preview and sharing journeys')
-    expect(deliverableJourneys['timeout-minutes']).toBe(15)
-
-    const journey = browser.steps.find(step => step.name === 'Run the saved-chat resume journey')
-    expect(journey['timeout-minutes']).toBe(10)
-    expect(journey.run).toBe('pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts --grep \'same-provider quota resume\' --workers=1 --fail-on-flaky-tests')
-    const grep = journey.run.match(/--grep '([^']+)'/)?.[1]
-    const project = journey.run.match(/--project=([^ ]+)/)?.[1]
-    const testFile = journey.run.match(/ (tests\/e2e\/chats\.spec\.ts) --grep/)?.[1]
-    expect(grep).toBe('same-provider quota resume')
-    expect(project).toBe('journeys-chats')
-    expect(testFile).toBe('tests/e2e/chats.spec.ts')
-
-    const resumeTitles = [...chatJourneySource.matchAll(/^test\('([^']+)'/gm)]
-      .map(([, title]) => title)
-      .filter(title => title.startsWith('same-provider quota resume'))
-    expect(resumeTitles).toEqual([
-      'same-provider quota resume submits the saved turn with the picker-applied speed',
-      'same-provider quota resume retries a prelaunch turn without selection',
-      'same-provider quota resume preserves an inherited blank model',
-      'same-provider quota resume submits the changed model default and unchanged saved effort',
-    ])
-
-    const matches = new RegExp(grep)
-    for (const title of resumeTitles) {
-      const combinedTitle = `${project} ${testFile} ${title}`
-      expect(matches.test(combinedTitle), title).toBe(true)
+    for (const name of ['contracts', 'android']) {
+      expect(pr.jobs[name].needs).toBe('scope')
+      expect(pr.jobs[name].if).toBe(`needs.scope.outputs.${name} == 'true'`)
+      expect(pr.jobs[name].steps.some(step => step.run === `pnpm validate:pr ${name}`)).toBe(true)
     }
 
-    expect(matches.test(`${project} ${testFile} unrelated chat case`)).toBe(false)
-
-    const uploads = browser.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'))
-    expect(uploads).toHaveLength(1)
-    expect(uploads[0].if).toBe('always()')
-    expect(uploads[0].with.path.trim().split('\n').map(path => path.trim())).toEqual([
-      'playwright-report/',
-      'test-results/',
-    ])
-    expect(uploads[0].with['retention-days']).toBe(14)
-    expect(browser.steps.some(step => step.uses?.startsWith('docker/build-push-action@'))).toBe(false)
-    expect(browser.environment).toBeUndefined()
+    expect(pr.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr quality')).toBe(true)
   })
 
   it('keeps every split validation in the image publication gate', () => {
@@ -636,19 +573,6 @@ describe('parallel CI coverage', () => {
     expect(runInNewContext(expression, { ...context, validationOnly: false })).toBe('pr-base')
   })
 
-  it('prepares the kernel driver before the native device observation test', () => {
-    const steps = quality.jobs.backend.steps
-    const driver = steps.findIndex(step => step.name === 'Prepare ublk for native device observation qualification')
-    const probe = steps.findIndex(step => step.run?.includes(`node "\${CI_DIAGNOSTIC_BACKEND_NAMESPACE:-scripts/ci/test-native-namespace.mjs}" --sudo`))
-    expect(driver).toBeGreaterThan(-1)
-    expect(probe).toBeGreaterThan(driver)
-    expect(steps[driver].uses).toBe('./.github/actions/ensure-ublk')
-    const action = parse(readFileSync(new URL('../../.github/actions/ensure-ublk/action.yaml', import.meta.url), 'utf8'))
-    const script = action.runs.steps.map(step => step.run ?? '').join('\n')
-    expect(script).toContain('sudo modprobe ublk_drv')
-    expect(script).toContain('test -c /dev/ublk-control')
-  })
-
   it('observes capacity around actual cold builds without introducing a cache or writer mode', () => {
     const action = parse(readFileSync(new URL('../../.github/actions/observe-rust-build/action.yaml', import.meta.url), 'utf8'))
     expect(Object.keys(action.inputs)).toEqual(['phase'])
@@ -672,7 +596,7 @@ describe('parallel CI coverage', () => {
   it('observes exact archived native fixtures symmetrically while keeping original binaries and qualification flags', () => {
     const steps = quality.jobs['native-runtime'].steps
     const reference = steps.find(step => step.name === 'Qualify the exact reference on the current disposable host')
-    const candidate = steps.find(step => step.name === 'Qualify local disks, ublk, systemd ownership and crash recovery')
+    const candidate = steps.find(step => step.name === 'Qualify local disks, systemd ownership and crash recovery')
     expect(reference.run).toContain('git archive "$REFERENCE_SHA" scripts/tests deploy/nodes/native-host.py')
     // eslint-disable-next-line no-template-curly-in-string -- literal shell fallback is the provenance contract
     expect(candidate.run).toContain('git archive "${DIAGNOSTIC_CANDIDATE:-HEAD}" scripts/tests deploy/nodes/native-host.py')
@@ -710,7 +634,7 @@ describe('parallel CI coverage', () => {
     expect(consumer.run).not.toMatch(/(?:--filter|--ignore|\s-k\s)/)
     expect(steps.filter(step => step.run?.includes('node scripts/ci/ci-diagnostic-native-build.mjs'))).toHaveLength(1)
     const memoryTests = readFileSync(new URL('./test_native_local_runtime.py', import.meta.url), 'utf8')
-    expect(memoryTests.match(/^\s+def test_/gm)).toHaveLength(3)
+    expect(memoryTests.match(/^\s+def test_/gm)).toHaveLength(2)
   })
 
   it('isolates each diagnostic job even when legacy independent inputs are populated', () => {
@@ -929,7 +853,12 @@ describe('parallel CI coverage', () => {
     const overrides = groups.filter(group => Object.hasOwn(group, 'test-timeout-minutes'))
     expect(overrides.map(group => [group.group, group['test-timeout-minutes']])).toEqual([
       ['journeys-1', 14],
+      ['journeys-3', 14],
+      ['journeys-4', 14],
       ['webkit-1', 14],
+      ['webkit-2', 14],
+      ['webkit-3', 14],
+      ['webkit-4', 14],
     ])
     const executionMinutes = Math.max(...groups.map(group => group['test-timeout-minutes'] ?? 10))
 

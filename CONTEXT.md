@@ -57,7 +57,7 @@ La part de la fenêtre de contexte du modèle qu’occupait la dernière requêt
 _Avoid_ : consommation, usage cumulé
 
 **Carte de timeline** :
-Ce qu’une conversation ou un journal d’exécution affiche d’un ou plusieurs événements, interprété une fois par Cairn : message, réponse de l’agent, avis de cycle, d’erreur ou de nouvelle tentative. Une carte garde son identité quand une réponse s’allonge ou qu’une erreur est réessayée ; les apps la présentent sans relire les événements.
+Ce qu’une conversation affiche d’un ou plusieurs événements, interprété une fois par Cairn : message, réponse de l’agent, avis de cycle, d’erreur ou de nouvelle tentative. Une carte garde son identité quand une réponse s’allonge ou qu’une erreur est réessayée ; les apps la présentent sans relire les événements.
 _Avoid_ : événement (la source brute d’une carte), entrée d’activité
 
 **Compaction du contexte** :
@@ -119,11 +119,12 @@ Ensemble des fichiers, outils installés et données conservés pour le travail 
 **Expiration de l’environnement** :
 Suppression de l’environnement de travail d’une conversation, après inactivité, lors d’un changement de node, de la révocation de sa node ou d’une migration du stockage. La conversation conserve son historique, ses pièces jointes et ses artefacts ; son prochain tour démarre un environnement vide.
 
-**Conversation à la corbeille** :
-Une conversation supprimée par l’utilisateur, masquée pendant l’effacement définitif de ses données associées. Les nouvelles suppressions sont irréversibles immédiatement ; seules les conversations déjà à la corbeille avant ce changement conservent leur délai de récupération initial.
+**Fork de conversation** :
+Nouvelle conversation indépendante qui reprend les échanges visibles d’une autre jusqu’au message choisi inclus. Chaque conversation a ensuite sa propre suite et son propre environnement de travail.
 
-**Récupération depuis la corbeille** :
-Retour d’une conversation à l’état actif, sans relancer l’agent, les envois annulés ni les liens publics révoqués.
+**Conversation supprimée** :
+Une conversation que l’utilisateur a supprimée, masquée immédiatement pendant l’effacement définitif de ses données associées. La suppression est irréversible : il n’existe ni corbeille ni récupération.
+_Avoid_ : corbeille, conversation à la corbeille
 
 **Agent de code** :
 Le moteur qui exécute le travail d’un agent : Codex (OpenAI), Claude Code (Anthropic), OpenCode ou Antigravity (Google). Chaque agent en choisit un, et une conversation peut en changer d’un message à l’autre. Quand un quota bloque la demande en cours, l’utilisateur peut choisir un autre agent de code disposant d’un compte disponible pour reprendre cette même demande avec son historique et ses fichiers.
@@ -180,8 +181,10 @@ _Avoid_ : steering, message, fork de conversation
 Une conversation qu’un agent autorisé à déléguer crée depuis une conversation,
 éventuellement sur un autre agent de code et un autre modèle, pour un travail qui
 lui revient. Elle garde sa conversation demandeuse, s’exécute dans son propre
-espace avec les droits de son agent, que l’agent demandeur doit couvrir, et ne
-délègue pas à son tour. L’accès à l’agent de sa conversation demandeuse suffit pour la
+espace avec les droits de son agent, que chaque agent demandeur doit couvrir.
+Elle peut déléguer à son tour si son agent y est autorisé, sans limite de
+profondeur. Les tâches d’une même arborescence partagent une limite d’exécution
+simultanée. L’accès à l’agent de sa conversation demandeuse suffit pour la
 poursuivre, l’orienter ou répondre à ses questions, tant que cette conversation existe.
 _Avoid_ : sous-agent (réservé aux sous-agents natifs d’un agent de code), parent, enfant
 
@@ -260,7 +263,8 @@ conversation suivent l’accès à son agent, et l’Horloge n’exige aucun dro
 _Avoid_ : webhook (le mécanisme HTTP), trigger
 
 **Règle de hook** :
-Ce que son créateur décide, sans code, de faire quand un hook se produit : un arbre de
+Son créateur écrit en JavaScript ce qui doit se passer quand un hook se produit.
+À l’enregistrement, Cairn vérifie le code et conserve avec lui un arbre de
 conditions, de boucles et d’actions (démarrer un agent, orienter une conversation,
 appeler un outil…). Elle agit avec l’autorité de son créateur, seul à pouvoir la
 modifier. Un plugin peut proposer des modèles de règles prêts à l’emploi.

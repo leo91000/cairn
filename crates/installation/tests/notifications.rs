@@ -3,10 +3,10 @@ mod common;
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
     auth::{InstallationIdentity, InstallationRole},
-    config::{MAIN_AGENT_ID, id, now},
+    config::{MAIN_AGENT_ID, now},
     service::Service,
 };
-use cairn_protocol::{NotificationEvent, NotificationMember};
+use cairn_protocol::{NotificationEvent, NotificationKind, NotificationMember};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 
@@ -16,26 +16,17 @@ async fn pending_question(s: &Arc<Service>) -> (String, String) {
         .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
         .await
         .unwrap();
-    let run = id();
+    let chat_id = chat["id"].as_str().unwrap().to_owned();
     common::add_run(
         &s.store,
         &json!({
-            "id": run, "taskId": chat["id"], "status": "running", "createdAt": now(),
+            "chatId": chat_id, "status": "running", "createdAt": now(),
         }),
     )
     .await;
-    let mut chat = s
-        .conversation_boundary(chat["id"].as_str().unwrap())
-        .await
-        .unwrap();
-    chat["runId"] = run.clone().into();
-    s.store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
     let question = "a".repeat(64);
     s.question_receive(
-        &run,
+        &chat_id,
         json!({
             "id": question,
             "blocking": true,
@@ -47,7 +38,7 @@ async fn pending_question(s: &Arc<Service>) -> (String, String) {
     )
     .await
     .unwrap();
-    (chat["id"].as_str().unwrap().to_owned(), question)
+    (chat_id, question)
 }
 
 async fn recipients(
@@ -105,12 +96,19 @@ async fn question_recipients_require_maintenance_authority_and_current_membershi
             .unwrap(),
     )
     .unwrap();
+    let NotificationKind::Question {
+        question_recipients,
+        ..
+    } = queued.kind
+    else {
+        panic!("expected a question notification");
+    };
     assert_eq!(
-        queued.question_recipients,
-        Some(vec![NotificationMember {
+        question_recipients,
+        vec![NotificationMember {
             account_id: "member".into(),
             access_id: "membership-member".into(),
-        }])
+        }]
     );
 
     // An event already in the outbox must not preserve the owner's revoked grant.
@@ -129,20 +127,17 @@ async fn question_recipients_require_maintenance_authority_and_current_membershi
 }
 
 #[tokio::test]
-async fn old_outbox_snapshots_cannot_authorize_legacy_member_pushes() {
+async fn malformed_outbox_questions_are_discarded() {
     let root = tempfile::tempdir().unwrap();
     let s = Service::new(common::config(root.path())).await.unwrap();
-    let (chat, question) = pending_question(&s).await;
+    let (_, question) = pending_question(&s).await;
     let key = format!("push-outbox:{question}");
     let mut old = s.store.kv(&key).await.unwrap().unwrap();
     old.as_object_mut().unwrap().remove("questionRecipients");
-    old["members"] = json!(["member"]);
     s.store.set(&key, old, None).await.unwrap();
     let pending = cairn_installation::notifications::pending(&s, HashSet::new(), String::new(), 4)
         .await
         .unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].members, Some(Vec::new()));
-    assert!(pending[0].question_recipients.is_none());
-    assert_eq!(pending[0].chat_id, chat);
+    assert!(pending.is_empty());
+    assert!(s.store.kv(&key).await.unwrap().is_none());
 }

@@ -167,7 +167,6 @@ pub struct Pool {
     admission: Mutex<()>,
     stop: CancellationToken,
     cleanup: TaskTracker,
-    _block_cache: crate::storage::NodeBlockCache,
 }
 
 impl Pool {
@@ -203,7 +202,6 @@ impl Pool {
         if let Err(error) = super::images::collect(&state, &image).await {
             tracing::warn!(message = %error.message, "Runtime image collection skipped");
         }
-        let block_cache = crate::storage::NodeBlockCache::new(&state)?;
         Ok(Arc::new(Self {
             exclusive: AtomicBool::new(false),
             quarantined: AtomicBool::new(false),
@@ -221,7 +219,6 @@ impl Pool {
             admission: Mutex::new(()),
             stop,
             cleanup: TaskTracker::new(),
-            _block_cache: block_cache,
         }))
     }
 
@@ -366,7 +363,7 @@ impl Pool {
                 let disk = budget::disk_bytes(&state)?;
                 let (total, free) = crate::storage::policy::space(&state)?;
                 let policy = match std::fs::read(state.join("storage-policy.json")) {
-                    Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
+                    Ok(bytes) => crate::storage::policy::saved(&bytes)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         crate::storage::policy::Policy::default()
                     }
@@ -502,7 +499,7 @@ impl Pool {
                 timing.finish();
                 return Ok(idle.reservation);
             }
-            // Its journal stays on this node; the next VM reopens it.
+            // Its image stays on this node; the next VM reopens it.
             idle.reservation.finish().await;
         }
         let has_ready = !self.slots.lock().await.ready.is_empty();
@@ -668,7 +665,7 @@ impl Pool {
         }
     }
 
-    /// Reap a retained VM before taking its disk lock; its local journal stays owned.
+    /// Reap a retained VM before taking its disk lock; its local image stays owned.
     pub async fn evict_conversation(&self, run: &str) -> Result<()> {
         self.evict_retained(run).await
     }
@@ -754,7 +751,7 @@ impl Pool {
                 };
                 let count = slots.retained.len();
                 // Evicting a retained VM drains its backend and ownership; its
-                // durable journal stays on this node for the next attempt.
+                // durable image stays on this node for the next attempt.
                 let index = exited.unwrap_or(0);
                 (slots.retained.remove(index), reason, bytes, count)
             };
@@ -813,7 +810,7 @@ impl Pool {
             return Ok(());
         }
         let policy = match tokio::fs::read(self.state.join("storage-policy.json")).await {
-            Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
+            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 crate::storage::policy::Policy::default()
             }
@@ -954,13 +951,8 @@ impl Reservation {
         control: Arc<Mutex<()>>,
         stop: CancellationToken,
     ) -> Result<i32> {
-        self.execute_attempt(
-            plan,
-            socket,
-            control,
-            Arc::new(crate::storage::runtime::AttemptStop::new(stop)),
-        )
-        .await
+        self.execute_attempt(plan, socket, control, Arc::default(), stop)
+            .await
     }
 
     pub(crate) async fn execute_attempt(
@@ -968,9 +960,9 @@ impl Reservation {
         mut plan: Plan,
         socket: Arc<OnceCell<PathBuf>>,
         control: Arc<Mutex<()>>,
-        attempt_stop: Arc<crate::storage::runtime::AttemptStop>,
+        paging: Arc<Mutex<()>>,
+        stop: CancellationToken,
     ) -> Result<i32> {
-        let stop = attempt_stop.execution.clone();
         if stop.is_cancelled() {
             self.finish().await;
             return Ok(143);
@@ -984,7 +976,7 @@ impl Reservation {
             );
             if !plan.storage().is_object() {
                 return Err(Error::conflict(
-                    "A local journal is required for VM execution.",
+                    "A local image is required for VM execution.",
                 ));
             }
             let budget = execution_budget.clone();
@@ -1009,8 +1001,10 @@ impl Reservation {
             if self.resumed {
                 tracing::info!(target: "cairn_performance", operation = "vm_retention", event = "claimed", run_id = crate::performance::identity(plan.run_id()));
                 let vm = self.vm.as_mut().unwrap();
-                vm.bind_stop(&attempt_stop)?;
                 let _capture = self.idle_control.lock().await;
+                if stop.is_cancelled() {
+                    return Err(Error::unavailable("VM preparation stopped."));
+                }
                 vm.resume_idle().await?;
                 let _ = socket.set(vm.socket.clone());
                 timing.finish();
@@ -1087,6 +1081,14 @@ impl Reservation {
         };
         // Do not drop boot or cleanup futures on cancellation: their resource ownership must drain.
         let result = operation.await;
+        // Normal finalization must wait for paging before starting the bounded
+        // retention lock attempt. Explicit cancellation still permits teardown.
+        let _paging = tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            () = self.pool.stop.cancelled() => None,
+            guard = paging.lock() => Some(guard),
+        };
         // Retention is optional. A capture can wait for attempt cancellation
         // to settle an uncertain pause/thaw, so finalization must not wait for
         // its control lock indefinitely before signalling that cancellation.
@@ -1176,7 +1178,6 @@ impl Reservation {
                     key: retained::key(&plan),
                     expires: Instant::now() + pool.retention,
                     reservation: self,
-                    _volume: None,
                 };
                 pool.slots.lock().await.retained.push_back(idle);
                 stop.cancel();
@@ -1278,15 +1279,6 @@ impl Drop for Reservation {
 async fn discard_anonymous(directory: Option<PathBuf>) {
     let Some(directory) = directory else {
         return;
-    };
-    // Shutdown reaps the VMM and backend first. Fence any remaining inspector
-    // before deleting its journal, and remove this ephemeral registry entry.
-    let _replacement = match crate::storage::runtime::replacement(&directory).await {
-        Ok(guard) => guard,
-        Err(error) => {
-            tracing::warn!(message = %error.message, "Anonymous disk is still in use; retaining it");
-            return;
-        }
     };
     if let Err(error) = tokio::fs::remove_dir_all(directory).await
         && error.kind() != std::io::ErrorKind::NotFound
@@ -1453,100 +1445,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_and_explicit_eviction_keep_unconsolidated_journals_on_the_node() {
-        use crate::storage::Disk;
-        let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            3,
-        )
-        .await
-        .unwrap();
-        let run = crate::config::id();
-        let owner = crate::storage::environment::ownership(root.path(), &run, "busy")
-            .await
-            .unwrap();
-        let manifest = serde_json::json!({ "version": 1, "size": 4096, "blockSize": crate::nodes::snapshots::BLOCK, "blocks": [{ "offset": 0, "size": 4096, "hash": null }] });
-        let source = serde_json::json!({ "master": "http://127.0.0.1:9/", "grant": "synthetic-pin", "policy": { "reserveMiB": 64, "reservePercent": 1 } });
-        let disk =
-            crate::storage::runtime::create(&owner.directory.join("lazy"), &manifest, &source)
-                .await
-                .unwrap();
-        disk.write_at(0, b"durable, never consolidated").unwrap();
-        drop(disk);
-        let volume = crate::storage::runtime::load(&owner.directory)
-            .await
-            .unwrap();
-        let pinned = pool.reserve(&cold_plan(&run)).await.unwrap();
-        let disposable = pool.reserve(&cold_plan("disposable")).await.unwrap();
-        let ready = pool.reserve(&cold_plan("anonymous")).await.unwrap();
-        let budget = Budget {
-            slots: 3,
-            limits: crate::nodes::Resources {
-                cpu: 3,
-                memory_mi_b: 8192,
-                disk_mi_b: 32768,
-            },
-        };
-        {
-            let mut slots = pool.slots.lock().await;
-            for (run, reservation, volume) in [
-                (run.clone(), pinned, Some(volume.clone())),
-                ("disposable".into(), disposable, None),
-            ] {
-                slots.retained.push_back(retained::Retained {
-                    run,
-                    reservation,
-                    _volume: volume,
-                    budget: budget.clone(),
-                    key: serde_json::Value::Null,
-                    expires: Instant::now() - Duration::from_secs(1),
-                });
-            }
-            slots.ready.push_back(ready);
-        }
-        assert!(pool.health().await.retained_runs.contains(&run));
-        // No publication pins a retained VM: admission evicts the oldest one,
-        // and its journal stays on this node for the next attempt.
-        let first = pool.reserve(&cold_plan("first-active")).await.unwrap();
-        assert_eq!(first.slot, 1, "An unconsolidated retained VM is evictable");
-        assert!(!pool.health().await.retained_runs.contains(&run));
-        assert!(crate::storage::runtime::exists(&owner.directory));
-        let mut bytes = [0; 27];
-        volume.disk.read_at(0, &mut bytes).unwrap();
-        assert_eq!(&bytes, b"durable, never consolidated");
-        assert_ne!(volume.disk.accounting().unwrap()["dirtyBytes"], 0);
-        pool.evict_conversation("disposable").await.unwrap();
-        assert!(pool.slots.lock().await.retained.is_empty());
-        for identified in [false, true] {
-            let reservation = pool.reserve(&cold_plan(&run)).await.unwrap();
-            pool.slots
-                .lock()
-                .await
-                .retained
-                .push_back(retained::Retained {
-                    run: run.clone(),
-                    reservation,
-                    _volume: Some(volume.clone()),
-                    budget: budget.clone(),
-                    key: serde_json::Value::Null,
-                    expires: Instant::now() + Duration::from_secs(60),
-                });
-            if identified {
-                pool.retire_conversation(&run).await.unwrap();
-            } else {
-                pool.evict_conversation(&run).await.unwrap();
-            }
-            assert!(pool.slots.lock().await.retained.is_empty());
-            assert_ne!(volume.disk.accounting().unwrap()["dirtyBytes"], 0);
-        }
-        drop(first);
-        pool.drain().await;
-    }
-
-    #[tokio::test]
     async fn active_admission_evicts_oldest_retained_before_the_ready_pool() {
         let root = tempfile::tempdir().unwrap();
         let pool = Pool::new(
@@ -1577,7 +1475,6 @@ mod tests {
                 key: serde_json::Value::Null,
                 expires: Instant::now() + Duration::from_secs(180),
                 reservation,
-                _volume: None,
             });
         }
         slots.ready.push_back(ready);
@@ -1610,19 +1507,6 @@ mod tests {
         );
         drop((active, second, third, fourth));
         pool.drain().await;
-    }
-
-    #[tokio::test]
-    async fn anonymous_retirement_preserves_an_open_replacement() {
-        let directory = tempfile::tempdir().unwrap().keep();
-        let guard = crate::storage::runtime::replacement(&directory)
-            .await
-            .unwrap();
-        discard_anonymous(Some(directory.clone())).await;
-        assert!(directory.exists());
-        drop(guard);
-        discard_anonymous(Some(directory.clone())).await;
-        assert!(!directory.exists());
     }
 
     #[tokio::test]
@@ -1720,7 +1604,6 @@ mod tests {
             let policy = crate::storage::policy::Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..Default::default()
             };
             let mut active = pool.reserve(&cold_plan("active")).await.unwrap();
             let active_directory = state.join("disks").join(crate::config::id());
@@ -1755,7 +1638,6 @@ mod tests {
                         key: serde_json::json!({}),
                         expires: Instant::now() + Duration::from_secs(60),
                         reservation: idle,
-                        _volume: None,
                     });
             }
             let requested = state.join("disks").join(crate::config::id());
@@ -1975,6 +1857,53 @@ mod tests {
             "captures must not retry a finished VM's deleted socket"
         );
         assert_eq!(pool.health().await.occupied, 0);
+    }
+
+    #[tokio::test]
+    async fn normal_finalization_waits_for_paging_and_cancellation_can_break_the_wait() {
+        for cancel in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = Pool::new(
+                root.path().into(),
+                root.path().into(),
+                CancellationToken::new(),
+                1,
+            )
+            .await
+            .unwrap();
+            let stop = CancellationToken::new();
+            let reservation = pool.reserve(&cold_plan("run")).await.unwrap();
+            let paging = Arc::new(Mutex::new(()));
+            let mut held_paging = Some(paging.clone().lock_owned().await);
+
+            // An invalid plan reaches normal finalization without booting a VM.
+            let plan = Plan::new(serde_json::json!({ "runId": "run" }));
+            let mut execution = tokio::spawn(reservation.execute_attempt(
+                plan,
+                Arc::default(),
+                Arc::default(),
+                paging,
+                stop.clone(),
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut execution)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(pool.health().await.occupied, 1);
+            if cancel {
+                stop.cancel();
+            } else {
+                drop(held_paging.take());
+            }
+
+            let result = tokio::time::timeout(Duration::from_secs(2), execution)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.is_err());
+            assert_eq!(pool.health().await.occupied, 0);
+        }
     }
 
     #[tokio::test]

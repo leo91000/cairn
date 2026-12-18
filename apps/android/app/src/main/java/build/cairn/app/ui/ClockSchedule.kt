@@ -113,11 +113,6 @@ internal fun ClockScheduleFields(
                     .withNano(0)
             }
         }
-    val scope = rememberCoroutineScope()
-    var previews by
-        remember(recurring, cron, timezone, api) { mutableStateOf<List<String>>(emptyList()) }
-    var previewError by remember(recurring, cron, timezone, api) { mutableStateOf("") }
-    var previewing by remember(recurring, cron, timezone, api) { mutableStateOf(false) }
     var date by rememberSaveable {
         val zone = clockDisplayZone(timezone.trim())
         val value = initial.at?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDateTime() }
@@ -184,33 +179,40 @@ internal fun ClockScheduleFields(
         label = { Text("Fuseau horaire (IANA)") },
         singleLine = true,
     )
-    if (recurring && api != null) {
-        OutlinedButton(
-            enabled = !previewing && cron.isNotBlank() && timezone.isNotBlank(),
-            onClick = {
-                val input =
-                    SchedulePreviewInput(cron = cron.trim(), timezone = timezone.trim(), count = 5)
-                scope.launch {
-                    previewing = true
-                    previewError = ""
-                    previews = emptyList()
-                    try {
-                        val result = api.previewSchedule(input)
-                        previews = result.occurrences.map(clockTimeFormatter(result.timezone))
-                    } catch (error: Exception) {
-                        if (error is CancellationException) throw error
-                        previewError = error.message.orEmpty()
-                    } finally {
-                        previewing = false
-                    }
+    if (recurring && api != null) ClockPreview(cron, timezone, api)
+}
+
+@Composable
+internal fun ClockPreview(cron: String, timezone: String, api: CairnApi) {
+    val scope = rememberCoroutineScope()
+    var previews by remember(cron, timezone, api) { mutableStateOf<List<String>>(emptyList()) }
+    var previewError by remember(cron, timezone, api) { mutableStateOf("") }
+    var previewing by remember(cron, timezone, api) { mutableStateOf(false) }
+    OutlinedButton(
+        enabled = !previewing && cron.isNotBlank() && timezone.isNotBlank(),
+        onClick = {
+            val input =
+                SchedulePreviewInput(cron = cron.trim(), timezone = timezone.trim(), count = 5)
+            scope.launch {
+                previewing = true
+                previewError = ""
+                previews = emptyList()
+                try {
+                    val result = api.previewSchedule(input)
+                    previews = result.occurrences.map(clockTimeFormatter(result.timezone))
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    previewError = error.message.orEmpty()
+                } finally {
+                    previewing = false
                 }
-            },
-        ) {
-            Text("Prévisualiser les prochaines dates")
-        }
-        if (previewError.isNotBlank()) Text(previewError)
-        previews.forEach { Text(it) }
+            }
+        },
+    ) {
+        Text("Prévisualiser les prochaines dates")
     }
+    if (previewError.isNotBlank()) Text(previewError)
+    for (time in previews) Text(time)
 }
 
 @Composable

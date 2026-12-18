@@ -88,7 +88,7 @@ class ContextUsageTest {
             item: JsonObject? = null,
             extra: Map<String, JsonElement> = emptyMap(),
         ) =
-            RunEvent(
+            ChatEvent(
                 id = id,
                 createdAt = id * 1000,
                 type = type,
@@ -97,7 +97,7 @@ class ContextUsageTest {
                     kotlinx.serialization.json.JsonObject(
                         (item?.let { mapOf("item" to it) } ?: emptyMap()) + extra
                     ),
-                runId = "run",
+                chatId = "chat",
             )
         val started = buildJsonObject {
             put("id", "c")
@@ -115,12 +115,12 @@ class ContextUsageTest {
         val entries =
             fixtureEntries(
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = 1000,
                         type = "chat.user",
                         text = "Première demande",
-                        runId = "run",
+                        chatId = "chat",
                     ),
                     event(
                         2,
@@ -148,7 +148,7 @@ class ContextUsageTest {
     @Test
     fun `a compaction its coding agent failed or stopped without closing it ends`() {
         val started =
-            RunEvent(
+            ChatEvent(
                 id = 1,
                 createdAt = 1000,
                 type = "item.started",
@@ -164,42 +164,43 @@ class ContextUsageTest {
                                 }
                         )
                     ),
-                runId = "run",
+                chatId = "chat",
             )
-        fun end(type: String, text: String = "", runId: String = "run") =
-            RunEvent(
+        fun end(type: String, text: String = "", chatId: String = "chat") =
+            ChatEvent(
                 id = 2,
                 createdAt = 2000,
                 type = type,
                 text = text,
-                runId = runId,
+                chatId = chatId,
             )
-        fun state(vararg events: RunEvent) =
+        fun state(vararg events: ChatEvent) =
             fixtureEntries(listOf(started) + events, chat = true).mapNotNull { it.compaction }
 
-        // Codex fails the turn, or the run is stopped, without completing the compaction item.
+        // Codex fails the turn, or the execution is stopped, without completing the compaction
+        // item.
         assertEquals("failed", state(end("turn.failed")).single().state)
         for (text in listOf("cancelled", "interrupted")) {
             val stopped = state(end("status", text)).single()
             assertEquals("stopped", stopped.state)
             assertEquals("Compaction du contexte interrompue" to "", compactionText(stopped))
         }
-        // A later execution does not revive it; another run's failure does not end it.
+        // A later execution does not revive it; another chat's failure does not end it.
         assertEquals(
             "stopped",
             state(
                     end("status", "cancelled"),
-                    RunEvent(
+                    ChatEvent(
                         id = 3,
                         createdAt = 3000,
                         type = "turn.started",
                         text = "",
-                        runId = "run",
+                        chatId = "chat",
                     ),
                 )
                 .single()
                 .state,
         )
-        assertEquals("running", state(end("turn.failed", runId = "other")).single().state)
+        assertEquals("running", state(end("turn.failed", chatId = "other")).single().state)
     }
 }

@@ -1,5 +1,227 @@
 # Android 0.6.0 / web parity
 
+## Fork de conversation
+
+Sous chaque message, **Copier le message** copie le texte et **Forker à
+partir de ce message** présélectionne la coupure. Android affiche les actions
+en permanence, comme le web tactile. Sur Android, les icônes de 16 dp
+occupent chacune 32 × 32 dp et Compose étend la zone tactile autour de
+chaque bouton. À la souris et au clavier, les actions
+apparaissent au survol ou à la prise de focus. La copie locale utilise le
+même texte que les lectures MCP de la chronologie.
+
+Dans les options, **Forker** sur Android et **Fork conversation** sur le web
+ouvrent un sélecteur natif des messages chargés. Le choix par défaut inclut
+le dernier échange disponible. Les deux clients ouvrent la copie indépendante
+et utilisent la même opération et les mêmes droits que dans [ADR-0098](../../../docs/adr/0098-conversation-forks.md).
+
+## Sessions Live
+
+Le propriétaire ouvre les sessions depuis les options de la conversation sur
+les deux plateformes. Beacon gère les sessions des installations connectées.
+Les deux interfaces distinguent le navigateur privé hébergé par Beacon du
+navigateur de test sur le nœud. Elles indiquent quand Live est indisponible
+sur Beacon. La liste, l’ouverture, l’arrêt, le partage temporaire
+d’un aperçu web et la révocation sont disponibles dans les deux applications.
+Le web ouvre un onglet et Android ouvre le navigateur système pour conserver
+les origines isolées. Les gestes et la prise de contrôle se font dans ce
+lecteur commun. Android propose l’installation d’un APK depuis les options
+du fichier avec confirmation système. Le web propose son téléchargement.
+La variante Preview se met à jour depuis les APK de la conversation et
+n’affiche pas les mises à jour réservées à la version stable.
+Les tests de `tests/e2e/deliverables.spec.ts` et `ArtifactPreviewDeviceTest`
+couvrent l’ouverture, le partage, la révocation et l’arrêt avec un relais
+simulé. Le test Android intercepte aussi la demande d’installation pour
+vérifier le type de fichier et le droit de lecture accordé à l’installateur.
+Voir [Cairn Live](../../../docs/LIVE.md).
+
+## Médias dans les réponses des agents (2026-12-12)
+
+Les deux applications résolvent `![description](artifact:<id>)` parmi les
+versions de la conversation sur l’installation active. Un clic ouvre le
+fichier. Une version supprimée ou inconnue reste signalée comme indisponible.
+Le web lit aussi les vidéos sur place et remplace les images externes en
+échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
+lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
+un bouton si une image sans vignette dépasse 10 Mio ou utilise le format SVG.
+Les images externes restent des liens sur Android. Dans un tableau, Android
+conserve les descriptions dans les cellules et affiche les aperçus juste en
+dessous, dans l’ordre de lecture.
+
+## Suppression des artifacts (2026-12-12)
+
+Le propriétaire peut supprimer un ou plusieurs fichiers ou vider les artifacts
+de la conversation. La confirmation précise que toutes les versions et les liens
+publics disparaissent. Sur le web, **Select files** et **Clear artifacts** sont
+dans la galerie, avec une corbeille dans le lecteur. Sur Android, **Sélectionner**
+puis **Supprimer** permet de retirer un ou plusieurs fichiers dans la grille.
+**Vider les artifacts** inclut aussi les fichiers masqués par la recherche.
+Les anciens liens dans les messages signalent une indisponibilité sur les deux
+plateformes. La conversation et ses pièces jointes restent accessibles.
+
+## Conversations sans journal des exécutions (2026-12-11)
+
+Le journal des exécutions (`RunsScreen`, `/runs`, `/run/{id}`) et l’action « Nettoyer le worktree » (`cleanupRun`, `workspaceCleanedAt`) sont retirés du web et d’Android : les exécutions font désormais partie intégrante des conversations (`Chat.execution`, `ChatEvent`, `/api/chats/{chatId}/artifacts/{id}`, `POST /api/chats/{chatId}/activity` avec `ReadChatActivityInput` / `ChatActivityPage`, et format de cache local 5 sur Android). Les entrées « Journal des exécutions » disparaissent de **Réglages** et de la recherche de réglages, ainsi que « Voir l’exécution » du menu d’une conversation. Les détails techniques de l’exécution (compte utilisé, durée et horodatages, mode d’accès/isolation/limite de temps, commits de départ, skills figés, usage, chemin d’espace de travail, identifiants de conversation et de session) rejoignent les détails de la conversation : le web les ouvre dans une feuille dédiée (**Technical details**), tandis qu’Android les présente nativement dans une section repliable **Détails techniques** au sein de **Détails de la conversation**. Les comptes actifs (**Connexions**) et les réservations exclusives (**Nodes**) ouvrent directement la conversation correspondante (`activeChatIds`, `ownerChatId`, `pausedChatIds`), et les cartes d’attente conservent uniquement `task_finished` (sans `run_finished`). Le MCP public et `cairn_installation` exposent les opérations centrées sur les conversations correspondantes avec les mêmes contrôles d’autorisation.
+
+## Superviseur natif incompatible (2026-12-11)
+
+Dans **Nodes**, la ligne web et la carte Android indiquent directement que le
+superviseur ne peut pas installer la version proposée. La consigne est en anglais
+sur le web et en français sur Android. Relancez la commande d’installation affichée
+par le manager, puis redémarrez `cairn-native-node` lorsque le node est inactif.
+Une machine hors ligne conserve ce diagnostic dans ses détails.
+
+## Summarized activity and read-ahead opening (2026-12-10)
+
+Conversations receive tool calls as summaries: a command keeps its
+command line, status, exit code and last line of output; a file change its paths and
+the lines it adds and removes; a tool call its name and outcome. Both apps render a collapsed step from the summary
+alone. Opening a step reads its whole event through the chunked event-content read
+and shows the output, diff, arguments or result, after a short loading state, with
+**Réessayer** when the read fails. Details read once are kept for the open
+conversation. While an opened call still runs, its details are read again as newer
+snapshots arrive (at most every 500 ms, letting a read under way finish); the web shows a collapsed call's last output line and size; Android shows them once the step opens, its working indicator naming the running step. A call's start time is its first snapshot (`started_at`), which a summary
+may have replaced.
+
+A subagent's steps are no longer part of the conversation history: the history
+carries its latest step, which names what it does, and its latest message. Its
+steps load when its activity opens (web panel, Android sheet), from
+`POST /api/chats/{chatId}/activity` with the subagent's item IDs, and follow it every 2 seconds while
+it works, every 10 seconds after a failed read, which shows under the steps already read. Nested subagents appear among these steps and open the same way. Before
+its steps load, the engine's tool-use count stands for their number. A step of a
+subagent outside the loaded history stays out of the agent's own timeline; an
+orphaned subagent message remains readable.
+
+Older pages and the opening window fold each run of at least three finished calls
+of an ended turn into one row: **N actions** with what they did
+(« 3 commandes · 1 modification de fichier »), counting as one row of its activity
+group. Opening it reads the calls and puts them in its place; they are saved with
+the conversation like a loaded page. Expanded and collapsed details stay
+unrendered until opened on both platforms (Android lists lazily; the web skips
+off-screen layout).
+
+Conversations open on a copy read ahead from `GET /api/chats/{id}/opening` when
+they have no saved copy: the stream then resumes from its cursor. A saved copy,
+even an outdated one, is kept with its loaded pages and reading position. The web reads ahead when the pointer or the focus rests on a Fil row for 150 ms;
+moving through the Fil reads nothing ahead. Android has no hover: it reads ahead as a finger lands on a Fil or
+conversation-list row, and for the pager's neighbouring conversations that have
+no saved copy, instead of opening a stream for them. Reads ahead run one at a
+time, a later press abandons an earlier one, and none run offline. Saved copies
+from before summarized activity are dropped: the web moves to `cairn-history-v5`,
+Android to its snapshot format 4 (then 5 once runs merged into conversations).
+
+## Réglages natifs Material 3 Expressive (2026-12-10)
+
+Sur Android, l’écran **Réglages** adopte une présentation native Material 3 Expressive :
+barre supérieure rétractable avec recherche dédiée dans les réglages, carte d’en-tête
+**Compte Cairn** et installation active (ouvrant la fiche de connexion et le sélecteur
+d’installation), groupes segmentés avec badges d’icônes tonals (**Espace de travail**,
+**Intégrations et infrastructure**, **Installation** ou **Activité** selon le rôle, et
+**Cet appareil**), et retrait du doublon **Règles** (déjà accessible depuis le dock).
+**Connexions IA** résume l’état et les quotas par fournisseur sous forme de cartes
+compactes à barres de progression en ne soulignant en corail que les comptes requis ou
+bas ; **Plugins** affiche une pastille d’état calme et met en avant les demandes ou
+alertes ; **Notifications** propose un interrupteur natif direct tout en conservant son
+écran complet ; **Apparence** s’ouvre dans une feuille modale native avec aperçus
+**Système**, **Clair** et **Sombre**. L’ancien écran monolithique « Paramètres et accès »
+est scindé en **Configuration** (agents de code par défaut, Mode Plan, stockage par
+tâche, nettoyage automatique et infos serveur), **Accès et assistants** (autorisation
+OAuth, adresse MCP, jetons et journal d’audit) et **Mises à jour et diagnostic**
+(versions APK et performances de l’appareil). Toutes les capacités et restrictions de rôle
+(propriétaire vs membre) restent alignées avec le web, le MCP public et
+`cairn_installation` ; le web conserve sa barre latérale de réglages et ses pages dédiées.
+
+## Runs without triggers or recovery points (2026-12-07)
+
+Every run is a conversation turn, so neither app shows a trigger: the web run
+history drops its Trigger column and run details their “Triggered by” fact;
+Android drops « Déclenchement ». Recovery points no longer restore runs, so
+neither app shows a resumed-from notice in the execution panel, and the offer to
+start a fresh agent session after a restoration is gone from both apps, from the
+public MCP and from `cairn_installation` (`restart_chat_session`). Worktree
+cleanup depends only on the run's managed workspaces in both apps.
+
+## Composer drafts without links (2026-12-07)
+
+The web keeps composer drafts only in account-scoped browser storage and moves
+them between the central Beacon and installation subdomains through the opaque
+transfer mailbox. It no longer reads draft text from a link (`?draft=`) or
+carries it through sign-in. Fil section folding is stored per section. Android
+keeps its native draft storage and never accepted draft text in links; public MCP
+and `cairn_installation` are unchanged.
+
+## Navigation, Fil et Réglages (2026-11-29)
+
+Le Fil affiche une liste de conversations actives en sections repliables
+**Besoin de vous**, **À lire**, **En cours**, **En attente** et **Récent**.
+Les sections vides sont masquées. **Récent** est repliée par défaut et Android
+mémorise l’état des sections sur l’appareil. L’en-tête du Fil propose une action
+globale pour tout marquer comme lu (y compris les éléments non lus de
+**Besoin de vous**), et la section **À lire** propose une action dédiée aux
+résultats terminés, en réutilisant les marques de lecture du compte. Une
+conversation déléguée reste sous la conversation qui
+l’a lancée lorsque les deux figurent dans la même section. Le lecteur d’écran
+annonce le demandeur sur les lignes imbriquées sur les deux plateformes. La recherche du Fil
+trouve aussi les conversations des sections repliées. Le balayage entre
+conversations suit l’ordre affiché des sections et du regroupement par demandeur.
+Sur Android, il conserve cet ordre lorsque la lecture d’un résultat le déplace
+dans le Fil. Sur le web, la ligne du Fil qui a le focus reste visible quand la
+fenêtre devient moins haute ou quand on active **Back to Cairn** au clavier.
+Au pointeur, ce retour conserve la position de défilement. Le bouton d’ouverture
+annonce le statut de la conversation, y compris le compte à reconnecter, et le
+texte de l’aperçu quand il est affiché. L’aperçu s’affiche au-dessus ou en dessous
+de la ligne sur le web. Sur Android, un appui prolongé ouvre sa fiche.
+
+**Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
+**Activité** et **Installation et compte**. Les destinations existantes
+restent accessibles selon le rôle dans l’installation.
+Sur le web mobile, ouvrir une section de réglages ramène l’affichage en haut et
+place le focus sur le bouton de retour quand le lien d’origine disparaît. Le
+retour au clavier depuis une section compacte de l’éditeur d’agents ou de MCP
+replace le focus sur cette section dans la liste.
+Sur le web, le raccourci **E** agit sur la ligne du Fil qui a le focus ou sur
+la conversation ouverte quand le focus se trouve dans son contenu. Cliquer dans
+la barre latérale hors d’une ligne quitte la conversation pour ce raccourci.
+Les mises à jour du Fil gardent la ligne focalisée à l’écran. Sur le web, si le
+bouton d’un menu ouvert sort de la zone visible pendant le défilement, le menu se
+ferme et le focus revient à un contrôle visible du Fil. Quand un aperçu d’éditeur
+d’agent ou de MCP devient compact, son titre prend le focus si le contrôle
+focalisé disparaît. Réactiver une destination au clavier dans la barre latérale
+place le focus dans la page, sur l’onglet actif pour **Integrations**. La liste
+des machines affiche les colonnes d’utilisation et d’agents si la largeur de
+la liste le permet. Android présente ces actions et données dans ses écrans
+natifs.
+Sur le web mobile, **Back to settings** depuis Beacon rend le focus à
+**Account** après le retour sur le domaine de l’installation. Le retour depuis
+les réglages du compte sur Beacon conserve la conversation et
+transfère ses brouillons entre origines. Quand le stockage de session est plein,
+l’historique du navigateur conserve la destination de retour après rechargement.
+Si les droits d’un membre arrivent au retour de Beacon, son texte et son choix
+**Plan first** suivent l’agent autorisé dont le champ est libre. Les réglages
+Android restent dans l’application.
+Sur le web, fermer la fiche compacte d’une règle rend le focus à sa ligne,
+à la première règle visible ou au titre de la liste si elle est vide.
+Sur Android, les statuts du Fil et les résumés de **Réglages** utilisent les
+couleurs de texte du thème natif, avec un contraste d’au moins 4,5:1 en clair
+comme en sombre.
+Sur le web, la fiche **Connection** reste ouverte au changement de largeur et
+rend le focus au contrôle visible. Annuler une nouvelle conversation lancée
+depuis la palette rend le focus au champ en cours d’édition.
+
+Le web passe à une barre latérale unique, n’affiche plus de barre supérieure
+permanente (elle reste affichée en secours lorsqu’une mise à jour d’installation
+est requise ou en cas d’erreur de protocole) et affiche les réglages dans un mode
+de la barre latérale. En mode de récupération, le web limite cette navigation
+aux sections de réglages et Android affiche son écran de récupération.
+Android conserve son dock sur téléphone et son rail sur
+grand écran. Ses destinations principales s’affichent sans barre supérieure et
+les réglages s’ouvrent sur leur propre écran. Sur les deux plateformes, une
+conversation en cours ou en file qui attend un compte reste dans **Besoin de
+vous** même si sa file de messages est en pause. Sur une ligne signalant un compte
+à reconnecter dans **Besoin de vous**, Android ouvre **Connexions** pour le
+propriétaire et la conversation pour un membre, tandis que le web ouvre la
+conversation dans les deux cas.
+
 ## Programmations et Fil (ADR-0094)
 
 Web et Android ouvrent **Programmer un agent** depuis les Règles. Le formulaire
@@ -23,7 +245,7 @@ ont été retirés. Le journal permet de consulter une exécution et d’ouvrir 
 conversation.
 
 Sur le web et Android, une conversation qui attend une reprise automatique,
-par exemple la fin d’un job en arrière-plan, reste dans **En cours** sans
+par exemple la fin d’un job en arrière-plan, reste dans **En attente** sans
 compter dans **À lire** au seul motif que le tour qui a programmé l’attente a
 réussi. Les questions, échecs, résultats bloqués et rappels restent visibles
 selon leurs règles habituelles. Le serveur applique le même calcul aux listes
@@ -127,12 +349,7 @@ allowing private access blocks again), after which slow servers are added
 without a detected sign-in (only a server's latest probe counts), and a server whose probe asks for a
 token needs one before it is added, then is saved with it. One button adds and
 signs in, adds and tests (then opens the page), or adds every chosen server. The
-form says that command tests run in the installation manager’s home directory. During a
-deployment, a previous manager's explicit rejection of the new creation field lets the
-first request fall back to its older form. When the manager cannot bind the follow-up
-test or OAuth sign-in to the saved revision, the apps invite the person to start it
-from the connection page. A lost response to that older form
-requires checking the list before trying again. For current managers a retry retains its
+form says that command tests run in the installation manager’s home directory. Tests and OAuth starts use the saved revision. A retry retains its
 creation ID and the probe result that informed its settings. Leaving and returning to a
 single endpoint after a lost response asks the person to check the list before resubmitting.
 The same applies when that endpoint moves between paste formats or gets a new import name.
@@ -140,7 +357,8 @@ On Android, if the process
 dies with no reply to a create on a credential-bearing endpoint, the sheet asks the person
 to check the list before submitting again. A failed sign-in start opens
 the created connection's page with the error, and an import acknowledges each successful
-stanza separately. The paste parser
+stanza separately. The official Slack endpoint requires a registered client ID and the
+app's approved user scopes on both clients. Setup errors offer the OAuth settings. The paste parser
 (`McpInput.kt`) and connection rules (`McpModel.kt`) mirror `mcp-input.ts` and `mcp-tools.ts`
 and are tested case for case, including the suggested names.
 
@@ -179,8 +397,7 @@ so raw values dropped by parsing stay in memory. Unreadable text is not kept. A 
 a short positional argument, is not recognised and may be kept. Identities derived from
 recognized credentials use a key held only for the life of the process. After a response is
 lost, a reopened add form refreshes the connection list and offers to retry the original
-request, held only in memory. An older installation without creation receipts requires a list
-check and explicit confirmation that retrying may create a second connection. A receipt for an edited or deleted
+request with the same creation ID, held only in memory. A receipt for an edited or deleted
 connection ends the retry and refreshes the list. If the account or installation changes
 during an import, outstanding entries stay with the original installation.
 If memory is lost, only a marker survives
@@ -202,6 +419,30 @@ Android marks copies of a server URL or command as sensitive to hide the system 
 The HTTP API, public MCP and `cairn_installation` provide the probe, tool annotations,
 optional creation retry and revision checks, and the committed revision after removing
 credentials. All three keep the existing management authorization.
+
+## Conversation waiting states without engine vocabulary (2026-11-28)
+
+Web and Android stop naming the engine while a turn starts. A message on its way says
+nothing under its bubble (no "Sending…", "Starting agent…", "Sending to agent…" /
+"Envoi en cours…", "Démarrage de l’agent…", "Transmission à l’agent…"); only a wait the
+person can resolve, a missing coding-agent account, is still named. From the moment a
+message leaves, the working indicator shows the agent thinking ("Main agent is thinking" /
+"Main agent réfléchit"), timed from the send. A turn still waiting for a free slot says so
+under the indicator only after 4 s ("Waiting for a free slot" / "En attente d’une place
+libre"), and the conversation header no longer shows "Queued" / "En attente" for it.
+Between steps the indicator says the agent is working, without repeating the last step.
+Its title sits centred on the halo; a detail line (the running command, or the lasting wait)
+opens under it without changing the row's height. While a reply streams the indicator
+steps aside (its row stays, invisible, when it carries the side-question action) and returns
+only after one quiet second. The indicator's row opens and closes its height (260 ms), new
+rows ease in (240 ms) while rows already shown never move, and a sent message keeps its row
+from send to delivery. A short conversation now starts at the top on both clients (a run's activity
+still sits at the bottom): a new conversation's first message rises from the composer to the
+top (520 ms) and the reply is written under it. Android opens a conversation it just created on
+the sent message instead of the loading outline and its "Connexion…" status. Step summaries say "Browsed files" / "A parcouru les
+fichiers" for file listings and drop the "1 step" / "1 étape" count. Reduced motion (web)
+and the system animation scale (Android) keep rows still. Public MCP and
+`cairn_installation` are unchanged: these are presentation-only changes.
 
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
@@ -260,8 +501,11 @@ absent (for example after the turn ends with saved or unread side questions, or 
 a subagent bar replaces the working row), the same icon-only trigger moves to the
 conversation header beside the Files action, disappearing completely when no side
 questions exist and asking is unavailable. Fullscreen moves the fallback into its own
-toolbar. Accessible labels and polite live-region
-announcements remain on both platforms (English on web, French on Android); the
+toolbar. When a focused trigger disappears, both apps move keyboard focus to its
+visible replacement or the conversation menu (the exit-fullscreen control in
+fullscreen). The web transfers focus while the working row is leaving. Android
+restores focus after Compose places the new controls. Accessible labels and polite
+live-region announcements remain on both platforms (English on web, French on Android); the
 side-question drawer/sheet, per-reply badges, text-selection quoting, public MCP and
 `cairn_installation` capabilities and authorization are unchanged.
 
@@ -284,7 +528,7 @@ clickable model-picker control, which has no DOM text-target replacement.
 Model, reasoning and connection selection remain the same on both platforms;
 public MCP and `cairn_installation` operations and authorization are unchanged.
 
-## No-code hook rules (ADR-0075)
+## JavaScript hook rules (ADR-0075)
 
 Web and Android expose the same rules list, search, creator/stopped filters,
 agent and plugin entry points, rule detail, creator controls, owner emergency
@@ -294,106 +538,66 @@ notification for an exhausted rule opens that rule in the selected installation.
 The public MCP and `cairn_installation` already expose these operations through
 the rule CRUD/catalog/history contracts, preserving their distinct authority.
 
-Both editors build nested If/otherwise and For-each branches visually, move and
-remove steps, compose AND/OR conditions and native conversation predicates, pick
-people/resources by name, fill schema-driven tool fields and insert scoped
-variables into text or formulas.
-Root tool schemas composed with allOf/oneOf/anyOf expose their declared inputs
-on both apps. Branch-specific fields remain optional; conflicting field shapes
-use an explicit JSON value rather than choosing a branch's type. The plugin
-still validates the complete schema when the tool runs.
-People and resource choices use the rule's execution agent on both apps,
-including rules created by members with access to that agent. Changing the
-agent discards choices and names loaded under the previous resource source.
-Starting an agent can associate an optional external author using an event field
-or formula on both apps. The flow summary includes this author. Clearing an
-optional author or conversation key removes it; meaningful whitespace and numeric
-identifiers are kept. Agent/instance lists use the server filters, including rules
-that direct conversations bound by their creator’s keys. Confirmed state changes
-invalidate earlier polling responses on both apps.
-Both editors draw the rule on a full canvas: a new rule starts from an empty
-starting node that opens an event picker (grouped by plugin instance with the
-plugin's mark, searchable), then an agent picker when several agents hold the
-hook and whose rights to use is not settled yet, then the Clock's schedule (cron or date, time zone) when the Clock is chosen;
-the node then shows the event, its instance or schedule and the agent, and reopens
-the schedule. Description and limits move to a sheet. A new rule is not judged before its first save attempt
-(status Draft / Brouillon, no marks on its nodes), except in the editor of the step
-being edited, which lists that step's problems; saving too early shows a short message naming what is
-missing and shakes the node concerned, and an unnamed rule takes its event's
-title. Creating a rule shows three stones settling before its page opens. The web
-uses dialogs and English copy; Android uses Material bottom sheets and French
-copy, and keeps the rule name as a field above the canvas.
-The installation validates drafts and reports
-errors at their step. On compact web screens the title has its own row, which
-keeps the header height stable when validation changes from Checking to Ready.
-Android shows validation in its header. On the web, a check that
-answers while a button, field or other clickable control is pressed waits for
-the click that ends the press, for at most two seconds after it answers, so its
-status and messages do not move that control from under the pointer, as in the
-phone step sheet that grows upward when they appear. Android does not hold
-checks: its step sheet keeps a fixed height and starts at the top, so the step's
-fields stay in place, but the messages added below them move the « Terminer
-cette étape » button, and step cards behind the sheet gain a summary of the
-points to fix. Saving creates a version.
+The agenda orders each active Clock by its server-provided next run, shown
+in the device time zone. The week starts on Monday. Pick a day, page by week
+or return to all dates. Clocks without a date, event rules and stopped rules
+stay visible in their own groups. The agenda never projects future occurrences.
+Event and undated rows offer the creator switch when allowed. Only a sole
+disabled block offers reactivation. Other blocks open the detail for resolution.
+Android offers search and a Create menu in its toolbar. Web retains direct
+schedule and new-rule shortcuts, shows two columns for a wide agenda and
+keeps automatic detail selection for event-only lists. Both retain technical
+schedule details in the rule. Public MCP and `cairn_installation` use the shared
+`list_hook_rules` fields (trigger, nextRun, blocks, allowed) and the existing
+`set_hook_rule_enabled` operation under their respective grants.
+`RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
+
+Both editors default to an event handler with separate name, execution agent,
+trigger JSON and advanced settings (limits, description and allowed targets).
+Android accepts the execution agent ID from the reference, web offers a selector.
+Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls,
+including `ruleConversationWorking()` and `valueEquals(name, expected)`. Both
+editors retain the legacy builder option and show source and saved settings or steps
+for each saved version. Both highlight JavaScript in the editor and saved versions
+and color the compiled JSON. Web uses Highlight.js and a native textarea. Android
+uses color spans in Compose, treating template literals as a single string.
+Both fall back to plain text above 64,000 UTF-16 code units. Android also limits
+styling to 4,096 spans. The web editor uses native text when any line has
+more than 48 highlighting tag boundaries to keep the caret aligned at
+fractional zoom. Web also uses plain text for literal nulls and for saved
+source containing carriage returns to preserve the
+original characters. The stored source, selection and copy operations are unchanged.
+Readers can load older versions in pages. Android
+compacts large previews and pages long read-only text. Above 320,000 UTF-16
+code units the copy button copies only the displayed page.
+A rule opened from a plugin or agent uses that context in the starter code.
+If the requested agent or hook is unavailable, the starter asks for a replacement.
+Both show the helper reference, catalog, validation results, compiled definition
+and a preview of recurring Clock dates. Code is checked on the installation
+after typing pauses. Only a successful check of the current draft enables save.
+The isolated worker can build conditions and actions but cannot invoke a tool.
+The service rechecks the exact definition and permissions before writing.
+Legacy versions open as JavaScript returning the stored definition. Both apps
+compact large definitions and block conversion of unsafe integers to prevent
+rounding. The installation refuses to convert a legacy double such as 1.0 to an
+integer because that changes its CEL type. For those rules and definitions that exceed the storage limits even
+after compaction, both editors direct the user to the structured API.
+The schedule shortcut and plugin template installer still create ordinary rules.
+
 A state-only revision change is refreshed while preserving the draft. A newer
 saved definition can be reviewed, adopted or explicitly replaced by the draft
-as the next version.
-An uncertain creation keeps its original identity and submitted definition. Edits
-made afterwards remain in the editor and can be saved as the recovered rule's
-next version, including after native recreation. A replacement whose response
-was lost is recovered as already saved when its definition matches the draft,
-without writing an identical extra version. Clearing an action label restores
-its default title. Removing a block with nested
-steps asks first. Both enforce the tree and condition-depth limits, counting
-negation as a separate level. History shows retry counts and the resume time on
-both platforms.
-Comparison values follow the selected field's number or boolean type. Both
-pickers expose the catalog's variables and formula functions, with signatures,
-descriptions and examples. Inserting a variable into a typed value produces a
-formula; insertion into an existing formula preserves its cursor and surrounding
-expression. Numeric and boolean membership lists retain their item types. Both
-editors preserve text templates while editing an untyped comparison and display
-fixed JSON strings with quotes, keeping their string type during edits. Switching
-to text or inserting a variable uses the decoded string on both platforms. Both
-retain incomplete JSON and numeric input as an invalid draft, including after a
-step is closed or recovered, and block saving until it is corrected. Nested list
-errors follow their item when an earlier item is removed. Both
-preserve JSON constants when switching a value to a formula and back; replacing
-a dynamic formula with a fixed value shows a notice to check the replacement.
-Nullable values, omitted nested properties and concrete values are shown separately;
-optional nested fields are explicitly added or removed. A union with multiple concrete
-types uses JSON to retain its exact type. Rendering never replaces null or omission
-with a visible false/default value. Both allow removing an unknown tool input after a plugin schema changes without
-resetting its other parameters. Both
-initialize a comparison from its first event field with the corresponding value
-type. Deeply nested object and list fields fall back to editable JSON, preserving
-their structure (after eight expanded levels on web and six on Android). Both
-editors preserve the agent selected at their entry point, require nonempty
-condition groups and omit waits inside loops. Validation and catalog-load
-failures offer retry.
+as the next version. Both rule editors reuse the same creation UUID with the
+latest checked draft, including after native recreation. If the first request
+committed, they show that saved version and its compiled steps before offering
+to save later edits as a new version. Otherwise they create only the latest
+draft. Both clients recognize a committed replacement after
+a lost response by comparing source and compiled steps with the saved version.
 
-If edit rights disappear while saving, both retain the unsaved definition for
-recovery. Android shows it read-only and offers a sensitive clipboard copy of
-the complete draft; web keeps its fields accessible for copying.
-
-Web uses an adjacent step inspector on wide screens and a sheet on phones.
-Android uses native Compose cards and bottom sheets, with a two-pane list on
-tablets. Android retains drafts across recreation with a short saved-state reference to
-an account/installation-scoped encrypted private snapshot, rather than putting
-the definition copies in Binder. Saving or explicitly discarding removes the
-snapshot; signing out clears retained rule drafts. Web confirms navigation or
-page exit while changes are unsaved. Existing history uses expandable data
-sections on both platforms; raw data appears only when inspecting an execution.
-
-
-Presentation differences: Android edits fixed waits in seconds; web offers an
-amount with seconds/minutes/hours/days. Android history uses an ordered list of
-executed steps and their data; web also overlays their status on the flow.
-Web versions add the native-authority and “by you” notes, and its hook picker
-previews payload fields; Android exposes event fields through the variable
-picker instead. Both resource pickers browse names; web retains a resolved-name
-chip after selection, while Android currently keeps the identifier in the input.
-
+If edit rights disappear, both retain the draft for copying. Android uses a
+short saved-state reference to an encrypted private snapshot scoped to the
+account and installation. Saving or explicitly discarding removes that snapshot.
+Web confirms navigation or page exit with unsaved edits. Both platforms show
+step results, retry counts and resume times in history.
 
 ## Search during workspace startup (2026-11-13)
 
@@ -403,6 +607,16 @@ Closing search keeps the draft and returns focus to the composer. Android keeps
 its existing native header search action; it has no web keyboard-listener startup
 dependency. Search operations and authorization on public MCP and
 `cairn_installation` are unchanged.
+
+## Composer focus for a new conversation
+
+Choosing **New conversation** puts focus in the message field. On the web this
+includes the default command in the Ctrl+K or Cmd+K palette, even when it opens
+from an existing message field or an empty conversation. Android requests native
+input focus when the new-conversation screen is active and its composer can be
+edited. On wide screens, selecting the rail action again focuses the open draft.
+Input focus is local to each app. The public MCP and `cairn_installation` expose
+the underlying conversation creation and messaging operations.
 
 ## One search button in the Android Fil (2026-11-08)
 
@@ -470,7 +684,7 @@ Titles take one line; the detail line holds the coding agent's mark and the
 context. Rows have no separators. A delegated conversation, or a mission waiting
 on its requester, sits right below the work that started it when both are in
 the view, on a thread line and without « ↳ Délégué par … » / “Delegated by …”;
-otherwise it stays in place and names its requester. Web opens the row menu
+otherwise it stays in place and names its requester. Both clients traverse the tree iteratively and show the level and direct requester from the second nested level onward. Web opens the row menu
 over the time on hover, and spins the live mark unless reduced motion is set;
 Android keeps its row action button and a static live mark. Presentation only:
 no contract, MCP, `cairn_installation` or stored schema changes.
@@ -529,7 +743,8 @@ credentials or transport. Unsupported native plugins and OpenCode automatic
 compaction are refused before saving. Settings are frozen per message, including
 existing conversations, and retained across retries; native process restarts keep
 the saved session and workspace. Android uses native fields and French form labels;
-web offers keyboard save and a resizable native text editor.
+web offers keyboard save and a resizable native text editor. The web save actions
+occupy a row below the editor scroll area and scroll with the form in very short windows.
 
 Performance diagnostics: web now matches Android's default-on, account-bound,
 foreground-only upload, opt-out, local refresh/reset/copy and native sharing where
@@ -539,8 +754,8 @@ account authorization, 64 KiB request cap, six uploads/minute/account, 256 windo
 and 14-day retention. Android retains schema 1, device/heap metadata and native
 frame metrics; web uses closed schema 2, frontend source-build identity, browser
 family, API outcome/pending counts, JSON/Markdown timings and event-loop/Long Task
-observations where supported. These browser measurements do not represent GPU
-frames. Web opt-out is shared across Beacon subdomains; Android remains a phone
+observations where supported. Both report the run log and run details as the run
+screen. These browser measurements do not represent GPU frames. Web opt-out is shared across Beacon subdomains; Android remains a phone
 preference. See ADR-0043. Coverage: model/monitor/uploader/build identity unit tests,
 Beacon telemetry integration tests, browser account/settings diagnostics journeys;
 existing Android diagnostics tests cover its unchanged native implementation.
@@ -621,10 +836,12 @@ difference between web and Android is introduced.
 
 ## Local disk status (ADR-0083)
 
-Web and Android show durable local journal bytes awaiting consolidation and
-integrity and disk-space warnings. Healthy local work continues while journal
-segments await consolidation. HTTP, public MCP and `cairn_installation` expose
-the same local run storage payload and disk reserve controls.
+Web and Android show local disk usage and integrity and disk-space warnings.
+The run's storage mode is `vm-image` for a Firecracker conversation, shown as
+“Local VM disk image” / « Image disque locale de la VM », and `native` for a
+native one, shown as “checkpoints between turns” / « Sauvegarde entre les
+tours ». HTTP, public MCP and `cairn_installation` expose the same local run
+storage payload and disk reserve controls.
 
 ## Skill suggestion frequency (2026-10-27)
 
@@ -658,9 +875,8 @@ Membership or agent access changes are checked when saving a rule and launching 
 The browser sharing journey covers member schedule creation, access changes and
 launching a creator's schedule. `RulesCreationCases` covers the native editor on JVM
 and Android devices. Both apps label the UTC fallback when their time-zone database
-cannot format a schedule's saved zone. Migrated schedules open from the rules list on both platforms.
-Saved Web mission URLs also open the migrated rule. Android used native navigation
-for those screens and has no legacy mission URL.
+cannot format a schedule's saved zone. Both apps show completed schedule runs in rule
+history and open their conversations from the recorded start action.
 A conversation they cannot direct shows a read-only notice, a disabled composer and
 questions waiting for someone with access. Asking a side question and implementing a proposed plan also require access, including when access is removed while the view is open; retained side-question answers stay readable. Attachments and the assistant picker are
 disabled there too. Context compaction is unavailable in the header and conversation
@@ -679,8 +895,7 @@ Both run pages show a pending continuation while the last turn is completed
 and offer the stop action. Both apps
 reload a member's usable agents every 30 seconds while
 shown, when they come back to the foreground and after a refused change. Question
-notifications reach only the owner and the members who may answer them. Unknown
-access (an older installation) offers every agent and the installation decides.
+notifications reach only the owner and the members who may answer them. A failed lookup leaves the last confirmed access in place and shows a refresh error.
 
 Platform differences: web labels are English and Android labels French; Android
 shows the switches in a Material card list. Per AGENTS.md, giving and removing access
@@ -745,6 +960,11 @@ and `accountRequired` in HTTP, public MCP and `cairn_installation`; existing gra
 are unchanged. Validation: Signal presentation tests, browser Fil quota journey,
 and Android Signal journey.
 
+On a saved Codex quota failure, the web and Android cards explain that Resume
+can use another available Codex account. Both keep the same session and route
+the request through normal account selection, as does `resume_run` in public MCP
+and `cairn_installation`. Switching coding agents remains a separate action.
+
 For a manual stopped-chat resume, both clients keep an untouched blank model as
 inherited, including when only speed changes. `preserveModel` distinguishes that
 request from the existing empty-model request that resolves to the catalog
@@ -764,50 +984,54 @@ French Material controls. Public MCP and `cairn_installation` expose the same
 generated `access.backend` and `nodePriorities` through agent create/replace.
 
 Native disk capacity: web and Android show the same `list_nodes` disk-accounting
-breakdown of local usage, unused disk allocations, host free space, reserves and
-unconsolidated journal bytes. Android uses French Material text; web uses an
-English capacity section.
-Both explain overlapping figures. Older runtimes may omit the breakdown.
+breakdown of local usage, unused disk allocations and host free space.
+Android uses French Material text; web uses an English capacity section.
+Both explain overlapping figures. VM nodes omit the breakdown.
+In queued conversations both clients display the manager's `accountWaitReason`
+verbatim for capacity waits, including the node, limiting resource and any
+measured disk shortfall in decimal GB.
 The public MCP and built-in installation tool return the same inventory fields.
 
 | Area | Native Android implementation | Validation |
 | --- | --- | --- |
+| Installation subdomain | When enabled, Settings → Installation → Web address and Android’s Réglages → Configuration → Adresse web de l’installation let only the owner change the Beacon slug. Both explain redirects and browser draft storage. Web opens the new origin. Android also offers the editor on its offline and update-required screen, updates its selection in place and keeps using the canonical Beacon origin and UUID for requests. Like renaming the installation, this requires a Beacon account session outside public MCP and `cairn_installation` grants. | Beacon `installation_hosts`, web `beacon-location`, Chromium/WebKit `installation-subdomains`, shared JVM and device `CairnAccountCases` |
 | Beacon account actions | Sessions, sign-in methods, invitations, members, MCP authorizations and notification devices stay in web and Android with their existing account proofs and native presentation. Per the owner arbitration (#395), they are outside public MCP / `cairn_installation` parity. Both apps retain generated account method calls and models; the response now contains only `methods`. Account reads stay at Beacon independently of installation transport. See `docs/BEACON-CAPABILITIES.md`. | Shared Rust/TS/Kotlin contract corpus, Beacon account/security tests, both tool catalogue exclusion tests, browser account/provider journeys, `NativeAccountCases` on JVM/device |
 | Typed project lifecycle (#402) | Web and Android use the Rust-generated project model, settings and clients for listing, creating, replacing with the expected revision and deleting. Both keep the editor open on a conflict, preserve creation identities across uncertain responses and retain plugin import as a separate operation. HTTP owner writes, public MCP read/manage scopes and live installation grants remain unchanged. Platform difference: web dialog in English; native Material editor in French. | Backend projects, project_workspaces, creation_retries, http, agent_grants and installation_mcp; generated Rust/TS/Kotlin corpus; workspace/UI project browser flows and ResourceSaveCases on JVM/device. |
 | Relational agent permissions (#404) | Both apps retain the generated permission/settings/preview contracts from A2 and the same owner review, expected-revision conflict and native presentation. Null means all resources; empty lists mean none. Nodes and plugin screens show read-only lists projected from the authoritative relations. Resource technical settings cannot overwrite exclusivity. Public MCP and `cairn_installation` use the same profile commands and retain explicit refusals for permission expansion and sensitive owner approvals. No agent confirmation flow is added. | `agent_grants`, `plugin_agents`, `native_nodes`, `exclusive`, `discord`, `installation_mcp`; shared contract corpus, agent access browser journeys and AgentPage/AgentEditing JVM/device cases. |
-| Typed node inventory and enrollment (#410) | Both apps consume the Rust-generated inventory, capabilities, budgets, configuration revision, enrollment, storage policy and native privilege contracts. A stale configuration keeps the editor open; heartbeat observations retain its revision. All storage policy fields, including the shared memory cache, are editable in both apps. Storage probes leave the active policy unchanged; accepted settings retry on health updates after a failed node confirmation, with the same saved-but-unconfirmed error in both apps. HTTP, public MCP and `cairn_installation` use the same command registry. Machine credentials, certificate pinning, single-use codes, current native owner proofs and backend identity remain unchanged. Web keeps English dialogs; Android keeps French Material editors. Placement, reservations and publications remain at their A10/A11 boundaries. | `nodes`, `native_nodes`, `relay_startup`, Beacon `node_channel`, both tool parity suites, Rust/TS/Kotlin node corpus, node browser journeys and `NodePlacementCases` on JVM/device. |
-| Compressed conversation history | Web and Android negotiate HTTP compression through the relay and gzip on the direct DataChannel; both direct clients decode gzip and retain the 8 MB decoded-response limit. Older browsers without DecompressionStream request identity. History windows share a 256 KiB gzip event budget, at most 1,000 events, and a 4 MiB decoded ceiling; a single oversized event remains whole for cursor progress. Live SSE windows and forward batches retain their 100-event and raw-byte limits. Public MCP and cairn_installation read the same windows through read_run_history, retaining their existing bounded previews and chunked full-content reads. SSE stays uncompressed so live events arrive promptly; direct streaming paths, including shared and private artifact files and their JSON errors, request identity; the installation also forces identity on direct streams. Both readers retain a visible row's offset when older pages arrive; web corrects missed native anchoring after a large prepend, Android retains its lazy-list item key and offset. | Web direct-transport tests; Android DirectTransportTest; backend live, relay, mcps and installation_mcp suites; browser/network qualification. |
-| Typed events and history (#407) | Both apps use Rust-generated durable event and history-page models; run windows use the generated `readRunHistory` GET client. UI windows retain full event frames; tool windows use bounded previews with full chunked content available. Connection-local text deltas, durable cursor/history revisions, encrypted caches, backwards pages and native presentation stay unchanged. Public MCP and `cairn_installation` share typed forward pages, explicit complete/truncated event previews, full digest-pinned UTF-8 reads and the backwards-window capability. Chat/wait/artifact payload interpretation remains with C1–C4 and its owning conversion tickets. | Shared Rust/TS/Kotlin corpus; live, durability, store_notifications, worker, mcps, installation_mcp and chat_process; browser live/reconnection/history journeys and Android live/cache/paging JVM/device journeys. |
+| Typed node inventory and enrollment (#410) | Both apps consume the Rust-generated inventory, capabilities, budgets, configuration revision, enrollment, storage policy and native privilege contracts. A stale configuration keeps the editor open; heartbeat observations retain its revision. All storage policy fields are editable in both apps. A saved policy is applied to the node at once; when the node does not confirm it, it retries on health updates, with the same saved-but-unconfirmed error in both apps. HTTP, public MCP and `cairn_installation` use the same command registry. Machine credentials, certificate pinning, single-use codes, current native owner proofs and backend identity remain unchanged. Web keeps English dialogs; Android keeps French Material editors. Placement, reservations and publications remain at their A10/A11 boundaries. | `nodes`, `native_nodes`, `relay_startup`, Beacon `node_channel`, both tool parity suites, Rust/TS/Kotlin node corpus, node browser journeys and `NodePlacementCases` on JVM/device. |
+| Compressed conversation history | Web and Android negotiate HTTP compression through the relay and gzip on the direct DataChannel; both direct clients decode gzip and retain the 8 MB decoded-response limit. Older browsers without DecompressionStream request identity. History windows share a 256 KiB gzip event budget, at most 1,000 events, and a 4 MiB decoded ceiling; a single oversized event remains whole for cursor progress. The opening window counts 300 summarized events or five user messages, and forward batches 100 summarized events, within their raw-byte limits (see Summarized activity). Public MCP and cairn_installation read complete events through read_run_history, retaining their existing bounded previews and chunked full-content reads, and opened activity through read_run_activity. SSE stays uncompressed so live events arrive promptly; direct streaming paths, including shared and private artifact files and their JSON errors, request identity; the installation also forces identity on direct streams. Both readers retain a visible row's offset when older pages arrive; web corrects missed native anchoring after a large prepend, Android retains its lazy-list item key and offset. | Web direct-transport tests; Android DirectTransportTest; backend live, relay, mcps and installation_mcp suites; browser/network qualification. |
+| Typed events and history (#407) | Both apps use Rust-generated durable event and history-page models; run windows use the generated `readRunHistory` GET client. UI windows carry summarized activity whose details are read when opened (see Summarized activity); tool windows use bounded previews with full chunked content available. Connection-local text deltas, durable cursor/history revisions, encrypted caches, backwards pages and native presentation stay unchanged. Public MCP and `cairn_installation` share typed forward pages, explicit complete/truncated event previews, full digest-pinned UTF-8 reads and the backwards-window capability. Chat/wait/artifact payload interpretation remains with C1–C4 and its owning conversion tickets. | Shared Rust/TS/Kotlin corpus; live, durability, store_notifications, worker, mcps, installation_mcp and chat_process; browser live/reconnection/history journeys and Android live/cache/paging JVM/device journeys. |
 | Typed run actions (#406) | Web and Android use generated run, retry and snapshot models and generated queue/retry/cancel/cleanup calls. Resume retains the same run, chat history, session, workspace, attachments and checkpoint generation; retry creates a new run. A stopped chat resume may select model and reasoning from the saved provider, plus Codex speed, while requiring the current run and turn identities. The picker tracks an explicit model-default or effort choice separately from its raw value, so untouched inherited blanks stay blank and a same-model default choice can replace a saved effort. Model, provider, route, draft and saved-turn changes clear stale intent; speed changes do not. Both pickers submit the effective displayed speed: if a saved Codex tier is no longer offered, they show and submit Standard. At the API, empty Codex speed inherits the saved request, while explicit `standard` selects Standard; non-Codex speed remains empty. Web uses a picker dialog and radio chips; Android uses a native Material bottom sheet and filter chips. Public MCP and `cairn_installation` dispatch matching run/chat resume operations with their existing grants and identity checks. Cleanup keeps the existing retained-disk and dirty-worktree refusals. | Shared run/chat contract corpus and `chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan`; web same-provider resume journey in `tests/e2e/chats.spec.ts`; Android `BackgroundWaitCases.savedCodexQuotaResumeUsesExplicitSameModelDefaultEffort`, `savedCodexQuotaResumeKeepsExplicitEffortOverModelDefault` and `savedCodexQuotaResumeClearsDefaultIntentWhenReturningToConversationModel` on JVM/device |
 | Automatic agent recovery | Both clients show a local countdown, five-attempt progress, expandable reason and cancel action in conversation and run views. Web uses English and Android French. Cancelling pauses the conversation or stops the run through existing authorized actions, also available to agents as `stop_chat` and `cancel_run`. Startup recovery preserves the pending message and workspace; account and fencing waits take precedence. | `run_retry` policy and worker restart/startup/budget/cancellation tests; countdown/cancel browser journeys; shared `RetryNoticeCases` on JVM and device |
-| Node privilege mode | Web node details show Native protected / Native administrator and a preview dialog; Android uses Natif protégé / Natif administrateur and a native Material sheet. Both preview affected agents, conversations, rules and trusted people, explain real host sudo, controlled interruptions and root's cooperative limits, require owner confirmation, and display effective mode separately from pending/applied/failed state. Each affected rule appears once even when it can start multiple affected agents. Both retain files/history and explain that returning to protected does not clean or restore the machine. Agent permission and node trust editors explain administrative host access; all-node/future grants require a node review. Conversation execution details distinguish the last attempt's mode from the node's confirmed mode, show pending/failed confirmation and blocked placement, and refresh the observed state while open without replacing unsaved placement choices. Both native removal commands delete Cairn-owned sudo policies before the account; protected startup removes owned rules for its username across older UID filenames. Public MCP and `cairn_installation` share `change_native_node_mode` and list observable state; delegated elevation requests await owner review. | Native backend and shared MCP admission regressions, browser node-mode flow, shared Compose node-mode cases and disposable native-runtime CI. |
+| Node privilege mode | Web node details show Native protected / Native administrator and a preview dialog; Android uses Natif protégé / Natif administrateur and a native Material sheet. Both preview affected agents, conversations, rules and trusted people, explain real host sudo, controlled interruptions and root's cooperative limits, require owner confirmation, and display effective mode separately from pending/applied/failed state. A node without a privilege report displays an unconfirmed effective mode. Each affected rule appears once even when it can start multiple affected agents. Both retain files/history and explain that returning to protected does not clean or restore the machine. Agent permission and node trust editors explain administrative host access; all-node/future grants require a node review. Conversation execution details distinguish the last attempt's mode from the node's confirmed mode, show pending/failed confirmation and blocked placement, and refresh the observed state while open without replacing unsaved placement choices. Both native removal commands delete Cairn-owned sudo policies before the account; protected startup removes owned rules for its username across older UID filenames. Public MCP and `cairn_installation` share `change_native_node_mode` and list observable state; delegated elevation requests await owner review. | Native backend and shared MCP admission regressions, browser node-mode flow, shared Compose node-mode cases and disposable native-runtime CI. |
 | Codex speed | Both clients show a Speed / « Vitesse » row in the chosen Codex model's card of the shared picker: the inherited default (agent's or conversation's speed, otherwise Standard: Cairn never claims Codex's catalog default, which its app server does not apply), Standard and each tier the catalog lists for that model, named and described with Codex's own words plus a link to OpenAI's usage rates; a tier not every signed-in account confirms says so. The speed is kept across model and reasoning changes, cleared when switching to Claude Code or OpenCode (which say they have no speed setting), saved on agents, sent with each message, restored when editing a queued message and shown on queued messages. A speed the chosen model lacks is flagged and never claimed by the trigger; before each turn the run checks the speed against its Codex process model list, and the conversation shows a notice when the turn runs at Standard (“This turn runs at Standard speed” / « Ce tour passe en vitesse Standard »), when Codex cannot confirm the speed (“Speed not confirmed for this turn” / « Vitesse non confirmée pour ce tour »), or when Codex lists it and the turn asks for it (“Selected speed requested for this turn” / « Vitesse choisie demandée pour ce tour »), once per message and outcome; the picker label says a speed not every account confirms is requested, and queued messages and the Android agent overview always call a faster speed requested (“Fast speed requested” / « vitesse Fast demandée »). Android uses Material filter chips in its bottom sheet and a gauge vector; web uses radio chips in its dialog and the Lucide gauge icon. No parity difference beyond presentation; the same values reach the public MCP and `cairn_installation` (`list_models`, agent and message `speed`). | `SpeedsTest`, `ModelPickerTest.speedIsKeptAcrossModelsAndOnlyClaimedWhereCodexOffersIt`, `EngineStatusTest` / web `engine-status.test.ts` Standard-speed notice, web `speeds.test.ts`, `agent-access.test.ts`, `models.spec.ts` speed journey, backend `codex`, `chat_process` and `installation_mcp` speed tests |
 | Agent diagnostics | Both clients show the agent process's stderr as an “Agent diagnostic” / « Diagnostic de l’agent » step with its text as written in a code block, The installation removes styling as a stream, including across long fragments. The installation no longer adds the agent process's own `cairn_performance` records to the run: it writes them to its log. | `ActivityPresentationTest`, web `activity.test.ts`, worker output tests |
-| Conversation opening and compact streams | Both clients ask for compact streams (`compact=1`): the conversation list arrives whole once per connection, then only as the conversations that changed (`chatChanges`), and a conversation's state no longer repeats its run inside `chat`. Both clients request gzip event streams on the direct DataChannel (`x-cairn-stream-encoding: gzip`) and decode each flushed chunk as it arrives; relay SSE stays uncompressed. Every saved conversation shows at once: an outdated one says « Updating… » / « Actualisation… » immediately, a current one only after a second. A conversation never saved opens on the outline of a conversation under the header the Fil names (web after 200 ms). Saved conversations no longer store the list or the duplicated run; both caches hold up to 60 conversations within 20 MiB. Trashing a conversation no longer invalidates every saved conversation of these clients (older clients without `compact=1` keep the previous invalidation): a conversation that leaves the server's list loses its own saved copy on both platforms, with the session's saved run logs (a run does not name its conversation), and is never saved again while the page or app is open; against a list another web tab saved, the web spares a conversation created within 10 seconds of the newest one the server lists (server clock), a case Android, with one list stream, does not have. Platform differences: the web saves the list once apart from conversations, Android keeps it in its list stream's saved copy; the web reads a saved conversation from storage when a Fil row is hovered, focused or pressed, Android reads it when the page opens. Public MCP and `cairn_installation` are unchanged: they read conversations and history through their existing operations, not live streams. | Backend `compact_streams_send_the_list_once_then_only_changed_conversations` and `relay::stream_encoding_tests`; web `live-state`, `history-cache`, `use-live-run`, `live-connection` and `direct-transport` tests, `chat-switch.spec.ts`; Android `LiveTest`, `HistoryCacheTest`, `DirectTransportTest` |
+| Conversation opening and compact streams | The conversation list arrives whole once per connection. Subsequent batches carry changes in `chatChanges`. The stream carries the conversation’s run in its own field. Both clients request gzip event streams on the direct DataChannel (`x-cairn-stream-encoding: gzip`) and decode each flushed chunk as it arrives; relay SSE stays uncompressed. Every saved conversation shows at once: an outdated one says « Updating… » / « Actualisation… » immediately, a current one only after a second. A conversation never saved opens on the outline of a conversation under the header the Fil names (web after 200 ms). Saved conversations no longer store the list or the duplicated run; both caches hold up to 60 conversations within 20 MiB. A conversation that leaves the server's list loses its saved copy on both platforms, with the session's saved run logs (a run does not name its conversation), and is never saved again while the page or app is open; against a list another web tab saved, the web spares a conversation created within 10 seconds of the newest one the server lists (server clock), a case Android, with one list stream, does not have. Platform differences: the web saves the list once apart from conversations, Android keeps it in its list stream's saved copy; the web reads a saved conversation from storage when a Fil row is hovered, focused or pressed, Android reads it when the page opens. On Android a cached pager preview opens its stream only when selected. Public MCP and `cairn_installation` are unchanged: they read conversations and history through their existing operations, not live streams. | Backend `compact_streams_send_the_list_once_then_only_changed_conversations` and `relay::stream_encoding_tests`; web `live-state`, `history-cache`, `use-live-run`, `live-connection` and `direct-transport` tests, `chat-switch.spec.ts`; Android `LiveTest`, `HistoryCacheTest`, `DirectTransportTest`, `SavedConversationJourneyTest` and `SavedConversationDeviceTest` |
 | Server timeline: messages, run cycle, errors and retries (C1) | Both clients render the Rust-generated timeline cards from live batches, history pages and their saved history (cache v2): user messages, replies (with their provider), failures with Cairn's automatic retries, intermediate engine errors, reconnects and their recovery, the engine's own retries, usage limits, engine notices, speed and account notices, background tasks, diagnostics and run statuses. Neither app folds these events any more; the server also tracks the current background wait, its uninterrupted start and task IDs for the subagent bar, including when its card predates the recent window. The conversation shows the cards the server marks prominent, omits replies that only repeat a failure, and the run log keeps every card. Web words them in English, Android in French. A streaming reply receives only its appended text. Public MCP and `cairn_installation` read the same cards with `read_run_timeline`. Android shows a message's delivery time, web its send time, as before. | Rust `timeline` reducer/migration/corpus tests; web `activity`, `engine-status`, `chat-quota`, `live-timeline` tests; Android `TimelineTest`, `EngineStatusTest`, `LiveTest`; `installation_mcp`/`mcps` timeline reads; live suites |
-| Gmail plugin icon | Both clients render the Gmail mark in white on red from the shared plugin manifest on plugin lists and detail pages, and Android also shows it in its Atelier summary. Android uses a native vector; web uses inline SVG. | Chromium/mobile WebKit `gmail-plugin` journey checks the normalized catalog and rendered logo |
+| Gmail plugin icon | Both clients render the Gmail mark in white on red from the shared plugin manifest on plugin lists and detail pages. Android uses a native vector; web uses inline SVG. | Chromium/mobile WebKit `gmail-plugin` journey checks the normalized catalog and rendered logo |
 | Gmail publishing guidance | The shared manifest separates branding from audience/publishing status. Both clients explain the seven-day limit conditionally for External apps in Testing, personal-use publication with Google's warning/user cap, and the Internal app exemption from the Testing limit. | Gmail browser journey checks the conditional warning and Audience link; native clients render the same manifest checklist |
 | Plugin setup validation and reuse | Editing a setting removes an error for its previous value even when the field does not request form refresh; save still validates on the installation. Presets refresh every changed `refresh` field in order. Shared configurations with secrets remain individually selectable even when visible labels match, and missing optional secrets do not prevent reuse. Both clients follow these same rules with native controls. | Shared `plugin-setup.json` source cases, `PluginsCases.ordinaryFieldsClearStaleErrorsAndPresetsRefreshDependentChoices`, browser TOML package journey, backend optional-secret reuse regression |
-| Navigation | Since 0.32.0: Fil / Rules / Atelier floating dock with an always-available new-conversation button (rail on large windows), universal search with direct actions; no workspace-owner decorations. Web includes Plugins in the Atelier section bar on its catalogue and detail pages; Android keeps its native Plugins tile in Atelier and opens the plugin screens through native navigation. | Workspace and Signal journeys; device review; browser plugin journey |
+| Navigation | Web uses one workspace sidebar on desktop (installation switcher, New conversation, Search, Rules, Runs, collapsible 5-section Fil, account menu and Settings mode with Integrations tabs for Connections/Plugins/MCPs) and a phone dock (Fil / Rules / Settings / New conversation). Android uses a Fil / Rules / Réglages floating dock with an always-available new-conversation button (rail on large windows), grouped Réglages screen (`Espace de travail`, `Activité`, `Installation et compte`) and universal search with direct actions; no workspace-owner decorations. | Workspace and Signal journeys; device review; browser plugin journey |
 | Conversation backend migration | Both clients offer an explicit destination and confirmation after the agent profile switches Linux backend. The same fil, history and durable files remain; the next message starts a fresh engine session. Progress and retry errors survive closing the screen. Web uses English copy and Android French Material controls. Public MCP and `cairn_installation` expose the same preview/mutation with live management/native grants. | S3 VM/native roundtrip and interrupted restore tests; MCP authorization regression; Chromium/WebKit migration journey; `NodePlacementCases.backendMigrationRequiresConfirmationAndFollowsItsCompletion` on JVM/device |
-| Fresh agent session | Both clients use `canRequestNewSession` for restored sessions that fail and for failed Codex session lookups with retained native files and no saved session ID. Confirming pauses the queue and cancels its wakeup. The next input starts a fresh session in the retained workspace. After an uncertain retained Codex launch with no saved session, both clients return the affected human input and keep later entries queued for Resume. Web uses its confirmation panel and Android uses its native button and dialog. Public MCP and `cairn_installation` expose the same confirmed action. | Lifecycle and continuation regressions, fresh-session browser journey, `ConversationLifecycleCases` on JVM/device |
-| Conversation retention | Owner setting shared with web: 7 days by default, custom whole days or 0 to disable. Confirmation explains irreversible working-environment expiration, including early expiration of inactive environments on native nodes under disk pressure and existing conversations, while retaining history, uploaded attachments, all artifact versions and shared links. Both clients show expired/pending cleanup notices and retries; the next message starts a fresh environment with preserved history and an agent warning. An expired conversation can explicitly confirm a backend change to an empty environment with the same authorization checks; both clients explain that old working files are gone. Explicit deletion still erases the conversation. Android uses French native text/input/dialog; web uses Settings → Installation and an inline notice. | Backend lifecycle tests; settings browser journey; `ConversationRetentionTest` / `ConversationRetentionDeviceTest`; backend-change browser and shared node-placement JVM/device journeys |
-| Typed conversations and messages (A7) | Both apps replace handwritten chat/message/execution/context and quota-option models with Rust-generated contracts and retain their native composers, queues, steering, confirmations and timeline presentation. Message identities persist through direct/relay retries; editing keeps an omitted Codex speed. Pause/stop/resume, compaction, fresh sessions, mission conversion, slugs, trash, retention and delegated conversations retain their behavior. Public MCP and `cairn_installation` use the same typed commands and redacted reads; tool message pages are bounded, while the apps keep their full frames. Retention policy commands are available to authorized management agents; Beacon account actions remain UI-only. | Shared conversation contract corpus; `chat_process`, `mission_chat`, `conversation_lifecycle`, `creation_retries`, `live`, `installation_mcp`, storage notification and delegation regressions; existing chat browser/device journeys |
+| Conversation retention | Owner setting shared with web. Both apps support a delay of 7 days by default, custom whole days or 0 to disable automatic cleanup, and a background disk reserve of 0–4 standard starts per native node, with a default of 2. Confirmation explains irreversible working-environment expiration, including early expiration before work is queued with a positive reserve, while retaining history, uploaded attachments, all artifact versions and shared links. Both clients show the expired environment and any cleanup retry. The next message starts a fresh environment with preserved history and an agent warning. An expired conversation can explicitly confirm a backend change to an empty environment with the same authorization checks. Both clients explain the loss of old working files. Explicit deletion still erases the conversation. Android uses French native text, inputs and dialogs. Web uses Settings → Installation and an inline notice. | Backend lifecycle and MCP parity tests, settings browser journey, `ConversationRetentionTest` / `ConversationRetentionDeviceTest`, backend-change browser and shared node-placement JVM/device journeys |
+| Typed conversations and messages (A7) | Both apps replace handwritten chat/message/execution/context and quota-option models with Rust-generated contracts and retain their native composers, queues, steering, confirmations and timeline presentation. Message identities persist through direct/relay retries; editing keeps an omitted Codex speed. Pause/stop/resume, compaction, mission conversion, slugs, irreversible deletion, retention and delegated conversations retain their behavior. Public MCP and `cairn_installation` use the same typed commands and redacted reads; tool message pages are bounded, while the apps keep their full frames. Retention policy commands are available to authorized management agents; Beacon account actions remain UI-only. | Shared conversation contract corpus; `chat_process`, `mission_chat`, `conversation_lifecycle`, `creation_retries`, `live`, `installation_mcp`, storage notification and delegation regressions; existing chat browser/device journeys |
 | Conversations | Fil home grouped by what needs the user, live work, conversations waiting to resume and recent conversations; one card per scheduled wait in the conversation, placed at the end of the turn that scheduled it, its reason clamped to three lines until expanded; conversations opened from it read in one pager that swipes in the Fil's order; compact chooser from the conversation title with search and date groups; agent and project chosen directly on screen for a new conversation (agent cards and project chips on web and Android). Web retains the current project when the newly selected agent can still use it. Android resets the project when switching agents. | Chat and Signal journeys; browser layout and conversation scope; device switching/search |
 | Delegated tasks | An agent with « Délégation de tâches » / “Task delegation” (Droits élevés / Elevated rights, reviewed as a power, removal listed as a reduction) hands tasks to conversations on other coding agents and models. The requester's history shows them as one team card, each row with its coding agent's mark, followed through the delegated conversation's live state (working, question, reported, stopped, failed, deleted); opening a row opens that conversation. A delegated conversation shows « ↳ Délégué par … » / “Delegated by …” in the Fil and its header, linking to the requester. | `SubagentsTest`, `AgentEditingTest`; web `subagents.test.ts`, `signal.test.ts`, `agent-access.test.ts` |
 | Coding agent of the latest turn | Both clients mark each Fil conversation and mission with the brand of the coding agent (Codex, Claude Code, OpenCode, Antigravity) that ran its latest turn, which a message may switch from the agent's own; the conversation header shows the same brand in the avatar's bottom corner, moving any status badge to the top. The installation reports it as `provider` on conversations and mission run summaries, and the public MCP and `cairn_installation` `list_chats` summaries include it. Web places the mark before the project in the row's detail line; Android places it at the start of the row's subtitle line. | Backend `chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn`; web `signal.test.ts`; `SignalPresentationTest` |
 | Context usage and compaction | Both clients show the latest context occupancy reported by the coding agent: tokens of the latest model request against the model window, the cache share, and whether it is an estimate. A missing window or report stays "window unknown" / "unavailable"; nothing is derived from cumulative usage. Codex and Claude Code compactions, automatic or requested, show as a divider where they happened, and earlier messages stay visible. A divider whose turn fails or whose run stops before the coding agent confirms it shows as failed or stopped, never as completed. **Compact context** / « Compacter le contexte » asks for confirmation, then starts a compaction as its own execution, never as a message. It is available only when the conversation is idle after a successful turn with a saved session. Otherwise the installation's reason is shown; Android shows it as sent by the server. OpenCode offers no compaction. Web shows the occupancy at the top of the ⋯ menu (Chat details), and the desktop header names it only from 80 % (« Context 88% », « Context ≈ 88% » for an estimate, opening compaction); Android shows it at the top of « Options de la conversation » and in « Détails de la conversation », and, like web on phones, never in the header. Public MCP and `cairn_installation` expose `contextUsage`/`compaction` on chat summaries and the `compact_chat` operation. | Backend `context_usage`, `chats::tests`, adapter fixtures (`chat_process`, `claude`), `installation_mcp` parity; web `context-usage.test.ts` and Chromium `chats-lifecycle.spec.ts` context journeys; `ContextUsageTest`, `ContextCompactionJourneyTest` |
-| Quiet conversation header | Desktop web switches conversations through workspace search (Ctrl+K / Cmd+K), without a title chevron. Its « Conversation trash » command preserves access to legacy recoverable conversations, including from outside a conversation. Web search holds its displayed results through a pointer gesture so live regrouping cannot dismiss a pressed action; releasing away still cancels it. Android search keeps native keyed result items and its separate new-conversation action. New conversation actions (the workspace button, C, the palette action and its draft suggestion) start fresh even after an uncertain first send on the same route; late creation, upload, send and error responses stay with the originating composition, preserving a newer draft and its submission state. Both clients keep one header row: the conversation's title (plain text on desktop web, opening the conversation list on phones and Android), its project and, while the agent works, the avatar's turning ring (stopped by a pause, a quota wait or an exclusive suspension). No working label, timer or node name sits in the header, nor a context figure below 80 %. It names a status only when it says more than the avatar: a pause, exclusive suspension, quota or queue wait, a scheduled wakeup, background tasks, or a failed or interrupted response in the error colour. On phones and Android the subtitle otherwise names the project, or the agent without one; the installation and route are named for assistive technologies (web: the conversation button's description, and a tooltip on the connection line; Android: the connection dot's description) rather than in words. The ⋯ / ⋮ menu holds only this conversation's options: its context first (web: with the full title, agent and status, which the desktop dropdown announces with its actions), then renaming, compaction and fullscreen, then « Advanced » / « Avancé » with the connection (and, on web, the execution node for owners when node details apply), then the destructive action: Delete conversation on web, « Arrêter l’agent » on Android, whose conversations go to the trash from the list rather than from this menu. New conversations start from the conversation list; search, navigation, appearance and notification settings live in the workspace. Web: a dropdown menu on desktop and a bottom sheet on phones, Delete conversation last; the desktop header names the context from 80 % (« ≈ » when the coding agent estimates it; compaction one click away when the coding agent supports it) and shows the execution node only while it needs attention (failed move or sync, storage or capacity waits, overdue sync, moves and restorations in progress), routine synchronization staying in the menu; a crowded row truncates these instead of covering the actions. Android: the native ⋮ menu keeps its follow, pause, run and stop actions and opens « Détails de la conversation »; the node card stays in that sheet and the Connexion sheet. Web announces a new header status (and a node needing attention) through a live region, leaving countdowns out; Android gives the conversation button the subtitle as its state description, which TalkBack reads with it. Each client keeps its existing status precedence: Android names a pause before a failed or interrupted response and an exclusive suspension before a quota wait, so a paused conversation whose last run failed reads « En pause » on Android and Failed on web, which names a quota wait first and a failure before a pause. | Web `run-status.test.ts`, `context-usage.test.ts`, Chromium `chats-lifecycle.spec.ts` (compact toolbar, phone header, deletion, context at 16 % and 88 %) and `chats-waits-and-teams.spec.ts` (durable waits), `nodes.spec.ts` placement journey; `ConversationPresentationTest`, `ContextCompactionJourneyTest`, `BackgroundWaitCases`, `UnifiedHeaderCases`, `ChatJourneyTest`, `SignalJourneyTest` |
+| Conversation deletion (ADR-0041, ADR-0096) | Neither app has a trash view, a trash command or a restore action: the conversation list shows active conversations only. Deleting is confirmed and irreversible on both — web: the list's Delete button or Delete conversation in the ⋯ menu, then « Delete now » in “Delete conversation?”; Android: a swipe in the conversation list or the Fil, then « Supprimer définitivement ? » / « Confirmer ». A conversation opened while it is deleted or being purged (`deleted` / `purging`) shows only the irreversible-deletion notice (web “Permanently deleting conversation…”, Android « Suppression définitive en cours… »: it cannot be restored, its messages and working files are being removed) with any cleanup error. Drafts of a deleted conversation are dropped as soon as either lifecycle is observed, whoever deleted it: web checks conversations it keeps drafts for when they leave the list, Android when it shows the conversation (its drafts live only as long as the app). | Web `chat-list.test.ts`, Chromium `chats-lifecycle.spec.ts` (deletion clears drafts); `MemberConversationTest`, `ConversationLifecycleCases` |
+| Quiet conversation header | Desktop web switches conversations through workspace search (Ctrl+K / Cmd+K), without a title chevron. Web search holds its displayed results through a pointer gesture so live regrouping cannot dismiss a pressed action; releasing away still cancels it. Android search keeps native keyed result items and its separate new-conversation action. New conversation actions (the workspace button, C, the palette action and its draft suggestion) start fresh even after an uncertain first send on the same route; late creation, upload, send and error responses stay with the originating composition, preserving a newer draft and its submission state. Both clients keep one header row: the conversation's title (plain text on desktop web, opening the conversation list on phones and Android), its project and, while the agent works, the avatar's turning ring (stopped by a pause, a quota wait or an exclusive suspension). No working label, timer or node name sits in the header, nor a context figure below 80 %. It names a status only when it says more than the avatar: a pause, exclusive suspension, quota or queue wait, a scheduled wakeup, background tasks, or a failed or interrupted response in the error colour. On phones and Android the subtitle otherwise names the project, or the agent without one; the installation and route are named for assistive technologies (web: the conversation button's description, and a tooltip on the connection line; Android: the connection dot's description) rather than in words. The ⋯ / ⋮ menu holds only this conversation's options: its context first (web: with the full title, agent and status, which the desktop dropdown announces with its actions), then renaming, compaction and fullscreen, then « Advanced » / « Avancé » with the connection (and, on web, the execution node for owners when node details apply), then the destructive action: Delete conversation on web, « Arrêter l’agent » on Android, whose conversations are deleted from the list rather than from this menu. New conversations start from the conversation list; search, navigation, appearance and notification settings live in the workspace. Web: a dropdown menu on desktop and a bottom sheet on phones, Delete conversation last; the desktop header names the context from 80 % (« ≈ » when the coding agent estimates it; compaction one click away when the coding agent supports it) and shows the execution node only while it needs attention (storage or capacity waits, node changes and restorations in progress), routine synchronization staying in the menu; a crowded row truncates these instead of covering the actions. Android: the native ⋮ menu keeps its follow, pause, run and stop actions and opens « Détails de la conversation »; the node card stays in that sheet and the Connexion sheet. Web announces a new header status (and a node needing attention) through a live region, leaving countdowns out; Android gives the conversation button the subtitle as its state description, which TalkBack reads with it. Each client keeps its existing status precedence: Android names a pause before a failed or interrupted response and an exclusive suspension before a quota wait, so a paused conversation whose last run failed reads « En pause » on Android and Failed on web, which names a quota wait first and a failure before a pause. | Web `run-status.test.ts`, `context-usage.test.ts`, Chromium `chats-lifecycle.spec.ts` (compact toolbar, phone header, deletion, context at 16 % and 88 %) and `chats-waits-and-teams.spec.ts` (durable waits), `nodes.spec.ts` placement journey; `ConversationPresentationTest`, `ContextCompactionJourneyTest`, `BackgroundWaitCases`, `UnifiedHeaderCases`, `ChatJourneyTest`, `SignalJourneyTest` |
 | Renaming a conversation | Both clients rename the open conversation from its menu (web: **Rename conversation** in Chat details, a dropdown on desktop and a sheet on phones; Android: « Renommer » in the ⋮ menu), in a form prefilled and selected with the current title that says Cairn will stop naming the conversation automatically (web: a dialog; Android: a bottom sheet, the platform's form surface, as for adding an account). The title is trimmed and kept within 90 characters, counted in characters (Unicode code points) like the installation, without control characters; saving is unavailable while it is blank, too long (the field keeps the text and says the limit and the current length under it) or the same as the conversation's current title, and a longer existing title stays editable. When saving, both clients read the conversation (`GET /chats/{chatId}`) and send `PUT /chats/{chatId}` with its current revision, so nothing that happens meanwhile blocks the rename: a message, a turn, an automatic title or a rename elsewhere. A title that changed since the form opened, shown live or found by that read, is never replaced unseen: the form keeps the field as typed, names the new title (« The title changed to “X” meanwhile; saving replaces it. ») and the next save replaces it. The installation refuses a stale revision; a revision that moved between that read and the rename is read once more, and a second refusal (« This conversation changed. Reload before renaming. ») is shown in the form without closing it; web returns focus to the field, and an earlier error is not shown again on reopening. The installation also marks the title as the person's: neither the first message nor automatic title evaluation replaces it again, and an evaluation in flight is discarded. The live stream updates the header, the Fil and other devices. Public MCP and `cairn_installation` expose the same `rename_chat` operation (`manage` scope) with the same effect. | Backend `chat_titles::a_manual_title_ends_automatic_titles_for_good`, `installation_mcp::chats_and_plugins::a_renamed_conversation_keeps_its_title_through_its_first_message` on both MCP endpoints; web `conversation-contracts.test.ts`, Chromium `chats-lifecycle.spec.ts` rename journey (desktop dropdown, a turn while the dialog is open, a rename elsewhere while it is open and a title found changed when saving, each named then replaced, a moved revision read once more, a second refusal with focus back in the field, phone sheet); `ContextCompactionJourneyTest` (length explained, a title found changed when saving named without `PUT`, then replaced, a second refusal reported after one more read, error not shown again, trimmed `PUT` at the current revision) |
 | Plan turns | Both clients offer a Plan toggle in the composer (web “Plan” button, Android “Plan” filter chip), unavailable to enable for OpenCode (Antigravity plan turns are read-only, without a shell, and refused in a repository that defines Antigravity hooks or MCP servers); selected/restored Plan stays selected and blocks sending on an incompatible engine until the user chooses Codex, Claude Code or Antigravity, or explicitly turns Plan off; queued and delivered plan requests carry a Plan badge (web) / « Plan · » time label and « Plan · aucune modification » queue note (Android); the latest proposed plan shows as a card with **Implement** / **Implémenter**, which queues an ordinary message in the same conversation. Both clients disable this approval while the agent is still working or another request is queued or sending, so approving an older card cannot approve a future revision; Implement also sends the displayed proposal event identity and conversation revision, checked atomically by the shared manager send transaction. A stale approval is refused and refreshed on both clients; uncertain retries retain the same approval and message ID; Both clients offer approval only for the latest completed root proposal; a newer unfinished proposal, including an empty start, invalidates the previous approval. Approval freshness follows persisted completion and user-event order, independently of the folded row position or loading older history. Completed proposals also retain their authored request ID through Claude receipts and Codex history replay: restoring old content after a later clarification never renews approval. Both clients and the common transaction enforce this boundary. Older receipts without an authored request ID retain their content. Approval requires a fresh proposal, including for single-request receipts. Both clients fold receipt/history replays by run, native item and authored request across turn boundaries, retaining the first presentation key and latest completed source ID. Distinct authored requests remain separate; older events without request identity fold only within their turn. Child proposals remain attributed subagent activity on both clients, never the conversation Implement target, even when the spawning event is outside loaded history. A plan request never steers a running turn. The installation enforces the read-only boundary (engine sandbox, no connected third-party MCP servers during Plan, restricted `cairn_workspace` and `cairn_installation`) for every client, including public MCP and `cairn_installation` (`send_chat_message` with `plan: true`). Web uses English copy, Android French Material controls. Draft restoration preserves Plan across navigation/reload on both clients; web installation-origin transfer carries the text and its Plan choice together. HTTP queued edits apply explicit Plan on/off and retain it when omitted. | `chats.rs` plan unit tests; Claude/Codex fixture plan-turn tests; workspace and installation MCP plan-turn tests; `activity.test.ts`; `PlanTurnJourneyTest`; HTTP edit regression; browser Plan/draft journeys; draft-transfer tests |
-| Composer | Native expanding text field, attachments, model/reasoning controls, preserved drafts when switching chats, send/queue/steer/stop, IME insets | Chat journey; device keyboard and enlarged text |
+| Composer | Native expanding text field, attachments, model/reasoning controls, preserved drafts when switching chats, send/queue/steer/stop, IME insets. Web transfers drafts between installation origins with the saved Plan choice. Android keeps drafts in the app. | Chat journey; device keyboard and enlarged text |
 | Attachments | ＋ opens the attach sheet (recent photos, camera, photo picker, files). The draft shows a horizontal tray: image thumbnails and file cards with a coloured type badge and the name shortened in the middle, upload progress per file, upload failures retried on the next send, and refused files (over 10 MB, or 40 MB per message) that block sending until removed. Sent and queued messages show their files above the bubble: an image mosaic (+N beyond four), document cards picturing a PDF's first page or a text file's opening lines, and one-line cards with page or line counts. Tapping opens a full-screen viewer that pages through the message's files with a filmstrip; a long press saves, shares, copies an image or attaches the file again. The file families, their colours and the server `?preview` / `?summary` endpoints are shared with the web (`apps/web/src/attachments.ts`) | `AttachmentPresentationTest` mirrors the web family table; `AttachmentViewsTest`; `ImagePasteCases` |
 | Claude Code default model | Both clients name the default model in its choice when known, using the resolved identifier if the CLI cache and description are absent. The saved choice stays empty (follow Claude Code), including after selecting another model and returning to default. Web uses an English menu and Android a French native sheet. | Claude catalog metadata regression; Claude browser journeys; shared `ModelPickerCases` on JVM/device |
 | OpenCode Go usage | Both clients show the rolling, weekly and monthly quota percentages and provider reset times in account details. The shared backend accepts the current nested Go response and the original flat response. Auto skips a currently exhausted subscription and retries it after capacity returns. When the provider reports Use balance, the setting remains read-only and is explained in English on web and French on Android; it can allow paid Zen credits after Go limits. The current endpoint omits this setting. Other API-key providers retain unavailable usage. | OpenCode Go HTTP/account selection tests, OpenCode browser quota journey, shared `OpenCodeGoUsageCases` on JVM/device |
 | OpenCode model access | Web and Android keep the current conversation’s model and reasoning after opening/reloading; catalog explains provider access checks and labels provider defaults. A regional Privacy refusal offers OpenCode settings, retry in the same session, or a new conversation while preserving the failed one. Both clients show the shared admission reason for an incompatible model connection instead of a quota card; delegated tasks reject unavailable routes before creating a conversation. Android uses French native controls and Custom Tabs. | OpenCode browser journeys; shared ChatProvider cases on JVM/device; pinned-native session resume and startup deadline/cancellation tests |
-| Coding agents without an account | The model catalog reports `connected` for an enabled, signed-in account or a usable legacy Codex host login. HTTP, public MCP and `cairn_installation` share the catalog, and `task_models` reports the same status. Older servers omit the field and both pickers keep offering their agents. Both clients check connections independently of model discovery before offering a new choice. They keep the saved assistant and model visible when its connection goes away. The compact row names the unavailable assistants and links owners to Connections. Web opens a new tab and keeps the draft in its original tab. Android opens Connections above the draft so Back restores it. | `models.spec.ts`, `ModelPickerCases` on JVM and Android 16, and the backend `list_models` parity test |
-| Antigravity coding agent (ADR-0090) | Both clients list Antigravity (Google’s `agy`, Gemini mark from Simple Icons) beside Codex, Claude Code and OpenCode in Connections, the coding-agent pickers, Atelier, Settings › native configuration and conversation brands. An account connects in one of three ways: a Gemini API key; Google Cloud credentials (service-account or `authorized_user` JSON pasted or picked from a file, optional project and region, sent as one JSON string `{"credentials","project","location"}` in the account key, a blank project/region left to the server, which defaults the region to `global`); or a Google account, whose sign-in starts only after a confirmation repeating that Google’s Antigravity terms forbid consumer sign-in from third-party apps and may suspend the account, then follows the Claude-style Google link and pasted authorization code; trying again after a failed sign-in repeats the same confirmation. Key and credential accounts replace their key or credentials; a Google account reconnects by signing in again behind the same warning. The owner can check an active Google account’s quota with the existing Connections usage button. Both summaries show the Gemini Models five-hour and weekly bars with their periods and percentages when available. Both account details show the remaining percentage and reset time by model group, flagging stale readings and failures. Agents with installation management access can read the latest snapshot through either MCP interface. Key and Google Cloud usage remains in the provider dashboards. Quota snapshots are informational, and accounts keep the user’s order like OpenCode, the agent requires YOLO access (server rule), the model picker allows no model (the leased account kind's default then runs) and offers reasoning levels but no speed, the account row shows a Google account's email, Plan turns and side questions are available, and the native form labels `enableTerminalSandbox` and Antigravity’s managed settings. Android shows the three connection kinds as native radio cards in the shared account sheet, a Material confirmation dialog, French copy, and coding-agent tiles two per row; it does not call the account-providers endpoint for Antigravity since its kinds are fixed. | `AccountsJourneyTest` (Gemini key, Google Cloud composition, Google warning/sign-in/reconnect), `AntigravityAccountsTest`, `ModelPickerTest.antigravityChoosesAModelWithReasoningAndNoSpeed`, `SpeedsTest`, `AccountsDeviceTest.antigravityGoogleQuotaAppearsAfterAnExplicitRefresh`, Chromium and WebKit `tests/e2e/antigravity.spec.ts` |
+| Coding agents without an account | The model catalog reports `connected` for an enabled, signed-in account or a usable legacy Codex host login. HTTP, public MCP and `cairn_installation` share the catalog, and `task_models` reports the same status. Both clients treat a failed availability lookup as a failed check. Both clients check connections independently of model discovery before offering a new choice. They keep the saved assistant and model visible when its connection goes away. The compact row names the unavailable assistants and links owners to Connections. Web opens a new tab and keeps the draft in its original tab. Android opens Connections above the draft so Back restores it. | `models.spec.ts`, `ModelPickerCases` on JVM and Android 16, and the backend `list_models` parity test |
+| Antigravity coding agent (ADR-0090) | Both clients list Antigravity (Google’s `agy`, Gemini mark from Simple Icons) beside Codex, Claude Code and OpenCode in Connections (Settings → Integrations → Connections on web; Réglages → Connexions on Android), the coding-agent pickers, coding-agent native defaults (Settings → Installation → Coding agent defaults on web; Réglages → Paramètres et accès → Configuration des agents de code → Antigravity on Android) and conversation brands. An account connects in one of three ways: a Gemini API key; Google Cloud credentials (service-account or `authorized_user` JSON pasted or picked from a file, optional project and region, sent as one JSON string `{"credentials","project","location"}` in the account key, a blank project/region left to the server, which defaults the region to `global`); or a Google account, whose sign-in starts only after a confirmation repeating that Google’s Antigravity terms forbid consumer sign-in from third-party apps and may suspend the account, then follows the Claude-style Google link and pasted authorization code; trying again after a failed sign-in repeats the same confirmation. Key and credential accounts replace their key or credentials; a Google account reconnects by signing in again behind the same warning. The owner can check an active Google account’s quota with the existing Connections usage button. Both summaries show the Gemini Models five-hour and weekly bars with their periods and percentages when available. Both account details show the remaining percentage and reset time by model group, flagging stale readings and failures. Agents with installation management access can read the latest snapshot through either MCP interface. Key and Google Cloud usage remains in the provider dashboards. Quota snapshots are informational, and accounts keep the user’s order like OpenCode, the agent requires YOLO access (server rule), the model picker allows no model (the leased account kind's default then runs) and offers reasoning levels but no speed, the account row shows a Google account's email, Plan turns and side questions are available, and the native form labels `enableTerminalSandbox` and Antigravity’s managed settings. Android shows the three connection kinds as native radio cards in the shared account sheet, a Material confirmation dialog, French copy, and coding-agent tiles two per row; it does not call the account-providers endpoint for Antigravity since its kinds are fixed. | `AccountsJourneyTest` (Gemini key, Google Cloud composition, Google warning/sign-in/reconnect), `AntigravityAccountsTest`, `ModelPickerTest.antigravityChoosesAModelWithReasoningAndNoSpeed`, `SpeedsTest`, `AccountsDeviceTest.antigravityGoogleQuotaAppearsAfterAnExplicitRefresh`, Chromium and WebKit `tests/e2e/antigravity.spec.ts` |
 | Delivery | Initial send and initiating run message appear in transcript; only waiting follow-ups appear in queue, held behind a scheduled wait; acknowledgements deduplicate optimistic messages; submission retries retain their UUID only for the same chat, queued-message edit and content, and starting a new conversation clears the attempt and its error (Android already scopes its key by chat/edit; its errors are an app-wide dismissible notice cleared by the next action); question responses use the same server privacy redaction for HTTP/MCP and SSE, including queued/sending secret replies and answer maps | Six presentation regressions; existing message/network cases |
+| Delivery receipts and recovery | Implementation approvals require a fresh review of the current plan and only offer dismissal. Web and Android label pending steering and foreground Claude subagents, then show the acknowledging agent on the message. A queued conversation waiting for a node explains automatic recovery. “Delivery unconfirmed” / « Livraison non confirmée » shows text and attachments, including image-only requests. Resend queues one copy with all its files and settings. Dismiss hides the shared notice. Neither changes the draft or lifts a pause. Returned drafts remain author-only. | Both MCP endpoints and the apps use `resolve_chat_delivery`. Covered by `chats-lifecycle.spec.ts`, `chat-attachments.spec.ts`, `ConversationPresentationTest`, `ImagePasteCases` and `installation_mcp`. |
 | Failed turns and steering (ADR-0091) | A failed, interrupted or stopped turn no longer leaves a paused queue to resume: the messages a person wrote that it never delivered come back to that person's composer only (`returnedTo`), ahead of any draft, with their attachments, and are withdrawn from the conversation by their author only; messages from rules and agents, answers and messages the agent may have received stay queued behind a pause. The server's `turnReturned` decides whether the quota card and the OpenCode retry are offered; the restored composer keeps the message's plan request and agent choices. The next message starts a new turn; a turn whose message came back cannot be replayed, and saving an edit keeps a queued message's mode. After a Stop or failure, the next message resumes an empty paused queue; a queue paused after a successful turn keeps holding messages, and a waiting message is sent rather than replaying the stopped turn. While the agent works, the main send button steers the turn (“Send now” / « Envoyer maintenant ») and a clock button queues for the next turn (“Send after this turn” / « Envoyer après ce tour »; web also Alt+Enter); a message changing the coding agent, model, reasoning or speed, or a plan request during a turn that can change files, is queued instead. Web uses English, Android French; no other difference. Public MCP and `cairn_installation` send and steer with the same commands; a returned message is withdrawn only by its author, from the apps or the public MCP they authorized. | Backend `chats` settle, held and withdrawal tests and `hook_rule_conversations` failure gate; web `chat-delivery.test.ts` (returned messages, restored composer, resume on send) and `chats-lifecycle.spec.ts` stop journey; Android `ConversationPresentationTest` (same helpers), `ChatJourneyCases`, `ConversationLifecycleCases` |
 | Queue and questions | Withdraw an obsolete question without answering (web: “No longer needed”; Android: “Ce n’est plus utile”); completed task outcomes remove pending prompts on both clients; ordinary turn boundaries and coding-agent changes preserve common questionnaires. Agent tools list and withdraw questions in the current conversation. Queue strip next to the composer (first follow-up visible, expandable), pause/resume, edit/remove/steer, single/multiple choices with optional bounds, selection counts with guidance for missing/excess choices, unsupported legacy option formats held with an installation-update explanation and withdrawal available, independently retained comments or text-only/private answers, visible recommendations without preselection, immutable submitted answers with readable labels and comments in conversation history; common async questionnaires persist across turns/provider changes and retire on completed outcomes | Chat journey; `QuestionWithdrawalTest` / `QuestionWithdrawalDeviceTest` (withdrawal and multiple-choice/comment submission); web `questionnaire.spec.ts`; network/Compose suite |
 | Side questions | While Claude Code, Codex or Antigravity works on a reply, ask a general question from the compact icon even before the first reply, or ask about a passage selected in an agent reply (web: a floating “Ask about selection” button; Android: “Demander à côté” in the native text-selection menu, per Markdown block). Replies carry no per-reply ask action; a reply's question count reopens its questions, and asking from that filtered panel is about the whole reply by default. Claude answers from its current context, denying requested tools, beside the running turn; the question never steers it, joins the queue or enters the history. Both apps disclose that operator-managed hooks may run before a denied Claude tool call and have side effects, that Codex answers in a single reply and fails the question rather than run a tool it attempts (an enabled web search can still run, read-only, on OpenAI’s servers), and that Antigravity answers from the conversation recorded up to its last finished step. Answers show in a side panel (web drawer, Android bottom sheet “Questions à côté”) linked back to their reply (“Show reply” / “Voir la réponse” scrolls to it), with a count on each reply and an icon on the working row or in the conversation header, with pending and unread status when applicable. Both apps let the user switch a reply-focused draft to a general question while keeping its text. Both apps identify the reply by its stored event when native item IDs repeat, and preserve the focused reply when asking another question. An open reply-filtered panel follows later snapshots of that same reply, including questions anchored by agent tools to a newer snapshot, without following a reused item ID in a later attempt. It marks only its visible answers as read. Pending questions can be withdrawn. OpenCode conversations never offer the action, nor do Claude Code releases before 2.1.308 or Codex releases before 0.172.0 (ADR-0093), nor does a reply that is starting, stopping or compacting, or a conversation between replies; the panel, when earlier questions open it, says why. Answers and failures are announced to screen readers (web live regions, Android polite live regions). Platform difference: the web shows the server's `sideQuestionReason`; Android words the same reason in French from the server's `sideQuestionUnavailable` code; a refused ask or withdrawal (too many waiting questions, a reply that just ended) shows the server's error text, as other server errors do. When « Voir la réponse » / “Show reply” targets a reply outside the loaded history, the panel reopens on it and says so. Public MCP and `cairn_installation` expose `list_chat_side_questions`, `ask_chat_side_question` and `cancel_chat_side_question`. | Backend `side_questions` unit tests, Claude adapter side-question tests, installation MCP side-question regression; Codex adapter side-question tests, `native_side_questions` CLI qualification; Chromium/WebKit `side-questions.spec.ts`; `SideQuestionTest` / `SideQuestionDeviceTest`; `MarkdownSideQuestionTest` |
@@ -815,16 +1039,17 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Claude Code engine status | Claude Code reports its own API retries (`engine.retry`), the subscription usage limit (`provider.limit`) and its warnings (`engine.notice`, CLI 2.1.283 and later). None is a failure or a Cairn wait. The conversation shows the latest retry as a neutral notice (web “Claude Code is retrying the request · attempt N/M” with reason, HTTP status and delay; Android « Claude Code relance la requête · tentative N/M ») until the agent's reply streams, a tool (a subagent among them) starts or the turn completes, when the run log marks it recovered (web “Recovered”, Android « Rétablie »); a retry Claude Code gave up on, or whose execution is stopped, interrupted, failed by the runner or replaced by a new attempt, leaves the conversation without being marked recovered; a limit warning, a limit covered by extra usage, or a limit that stops requests shows its window and reset time in the reader's time until the limit no longer applies, its reset time passes, or its execution ends or fails (a new attempt, perhaps on another account, reports its own); a limit that stops the turn fails it with `usage_limit_reached` and its reset, which the usage banner shows when the provider's wording gives none; warning and suggestion notices, and notices that stop the turn, show in the conversation, others only in the run log. A resumed Claude subagent keeps its row, steps and identity, reads “resumed” / « relancé », and shows its new report; resumed by a later execution, it shows as a new row of that execution, marked resumed. Public MCP and `cairn_installation` return the same events through `get_run`. These events exist only for Claude Code; Codex and OpenCode keep their own reconnect notices. | Web `engine-status.test.ts`, `subagents.test.ts`; Android `EngineStatusTest`, `SubagentsTest`, `EngineStatusViewsTest` / `EngineStatusDeviceTest`; backend `claude.rs` engine/limit/resumed-subagent fixtures, worker persistence and MCP `get_run` tests |
 | Agent plan | The plan Codex, Claude Code and OpenCode keep while they work (one `todo_list` item whatever its source) shows as a card where the agent first wrote it, kept current and folded once finished; each later change leaves a line naming the steps finished, started, added or dropped; while the agent follows the current request's plan, a bar above the composer shows its progress and the step in progress, and opens the whole plan with its explanation | `AgentPlanTest` mirrors `agent-plan.test.ts`; `PlanViewsTest`; browser plan journeys in `chats-waits-and-teams.spec.ts` |
 | Completion | Quiet task outcome below final reply, expandable reason/evidence, explicit blocked/input state, attribution; routine session rows hidden in chat; failures remain visible | Presentation/activity cases; device evidence expansion |
-| Creation retries | Agents and local projects retain the acquired ID before any refresh step. Creation forms keep one UUID and the original POST payload across an uncertain response; retries recover the created record before applying edited fields with PUT. Save, uncertain-creation, latest-changes, token and reload failures have distinct feedback (English on web, French on Android), agents included: a replayed agent creation whose follow-up update fails reads « Agent enregistré, mais les dernières modifications n’ont pas été enregistrées. Réessayez. » with the server's detail, and a failed workspace reload after an agent save reads « Agent enregistré, mais le rechargement a échoué. Réessayez. » (saving again only reloads) instead of being swallowed; an edit rejected on a resource opened for editing reads as a plain save failure. A failed save brings its message into view: web scrolls the alert above the sticky actions, Android scrolls the editor back to its top message. A plugin project import retains the selected item and stores the returned project before refresh. | Shared `ResourceSaveCases` (projects) and `AgentPageCases` (agents created on their page) on JVM/device; browser creation retry journeys; backend creation replay tests |
+| Creation retries | Agents and local projects retain the acquired ID before any refresh step. Agent and project creation forms keep one UUID and the original POST payload across an uncertain response; retries recover the created record before applying edited fields with PUT. Save, uncertain-creation, latest-changes, token and reload failures have distinct feedback (English on web, French on Android), agents included: a replayed agent creation whose follow-up update fails reads « Agent enregistré, mais les dernières modifications n’ont pas été enregistrées. Réessayez. » with the server's detail, and a failed workspace reload after an agent save reads « Agent enregistré, mais le rechargement a échoué. Réessayez. » (saving again only reloads) instead of being swallowed; an edit rejected on a resource opened for editing reads as a plain save failure. A failed save brings its message into view. Web scrolls the alert above the sticky actions. The native Material editor clears field focus on Save and returns to the message at the top after a failure, even when a retry repeats the same message. A plugin project import retains the selected item and stores the returned project before refresh. | Shared `ResourceSaveCases` (projects) and `AgentPageCases` (agents created on their page) on JVM/device; browser creation retry journeys; backend creation replay tests |
 | Automatic retry | Conversation and run detail count down the shared `Run.retry.nextAttemptAt` locally each second, rounding up and showing “Retrying now” at expiry. Antigravity model capacity and rate limits use the same bounded retry flow with the provider delay when available. Confirmed quota resets and Antigravity request refusals have distinct recovery notices in both clients. | `ConversationPresentationTest`, `RetryNoticeCases` JVM/device, web `run-retry.test.ts` and retry browser journey |
 | Conversation failures | Both clients show one failure notice per failure with the provider's reason. A repeated reason (also when the final failed status gives it again) adds no notice, nor does the adapter's generic “Conversation interrupted.” after a turn failure (after a mere error report it shows that the turn ended), and an adapter's report of a stop Cairn requested (“Conversation stopped.”, “Claude execution stopped.”, “OpenCode execution stopped.”) leaves only the cancelled or interrupted status; a final status with a reason not shown yet (a time limit, a stopped process) shows it as its detail. When Cairn schedules an automatic retry, the failure notice stops reading as an error (web's warning style, Android's neutral notice) and is titled “Temporary error — automatic retry N/M” on web and « Erreur temporaire — nouvelle tentative automatique N/M » on Android; the next attempt's notice with the same reason replaces it, ending as “The agent ran into an error after N automatic retries” / « L’agent a rencontré une erreur après N nouvelles tentatives automatiques ». If the run ends or is stopped during the wait, the notice reads as the failure again. An agent reply that only repeats the failure (Claude Code's API errors) folds into it. The countdown stays in the waiting notice, and the failed-run banner above the composer hides once its reason shows as a notice. A turn's reconnect attempts, with or without the provider's retry flag, share one connection notice showing the latest, which the failure ending the turn replaces; a connection notice hidden after work continued does not stand for later failures. Run diagnostics keep the final status, without repeating a reason already reported. | Web `activity.test.ts` and chat browser journeys; Android `TimelineTest`, `ConversationPresentationTest`, `RetryNoticeCases` JVM/device |
 | Runs | Conversation/result/files, history, fullscreen, stop/retry/resume, errors/account waiting, usage, snapshots, project source revision, workspace cleanup guard | Workspace journey; history/scroll regressions |
 | Agents | Every permission is set on the agent's page (web `/agents/:id`, Android full-screen destination `agents/{id}`, also used for creation): overview grouped Accès / Exécution / Droits élevés / Profil with effective summaries, state chips and « N points à vérifier »; pushed sections for projects, skills (name + scope label), MCP connections and tools, Secrets & plugins (GitHub accounts are plugin instances there), nodes, execution mode, special powers, identity, engine and advanced. « Tous, y compris futurs » / « Choisir » lists with search from 8 items (choosing starts with no project, skill, MCP connection or tool selected, and with every current node), filters, counts and « Retirer » for missing targets. One draft with the « N modifications non enregistrées · Annuler · Enregistrer » bar, Back confirmation, review dialog (`POST /agents/{id}/preview`) listing the same additions (exclusive reservation, installation management, plugin/1Password grant) and reductions (projects, skills, MCP connections or « Tous » turned into a choice, MCP tools restricted, stricter execution mode, node execution, exclusive reservation, plugin/1Password grant, installation management) as the web, interrupted work and delegation reapproval (preselected only for delegations this save suspends; one `alreadySuspended` by an earlier change stays unchecked with « Déjà suspendu par une modification précédente. Ne le réapprouvez qu’après avoir vérifié ses accès actuels. »), inline errors, 409 « Recharger » rebasing the draft on the newest version (settings left untouched take the newer value, including the time limit field; selections — projects, skills, MCP connections and tools per connection, nodes, exclusive reservations, plugin grants — merge entry by entry: the newer entries without those removed in the draft, plus those added, a switch between « Tous » and a choice keeping whichever side made it; tool choices of deleted connections are dropped; machines and plugin instances are fetched again; an edited limit is kept). A new agent starts restricted: no projects, skills, MCP connections or tools, the current runner only, no installation management, exclusivity or plugins; sandbox YOLO (server defaults for existing agents are unchanged). GitHub accounts are ordinary plugin instances granted in « Secrets & plugins »; multiple instances may have full or selected access, with at most one explicitly chosen run-credential supplier per package. Removing the supplier does not choose a replacement. MCP tool choices of connections no longer granted stay in the draft (granting the connection again restores its restriction) and are left out of the save body (all kept with « Toutes »). While the machine list is loading or failed, node, exclusivity and powers summaries read « Non chargé » and node controls stay disabled. A missing skill is reported once skills have loaded, even when none exist. Work the preview reports as stopped is reviewed even without a listed reduction (« Accès modifié. … »); MCP tools chosen on a connection granted in the same edit are not a restriction. Both clients require `POST /agents/{id}/preview`; a failed or unavailable preview leaves edits unsaved and reports the error. The MCP section always offers « Toutes, y compris futures » / « Choisir », even before any connection exists (the empty state shows under « Choisir »); unticking a connection keeps its tool choices in the draft, and tool choices of deleted connections are never sent (the connection list is read again on « Recharger »). After a failed re-read on « Recharger », « Secrets & plugins » becomes unknown/read-only rather than showing the earlier state. A switch of execution backend on either side of a « Recharger » keeps that side's node lists whole (the owner's first); native → VM is listed as removing « exécution native ». Agent cards show « Exécution native » and « Exclusivité » only where it takes effect (omitted while machines are unknown, as in the Android agent list). Platform difference: the web agent list names plugin packages for owners, the Android list shows a plugin count (package names on Android only where the catalog is loaded). Dismissing the configuration of a newly enrolled native node cancels the « Qui peut utiliser » step; only a saved configuration continues to it. Platform difference: the unsaved-changes count is one per changed setting on Android, one per changed entry on the web. If the machine list fails to load, node access (including « Exécution native sur l’hôte ») is read-only with « Réessayer », the held run permissions and exclusive reservations are listed by id, and access is never restricted from an empty list; run permissions on nodes that are gone, revoked or of the other execution backend are listed as removable « Introuvable » / « Indisponible » rows and raised in « points à vérifier »; a native agent without a node cannot be saved (« Choisissez au moins une node native : l’exécution native ne s’applique jamais à toutes les nodes. »); likewise, if the plugin catalog fails to load, « Secrets & plugins » is read-only with « Réessayer », the held instance ids are listed, grants are kept as they are and none is reported missing. « Points à vérifier » list a selected project that no longer exists, a missing skill, a disabled MCP connection the agent holds (one by one or through « Toutes »), inactive exclusive reservations, missing, unavailable or disabled plugin instances and suspended delegations. The review opens for a power or secret added, work the preview says stops, a delegation this save suspends; a delegation already suspended by an earlier change does not open it alone. Reordered MCP tool choices are not a change. A created agent's recovery update sends the revision returned by its creation, so a concurrent change shows the conflict instead of being overwritten. Agent cards show a short access summary | `AgentEditingTest` (draft, summaries, review, rebase including the time limit, new-agent draft, omitted empty grants, unavailable held grants); shared `AgentPageCases` on Robolectric (`AgentPageTest`) and device (`AgentPageDeviceTest`); `InstallationAccessCases` |
+| Gmail and GitHub webhook setup | Both apps use the same connection setup fields and dashboard blocks. Gmail shows the Pub/Sub URL and watch status. GitHub lists repositories, their verification status and the URL and signing secret action for the signed-in installation owner. Agent and public MCP requests can read status and refresh it through plugin management. | Beacon `provider_webhooks` relay integration and the shared native plugin panel renderers |
 | Agent plugin grant recovery | Web and Android list tool, command and hook contributions for explicit per-instance grants; this configures access to a hook contribution, not the no-code editor that authors hooks. During a 409 reload the grant editor is disabled. Saved resource roots whose types are no longer declared by a contribution are shown as stale and fail closed; owners can remove them, with the final root removal clearly making the contribution unrestricted. | Browser `contribution grants use resource ancestry, review, conflicts and explicit credential suppliers`; Android `AgentPageCases.removedResourceTypeIsShownAsStaleUntilItsRestrictionIsRemoved` and `AgentPageCases.pluginGrantEditorIsDisabledWhileConflictReloadReadsGrants` on Robolectric/device |
 | Plugin grant review context | Before saving plugin grants, both apps review which plugin access changes and what those grants allow. A new agent starts without plugin access until its owner selects contributions. Full instance revocation uses the reduction warning on both clients and still requires confirmation. Instructions appear as a grant only when Rust `str::trim` would retain text; web and Android use Rust's Unicode whitespace set, including U+0085 and excluding U+001C–U+001F. These screens configure plugin rights only; no-code hook rules are configured separately. | Web plugin-grants unit tests, Android `PluginGrantsTest`, backend `agent_grants`, browser `contribution grants use resource ancestry, review, conflicts and explicit credential suppliers`, Android `AgentPageCases` on Robolectric/device |
 | Typed agent contracts (#403) | Both editors use generated profile/settings/permissions, complete revision-checked create/replace and read-only preview commands, creation retry identities, and generated avatar configuration/generation/upload calls. No visual redesign. Explicit nulls preserve all-resource selections; unknown providers fail decoding. Unsaved profiles never request a portrait. Native owner confirmations stay in the review command; agents cannot broaden their own grants. | Shared agent wire corpus (Rust/TS/Kotlin), `AgentEditingTest`, `AgentPageCases` JVM/device, web agent access/avatar journeys, both MCP interfaces |
 | Main agent | Projects, skills and MCP are shown as locked « 🔒 Fixé » rows with the explanation banner; nodes, exclusive reservations, 1Password/plugins, installation management, execution mode, model and advanced settings stay editable. Android no longer offers restrictions the server rejects | `AgentPageCases.mainAgentShowsFixedAccessAndKeepsItsEditableGrants` |
-| Nodes and exclusive reservations | Updated native runtimes support the same exclusive grants and reservation display/release on web and Android, gated by `exclusiveReservations`; older native runtimes show the runtime-update hint. Native and automatic agents can hold native grants; execution-backend mismatches remain refused. Public MCP and `cairn_installation` share the same profile grants and capability projection, with owner-only grant changes. Native CPU suspension affects managed cgroups; external host applications and GPU allocations continue, and administrator enforcement is cooperative. Execution and « Réserver en exclusivité » are granted per node on the agent page (`access.nodes`, and the live grant `exclusiveNodes` at the agent's top level, outside `access`); exclusivity needs execution and runtime support, and turning execution off removes it. Node cards list who can run there and who can reserve it, read-only, with « Gérer l’accès depuis les agents ›»; « Configurer » no longer edits or sends `exclusiveAgents`. After enrolling a machine, a single last step « Qui peut utiliser « X » ? » (« Plus tard » / « Terminer ») calls `PUT /nodes/{id}/agents` with `{ agentIds, add: true }`: only the newly chosen agents are sent and granted, never revoking anyone; agents already allowed on that machine are shown checked and locked (« Déjà autorisé sur cette machine »), and agents allowed on every node are not sent. Nothing is sent when no agent is newly chosen. New agents default to Firecracker. The « Qui peut utiliser » step lists agents of another backend disabled with the reason (the server refuses them); a newly enrolled native node is configured first (native execution, trusted people), then opens the same add-only step offering native agents. A node's « Passer en natif » / « Passer en VM » (web “Switch to native” / “Switch to VM”) action pre-fills the add-machine step with its name and the other backend (no backend choice), runs the usual configuration and agent steps for the new node, then offers « Retirer l’ancienne node VM/native ? » / “Retire the previous Firecracker VM/native process node?” (both nodes usually share the machine name, so the dialog says “previous”/“new” node): it lists agents granted the previous node by name, explains that pinned and preferred conversations return to automatic placement while conversations keep their backend, shows the previous runtime's uninstall command, and revokes with `releasePlacements`. The enrollment assigns the replacement identity before connection, so concurrent enrollments cannot advance this switch. The same setup and retirement controls are available through public Cairn MCP and `cairn_installation` (`list_nodes`, `list_native_callers`, `create_node_enrollment`, `update_node`, `update_node_storage`, `revoke_node`), with management scopes and revocable installation grants. Android uses French Material toggles on nodes; web uses a backend selector and checkbox rows. Firecracker remains the default. | Native policy/lease tests; native browser and Compose cases (`NodePlacementCases`, `AgentPageCases`, `AgentEditingTest`); device validation recorded in PR |
+| Nodes and exclusive reservations | Every node supports the same exclusive grants and reservation display/release on web and Android. Native and automatic agents can hold native grants; execution-backend mismatches remain refused. Public MCP and `cairn_installation` share the same profile grants and capability projection, with owner-only grant changes. Native CPU suspension affects managed cgroups; external host applications and GPU allocations continue, and administrator enforcement is cooperative. Execution and « Réserver en exclusivité » are granted per node on the agent page (`access.nodes`, and the live grant `exclusiveNodes` at the agent's top level, outside `access`); exclusivity needs execution, and turning execution off removes it. Node cards list who can run there and who can reserve it, read-only, with « Gérer l’accès depuis les agents ›»; « Configurer » no longer edits or sends `exclusiveAgents`. After enrolling a machine, a single last step « Qui peut utiliser « X » ? » (« Plus tard » / « Terminer ») calls `PUT /nodes/{id}/agents` with `{ agentIds, add: true }`: only the newly chosen agents are sent and granted, never revoking anyone; agents already allowed on that machine are shown checked and locked (« Déjà autorisé sur cette machine »), and agents allowed on every node are not sent. Nothing is sent when no agent is newly chosen. New agents default to Firecracker. The « Qui peut utiliser » step lists agents of another backend disabled with the reason (the server refuses them); a newly enrolled native node is configured first (native execution, trusted people), then opens the same add-only step offering native agents. A node's « Passer en natif » / « Passer en VM » (web “Switch to native” / “Switch to VM”) action pre-fills the add-machine step with its name and the other backend (no backend choice), runs the usual configuration and agent steps for the new node, then offers « Retirer l’ancienne node VM/native ? » / “Retire the previous Firecracker VM/native process node?” (both nodes usually share the machine name, so the dialog says “previous”/“new” node): it lists agents granted the previous node by name, explains that pinned and preferred conversations return to automatic placement while conversations keep their backend, shows the previous runtime's uninstall command, and revokes with `releasePlacements`. The enrollment assigns the replacement identity before connection, so concurrent enrollments cannot advance this switch. The same setup and retirement controls are available through public Cairn MCP and `cairn_installation` (`list_nodes`, `list_native_callers`, `create_node_enrollment`, `update_node`, `update_node_storage`, `revoke_node`), with management scopes and revocable installation grants. Android uses French Material toggles on nodes; web uses a backend selector and checkbox rows. Firecracker remains the default. | Native policy/lease tests; native browser and Compose cases (`NodePlacementCases`, `AgentPageCases`, `AgentEditingTest`); device validation recorded in PR |
 | Adding a machine without an address | Both clients create the enrollment without an address by default; the returned command (`…/install/node.sh` with the installation ID, backend and manager certificate pin) installs the node gateway, which Beacon introduces to the manager: no address, certificate or open port. Both explain that the machine connects directly when the networks allow it and that otherwise its traffic, conversation disks included, transits Cairn's servers encrypted end to end, and offer an optional direct manager address (web « Connect directly instead » disclosure, Android « Se connecter directement plutôt » button) sent as `managerUrl` only when filled. Uninstall commands also remove the gateway once no other Cairn runtime remains on the machine. Both native uninstall commands refuse removal while migrated XFS pool units remain installed and direct the operator to the native-node removal procedure. The public MCP and `cairn_installation` `create_node_enrollment` behave the same (`route: beacon` without `managerUrl`). | Beacon `node_channel` tests (real Beacon, installation and gateway); `nodes` enrollment tests; Chromium beacon installation journey; Android device validation pending |
 | Projects | Remote branch or committed local snapshot, path and base branch, starting revision in run details | Contract decoding; form/API comparison |
 | Skills and MCPs | Skill content/files, scopes and validation, MCP configuration/authentication/discovery/tool restrictions | Existing API and MCP/Compose cases; form/API comparison |
@@ -847,7 +1072,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Chat rendering work | Same transcript, links, tables, selection and event identity on both clients. Web retains unchanged Markdown DOM blocks and code highlighting; timestamps retain native locale/zone formatting and refresh their context on every reader render. Android retains its native lazy reader and Markdown block cache; connection recovery excludes message presentations, including large streamed answers. Neither client truncates or splits long paragraphs to obtain a timing gain. | `message-times.test.ts`, `highlight-cache.test.ts`, Chromium/WebKit `chat-rendering.spec.ts`; Android `TimelineTest` and opt-in `ChatRenderingBenchmarkDeviceTest`; `docs/CONVERSATION-OPENING.md` |
 | Live catch-up | Following the latest output, a resume past a backlog longer than one page reopens on the recent window; older messages load on scroll. When the newest window reaches back to the saved cursor (a backlog of replaced text snapshots), the reader receives only what it lacks and keeps its history and position. Reading older messages keeps the complete replay and the reading position. Oversized timeline cards are fetched in checked chunks before the page or cursor is accepted on both platforms. Stored backlog pages and the opening page bypass the live coalescing delay | Backend recent-window, compacted-resume, cached-resume, reconnect, oversized-card and history/reset tests; web connection test; Android `LiveTest`, `LargeTimelineTest`, `LargeTimelineDeviceTest`, `ScrollResumeTest` and `RecentWindowResumeTest` |
 | Opening a conversation | The previous conversation leaves at once. Every saved copy opens immediately and resumes the stream from its cursor (it still shows without a connection); one the Fil shows as outdated (another turn, work in progress or a later change) says « Updating… » / « Actualisation… » at once, a current one only when revalidating takes more than a second. A conversation never saved opens on an outline of a conversation until the stream's first snapshot, which shows in one piece. Android rechecks retained pager previews when selected, including previously visited pages. The header names the conversation from the Fil meanwhile. Android follows the conversation list on its own stream beside every conversation; a browser tab asks the conversation's stream to carry it (`list=1`), keeping one stream per tab within the account's stream capacity, and uses the list stream elsewhere | `chat-switch.spec.ts` (switch frames, slow and outdated opens); `SavedConversationTest`, `SavedConversationCases` on JVM/device and the existing Android cache/resume suites; `docs/CONVERSATION-OPENING.md` |
-| History cache persistence | Both readers retain recent conversations and restore the reading position. Android uses one coalescing cache writer per reader so persistence does not delay later received snapshots, drains pending state on exit and rejects invalidated or superseded work. Saved conversations hold their own history only (no list, no duplicated run) and up to 60 fit; Android's saved conversations stay readable across the change (run logs are now named with a session prefix; those saved earlier are read once and dropped at the first removal), the web moved to `cairn-history-v3` so tabs of an older bundle keep their own store. A saved conversation the Fil no longer lists says it is updating until its stream answers. The web keeps its saved list out of the conversation count. | `CacheRefreshCases` on JVM/device, `HistoryCacheWriterTest`, `HistoryCacheTest`; `docs/CONVERSATION-OPENING.md` |
+| History cache persistence | Both readers retain recent conversations and restore the reading position. Android uses one coalescing cache writer per reader so persistence does not delay later received snapshots, drains pending state on exit and rejects invalidated or superseded work. Saved conversations hold their own history only (no list, no duplicated run) and up to 60 fit; Android names saved run logs with a session prefix and web uses the `cairn-history-v5` database. Both clients discard earlier history and reading positions on upgrade and rebuild the cache when opened online. Android rejects previous snapshots on read. The web removes the old database on first use and when clearing the cache. After a rollback, the previous client can recreate its own cache. A saved conversation the Fil no longer lists says it is updating until its stream answers. The web keeps its saved list out of the conversation count. | `CacheRefreshCases` on JVM/device, `HistoryCacheWriterTest`, `HistoryCacheTest`; `docs/CONVERSATION-OPENING.md` |
 | Connection loss | A lost connection is a quiet notice that leaves on its own. Android probes the selected installation, reloads after any current action finishes and cancels old recovery when switching installations. The web shares recovery probes separately for Beacon account calls and installation calls, and retries safe HTTP reads; failed writes get a short toast and are never replayed. Local file failures and genuine application errors keep an actionable notice. Web stream errors also clear on recovery. Connection and failed-action feedback stay visible in fixed areas of active dialogs on both platforms | Android shared `ConnectionLostCases` on JVM/device, API transport/local-I/O regression; web API recovery suite and settings browser journey |
 | Appearance | Android-specific « Signal » palette since 0.32.0 (paper/ink with the Cairn blue accent, coral for attention), agent/project identity colours, light/dark/system themes, font scaling, touch-sized labelled actions | Native captures; large-text/keyboard device checks |
 
@@ -897,9 +1122,17 @@ coverage used, not a claim that every production account/provider was exercised.
   size, where the wide web layout shows a left navigation next to the content. System Back
   closes a section, then asks before discarding unsaved changes (web: route guard and
   `beforeunload`).
-- The web Atelier section bar stays visible on its overview and marks the overview
-  icon as the current page. Android keeps its native Atelier resource cards and
-  selected Atelier dock/rail item; it has no equivalent section bar.
+- On wide web screens, Settings switches the single sidebar into Settings mode with a left section list (`Workspace`, `Installation`, `You`, `Sensitive zone`) and uses Integrations tabs across Connections, Plugins and MCPs. Android keeps its grouped Réglages screen (`Espace de travail`, `Activité`, `Installation et compte`) selected from the dock or rail, with each destination pushed as its own screen.
+- The web shell offers **Skip to main content** and moves focus into the page
+  when the sidebar's Rules, Runs or New conversation link is activated by keyboard.
+  Keyboard entry to Integrations starts at the active tab, and **Back to settings**
+  returns keyboard focus to the Integrations link.
+- Web moves focus to the corresponding control when switching between the sidebar
+  and phone layouts. Cancelling a search command that would discard a draft returns
+  focus to the editor. Closing the Fil filter or losing a focused Fil header action
+  returns focus to the filter button. Web includes the requester's name in the
+  accessible description of nested Fil rows. The compact MCP Overview follows its
+  visual order when tabbing. Android uses its native navigation and accessibility focus.
 - A subagent's activity opens in a bottom sheet on every window size, where the wide web
   layout shows a side panel. A team row opens that sheet directly instead of expanding inline.
 - The plan bar opens the whole plan in a bottom sheet, where the web shows it in a popover
@@ -970,16 +1203,13 @@ large text wraps. It is a polite live region for accessibility services. At
 normal text size the pills keep their single-line capsule look and heights.
 `pagingErrorFitsANarrowScreenWithLargeText` checks a 320 dp width at 150% text.
 
-Native ublk storage and retention: native Linux and VM conversations use local
-journals and immutable local base blocks. Inactive environments retain their
-whole disk until expiration or deletion; same-node resume reopens it locally.
-Web and Android show storage pressure and local consolidation from the same
-backend status. History, attachments and published artifacts remain on the manager.
+Native Linux conversations keep local directories. VM conversations keep local ext4 images. Both apps show storage pressure and allow same-node resume.
 
 VM nodes no longer expose a FUSE capability or diagnostic. Web removes its stale
 FUSE message; Android already has no FUSE field or message. Both use the existing
 execution-readiness, KVM and storage diagnostics, and the same node capability
-payload is returned by public MCP and `cairn_installation`.
+payload is returned by public MCP and `cairn_installation`. Both apps show the
+supervisor update instruction alongside any remaining privilege or budget warning.
 
 ## Refactor campaign: current clients and protocols (2026-10-25)
 
@@ -1073,7 +1303,7 @@ state.
 Local conversation disks (ADR-0083): both apps remove the owner's S3 configuration
 and probe section. HTTP, public MCP and `cairn_installation` also remove
 `get_storage_settings`, `save_storage_settings` and `check_storage`, including their
-generated clients and schemas. The per-task storage limit, node disk reserve and shared memory cache remain
+generated clients and schemas. The per-task storage limit and node disk reserve remain
 available with their existing authorization. Both apps also remove the clean disk
 cache budget, synchronization interval and lag threshold from node storage editors
 and summaries. Installation runtime settings retain only disconnection and shutdown
@@ -1120,7 +1350,7 @@ expired environments select their next backend/node without that loss warning.
 Both expiration notices allow causes other than inactivity. Revocation expires
 every environment on the node; releasing placement choices remains separate.
 The first admission waits for capacity on the chosen node while authorized;
-queued messages, waits and active missions preserve their continuation. Files and
+queued messages and waits preserve their continuation. Files and
 engine sessions are never transferred across nodes. Platform difference: English
 web dialogs and French Material sheets/confirmations. Validation: node/backend
 migration HTTP/MCP tests, `nodes.spec.ts`, shared `NodePlacementCases` on JVM/device.
@@ -1242,13 +1472,22 @@ The wait commands, cancellation and public MCP/agent tool contracts are unchange
 
 ### Local conversation disk reporting (ADR-0083)
 
-Web and Android show disk usage and durable journal bytes awaiting local
-consolidation. Neither app shows S3 publication age/errors, overdue remote sync,
-or space reclaimable by evicting an inactive environment. The node and run
-responses used by public MCP and `cairn_installation` expose the same local
-accounting (`unconsolidatedBytes`) and omit the obsolete backup view. Android
+Web and Android show local disk usage. Neither app shows S3 publication
+age/errors, overdue remote sync, or space reclaimable by evicting an inactive
+environment. The node and run responses used by public MCP and
+`cairn_installation` expose the same local accounting and omit the obsolete
+backup view. Android
 uses native French labels; web uses its execution panel and node capacity details.
-Both apps describe missing ublk as a prerequisite for local conversation disks.
+Both apps describe the native filesystem prerequisite. Public MCP and `cairn_installation` expose the same node capability payload.
+
+Node storage settings hold only the free disk reserve in both apps, public MCP and
+`cairn_installation`; the shared memory cache field is gone from editors and
+summaries. The execution node panel names only the states nodes report: waiting
+for a compatible node, updating the node, a full disk and a paused storage check
+(`storage-observation`). Old disk cleanup describes disks of deleted
+conversations or of conversations now running on another machine. Android
+localizes only the node alert kind the manager raises (`waiting`); web shows the
+manager's text.
 
 ## Expiring conversation links
 
@@ -1270,13 +1509,7 @@ share the 1,000-item and 16 MiB event-data limits across unresolved admissions a
 active triggerings. The server grants one action at a time per rule and shares
 executor slots between rules after each action. There is no platform difference.
 
-Rule editor recovery on Android retains at most 32 encrypted snapshots for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. Web recovery uses the current editor session draft.
-
-Existing literal values in field/formula inputs display as constant expressions and become formulas when edited, preserving list types in imported loops and quotes in constant strings.
-
-Schema string inputs preserve their text selection when inserting a variable on both platforms, including nullable strings and strings entered as JSON under a free schema. Contact resource fields named sender offer the person picker on both apps.
-
-Rule literal inputs whose object schema declares no fields use a JSON object editor on both platforms; invalid JSON remains visible and is reported. List membership retains numeric/boolean element types, and author defaults prefer a declared person identifier.
+Rule editor recovery on Android retains at most 32 encrypted snapshots of up to 4 MiB each for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. A failed load after Android recreation leaves the restored draft visible for copying, with a retry before saving. Web recovery uses the current editor session draft.
 
 ## Background job waits
 
@@ -1285,6 +1518,26 @@ exit status, elapsed duration and bounded log tail. Both use the same durable
 wait observation and retain pause/stop behavior. No platform-only control is
 introduced.
 
-### Rule graph editor
-
-Rules use connected nodes on web and Android. Conditions split into labelled Then/Otherwise (Alors/Sinon) paths that rejoin before the next step; loops have separate next-item and finished paths. Add controls sit on the connections. Selecting a node opens its properties in the desktop side panel or native/mobile sheet. Both clients provide zoom and fit-to-width, with horizontal panning for wide graphs; the editor retains one vertical scroll. Secondary move/delete actions use hover/focus controls on web and a native overflow menu on Android. This changes presentation only: both clients save the same rule tree through the existing rules APIs and installation tools.
+When a wait's result arrives while the turn that scheduled it never ends, both
+cards follow the conversation's `waitResume`: "Ready to resume · waiting for the
+current turn to end" / « Prêt à reprendre · fin du tour en cours attendue », then,
+after 10 minutes without progress (60 after the engine announced background tasks),
+"The previous turn is blocking the resume" /
+« Le tour précédent bloque la reprise » with an explicit "Stop it and resume" /
+« L’arrêter et reprendre » action calling `resumeChatWait`. The header reads
+"Wait blocked" / « Attente bloquée ». Both apps show the state to readers and offer
+the action to people who can direct the conversation's agent. Both keep lost
+environments and recorded wait results visible while paused. An accepted resume
+stays visible while the queue is paused and continues when the queue resumes.
+Follow-ups stay in the editable queue while the prior turn is stopping or the
+wait's environment was retired.
+Both cards retain the original deadline result and show an authorized job
+receipt recorded afterwards on the retired wait.
+They keep the Stop-and-resume controls visible when Cairn records a ready
+observation while the previous turn still runs.
+Both histories use the wakeup ID to keep the result and the resumed wait in one
+card when the result changes or the original wait event is outside the page.
+Both move dialogs
+explain that a pending wait from an unfinished turn stays in the conversation.
+Public MCP and `cairn_installation` expose
+the same `resume_chat_wait` operation. No platform difference.

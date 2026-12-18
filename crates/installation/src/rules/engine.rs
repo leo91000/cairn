@@ -19,6 +19,7 @@ use crate::{
 };
 use cairn_contracts::{
     PluginContributionKind as Kind, RuleAction, RuleNode, RuleValue, RuleValueScope,
+    StartAgentIfBound,
 };
 
 mod admissions;
@@ -201,6 +202,7 @@ impl Engine {
     }
 }
 
+mod handler;
 mod intake;
 mod steps;
 mod storage;
@@ -290,6 +292,44 @@ fn blocked(db: &Db<'_>, row: &RuleRow, version: &VersionRow) -> Result<Option<St
     super::rights_lost(db, row, &version.definition)
 }
 
+/// Leave room for all 500 quoted hex digests, separators and the cursor envelope.
+/// Check the complete map (including names) in the same transaction as the write.
+pub(super) fn handler_snapshot_problem(
+    db: &Db<'_>,
+    rule: &str,
+    update: Option<(&str, &Json)>,
+) -> Result<Option<cairn_contracts::HookRuleProblem>> {
+    // Each JSON entry takes 67 bytes for an action or 68 for a predicate.
+    // Keep the existing allowance, including 524 bytes for the cursor envelope.
+    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 68 + 524;
+
+    let mut values = db.hook_rule_values(rule)?;
+    if let Some((name, value)) = update {
+        values.insert(name.to_owned(), value.clone());
+    }
+    let problem = |message: &str| {
+        Some(cairn_contracts::HookRuleProblem {
+            path: "/handler".into(),
+            message: message.into(),
+        })
+    };
+    if serde_json::to_vec(&values)?.len() + JOURNAL_RESERVE > MAX_CURSOR_BYTES {
+        return Ok(problem(
+            "The remembered values leave too little room for the handler's replay journal. Store smaller values.",
+        ));
+    }
+    // A previous builder version can leave data the JavaScript worker cannot read.
+    if values
+        .values()
+        .any(|value| !super::code::fits_rule_depth(value))
+    {
+        return Ok(problem(
+            "A remembered value exceeds 96 levels of JSON nesting.",
+        ));
+    }
+    Ok(None)
+}
+
 /// The variables every formula of a triggering reads, besides steps and loop items.
 fn payload_identifier(name: &str) -> bool {
     name.len() <= 40
@@ -349,11 +389,11 @@ pub async fn tick(s: &Arc<Service>) -> Result<usize> {
     let mut ran = 0;
     // Queues are read again at an absolute deadline: a continuous flow of completions
     // must not postpone it.
-    let mut poll_at = Instant::now() + POLL_INTERVAL;
+    let mut poll_at = tokio::time::Instant::now() + POLL_INTERVAL;
     loop {
-        if Instant::now() >= poll_at {
+        if tokio::time::Instant::now() >= poll_at {
             checked.clear();
-            poll_at = Instant::now() + POLL_INTERVAL;
+            poll_at = tokio::time::Instant::now() + POLL_INTERVAL;
         }
         match queued_instances(s).await {
             Ok(instances) => {
@@ -443,7 +483,7 @@ pub async fn tick(s: &Arc<Service>) -> Result<usize> {
                 deliveries.abort_all();
                 return Ok(ran);
             }
-            () = tokio::time::sleep_until(poll_at.into()) => {}
+            () = tokio::time::sleep_until(poll_at) => {}
             () = s.rules.wake.notified() => { checked.clear(); }
             completed = intakes.join_next(), if !intakes.is_empty() => {
                 match completed {

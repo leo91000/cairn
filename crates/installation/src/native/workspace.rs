@@ -17,56 +17,6 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) const RETAINED_SESSION_SOURCE: &str = "retained-session-source";
-
-pub(super) fn attempt_marker(root: &Path, name: &str) -> Option<String> {
-    let path = root.join(name);
-    let metadata = path.symlink_metadata().ok()?;
-    if !metadata.is_file() || metadata.len() != 36 {
-        return None;
-    }
-    let attempt = std::fs::read_to_string(path).ok()?;
-    crate::validation::uuid(&attempt).ok()?;
-    Some(attempt)
-}
-
-/// The caller holds workspace ownership from validation through recording.
-/// A retry without a provider session may already have advanced `attempt`.
-pub(super) fn require_attempt(root: &Path, required: &str) -> Result<()> {
-    let current = attempt_marker(root, "attempt");
-    if current.as_deref() == Some(required)
-        || (current.is_some()
-            && attempt_marker(root, RETAINED_SESSION_SOURCE).as_deref() == Some(required))
-    {
-        return Ok(());
-    }
-    Err(Error::conflict(
-        "The original native workspace generation has changed.",
-    ))
-}
-
-/// Read under workspace ownership after fencing the candidate attempt.
-pub(super) fn retained_attempt_unchanged(root: &Path, required: &str, candidate: &str) -> bool {
-    attempt_marker(root, "attempt").is_some_and(|current| current != candidate)
-        && require_attempt(root, required).is_ok()
-}
-
-pub(super) async fn record_attempt(
-    root: &Path,
-    attempt: &str,
-    retained: Option<&str>,
-) -> Result<()> {
-    let source = root.join(RETAINED_SESSION_SOURCE);
-    if let Some(retained) = retained {
-        super::atomic_write(&source, retained.as_bytes()).await?;
-    } else if let Err(error) = tokio::fs::remove_file(source).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-    super::atomic_write(&root.join("attempt"), attempt.as_bytes()).await
-}
-
 pub(super) fn data_root(state: &Path) -> PathBuf {
     state.join("native-data")
 }
@@ -179,11 +129,7 @@ pub(super) fn contains_mount(root: &Path, mounts: &[PathBuf]) -> bool {
 /// An ordinary retained tree must contain no controller-visible submounts.
 /// Never recursively erase data supplied by an unrecognized bind or filesystem.
 pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
-    require_no_mounts_in(root, &mount_points()?)
-}
-
-pub(super) fn require_no_mounts_in(root: &Path, mounts: &[PathBuf]) -> Result<()> {
-    if contains_mount(root, mounts) {
+    if contains_mount(root, &mount_points()?) {
         return Err(Error::conflict(
             "Native directory contains an unrecognized mount; ownership is retained without removing its contents.",
         ));
@@ -191,22 +137,24 @@ pub(super) fn require_no_mounts_in(root: &Path, mounts: &[PathBuf]) -> Result<()
     Ok(())
 }
 
-/// A new execution invalidates restore idempotence after acquiring exclusive
-/// ownership. Retrying an old backup after later work must really restore it.
 pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_lock::Guard> {
     super::cleanup::check(state, run)?;
     let root = directory(state, run)?;
     private_dir(&root).await?;
-    let owner = crate::file_lock::exclusive(
+    crate::file_lock::exclusive(
         &root.join("owner.lock"),
-        "Native workspace is still active.",
-    )?;
-    if root.join("block-restore.pending.json").exists() {
-        return Err(Error::conflict(
-            "Native block restore must finish before execution resumes.",
-        ));
-    }
-    Ok(owner)
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+    )
+    .map_err(|error| {
+        if error.is_conflict() {
+            return Error::coded(
+                503,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                error.message,
+            );
+        }
+        error
+    })
 }
 
 #[cfg(test)]
@@ -240,12 +188,15 @@ pub(super) async fn copy_admitted(
     }
     result?;
     send.await.map_err(Error::internal)??;
-    sync_directories(target).await
+    sync_directories(target, None).await
 }
 
 /// Files received through nodes::files are already synced; sync each directory
-/// from leaves upward before a journal can name this prepared tree.
-pub async fn sync_directories(root: &Path) -> Result<()> {
+/// from leaves upward before publishing the prepared tree.
+pub(super) async fn sync_directories(
+    root: &Path,
+    trace: Option<&super::bootstrap::Trace>,
+) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     let mut directories = Vec::new();
     while let Some(path) = pending.pop() {
@@ -263,6 +214,9 @@ pub async fn sync_directories(root: &Path) -> Result<()> {
     }
     for directory in directories.into_iter().rev() {
         tokio::fs::File::open(directory).await?.sync_all().await?;
+        if let Some(trace) = trace {
+            trace.add(super::bootstrap::Counter::SeedDirectoriesSynced, 1);
+        }
     }
     Ok(())
 }

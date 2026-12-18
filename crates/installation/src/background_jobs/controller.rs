@@ -1,25 +1,25 @@
 //! Trusted per-attempt turn observations, separate from physical retirement.
 use super::{
-    channel::Channel,
+    channel::{Channel, StoragePaused},
     protocol::{Event, Request},
 };
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    sync::{Mutex, Notify},
-    time::Instant,
-};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
+
+#[derive(Clone, Copy)]
+pub(crate) struct NativeResumeAdmission {
+    pub deadline: u64,
+    pub startup_space: super::protocol::NativeStartupSpace,
+}
 
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
 pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
 pub(crate) const UNSTARTED_TURN_FILE: &str = "unstarted-turn";
 pub(crate) const STOPPED_TURN_RECEIPT_FILE: &str = "stopped-turn-receipt";
+pub(crate) const NATIVE_RECOVERY_REFUSAL_FILE: &str = "native-recovery-refusal";
 
 pub(crate) fn turn_receipt_unavailable(message: impl Into<String>) -> Error {
     Error::coded(503, TURN_RECEIPT_TERMINAL, message)
@@ -46,8 +46,7 @@ pub(crate) async fn record_unregistered_turn(
     plan: &serde_json::Value,
     expected: Option<&str>,
 ) {
-    if plan["environmentProtocol"] == 1
-        && plan["chat"]["provider"] == "antigravity"
+    if plan["chat"]["provider"] == "antigravity"
         && let Some(turn) = plan["turnId"]
             .as_str()
             .filter(|turn| crate::validation::uuid(turn).is_ok())
@@ -69,37 +68,32 @@ async fn write_stop_record(path: &Path, bytes: &[u8]) {
     .await;
 }
 
-fn guarded_codex_turn(plan: &serde_json::Value) -> Option<&str> {
-    if plan["chat"]["provider"] != "codex" || !plan["requireRetainedWorkspaceAttempt"].is_string() {
-        return None;
-    }
-    plan["turnId"].as_str()
-}
-
-async fn save_guarded_receipt(path: &Path, record: &StoppedTurnRecord) -> bool {
-    let Ok(bytes) = serde_json::to_vec(record) else {
-        return false;
-    };
-    let written = tokio::time::timeout(
-        Duration::from_secs(1),
-        crate::native::atomic_write(path, &bytes),
-    )
-    .await;
-    if matches!(written, Ok(Ok(()))) {
-        return true;
-    }
-    tracing::warn!(attempt = %record.receipt.attempt_id, "Could not save guarded native turn receipt");
-    false
-}
-
 pub(crate) async fn check_unstarted_turn(path: &Path, turn: &str) -> Result<()> {
-    if read_stop_record(path, 36).await.ok().flatten().as_deref() == Some(turn.as_bytes()) {
+    if read_stop_record(path, 36).await.as_deref() == Some(turn.as_bytes()) {
         return Err(turn_not_admitted());
     }
     Ok(())
 }
 
-async fn read_stop_record(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+async fn read_stop_record(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
+    crate::process::read_bounded(file, limit).await.ok()
+}
+
+const MAX_NATIVE_REFUSALS: usize = 4096;
+const MAX_NATIVE_REFUSAL_BYTES: usize = 4 * 1024 * 1024;
+
+type NativeRefusals = HashMap<String, super::protocol::NativeRecoveryRefusal>;
+
+async fn read_native_refusals(path: &Path) -> Result<NativeRefusals> {
     let file = match tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -107,48 +101,76 @@ async fn read_stop_record(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> 
         .await
     {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(error) => return Err(error.into()),
     };
     if !file.metadata().await?.is_file() {
         return Err(Error::unavailable(
-            "Stopped turn evidence is not a regular file.",
+            "Native refusal ledger is not a regular file.",
         ));
     }
-    crate::process::read_bounded(file, limit).await.map(Some)
+    let bytes = crate::process::read_bounded(file, MAX_NATIVE_REFUSAL_BYTES).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct StoppedTurnRecord {
-    pub receipt: TurnReceipt,
-    pub provider_elapsed_ms: Option<u64>,
-}
-
-pub(crate) async fn read_stopped_turn(
+// The caller holds the per-attempt refusal ledger lock. A retry proof stays
+// sealed after subsequent polls choose other turn IDs.
+pub(crate) async fn record_native_recovery_refusal(
     path: &Path,
     attempt: &str,
     turn: &str,
-) -> Result<Option<StoppedTurnRecord>> {
-    let Some(bytes) = read_stop_record(path, 1024).await? else {
-        return Ok(None);
-    };
-    let record = serde_json::from_slice::<StoppedTurnRecord>(&bytes).or_else(|_| {
-        serde_json::from_slice::<TurnReceipt>(&bytes).map(|receipt| StoppedTurnRecord {
-            receipt,
-            provider_elapsed_ms: None,
-        })
-    })?;
-    let receipt = &record.receipt;
-    if receipt.attempt_id != attempt || receipt.turn_id != turn {
-        return Ok(None);
-    }
-    if receipt.generation.is_empty() || receipt.log_end < receipt.log_start {
+    message: &str,
+    capacity: bool,
+) -> Result<()> {
+    let mut refusals = read_native_refusals(path).await?;
+    if let Some(recorded) = refusals.get(turn) {
+        if recorded.attempt_id != attempt || recorded.turn_id != turn {
+            return Err(Error::unavailable(
+                "Native refusal ledger contains a mismatched turn.",
+            ));
+        }
+        if recorded.capacity || !capacity {
+            return Ok(());
+        }
+    } else if refusals.len() >= MAX_NATIVE_REFUSALS {
         return Err(Error::unavailable(
-            "Stopped turn evidence has invalid identity or log bounds.",
+            "Native refusal ledger reached its limit.",
         ));
     }
-    Ok(Some(record))
+    refusals.insert(
+        turn.into(),
+        super::protocol::NativeRecoveryRefusal {
+            attempt_id: attempt.into(),
+            turn_id: turn.into(),
+            message: message.into(),
+            capacity,
+        },
+    );
+    let bytes = serde_json::to_vec(&refusals)?;
+    if bytes.len() > MAX_NATIVE_REFUSAL_BYTES {
+        return Err(Error::unavailable(
+            "Native refusal ledger exceeded its size limit.",
+        ));
+    }
+    crate::native::atomic_write(path, &bytes).await
+}
+
+pub(crate) async fn native_recovery_refusal(
+    path: &Path,
+    attempt: &str,
+    turn: &str,
+) -> Result<Option<super::protocol::NativeRecoveryRefusal>> {
+    let mut refusals = read_native_refusals(path).await?;
+    let refusal = refusals.remove(turn);
+    if refusal
+        .as_ref()
+        .is_some_and(|entry| entry.attempt_id != attempt || entry.turn_id != turn)
+    {
+        return Err(Error::unavailable(
+            "Native refusal ledger contains a mismatched turn.",
+        ));
+    }
+    Ok(refusal)
 }
 
 pub(crate) async fn stopped_turn_receipt(
@@ -156,7 +178,12 @@ pub(crate) async fn stopped_turn_receipt(
     attempt: &str,
     turn: &str,
 ) -> Option<TurnReceipt> {
-    Some(read_stopped_turn(path, attempt, turn).await.ok()??.receipt)
+    let bytes = read_stop_record(path, 1024).await?;
+    let receipt: TurnReceipt = serde_json::from_slice(&bytes).ok()?;
+    (receipt.attempt_id == attempt
+        && receipt.turn_id == turn
+        && receipt.log_end >= receipt.log_start)
+        .then_some(receipt)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,19 +197,6 @@ pub struct TurnReceipt {
     pub log_end: u64,
 }
 
-pub(crate) enum TurnStart {
-    Preparing,
-    WaitingForProvider(Option<u64>),
-    Started {
-        offset: u64,
-        provider_elapsed_ms: Option<u64>,
-    },
-    Completed {
-        offset: u64,
-        provider_elapsed_ms: Option<u64>,
-    },
-}
-
 enum StoppedTurn {
     Unstarted(String),
     Finished(TurnReceipt),
@@ -190,16 +204,11 @@ enum StoppedTurn {
 
 #[derive(Default, Clone)]
 pub struct Control {
+    pub(crate) unstopped_uid: Arc<std::sync::OnceLock<u32>>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     transition: Arc<Mutex<()>>,
     file_refresh: Arc<Mutex<()>>,
-    guarded_receipt: Option<Arc<GuardedReceipt>>,
-}
-
-struct GuardedReceipt {
-    path: PathBuf,
-    turn: String,
 }
 
 #[derive(Default)]
@@ -208,41 +217,16 @@ struct State {
     guest_socket: Option<std::path::PathBuf>,
     generation: Option<String>,
     turns: HashMap<String, TurnReceipt>,
-    guarded_receipt_saved: bool,
-    starts: HashMap<String, (u64, Option<u64>)>,
+    starts: HashMap<String, (u64, Option<Duration>)>,
+    native_ready: Option<(String, Instant)>,
     failure: Option<Error>,
     stopping: bool,
     cancellation_requested: bool,
     preparing_turn: Option<String>,
     requested_turn: Option<String>,
-    provider_ready_at: Option<(String, Instant)>,
     stopped_before_admission: Option<String>,
     canonical_plan: Option<serde_json::Value>,
     native_bindings: Vec<NativeBinding>,
-}
-
-impl State {
-    fn provider_elapsed_ms(&self, turn: &str, observed_at: Instant) -> Option<u64> {
-        self.provider_ready_at
-            .as_ref()
-            .filter(|(ready_turn, _)| ready_turn == turn)
-            .map(|(_, ready_at)| {
-                u64::try_from(observed_at.saturating_duration_since(*ready_at).as_millis())
-                    .unwrap_or(u64::MAX)
-            })
-    }
-
-    fn guarded_codex_turn(&self) -> Option<&str> {
-        self.canonical_plan.as_ref().and_then(guarded_codex_turn)
-    }
-
-    fn guarded_stop_record(&self, turn: &str) -> Option<StoppedTurnRecord> {
-        let receipt = self.turns.get(turn).filter(|receipt| receipt.code == 1)?;
-        Some(StoppedTurnRecord {
-            receipt: receipt.clone(),
-            provider_elapsed_ms: self.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
-        })
-    }
 }
 
 #[derive(Clone)]
@@ -300,34 +284,18 @@ impl Control {
         }
     }
 
-    pub(crate) fn for_native_plan(plan: serde_json::Value, guarded_receipt_path: PathBuf) -> Self {
-        Self {
-            guarded_receipt: guarded_codex_turn(&plan).map(|turn| {
-                Arc::new(GuardedReceipt {
-                    path: guarded_receipt_path,
-                    turn: turn.into(),
-                })
-            }),
-            ..Self::for_plan(plan)
-        }
-    }
-
-    pub(crate) fn retains_guarded_receipt(&self) -> bool {
-        self.guarded_receipt.is_some()
-    }
-
     pub async fn attach(&self, channel: Channel, generation: String) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.channel.is_some() || state.guest_socket.is_some() || state.failure.is_some() {
             return Err(Error::conflict("Environment channel already attached."));
         }
-        state.channel = Some(channel);
-        state.generation = Some(generation);
-        state.provider_ready_at = state
+        state.native_ready = state
             .canonical_plan
             .as_ref()
             .and_then(|plan| plan["turnId"].as_str())
             .map(|turn| (turn.to_owned(), Instant::now()));
+        state.channel = Some(channel);
+        state.generation = Some(generation);
         self.changed.notify_waiters();
         Ok(())
     }
@@ -395,31 +363,25 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
-    pub(crate) async fn preserve_stopped_turn(
+    pub(crate) async fn seal_native_admission(&self, expected: Option<&str>) -> bool {
+        let mut state = self.state.lock().await;
+        state.stopping = true;
+        expected.is_some_and(|turn| {
+            state.requested_turn.as_deref() != Some(turn) && !state.starts.contains_key(turn)
+        })
+    }
+
+    pub(crate) async fn native_turn_was_forwarded(&self, turn: &str) -> bool {
+        let state = self.state.lock().await;
+        state.requested_turn.as_deref() == Some(turn) || state.starts.contains_key(turn)
+    }
+
+    pub(crate) async fn drain_antigravity_stop_to(
         &self,
         unstarted: &Path,
         finished: &Path,
         expected: Option<&str>,
     ) {
-        if let Some(guarded) = &self.guarded_receipt {
-            if expected.is_none_or(|expected| expected == guarded.turn) {
-                let mut state = self.state.lock().await;
-                self.seal_guarded_receipt(&mut state).await;
-            }
-            return;
-        }
-
-        let record = {
-            let state = self.state.lock().await;
-            state
-                .guarded_codex_turn()
-                .filter(|turn| expected.is_none_or(|expected| expected == *turn))
-                .and_then(|turn| state.guarded_stop_record(turn))
-        };
-        if let Some(record) = record {
-            save_guarded_receipt(finished, &record).await;
-            return;
-        }
         match self.drain_antigravity_stop(expected).await {
             Some(StoppedTurn::Unstarted(turn)) => record_unstarted_turn(unstarted, &turn).await,
             Some(StoppedTurn::Finished(receipt)) => {
@@ -431,32 +393,15 @@ impl Control {
         }
     }
 
-    async fn seal_guarded_receipt(&self, state: &mut State) {
-        if let Some(guarded) = &self.guarded_receipt
-            && !state.guarded_receipt_saved
-            && let Some(record) = state.guarded_stop_record(&guarded.turn)
-        {
-            state.guarded_receipt_saved = save_guarded_receipt(&guarded.path, &record).await;
-        }
-    }
-
-    /// The caller has already fenced this exact attempt and is erasing its logs.
-    pub(crate) async fn discard_retired_guarded_receipt(&self) {
-        if let Some(guarded) = &self.guarded_receipt {
-            self.state.lock().await.turns.remove(&guarded.turn);
-        }
-    }
-
     /// Keep the controller's output reader alive until it has sealed the
     /// stopped Antigravity turn's log range. Hard retirement still follows.
     async fn drain_antigravity_stop(&self, expected: Option<&str>) -> Option<StoppedTurn> {
         let turn = {
             let mut state = self.state.lock().await;
-            if !state.stopping
-                && !state
-                    .canonical_plan
-                    .as_ref()
-                    .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
+            if !state
+                .canonical_plan
+                .as_ref()
+                .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
             {
                 return None;
             }
@@ -540,7 +485,34 @@ impl Control {
         .map(StoppedTurn::Finished)
     }
 
-    pub async fn request(&self, mut request: Request) -> Result<Event> {
+    pub async fn request(&self, request: Request) -> Result<Event> {
+        if let Request::PauseTurn { turn_id, .. } = &request {
+            // The matching ResumeTurn can still be preparing files or
+            // awaiting admission. Never pause the preceding provider.
+            tokio::time::timeout(Duration::from_secs(5), self.start_offset(turn_id))
+                .await
+                .map_err(|_| Error::unavailable("Native turn start was not observed."))??;
+        }
+        self.request_with_storage_gate(request, None, std::future::ready(Ok(None)))
+            .await
+    }
+
+    pub(crate) async fn resume_with_storage_gate(
+        &self,
+        request: Request,
+        storage_paused: StoragePaused<'_>,
+        verify_storage: impl Future<Output = Result<Option<NativeResumeAdmission>>> + Send,
+    ) -> Result<Event> {
+        self.request_with_storage_gate(request, Some(storage_paused), verify_storage)
+            .await
+    }
+
+    async fn request_with_storage_gate(
+        &self,
+        mut request: Request,
+        storage_paused: Option<StoragePaused<'_>>,
+        verify_storage: impl Future<Output = Result<Option<NativeResumeAdmission>>> + Send,
+    ) -> Result<Event> {
         let _transition = if matches!(request, Request::ResumeTurn { .. } | Request::Close { .. }) {
             Some(self.transition.lock().await)
         } else {
@@ -582,6 +554,12 @@ impl Control {
                     }
                     updated["chat"] = chat;
                     updated["mcpEnv"] = plan["mcpEnv"].clone();
+                    if storage_paused.is_some() {
+                        updated["turnId"] = turn_id.clone().into();
+                        updated["resumeBeforeBootMs"] = plan["resumeBeforeBootMs"].clone();
+                        updated["nativeResumeQuotaRequired"] =
+                            plan["nativeResumeQuotaRequired"].clone();
+                    }
                     if let Some(origin) =
                         canonical["mcpEnv"][crate::plugins::cli::ORIGIN_ENV].as_str()
                     {
@@ -623,7 +601,27 @@ impl Control {
                     return Err(Error::unavailable("Native runtime file refresh failed."));
                 }
             }
-            self.mark_dispatch(&request).await?;
+            let storage = verify_storage.await;
+            let admission = storage.as_ref().ok().copied().flatten();
+            self.mark_dispatch(&request, storage_paused, storage.map(|_| ()))
+                .await?;
+            if let (Some(verified), Request::ResumeTurn { plan, .. }) = (admission, &mut request) {
+                plan["resumeBeforeBootMs"] = verified.deadline.into();
+                plan["nativeStartupSpace"] = serde_json::to_value(verified.startup_space)?;
+            }
+            if let Some(storage_paused) = storage_paused {
+                return channel
+                    .resume_with_storage_pause(request, storage_paused)
+                    .await;
+            }
+            // A native storage freeze can delay an observation. A late reply
+            // to a read can be discarded by its ID without fencing the guest.
+            if matches!(
+                request,
+                Request::JobStatus { .. } | Request::Activity { .. } | Request::LookupJob { .. }
+            ) {
+                return channel.observe(request).await;
+            }
             return channel.request(request).await;
         }
         if let Some(socket) = guest_socket {
@@ -645,7 +643,7 @@ impl Control {
                 // Host import paths and storage authority never cross into the guest.
                 *plan = crate::microvm::plan::Plan::new(plan.clone()).for_guest();
             }
-            self.mark_dispatch(&request).await?;
+            self.mark_dispatch(&request, None, Ok(())).await?;
             let reply = crate::microvm::host::guest_request(
                 &socket,
                 &crate::microvm::protocol::GuestRequest::Environment { request },
@@ -672,7 +670,12 @@ impl Control {
         Err(Error::unavailable("Execution environment is not ready."))
     }
 
-    async fn mark_dispatch(&self, request: &Request) -> Result<()> {
+    async fn mark_dispatch(
+        &self,
+        request: &Request,
+        storage_paused: Option<StoragePaused<'_>>,
+        storage: Result<()>,
+    ) -> Result<()> {
         if let Request::ResumeTurn { turn_id, .. } = request {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
@@ -681,19 +684,34 @@ impl Control {
             if state.stopping {
                 return Err(Error::conflict("The execution environment is stopping."));
             }
+            if storage.is_ok() && storage_paused.is_some_and(|paused| paused()) {
+                state.preparing_turn = None;
+                return Err(super::protocol::resume_paused_by_storage());
+            }
+            if storage.is_err() {
+                state.preparing_turn = None;
+                return storage;
+            }
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
-            if state
-                .provider_ready_at
-                .as_ref()
-                .is_none_or(|(turn, _)| turn != turn_id)
+            if state.channel.is_some()
+                && state
+                    .native_ready
+                    .as_ref()
+                    .is_none_or(|(turn, _)| turn != turn_id)
             {
-                state.provider_ready_at = Some((turn_id.clone(), Instant::now()));
+                state.native_ready = Some((turn_id.clone(), Instant::now()));
+                self.changed.notify_waiters();
             }
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
         }
         Ok(())
+    }
+
+    pub(crate) async fn has_open_turn(&self) -> bool {
+        let state = self.state.lock().await;
+        state.failure.is_none() && state.starts.keys().any(|id| !state.turns.contains_key(id))
     }
 
     pub async fn begin(&self, turn: &str, offset: u64) -> Result<()> {
@@ -704,7 +722,7 @@ impl Control {
         &self,
         turn: &str,
         offset: u64,
-        observed_at: Instant,
+        observed: Instant,
     ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.failure.is_some() || state.generation.is_none() {
@@ -719,10 +737,12 @@ impl Control {
         if state.starts.len() >= 4096 {
             return Err(Error::too_many_requests("Environment turn limit reached."));
         }
-        let provider_elapsed_ms = state.provider_elapsed_ms(turn, observed_at);
-        state
-            .starts
-            .insert(turn.into(), (offset, provider_elapsed_ms));
+        let elapsed = state
+            .native_ready
+            .as_ref()
+            .filter(|(id, _)| id == turn)
+            .map(|(_, ready)| observed.saturating_duration_since(*ready));
+        state.starts.insert(turn.into(), (offset, elapsed));
         self.changed.notify_waiters();
         Ok(())
     }
@@ -738,7 +758,7 @@ impl Control {
             .generation
             .clone()
             .ok_or_else(|| Error::conflict("Environment identity is missing."))?;
-        let (log_start, _) = *state
+        let &(log_start, _) = state
             .starts
             .get(turn)
             .ok_or_else(|| Error::conflict("Turn completion without a start."))?;
@@ -760,9 +780,6 @@ impl Control {
             return Ok(());
         }
         state.turns.insert(turn.into(), receipt);
-        // Keep the authenticated result in memory when the state filesystem
-        // cannot commit it. The exact fence retries before acknowledging it.
-        self.seal_guarded_receipt(&mut state).await;
         self.changed.notify_waiters();
         Ok(())
     }
@@ -803,74 +820,64 @@ impl Control {
     }
 
     pub async fn start_offset(&self, turn: &str) -> Result<u64> {
+        let (offset, _) = self.observe_start(turn, false).await?;
+        offset.ok_or_else(|| Error::unavailable("Missing turn start."))
+    }
+
+    /// The first native long poll spanning authentication returns immediately
+    /// so the client can switch clocks before preparation times out.
+    pub(crate) async fn native_start(&self, turn: &str) -> Result<(Option<u64>, Option<Duration>)> {
+        self.observe_start(turn, true).await
+    }
+
+    async fn observe_start(
+        &self,
+        turn: &str,
+        native: bool,
+    ) -> Result<(Option<u64>, Option<Duration>)> {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut preparing = false;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let TurnStart::Started { offset, .. } | TurnStart::Completed { offset, .. } =
-                self.read_turn_start(turn).await?
             {
-                return Ok(offset);
+                let state = self.state.lock().await;
+                if state.stopped_before_admission.as_deref() == Some(turn) {
+                    return Err(turn_not_admitted());
+                }
+                let cursor = state.starts.get(turn);
+                if let Some(receipt) = state.turns.get(turn) {
+                    return Ok((Some(receipt.log_start), cursor.and_then(|(_, age)| *age)));
+                }
+                if let Some(error) = &state.failure {
+                    return Err(error.clone());
+                }
+                if let Some(&(offset, elapsed)) = cursor {
+                    return Ok((Some(offset), elapsed));
+                }
+                if native {
+                    let elapsed = state
+                        .native_ready
+                        .as_ref()
+                        .filter(|(id, _)| id == turn)
+                        .map(|(_, ready)| ready.elapsed());
+                    if (preparing && elapsed.is_some()) || Instant::now() >= until {
+                        return Ok((None, elapsed));
+                    }
+                    preparing = elapsed.is_none();
+                }
             }
-            changed.await;
+            if native {
+                let _ = tokio::time::timeout_at(until, changed).await;
+            } else {
+                changed.await;
+            }
         }
-    }
-
-    pub(crate) async fn read_turn_start(&self, turn: &str) -> Result<TurnStart> {
-        let state = self.state.lock().await;
-        if state.stopped_before_admission.as_deref() == Some(turn) {
-            return Err(turn_not_admitted());
-        }
-        if let Some(receipt) = state.turns.get(turn) {
-            // A completed turn has exact result evidence available to the
-            // relay even if its first startup observation never arrived.
-            return Ok(TurnStart::Completed {
-                offset: receipt.log_start,
-                provider_elapsed_ms: state.starts.get(turn).and_then(|(_, elapsed)| *elapsed),
-            });
-        }
-        if let Some(error) = &state.failure {
-            return Err(error.clone());
-        }
-        if let Some(&(offset, provider_elapsed_ms)) = state.starts.get(turn) {
-            return Ok(TurnStart::Started {
-                offset,
-                provider_elapsed_ms,
-            });
-        }
-        if state.generation.is_none() {
-            return Ok(TurnStart::Preparing);
-        }
-        Ok(TurnStart::WaitingForProvider(
-            state.provider_elapsed_ms(turn, Instant::now()),
-        ))
     }
 
     pub async fn fail(&self, message: String) {
         self.fail_with(Error::unavailable(message)).await;
-    }
-
-    pub(crate) async fn stop_accepting_work(&self) {
-        self.state.lock().await.stopping = true;
-    }
-
-    pub(crate) async fn retire_guarded_turn(&self, message: String) -> bool {
-        self.stop_accepting_work().await;
-        self.fail(message).await;
-
-        let state = self.state.lock().await;
-        state.guarded_receipt_saved
-            || self.guarded_receipt.as_ref().is_none_or(|guarded| {
-                state
-                    .turns
-                    .get(&guarded.turn)
-                    .is_none_or(|receipt| receipt.code != 1)
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn hold_file_refresh_fixture(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.file_refresh.lock().await
     }
 
     pub(crate) async fn fail_with(&self, error: Error) {
@@ -878,7 +885,6 @@ impl Control {
         // blocking refresh still writes them. Keep physical teardown behind it.
         let _refresh = self.file_refresh.lock().await;
         let mut state = self.state.lock().await;
-        self.seal_guarded_receipt(&mut state).await;
         if state.failure.as_ref().is_none_or(Error::is_unavailable) {
             state.failure = Some(error);
         }
@@ -912,6 +918,32 @@ fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn native_start_keeps_the_authenticated_age_across_log_delay_and_completion() {
+        let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
+        let poll = control.native_start("turn");
+        tokio::pin!(poll);
+        assert!(futures_util::poll!(&mut poll).is_pending());
+
+        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        assert_eq!(poll.await.unwrap(), (None, Some(Duration::ZERO)));
+        assert_eq!(
+            control.native_start("turn").await.unwrap(),
+            (None, Some(Duration::from_secs(20)))
+        );
+        assert_eq!(control.native_start("another").await.unwrap(), (None, None));
+
+        let observed = Instant::now();
+        tokio::time::advance(Duration::from_secs(150)).await;
+        control.begin_observed("turn", 23, observed).await.unwrap();
+        let expected = (Some(23), Some(Duration::from_secs(40)));
+        assert_eq!(control.native_start("turn").await.unwrap(), expected);
+        control.finished("attempt", "turn", 0, 29).await.unwrap();
+        assert_eq!(control.native_start("turn").await.unwrap(), expected);
+    }
 
     #[tokio::test]
     async fn a_bootstrap_stop_confirms_only_an_antigravity_turn_that_was_never_dispatched() {
@@ -985,31 +1017,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_turn_start_excludes_log_publication_delay() {
-        let control = Control::for_plan(serde_json::json!({"id": "attempt"}));
-        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+    async fn planned_native_pause_waits_for_the_matching_admission() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let control = Control::for_plan(serde_json::json!({ "backend": "native" }));
+        let (manager, peer) = UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
-        let dispatch = Instant::now() - Duration::from_secs(181);
-        let observed_at = dispatch + Duration::from_secs(179);
-        control.state.lock().await.provider_ready_at = Some(("turn".into(), dispatch));
+        control.begin("previous", 0).await.unwrap();
+        let mut pause = std::pin::pin!(control.request(Request::PauseTurn {
+            request_id: "pause".into(),
+            turn_id: "new".into(),
+        }));
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wire::read(&mut read))
+                .await
+                .is_err()
+        );
         control
-            .begin_observed("turn", 23, observed_at)
+            .finished("attempt", "previous", 0, 100)
             .await
             .unwrap();
-        assert!(matches!(
-            control.read_turn_start("turn").await.unwrap(),
-            TurnStart::Started { offset: 23, provider_elapsed_ms: Some(elapsed) }
-                if elapsed == 179_000
-        ));
-        control.finished("attempt", "turn", 0, 31).await.unwrap();
-        assert!(matches!(
-            control.read_turn_start("turn").await.unwrap(),
-            TurnStart::Completed {
-                offset: 23,
-                provider_elapsed_ms: Some(179_000)
-            }
-        ));
+        control.begin("new", 100).await.unwrap();
+        let peer = async {
+            let frame = wire::read(&mut read).await.unwrap().unwrap();
+            assert_eq!(frame["operation"], "pause_turn");
+            assert_eq!(frame["turnId"], "new");
+            wire::write(
+                &mut write,
+                &Event::Accepted {
+                    request_id: "pause".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(&mut pause, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Ok(Event::Accepted { .. })));
     }
 
     #[tokio::test]
@@ -1156,6 +1208,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn storage_pressure_or_stop_during_file_refresh_refuses_before_dispatch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::UnixStream;
+
+        for (quota, stop) in [(false, false), (true, false), (false, true)] {
+            let plan = serde_json::json!({"id":"attempt","runId":"run","turnId":"previous-turn"});
+            let control = Control::for_plan(plan.clone());
+            let (manager, _peer) = UnixStream::pair().unwrap();
+            let (channel, _events) = Channel::attach(manager);
+            control.attach(channel, "generation".into()).await.unwrap();
+            control.begin("previous-turn", 0).await.unwrap();
+            control
+                .finished("attempt", "previous-turn", 0, 64)
+                .await
+                .unwrap();
+            let refresh = control.file_refresh.lock().await;
+            let paused = Arc::new(AtomicBool::new(false));
+            let launching = control.clone();
+            let pressure = paused.clone();
+            let admission = tokio::spawn(async move {
+                launching
+                    .resume_with_storage_gate(
+                        Request::ResumeTurn {
+                            request_id: "resume".into(),
+                            turn_id: "next-turn".into(),
+                            plan,
+                        },
+                        &|| pressure.load(Ordering::Acquire),
+                        async {
+                            if quota && pressure.load(Ordering::Acquire) {
+                                return Err(super::super::protocol::resume_waiting_for_quota());
+                            }
+                            Ok(None)
+                        },
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while control.state.lock().await.preparing_turn.as_deref() != Some("next-turn") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if stop {
+                assert!(control.seal_native_admission(Some("next-turn")).await);
+                assert!(!control.seal_native_admission(Some("previous-turn")).await);
+            } else {
+                paused.store(true, Ordering::Release);
+            }
+            drop(refresh);
+            let error = tokio::time::timeout(Duration::from_secs(2), admission)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let state = control.state.lock().await;
+            assert!(state.requested_turn.is_none());
+            if stop {
+                assert_eq!(error.message, "The execution environment is stopping.");
+            } else {
+                assert_eq!(
+                    error.code.as_deref(),
+                    Some(if quota {
+                        super::super::protocol::RESUME_WAITING_FOR_QUOTA
+                    } else {
+                        super::super::protocol::RESUME_PAUSED_BY_STORAGE
+                    })
+                );
+                assert!(state.preparing_turn.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn antigravity_stop_waits_for_the_controller_to_seal_the_turn_log() {
         use crate::microvm::wire;
         use tokio::{io::BufReader, net::UnixStream};
@@ -1250,67 +1377,6 @@ mod tests {
                 if expected_code.is_some() { 502 } else { 503 }
             );
         }
-    }
-
-    #[tokio::test]
-    async fn guarded_receipt_remains_visible_and_is_saved_when_storage_recovers() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(STOPPED_TURN_RECEIPT_FILE);
-        tokio::fs::create_dir(&path).await.unwrap();
-        let control = Control::for_native_plan(
-            serde_json::json!({
-                "turnId": "turn",
-                "requireRetainedWorkspaceAttempt": "workspace",
-                "chat": {"provider": "codex"},
-            }),
-            path.clone(),
-        );
-        let (stream, _environment) = tokio::net::UnixStream::pair().unwrap();
-        let (channel, _events) = Channel::attach(stream);
-        control.attach(channel, "generation".into()).await.unwrap();
-        let ready = Instant::now() - Duration::from_secs(184);
-        control.state.lock().await.provider_ready_at = Some(("turn".into(), ready));
-        control
-            .begin_observed("turn", 23, ready + Duration::from_secs(183))
-            .await
-            .unwrap();
-        control.finished("attempt", "turn", 1, 31).await.unwrap();
-        assert_eq!(
-            control
-                .read_turn_receipt("turn")
-                .await
-                .unwrap()
-                .unwrap()
-                .code,
-            1
-        );
-        assert!(
-            stopped_turn_receipt(&path, "attempt", "turn")
-                .await
-                .is_none()
-        );
-
-        control
-            .fail("Fixture environment disconnected.".into())
-            .await;
-        assert!(
-            stopped_turn_receipt(&path, "attempt", "turn")
-                .await
-                .is_none()
-        );
-
-        tokio::fs::remove_dir(&path).await.unwrap();
-        control.fail("Fixture environment retired.".into()).await;
-        let record = read_stopped_turn(&path, "attempt", "turn")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(record.provider_elapsed_ms, Some(183_000));
-        let receipt = record.receipt;
-        assert_eq!(
-            (receipt.code, receipt.log_start, receipt.log_end),
-            (1, 23, 31)
-        );
     }
 
     #[tokio::test]

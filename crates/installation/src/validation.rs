@@ -110,49 +110,6 @@ pub fn uuid(value: &str) -> Result<()> {
         .map_err(|_| Error::bad("Invalid UUID"))
 }
 
-/// Declares a string-valued state enum persisted in JSON documents, with the
-/// same conveniences as `RunStatus`: `as_str`, `parse`, `Value == Enum` and
-/// `Value::from(Enum)`.
-macro_rules! string_enum {
-    (
-        $(#[$meta:meta])*
-        $vis:vis enum $name:ident { $($variant:ident => $text:literal),+ $(,)? }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-        $vis enum $name {
-            $(#[serde(rename = $text)] $variant),+
-        }
-        impl $name {
-            #[allow(dead_code)]
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $text),+
-                }
-            }
-            #[allow(dead_code)]
-            pub fn parse(value: &str) -> Option<Self> {
-                match value {
-                    $($text => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-        impl From<$name> for serde_json::Value {
-            fn from(value: $name) -> Self {
-                Self::String(value.as_str().to_owned())
-            }
-        }
-        impl PartialEq<$name> for serde_json::Value {
-            fn eq(&self, other: &$name) -> bool {
-                self.as_str() == Some(other.as_str())
-            }
-        }
-    };
-}
-
-pub(crate) use string_enum;
-
 /// Count wire bytes without allocating a second buffer for large raw engine
 /// payloads. Sizing a page must not decode or copy those payloads again.
 pub(crate) fn encoded_size(value: &impl Serialize) -> Result<usize> {

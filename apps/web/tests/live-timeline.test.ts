@@ -1,12 +1,12 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { expect, it } from 'vitest'
 import { LiveTimeline } from '../src/live-timeline'
 
-function event(id: number): RunEvent {
+function event(id: number): ChatEvent {
   return {
     id,
-    runId: 'r',
+    chatId: 'r',
     createdAt: id,
     type: 'turn.started',
     text: '',
@@ -17,7 +17,7 @@ function event(id: number): RunEvent {
 function reply(position: number, revision: number, text: string): TimelineEntry {
   return {
     id: `message:1:${position}`,
-    runId: 'r',
+    chatId: 'r',
     position,
     revision,
     source: revision,
@@ -33,6 +33,23 @@ function reply(position: number, revision: number, text: string): TimelineEntry 
     },
   }
 }
+
+it('prepends ordered history without changing the prior snapshot, and resolves overlaps in favor of loaded events', () => {
+  const live = new LiveTimeline()
+  live.apply([event(6), event(7)])
+  const previous = live.events
+  live.merge([event(4), event(5)], [])
+  expect(previous.map(e => e.id)).toEqual([6, 7])
+  expect(live.events.map(e => e.id)).toEqual([4, 5, 6, 7])
+  live.merge([event(3), event(2), { ...event(2), text: 'latest' }, { ...event(4), text: 'older' }], [])
+  expect(live.events.map(e => e.id)).toEqual([2, 3, 4, 5, 6, 7])
+  expect(live.events[0]?.text).toBe('latest')
+  expect(live.events[2]?.text).toBe('')
+
+  live.restore([event(7), event(6), event(7)], 7, [])
+  live.merge([event(1)], [])
+  expect(live.events.map(e => e.id)).toEqual([1, 6, 7])
+})
 
 it('applies batches, duplicates and reconnects without repeating events or regressing cards', () => {
   const live = new LiveTimeline()

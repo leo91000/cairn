@@ -522,7 +522,7 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
         .await
         .unwrap();
     let child =
-        f.s.agent_fixture(json!({"name":"Child"}), None)
+        f.s.agent_fixture(json!({"name":"Child", "access":{"delegation":true}}), None)
             .await
             .unwrap();
     let child_id = text(&child, "id");
@@ -563,6 +563,17 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
     .await
     .unwrap();
     let child_token = running_conversation(&f.s, text(&task, "chatId")).await;
+    let leaf = cairn_installation::delegation::delegate(
+        &f.s,
+        &child_token,
+        &json!({"task":"Review the thread"}),
+    )
+    .await
+    .unwrap();
+    let target = json!({"chatId": leaf["chatId"]});
+    cairn_installation::delegation::status(&f.s, &child_token, &target)
+        .await
+        .unwrap();
     agents::call_tool(
         &f.s,
         &child_token,
@@ -587,6 +598,20 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
         )
         .await
         .is_err()
+    );
+    assert!(
+        cairn_installation::delegation::status(&f.s, &child_token, &target)
+            .await
+            .is_err()
+    );
+    assert!(
+        cairn_installation::delegation::cancel(&f.s, &child_token, &target)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.s.chat_detail(text(&leaf, "chatId")).await.unwrap()["paused"],
+        false
     );
     assert_eq!(effects, f.posts.load(Ordering::SeqCst));
 }
@@ -1425,7 +1450,7 @@ async fn nested_coverage_effects_stop_when_the_calling_token_is_revoked() {
     )
     .await;
     let (chat, token) = f.delegated(MAIN_AGENT_ID, child_id).await;
-    let run = f.s.chat_detail(&chat).await.unwrap()["run"].clone();
+    let run = f.s.chat_detail(&chat).await.unwrap()["execution"].clone();
     f.marker("resolver-effects").await;
     f.pause.store(true, Ordering::SeqCst);
     let action = cairn_installation::project_workspaces::authorize(&f.s, &token);
@@ -1433,7 +1458,10 @@ async fn nested_coverage_effects_stop_when_the_calling_token_is_revoked() {
         tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
             .await
             .unwrap();
-        f.s.mcps.revoke_run(&f.s, text(&run, "id")).await.unwrap();
+        f.s.mcps
+            .revoke_run(&f.s, text(&run, "chatId"))
+            .await
+            .unwrap();
         f.release.notify_one();
     };
     let (result, ()) = tokio::join!(action, revoke);
@@ -1659,10 +1687,10 @@ async fn condition_watchers_keep_distinct_requester_authority() {
         .await
         .unwrap();
         assert_eq!(result["deferred"], true, "{result}");
-        let run = f.s.chat_detail(chat).await.unwrap()["run"].clone();
+        let run = f.s.chat_detail(chat).await.unwrap()["execution"].clone();
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Succeeded),
                     recovery_pending: Some(false),
@@ -1828,10 +1856,10 @@ async fn requester_deletion_stops_the_turn_without_blocking_a_fresh_authorized_t
     )
     .await
     .unwrap();
-    f.s.chat_trash(parent, true).await.unwrap();
+    f.s.chat_delete(parent, true).await.unwrap();
     let stopped =
         f.s.store
-            .run(text(&child_detail["run"], "id"))
+            .run(text(&child_detail["execution"], "chatId"))
             .await
             .unwrap();
     assert_eq!(stopped["status"], "cancelled", "{stopped}");
@@ -1909,11 +1937,11 @@ async fn deleting_an_idle_requester_pauses_its_unstarted_delegated_work() {
     .await
     .unwrap();
     let child_id = text(&task, "chatId");
-    assert!(f.s.chat_detail(child_id).await.unwrap()["run"].is_null());
-    let parent_run = f.s.chat_detail(parent_id).await.unwrap()["run"].clone();
+    assert!(f.s.chat_detail(child_id).await.unwrap()["execution"].is_null());
+    let parent_run = f.s.chat_detail(parent_id).await.unwrap()["execution"].clone();
     f.s.store
         .change_run(
-            text(&parent_run, "id"),
+            text(&parent_run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Succeeded),
                 recovery_pending: Some(false),
@@ -1923,16 +1951,16 @@ async fn deleting_an_idle_requester_pauses_its_unstarted_delegated_work() {
         .await
         .unwrap();
     assert_eq!(
-        f.s.chat_trash(parent_id, false).await.unwrap_err().status,
+        f.s.chat_delete(parent_id, false).await.unwrap_err().status,
         409
     );
     assert_eq!(f.s.chat_detail(child_id).await.unwrap()["paused"], false);
-    f.s.chat_trash(parent_id, true).await.unwrap();
+    f.s.chat_delete(parent_id, true).await.unwrap();
     assert_eq!(f.s.chat_detail(child_id).await.unwrap()["paused"], true);
     f.s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    assert!(f.s.chat_detail(child_id).await.unwrap()["run"].is_null());
+    assert!(f.s.chat_detail(child_id).await.unwrap()["execution"].is_null());
     assert_eq!(f.s.store.run(&f.run).await.unwrap()["status"], "running");
 }
 

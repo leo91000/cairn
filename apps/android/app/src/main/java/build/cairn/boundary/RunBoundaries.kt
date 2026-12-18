@@ -18,11 +18,12 @@ data class TaskOutcome(
 
 typealias ChatExecution = build.cairn.contracts.ChatExecution
 
+/**
+ * `vm-image`: a Firecracker VM's local ext4 image; `native`: a native node's retained directory.
+ */
 @Serializable
 data class RunStorage(
     val mode: String = "",
     val localBytes: Long? = null,
-    val dirtyBytes: Long? = null,
-    val dirtySince: Long? = null,
     val waitingFor: String? = null,
 )

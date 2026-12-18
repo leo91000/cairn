@@ -1,7 +1,7 @@
 //! Whole manager/runner-client journey; only the execution controller and provider are fixtures.
 use super::*;
 use cairn_installation::background_jobs::{
-    Outcome, Registry,
+    DiskRecovery, Outcome, Registry,
     controller::TurnReceipt,
     protocol::{Event, Request as JobRequest},
 };
@@ -12,6 +12,12 @@ const QUOTA_FAILURE: &str =
 
 const CODEX_ROUTING_FAILURE: &str = "workspace routing discovery timed out";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationInterruption {
+    JobStatus,
+    Activity,
+}
+
 struct JobsController {
     legacy: Arc<Controller>,
     root: PathBuf,
@@ -20,6 +26,9 @@ struct JobsController {
     turn_completed: tokio::sync::Notify,
     quota_wait_started: tokio::sync::Notify,
     activity: tokio::sync::Notify,
+    observation_interruption: tokio::sync::Mutex<Option<ObservationInterruption>>,
+    observation_interrupted: tokio::sync::Notify,
+    disk_recovery_observed: tokio::sync::Notify,
     disconnect_activity: Option<tokio_util::sync::CancellationToken>,
     close_started: tokio::sync::Notify,
     hold_close: Option<tokio_util::sync::CancellationToken>,
@@ -43,7 +52,20 @@ fn invalid_control_response() -> Response {
 }
 
 impl JobsController {
+    fn codex_failure(&self) -> bool {
+        self.root.join("fail-codex-routing").exists()
+            || self.root.join("fail-codex-credits").exists()
+    }
+
     fn turn_failure(&self, index: usize) -> Option<Value> {
+        if index == 0 && self.root.join("fail-codex-credits").exists() {
+            return Some(json!({
+                "additionalDetails": null,
+                "codexErrorInfo": "usageLimitExceeded",
+                "message": "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+                "misalignment": null,
+            }));
+        }
         if self.root.join("fail-provider-quota").exists() {
             return Some(json!({ "message": QUOTA_FAILURE }));
         }
@@ -102,12 +124,6 @@ async fn serve_jobs_controller(
     request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if path == "/health" {
-        let mut value =
-            common::read_json(serve_controller(State(state.legacy.clone()), request).await).await;
-        value["environmentProtocol"] = 1.into();
-        return Json(value).into_response();
-    }
     if path.ends_with("/environment") {
         let bytes = axum::body::to_bytes(request.into_body(), 256 * 1024)
             .await
@@ -136,12 +152,39 @@ async fn serve_jobs_controller(
                 job_id: state.jobs.lock().await.lookup(&call_id),
             },
             JobRequest::JobStatus { request_id, job_id } => {
-                if state.root.join("fail-codex-routing").exists() {
+                if state.codex_failure() {
                     // No observation is available before the manager fences this attempt.
                     state.activity.notify_one();
                     return std::future::pending().await;
                 }
-                let outcome = state.jobs.lock().await.status(&job_id).unwrap();
+                if *state.observation_interruption.lock().await
+                    == Some(ObservationInterruption::JobStatus)
+                {
+                    state.observation_interrupted.notify_one();
+                    return StatusCode::GATEWAY_TIMEOUT.into_response();
+                }
+                let mut outcome = state.jobs.lock().await.status(&job_id).unwrap();
+                if let Outcome::Finished {
+                    receipt,
+                    disk_recovery,
+                    ..
+                } = &mut outcome
+                    && receipt
+                        .log_tail
+                        .contains("measurement-complete: No space left on device")
+                {
+                    *disk_recovery = Some(if state.root.join("pool-full").exists() {
+                        DiskRecovery::PoolFull
+                    } else if state.root.join("quota-applied").exists() {
+                        DiskRecovery::QuotaApplied {
+                            quota_bytes: 80 << 30,
+                        }
+                    } else {
+                        std::fs::write(state.root.join("readback-pending"), "").unwrap();
+                        state.disk_recovery_observed.notify_one();
+                        DiskRecovery::Pending
+                    });
+                }
                 Event::JobStatus {
                     request_id,
                     job_id,
@@ -149,6 +192,27 @@ async fn serve_jobs_controller(
                 }
             }
             JobRequest::Activity { request_id } => {
+                if state.root.join("unstopped").exists() {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "code": "environment_control_interrupted" })),
+                    )
+                        .into_response();
+                }
+                if state.root.join("readback-pending").exists()
+                    && !state.root.join("quota-applied").exists()
+                    && !state.root.join("pool-full").exists()
+                {
+                    // The native host has the reaped receipt but a frozen guest
+                    // cannot report cgroup activity while the pool is protected.
+                    return std::future::pending().await;
+                }
+                if *state.observation_interruption.lock().await
+                    == Some(ObservationInterruption::Activity)
+                {
+                    state.observation_interrupted.notify_one();
+                    return std::future::pending().await;
+                }
                 if let Some(disconnect) = &state.disconnect_activity {
                     use futures_util::StreamExt;
 
@@ -183,6 +247,7 @@ async fn serve_jobs_controller(
                     request_id,
                     jobs,
                     containers: false,
+                    disk: None,
                 }
             }
             JobRequest::ResumeTurn {
@@ -191,7 +256,8 @@ async fn serve_jobs_controller(
                 state.start(plan).await;
                 Event::Accepted { request_id }
             }
-            JobRequest::CancelTurn { request_id, .. } => Event::Refused {
+            JobRequest::PauseTurn { request_id, .. }
+            | JobRequest::CancelTurn { request_id, .. } => Event::Refused {
                 request_id,
                 message: "The fixture does not run Antigravity turns.".into(),
             },
@@ -214,6 +280,7 @@ async fn serve_jobs_controller(
                         request_id,
                         jobs: false,
                         containers: false,
+                        disk: None,
                     })
                     .into_response();
                 }
@@ -301,7 +368,7 @@ async fn serve_jobs_controller(
                 return Json(json!({})).into_response();
             }
             assert!(
-                state.root.join("fail-codex-routing").exists(),
+                state.codex_failure(),
                 "Managed job continuation replaced its environment",
             );
             assert!(
@@ -343,6 +410,13 @@ async fn serve_jobs_controller(
         return Json(json!({})).into_response();
     }
     if path.ends_with("/wait") {
+        if state.deleted.load(Ordering::SeqCst) && state.root.join("unstopped").exists() {
+            return Json(json!({
+                "StatusCode": 75,
+                "TerminalReason": { "unstopped_process": 113 },
+            }))
+            .into_response();
+        }
         let attempt = path.split('/').nth(2);
         let failed_attempt = state
             .turns
@@ -357,7 +431,7 @@ async fn serve_jobs_controller(
             // alive. The full wait only finishes when the environment is closed.
             state.quota_wait_started.notify_one();
             while !state.deleted.load(Ordering::SeqCst) {
-                if state.root.join("fail-codex-routing").exists()
+                if state.codex_failure()
                     && state.closed.load(Ordering::SeqCst)
                     && !state.root.join("hold-codex-close-exit").exists()
                 {
@@ -489,6 +563,9 @@ async fn jobs_fixture(
         turn_completed: tokio::sync::Notify::new(),
         quota_wait_started: tokio::sync::Notify::new(),
         activity: tokio::sync::Notify::new(),
+        observation_interruption: tokio::sync::Mutex::new(None),
+        observation_interrupted: tokio::sync::Notify::new(),
+        disk_recovery_observed: tokio::sync::Notify::new(),
         disconnect_activity: matches!(
             deadline,
             Some(
@@ -590,7 +667,7 @@ async fn verify_managed_turn_quota_failure(restart: bool) {
     let running = fixture
         .until(&run, |run| run["sessionId"] == "fixture-session")
         .await;
-    assert_eq!(state.turns.lock().await[0].0["environmentProtocol"], 1);
+    assert!(state.turns.lock().await[0].0["turnId"].is_string());
     tokio::fs::write(state.root.join("fail-provider-quota"), "")
         .await
         .unwrap();
@@ -643,6 +720,212 @@ async fn verify_managed_turn_quota_failure(restart: bool) {
         .await
         .unwrap_err();
     assert!(next.is_conflict(), "{next:?}");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_switch_accounts_and_preserve_the_turn() {
+    verify_codex_credit_switch(false).await;
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_manual_resume_prefers_another_eligible_account() {
+    verify_codex_credit_switch(true).await;
+}
+
+async fn verify_codex_credit_switch(manual: bool) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let usage = state.root.join("usage.json");
+    tokio::fs::write(&usage, "{}").await.unwrap();
+    let chat = fixture.start_chat(message("Start a managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    let service = fixture.service.clone();
+    let mut backup = serde_json::to_value(
+        service
+            .accounts
+            .create(&service, Provider::Codex, "Backup")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let limits = |allowed: bool, used: u64| {
+        json!({
+            "ordinaryUsageAllowed": allowed,
+            "rateLimits": {
+                "limitId": "codex",
+                "secondary": { "usedPercent": used, "windowDurationMins": 10080 },
+            },
+        })
+    };
+    backup["state"] = "ready".into();
+    backup["usage"] = accounts::codex::normalize(&limits(true, 51));
+    let backup_id = text(&backup, "id").to_owned();
+    service.store.save_account_fixture(backup).await.unwrap();
+    codex_credentials(
+        &service,
+        &backup_id,
+        json!({
+            "access_token": "synthetic",
+            "refresh_token": "synthetic-refresh",
+            "account_id": "job-backup",
+        }),
+    )
+    .await;
+
+    if manual {
+        // An unclean exit must not replay automatically.
+        tokio::fs::write(state.root.join("codex-environment-exit"), "143")
+            .await
+            .unwrap();
+    }
+    let mut exhausted = limits(false, 100);
+    let monitor = if manual {
+        None
+    } else {
+        let path = state.root.join("usage.sock");
+        exhausted["fixtureUsageGate"] = json!(path);
+        Some(tokio::net::UnixListener::bind(path).unwrap())
+    };
+    tokio::fs::write(&usage, json!({ "job-journey": exhausted }).to_string())
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("fail-codex-credits"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    if manual {
+        let failed = fixture.until_finished(&run).await;
+        assert_eq!(failed["status"], RunStatus::Failed);
+        fixture.until_worker_quiescent().await;
+        // A failure saved by an older worker left this account eligible.
+        let mut previous = service
+            .store
+            .account_fixture(text(&running, "accountId"))
+            .await
+            .unwrap()
+            .unwrap();
+        previous["exhausted"] = Value::Null;
+        previous["usage"] = accounts::codex::normalize(&limits(true, 1));
+        service.store.save_account_fixture(previous).await.unwrap();
+        service.worker.resume(&service, &run).await.unwrap();
+    }
+    let completed = fixture.until_finished(&run).await;
+    assert_eq!(
+        completed["status"],
+        RunStatus::Succeeded,
+        "{}",
+        completed["error"]
+    );
+    assert_eq!(completed["accountId"], backup_id);
+    assert_eq!(completed["sessionId"], running["sessionId"]);
+    assert_eq!(completed["workspace"], running["workspace"]);
+    if let Some(monitor) = monitor {
+        // The backup completed before this refresh could return.
+        use tokio::io::AsyncWriteExt;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), monitor.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        socket.write_all(&[1]).await.unwrap();
+        eventually(
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+            async || {
+                let account = service
+                    .accounts
+                    .account(&service, text(&running, "accountId"))
+                    .await
+                    .unwrap();
+                (!account.usage().allowed).then_some(())
+            },
+        )
+        .await;
+    }
+    let original = service
+        .accounts
+        .account(&service, text(&running, "accountId"))
+        .await
+        .unwrap();
+    if manual {
+        assert!(original.exhausted.is_none());
+    } else {
+        assert!(original.exhausted.is_some());
+        assert!(
+            !original.usage().allowed,
+            "the failed account must be refreshed immediately"
+        );
+    }
+
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0].0["id"], turns[1].0["id"]);
+    assert_eq!(turns[1].0["chat"]["sessionId"], running["sessionId"]);
+    assert_eq!(turns[1].0["runId"], run);
+    assert_eq!(turns[1].0["resumeWorkspace"], true);
+    drop(turns);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_wait_only_until_the_original_deadline() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    let service = &fixture.service;
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "Time-limited Codex",
+                "provider": "codex",
+                "timeoutMinutes": 1,
+                "access": { "sandbox": "yolo", "backend": "firecracker" },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = service
+        .chat_create(json!({ "agentId": agent["id"] }))
+        .await
+        .unwrap();
+    let chat = text(&chat, "id");
+    service
+        .chat_send(chat, message("Start a timed turn"))
+        .await
+        .unwrap();
+    fixture.start().await;
+    let run = fixture.chat_run(chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    tokio::fs::write(state.root.join("fail-codex-credits"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let waiting = fixture
+        .until(&run, |run| {
+            finished(run)
+                || (run["status"] == "queued"
+                    && run["recoveryPending"] != true
+                    && text(run, "accountWaitReason").contains("available usage"))
+        })
+        .await;
+    assert_eq!(waiting["status"], RunStatus::Queued);
+    assert!(waiting["retry"].is_null());
+    fixture.clock.as_mut().unwrap().advance(60_001);
+    let expired = fixture.until_finished(&run).await;
+    assert_eq!(expired["status"], RunStatus::Failed);
+    assert_eq!(expired["error"], "Run exceeded its time limit.");
+    assert_eq!(state.turns.lock().await.len(), 1);
     fixture.stop(false).await;
     server.abort();
 }
@@ -761,7 +1044,7 @@ async fn verify_managed_codex_routing_retry(restart: Option<ManagedRetryRestart>
         .until(&run, |run| run["sessionId"] == "fixture-session")
         .await;
     let plan = state.turns.lock().await[0].0.clone();
-    assert_eq!(plan["environmentProtocol"], 1);
+    assert!(plan["turnId"].is_string());
     tokio::fs::write(state.root.join("fail-codex-routing"), "")
         .await
         .unwrap();
@@ -927,6 +1210,383 @@ async fn verify_codex_close_failure(
 
 #[tokio::test]
 async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
+    verify_managed_job_wait(None, false).await;
+}
+
+#[tokio::test]
+async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    let service = fixture.service.clone();
+    claude_account(&service, 1).await;
+    fixture.start().await;
+
+    let mut sent = message("fixture:blocked-wait");
+    sent["provider"] = "claude".into();
+    sent["model"] = "sonnet".into();
+    let turn = text(&sent, "id").to_owned();
+    let chat = fixture.start_chat(sent).await;
+    let run = fixture.chat_run(&chat).await;
+    let active = fixture
+        .until(&run, |run| {
+            run["status"] == RunStatus::Running
+                && run["sessionId"].is_string()
+                && run["workspace"].is_string()
+        })
+        .await;
+    fixture
+        .until_chat(&chat, async |detail| {
+            detail["messages"][0]["status"] == "delivered"
+        })
+        .await;
+
+    // The local provider fixture has no managed-job controller. Store the same
+    // durable wait and receipt that a controller would leave for this run.
+    let (wake, job) = (id(), id());
+    let created = now();
+    let wakeup = serde_json::from_value(json!({
+        "id": wake, "messageId": turn, "reason": "Await measurement", "seconds": 1_800,
+        "createdAt": created, "wakeAt": created + 1_800_000,
+        "condition": { "type": "job_finished", "jobId": job },
+    }))
+    .unwrap();
+    let waiting_chat = chat.clone();
+    service
+        .store
+        .transaction(move |db| db.save_wakeup(&waiting_chat, Some(&wakeup)))
+        .await
+        .unwrap();
+
+    tokio::fs::write(
+        Path::new(text(&active, "workspace")).join("finish-provider-reply"),
+        "",
+    )
+    .await
+    .unwrap();
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(30),
+        async || {
+            let run = run.clone();
+            service
+                .store
+                .read(move |db| {
+                    let events = db.event_page(&run, 0, 100)?;
+                    assert!(!events.iter().any(|event| matches!(
+                        event.kind,
+                        cairn_contracts::EventKind::TurnCompleted
+                            | cairn_contracts::EventKind::TurnFailed
+                    )));
+                    Ok(events.iter().any(|event| {
+                        event.kind == cairn_contracts::EventKind::ItemCompleted
+                            && event.payload.as_ref().is_some_and(|payload| {
+                                payload
+                                    .get()
+                                    .contains("The measurement finished and its checks passed.")
+                            })
+                    }))
+                })
+                .await
+                .unwrap()
+                .then_some(())
+        },
+    )
+    .await;
+
+    let (receipt_run, receipt_job) = (run.clone(), job.clone());
+    service
+        .store
+        .transaction(move |db| {
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": now(),
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 500, "stopped": false, "timedOut": false,
+                    "logTail": "measurement-complete", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES(?,?,'fixture-attempt',?,'fixture',?)",
+                rusqlite::params![id(), receipt_run, receipt_job, outcome.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service.chat_detail(&chat).await.unwrap()["waitResume"]["state"],
+        "waiting_for_turn"
+    );
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    let relay = common::relay_fixture::context(&service).await;
+    let token = text(&relay, "value");
+    let client = reqwest::Client::new();
+    let chat_url = format!("{}/api/chats/{chat}", fixture.url);
+    let wait_state = async |expected: &str| {
+        eventually(
+            WORKER_FIXTURE_TIMEOUT,
+            Duration::from_millis(30),
+            async || {
+                let detail: Value = client
+                    .get(&chat_url)
+                    .header("x-test-relay-token", token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                (detail["waitResume"]["state"] == expected).then_some(())
+            },
+        )
+        .await;
+    };
+    let resume = || {
+        client
+            .post(format!("{chat_url}/wait/resume"))
+            .header("x-test-relay-token", token)
+            .json(&json!({ "wakeupId": wake }))
+    };
+    wait_state("blocked").await;
+
+    // A real partial input stream can begin after the client reads "blocked".
+    let workspace = Path::new(text(&active, "workspace"));
+    tokio::fs::write(workspace.join("start-provider-tool-input"), "")
+        .await
+        .unwrap();
+    fixture
+        .until(&run, |run| run["providerUnfinishedTools"]["active"] == true)
+        .await;
+    wait_state("waiting_for_turn").await;
+    let refused = resume().send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(service.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+    tokio::fs::write(workspace.join("stop-provider-tool-input"), "")
+        .await
+        .unwrap();
+    fixture
+        .until(&run, |run| {
+            run["providerUnfinishedTools"]["active"] == false
+        })
+        .await;
+    wait_state("waiting_for_turn").await;
+
+    // Neither the internal todo tool nor a provider-side tool that already
+    // finished receiving arguments has an open item in the journal.
+    for tool in ["todo", "server-tool"] {
+        tokio::fs::write(workspace.join(format!("start-provider-{tool}")), "")
+            .await
+            .unwrap();
+        fixture
+            .until(&run, |run| run["providerUnfinishedTools"]["active"] == true)
+            .await;
+        if tool == "server-tool" {
+            eventually(
+                WORKER_FIXTURE_TIMEOUT,
+                Duration::from_millis(30),
+                async || {
+                    let run = run.clone();
+                    service
+                        .store
+                        .read(move |db| {
+                            Ok(db
+                                .event_page(&run, 0, 100)?
+                                .iter()
+                                .any(|event| event.text == "Server tool arguments sent."))
+                        })
+                        .await
+                        .unwrap()
+                        .then_some(())
+                },
+            )
+            .await;
+        }
+        fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+        wait_state("waiting_for_turn").await;
+        let refused = resume().send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "{tool}");
+        tokio::fs::write(workspace.join(format!("stop-provider-{tool}")), "")
+            .await
+            .unwrap();
+        fixture
+            .until(&run, |run| {
+                run["providerUnfinishedTools"]["active"] == false
+            })
+            .await;
+    }
+
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    wait_state("blocked").await;
+
+    let response = resume().send().await.unwrap();
+    let status = response.status();
+    let stopping: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{stopping}");
+    assert_eq!(stopping["waitResume"]["state"], "stopping");
+    let resumed = fixture
+        .until(&run, |run| {
+            run["status"] == RunStatus::Succeeded && run["chatExecution"]["messageId"] == wake
+        })
+        .await;
+    assert_eq!(resumed["sessionId"], active["sessionId"]);
+    assert_eq!(resumed["workspace"], active["workspace"]);
+    let prompt = text(&resumed["chatExecution"], "text");
+    assert!(!prompt.contains("measurement-complete"), "{prompt}");
+    assert!(!text(&resumed["snapshot"]["task"], "prompt").contains("measurement-complete"));
+
+    let claude_home = fixture.run_directory(&run).join("home/.claude");
+    let launches = std::fs::read_to_string(claude_home.join("invocations.jsonl")).unwrap();
+    let resumed_cli = launches.lines().any(|line| {
+        let invocation: Value = serde_json::from_str(line).unwrap();
+        invocation["args"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|args| args[0] == "--resume" && args[1] == active["sessionId"])
+    });
+    assert!(resumed_cli, "{launches}");
+    let inputs = std::fs::read_to_string(claude_home.join("inputs.jsonl")).unwrap();
+    assert_eq!(inputs.matches("fixture:blocked-wait").count(), 1);
+    assert_eq!(inputs.matches("measurement-complete").count(), 1);
+    assert!(inputs.contains(&job), "{inputs}");
+
+    let events = service
+        .store
+        .read(move |db| db.event_page(&run, 0, 100))
+        .await
+        .unwrap();
+    let stopped = events
+        .iter()
+        .find(|event| event.kind == cairn_contracts::EventKind::Status && event.text == "cancelled")
+        .unwrap();
+    let woke = events
+        .iter()
+        .find(|event| event.kind == cairn_contracts::EventKind::ChatWakeup)
+        .unwrap();
+    let completed = events
+        .iter()
+        .find(|event| event.kind == cairn_contracts::EventKind::TurnCompleted)
+        .unwrap();
+    assert!(stopped.id < woke.id && woke.id < completed.id, "{events:?}");
+    assert!(!events.iter().any(|event| {
+        event
+            .payload
+            .as_ref()
+            .is_some_and(|payload| payload.get().contains("partial-argument-fixture"))
+    }));
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a delegated cgroup and passwordless sudo"]
+async fn privileged_daemon_cleanup_wakes_the_registered_job_wait() {
+    verify_supervised_wait(false).await;
+}
+
+#[tokio::test]
+async fn registered_job_wait_keeps_the_uid_from_the_final_fence() {
+    verify_supervised_wait(true).await;
+}
+
+async fn verify_supervised_wait(unstopped: bool) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let chat = fixture
+        .start_chat(message("Wait for a service check"))
+        .await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    let command = if unstopped {
+        "exec sleep 60"
+    } else {
+        r#"while ! test -f finish-job; do sleep .05; done
+           /usr/bin/sudo -n /bin/sh -c 'setsid /bin/sleep 8 </dev/null >/dev/null 2>&1 & echo $!' > daemon.pid && printf service-checked"#
+    };
+    let job = workspace_call(
+        &plan,
+        "start_job",
+        json!({
+            "name": "service",
+            "command": command,
+        }),
+        71,
+    )
+    .await;
+    let wait = workspace_call(
+        &plan,
+        "wait_for",
+        json!({
+            "conditions": [{ "type": "job_finished", "jobId": job["jobId"] }],
+            "timeoutSeconds": 55,
+            "reason": "Await service check",
+        }),
+        72,
+    )
+    .await;
+    assert_eq!(wait["deferred"], true);
+    std::fs::write(state.root.join("finish-provider"), []).unwrap();
+    fixture
+        .until(&run, |run| run["status"] == "succeeded")
+        .await;
+    tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, state.activity.notified())
+        .await
+        .unwrap();
+    if unstopped {
+        std::fs::write(state.root.join("unstopped"), []).unwrap();
+        let failed = fixture
+            .until(&run, |run| {
+                run["status"] == "failed" && run["recoveryPending"] == false
+            })
+            .await;
+        let error = text(&failed, "error");
+        assert!(
+            error.contains("UID 113") && error.contains("Stop the service"),
+            "{error}"
+        );
+        assert_eq!(state.turns.lock().await.len(), 1);
+    } else {
+        std::fs::write(state.root.join("finish-job"), []).unwrap();
+        fixture
+            .until(&run, |run| {
+                run["summary"] == "Background completion observed"
+            })
+            .await;
+        let pid = std::fs::read_to_string(state.root.join("daemon.pid")).unwrap();
+        assert!(!Path::new(&format!("/proc/{}", pid.trim().parse::<u32>().unwrap())).exists());
+        let turns = state.turns.lock().await;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].0["id"], plan["id"]);
+        assert!(turns[1].0["chat"].to_string().contains("service-checked"));
+    }
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_a_temporary_gateway_timeout() {
+    verify_managed_job_wait(Some(ObservationInterruption::JobStatus), false).await;
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_an_activity_request_timing_out_before_headers() {
+    verify_managed_job_wait(Some(ObservationInterruption::Activity), false).await;
+}
+
+#[tokio::test]
+async fn a_finished_disk_job_delivers_the_shared_reserve_diagnosis_to_its_continuation() {
+    verify_managed_job_wait(None, true).await;
+}
+
+async fn verify_managed_job_wait(
+    interruption: Option<ObservationInterruption>,
+    shared_reserve_low: bool,
+) {
     let (mut fixture, state, server) = jobs_fixture(None).await;
     let service = fixture.service.clone();
     let chat = fixture
@@ -938,8 +1598,8 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
         .until(&run, |run| run["sessionId"].is_string())
         .await;
     let plan = state.turns.lock().await[0].0.clone();
-    assert_eq!(plan["environmentProtocol"], 1);
-    let command = "echo $$ > job.pid; while [ ! -e finish-job ]; do sleep 0.05; done; printf measurement-complete; exit 7";
+    assert!(plan["turnId"].is_string());
+    let command = "echo $$ > job.pid; while [ ! -e finish-job ]; do sleep 0.05; done; printf 'measurement-complete: No space left on device'; exit 7";
     let job = workspace_call(
         &plan,
         "start_job",
@@ -997,21 +1657,73 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
     ));
     assert_eq!(state.turns.lock().await.len(), 1);
     let saved = fixture.checkpoint(&run).await;
+    assert_eq!(saved["prepared"]["backend"], "firecracker");
     assert_eq!(saved["heldEnvironment"]["attempt"], plan["id"]);
     assert_eq!(saved["heldEnvironment"]["generation"], "fixture-generation");
     let pid = tokio::fs::read_to_string(state.root.join("job.pid"))
         .await
         .unwrap();
     assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+    if let Some(interruption) = interruption {
+        *state.observation_interruption.lock().await = Some(interruption);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            state.observation_interrupted.notified(),
+        )
+        .await
+        .expect("the controller receives an observation during the outage");
+        // Keep the failure active across the first missed observation. The
+        // activity request's 12-second timeout happens before any headers.
+        let outage = match interruption {
+            ObservationInterruption::JobStatus => Duration::from_secs(2),
+            ObservationInterruption::Activity => Duration::from_secs(14),
+        };
+        tokio::time::sleep(outage).await;
+        assert_eq!(
+            fixture.service.store.run(&run).await.unwrap()["status"],
+            "succeeded"
+        );
+        assert!(!state.closed.load(Ordering::SeqCst));
+        assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+        *state.observation_interruption.lock().await = None;
+    }
+    let finished_after = now();
     tokio::fs::write(state.root.join("finish-job"), "")
         .await
         .unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(
+            WORKER_FIXTURE_TIMEOUT,
+            state.disk_recovery_observed.notified(),
+        )
+        .await
+        .expect("the manager must keep polling while quota recovery is pending");
+    }
+    assert_eq!(state.turns.lock().await.len(), 1);
+    if shared_reserve_low {
+        tokio::fs::write(state.root.join("pool-full"), "")
+            .await
+            .unwrap();
+    } else {
+        tokio::fs::write(state.root.join("quota-applied"), "")
+            .await
+            .unwrap();
+    }
     let completed = fixture
         .until(&run, |run| {
             run["status"] == "succeeded" && run["summary"] == "Background completion observed"
         })
         .await;
     assert_eq!(completed["sessionId"], "fixture-session");
+    let (observed_run, observed_job) = (run.clone(), job_id.to_owned());
+    let receipt_observed_at: Option<i64> = service.store.read(move |db| {
+        Ok(db.0.query_row(
+            "SELECT json_extract(outcome,'$.receiptObservedAt') FROM background_jobs WHERE chat_id=? AND job_id=?",
+            [observed_run, observed_job],
+            |row| row.get(0),
+        )?)
+    }).await.unwrap();
+    assert!(receipt_observed_at.is_some_and(|at| at >= finished_after));
     let turns = state.turns.lock().await;
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].0["id"], turns[1].0["id"]);
@@ -1021,6 +1733,20 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
             .contains("measurement-complete")
     );
     assert!(turns[1].0["chat"].to_string().contains("exitCode"));
+    let resumed_input = turns[1].0["chat"].to_string();
+    if shared_reserve_low {
+        assert!(
+            resumed_input.contains("shared work volume"),
+            "{resumed_input}"
+        );
+        assert!(resumed_input.contains("pool_full"), "{resumed_input}");
+    } else {
+        assert!(
+            resumed_input.contains("workspace quota has increased to 80.00 GiB"),
+            "{resumed_input}"
+        );
+        assert!(resumed_input.contains("quota_applied"), "{resumed_input}");
+    }
     drop(turns);
     assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
     eventually(
@@ -1452,7 +2178,7 @@ async fn check_background_deadline(case: DeadlineCase) {
                 |row| row.get(0),
             )?;
             let deadline_event = db.0.query_row(
-                "SELECT type FROM events WHERE run_id=? AND text=? ORDER BY id DESC LIMIT 1",
+                "SELECT type FROM events WHERE chat_id=? AND text=? ORDER BY id DESC LIMIT 1",
                 [
                     run,
                     control_fault

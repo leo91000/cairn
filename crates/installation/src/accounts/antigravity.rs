@@ -310,8 +310,8 @@ enum QuotaRefresh {
     Pending,
 }
 
-/// Manual readings are presentation data. Keeping them separate from persisted
-/// account usage also keeps older managers from treating them as admission limits.
+/// Manual readings are presentation data, kept separate from persisted account
+/// usage so they never act as admission limits.
 #[derive(Default)]
 pub(super) struct QuotaReads {
     state: QuotaRefresh,

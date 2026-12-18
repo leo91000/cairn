@@ -12,8 +12,9 @@ async fn lifecycle_updates_do_not_construct_wire_json() {
     let store = Store::open(root.path()).unwrap();
     let functions = store
         .read(|db| {
-            let mut statement =
-                db.0.prepare("EXPLAIN UPDATE runs SET summary=? WHERE id=?")?;
+            let mut statement = db
+                .0
+                .prepare("EXPLAIN UPDATE conversation_executions SET summary=? WHERE chat_id=?")?;
             let instructions = statement
                 .query_map(rusqlite::params!["new summary", "measured"], |row| {
                     Ok((row.get::<_, String>(1)?, row.get::<_, Option<String>>(5)?))
@@ -55,14 +56,11 @@ async fn metadata_writes_by_frozen_snapshot_size() {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "measured", "taskId": "measured", "status": "succeeded",
-                        "storage": { "mode": "on-demand", "dirtyBytes": 1000 },
-                        "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "chatId": "measured", "status": "succeeded",
+                    "storage": { "mode": "vm-image", "localBytes": 1000 },
+                    "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
+                }))?;
                 Ok(())
             })
             .await
@@ -91,7 +89,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
             store
                 .update_run_boundary(
                     "measured",
-                    json!({ "storage": { "mode": "on-demand", "dirtyBytes": 1000 } }),
+                    json!({ "storage": { "mode": "vm-image", "localBytes": 1000 } }),
                 )
                 .await
                 .unwrap();
@@ -131,11 +129,11 @@ async fn metadata_writes_by_frozen_snapshot_size() {
                     let result = store
                         .update_run_boundary(
                             "measured",
-                            json!({ "storage": { "mode": "on-demand", "dirtyBytes": value } }),
+                            json!({ "storage": { "mode": "vm-image", "localBytes": value } }),
                         )
                         .await
                         .unwrap();
-                    assert_eq!(result["storage"]["dirtyBytes"], value);
+                    assert_eq!(result["storage"]["localBytes"], value);
                     assert_eq!(
                         result["snapshot"]["agent"]["instructions"]
                             .as_str()
@@ -193,7 +191,6 @@ async fn wire_reads_by_frozen_snapshot_size() {
                             "agent": { "name": "Measured agent", "provider": "codex", "instructions": "x".repeat(kib * 1024) },
                         },
                     }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -201,9 +198,12 @@ async fn wire_reads_by_frozen_snapshot_size() {
             .unwrap();
         for full in [false, true] {
             let read = |connection: &rusqlite::Connection| {
-                cairn_installation::store::Db(connection)
-                    .runs(Some("succeeded"), None, 10, 0, full)
-                    .unwrap()
+                let db = cairn_installation::store::Db(connection);
+                if full {
+                    vec![db.run("measured").unwrap().unwrap()]
+                } else {
+                    vec![db.conversation_run("measured").unwrap().unwrap()]
+                }
             };
             let connection = rusqlite::Connection::open(root.path().join("manager.db")).unwrap();
             let expected = read(&connection);
@@ -218,7 +218,6 @@ async fn wire_reads_by_frozen_snapshot_size() {
                 );
             } else {
                 assert!(expected[0].get("snapshot").is_none());
-                assert_eq!(expected[0]["taskName"], "Measured task");
             }
             let encoded_bytes = serde_json::to_vec(&expected).unwrap().len();
             for cold in [false, true] {

@@ -20,53 +20,50 @@ import kotlinx.coroutines.delay
 
 private val nodeStates =
     mapOf(
-        "pausing" to "Suspension de l’exécution",
-        "saving" to "Synchronisation de l’environnement",
-        "restoring" to "Restauration de l’environnement",
-        "resuming" to "Reprise de la conversation",
         "waiting-for-node" to "En attente d’une node compatible",
         "updating" to "Mise à jour de la node",
     )
 
 @Composable
-fun NodePlacement(vm: CairnViewModel, run: Run) {
-    val exclusive = run.suspendedByExclusive.takeIf { run.active }
-    var expanded by remember(run.id) { mutableStateOf(false) }
-    var moving by remember(run.id) { mutableStateOf(false) }
-    var confirmMove by remember(run.id) { mutableStateOf(false) }
-    var loaded by remember(run.id) { mutableStateOf(false) }
-    var savedMode by remember(run.id) { mutableStateOf("automatic") }
-    var savedNode by remember(run.id) { mutableStateOf("") }
-    var placement by remember(run.id) { mutableStateOf(Placement(emptyList(), null, null)) }
-    var mode by remember(run.id) { mutableStateOf("automatic") }
-    var selected by remember(run.id) { mutableStateOf(run.nodeId.orEmpty()) }
-    var destination by remember(run.id) { mutableStateOf("") }
-    var busy by remember(run.id) { mutableStateOf(false) }
-    var error by remember(run.id) { mutableStateOf<String?>(null) }
-    var saved by remember(run.id) { mutableStateOf<String?>(null) }
-    var privilegeError by remember(run.id) { mutableStateOf(false) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var placementRevision by remember(run.id) { mutableIntStateOf(0) }
-    LaunchedEffect(run.id, placementRevision) {
+fun NodePlacement(vm: CairnViewModel, execution: ConversationExecution) {
+    val chatId = execution.chatId
+    val exclusive = execution.suspendedByExclusive.takeIf { execution.active }
+    var expanded by remember(chatId) { mutableStateOf(false) }
+    var moving by remember(chatId) { mutableStateOf(false) }
+    var confirmMove by remember(chatId) { mutableStateOf(false) }
+    var loaded by remember(chatId) { mutableStateOf(false) }
+    var savedMode by remember(chatId) { mutableStateOf("automatic") }
+    var savedNode by remember(chatId) { mutableStateOf("") }
+    var placement by remember(chatId) { mutableStateOf(Placement(emptyList(), null, null)) }
+    var mode by remember(chatId) { mutableStateOf("automatic") }
+    var selected by remember(chatId) { mutableStateOf(execution.nodeId.orEmpty()) }
+    var destination by remember(chatId) { mutableStateOf("") }
+    var busy by remember(chatId) { mutableStateOf(false) }
+    var error by remember(chatId) { mutableStateOf<String?>(null) }
+    var saved by remember(chatId) { mutableStateOf<String?>(null) }
+    var privilegeError by remember(chatId) { mutableStateOf(false) }
+    var placementRevision by remember(chatId) { mutableIntStateOf(0) }
+    LaunchedEffect(chatId, placementRevision) {
         try {
-            placement = vm.api.getConversationPlacement(GetPlacementInput(run.id))
+            placement = vm.api.getConversationPlacement(GetPlacementInput(chatId))
             mode =
                 if (placement.pinnedNodeId != null) "fixed"
                 else if (placement.preferredNodeId != null) "preferred" else "automatic"
-            selected = placement.pinnedNodeId ?: placement.preferredNodeId ?: run.nodeId.orEmpty()
+            selected =
+                placement.pinnedNodeId ?: placement.preferredNodeId ?: execution.nodeId.orEmpty()
             savedMode = mode
             savedNode = selected
             loaded = true
-            destination = placement.nodes.firstOrNull { it.id != run.nodeId }?.id.orEmpty()
+            destination = placement.nodes.firstOrNull { it.id != execution.nodeId }?.id.orEmpty()
         } catch (e: Exception) {
             error = e.message
         }
     }
-    LaunchedEffect(run.id, expanded, run.executionBackend) {
-        if (!expanded || run.executionBackend != "native") return@LaunchedEffect
+    LaunchedEffect(chatId, expanded, execution.executionBackend) {
+        if (!expanded || execution.executionBackend != "native") return@LaunchedEffect
         while (true) {
             try {
-                val current = vm.api.getConversationPlacement(GetPlacementInput(run.id))
+                val current = vm.api.getConversationPlacement(GetPlacementInput(chatId))
                 // Keep unsaved placement choices while refreshing observed privileges.
                 placement = placement.copy(nodes = current.nodes)
                 privilegeError = false
@@ -78,30 +75,21 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             delay(3000)
         }
     }
-    // Recovery ages are shown to the minute, so a slow clock is enough.
-    LaunchedEffect(run.id) {
-        while (true) {
-            delay(30_000)
-            now = System.currentTimeMillis()
-        }
-    }
     // With only the master runner there is nothing to choose, so stay out of the way unless
     // something happens.
     val relevant =
-        (run.nodeId != null && run.nodeId != LOCAL_NODE_ID) ||
+        (execution.nodeId != null && execution.nodeId != LOCAL_NODE_ID) ||
             placement.nodes.any { !it.local } ||
-            run.nodeState != null ||
-            run.movementError != null ||
-            run.restoredAt != null ||
-            run.capacityWaitUntil != null ||
-            run.storage?.mode == "on-demand" ||
+            execution.nodeState != null ||
+            execution.capacityWaitUntil != null ||
+            execution.storage?.mode == "vm-image" ||
             exclusive != null ||
             error != null
     if (!relevant) return
-    val currentNode = placement.nodes.find { it.id == run.nodeId }
+    val currentNode = placement.nodes.find { it.id == execution.nodeId }
     val current =
         currentNode?.name
-            ?: if (run.nodeId == LOCAL_NODE_ID) "Runner du master" else "Node inconnue"
+            ?: if (execution.nodeId == LOCAL_NODE_ID) "Runner du master" else "Node inconnue"
     fun request(block: suspend CairnViewModel.() -> Unit, done: String) {
         busy = true
         error = null
@@ -117,22 +105,17 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             }
         }
     }
-    val dirty = run.storage?.dirtyBytes ?: 0L
-    val failed = run.movementError != null || run.storage?.waitingFor == "integrity"
-    val pending = dirty > 0 || run.storage?.waitingFor != null
+    val pending = execution.storage?.waitingFor != null
     val sync =
         when {
-            run.movementError != null -> "Déplacement en échec"
-            run.storage?.waitingFor != null -> storageState(run.storage.waitingFor)
+            execution.storage?.waitingFor != null -> storageState(execution.storage.waitingFor)
             exclusive != null -> "Suspendue pour une réservation exclusive"
-            run.nodeState != null -> nodeStates[run.nodeState] ?: run.nodeState
-            run.capacityWaitUntil != null -> "En attente de capacité"
-            dirty > 0 -> "${formatBytes(dirty)} à consolider"
+            execution.nodeState != null -> nodeStates[execution.nodeState] ?: execution.nodeState
+            execution.capacityWaitUntil != null -> "En attente de capacité"
             else -> "Disque local"
         }
     val tone =
         when {
-            failed -> MaterialTheme.colorScheme.error
             pending -> signal.warning
             exclusive != null -> signal.warning
             else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -154,11 +137,11 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
         DetailSheet("Node d’exécution", { expanded = false }) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(current, style = MaterialTheme.typography.titleMedium)
-                if (run.executionBackend == "native")
+                if (execution.executionBackend == "native")
                     Text(
-                        "Dernière exécution : ${nativeModeLabel(run.nativeMode?.mode ?: "protected")} · GPU partagé"
+                        "Dernière exécution : ${nativeModeLabel(execution.nativeMode?.mode ?: "protected")} · GPU partagé"
                     )
-                if (run.executionBackend == "native") {
+                if (execution.executionBackend == "native") {
                     val notice =
                         when {
                             privilegeError ->
@@ -173,18 +156,14 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                         }
                     if (notice != null) Text(notice)
                 }
-                if (run.executionBackend == "native" && run.storage?.mode == "native")
+                if (execution.executionBackend == "native" && execution.storage?.mode == "native")
                     Text(
                         "Sauvegarde entre les tours",
                         style = MaterialTheme.typography.bodySmall,
                     )
-                // As on the web, a native run without a recorded mode uses a journal disk.
-                if (
-                    run.storage?.mode == "on-demand" ||
-                        (run.executionBackend == "native" && run.storage?.mode != "native")
-                )
+                if (execution.executionBackend != "native" && execution.storage?.mode == "vm-image")
                     Text(
-                        "Fichiers chargés à la demande",
+                        "Image disque locale de la VM",
                         style = MaterialTheme.typography.bodySmall,
                     )
             }
@@ -205,46 +184,20 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             Panel {
                 Text("Stockage local", style = MaterialTheme.typography.titleSmall)
                 Text(sync, color = tone)
-                run.storage?.localBytes?.let { local ->
-                    LinearProgressIndicator(
-                        progress = {
-                            if (local > 0)
-                                ((local - dirty).coerceAtLeast(0).toFloat() / local).coerceIn(
-                                    0f,
-                                    1f,
-                                )
-                            else 0f
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        trackColor =
-                            if (dirty > 0) tone else MaterialTheme.colorScheme.surfaceVariant,
-                    )
+                execution.storage?.localBytes?.let { local ->
                     Text(
-                        "${formatBytes(local)} sur cette node · ${formatBytes(dirty)} à consolider",
+                        "${formatBytes(local)} sur cette node",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                if (dirty > 0)
-                    Text(
-                        "Le journal est durable sur cette node et se consolide localement en arrière-plan" +
-                            (run.storage?.dirtySince?.let { " (${relativeAge(it, now)})" } ?: "") +
-                            ". Aucune copie distante du disque.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                run.movementError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                run.restoredAt?.let {
-                    Text(
-                        "Reprise depuis un point du ${date(it)} ; le chat plus récent reste visible."
-                    )
-                }
-                run.capacityWaitUntil?.let { Text("Attente de capacité jusqu’à ${date(it)}") }
+                execution.capacityWaitUntil?.let { Text("Attente de capacité jusqu’à ${date(it)}") }
             }
             if (savedMode == "fixed")
                 Text(
                     "Node fixe : aucune bascule automatique ailleurs.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-            BackendMigration(vm, run.id) { placementRevision++ }
+            BackendMigration(vm, chatId) { placementRevision++ }
             Text("Où elle tournera la prochaine fois", style = MaterialTheme.typography.titleSmall)
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 listOf("automatic" to "Automatique", "preferred" to "Préférer", "fixed" to "Fixer")
@@ -274,7 +227,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                 style = MaterialTheme.typography.bodySmall,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (placement.nodes.any { it.id != run.nodeId })
+                if (placement.nodes.any { it.id != execution.nodeId })
                     OutlinedButton(onClick = { moving = true }, modifier = Modifier.weight(1f)) {
                         Text("Déplacer…")
                     }
@@ -292,7 +245,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                                 val requestedNode = selected
                                 api.configureConversationPlacement(
                                     ConfigurePlacementInput(
-                                        run.id,
+                                        chatId,
                                         PlacementSelection(
                                             if (mode == "fixed") selected else null,
                                             if (mode == "preferred") selected else null,
@@ -312,7 +265,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             saved?.let { Text(it) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
-    val others = placement.nodes.filter { it.id != run.nodeId }
+    val others = placement.nodes.filter { it.id != execution.nodeId }
     if (moving)
         DetailSheet("Déplacer vers une autre node", { moving = false }) {
             Choice(
@@ -328,12 +281,12 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             TextButton(
                 enabled = !busy && destination.isNotEmpty(),
                 onClick = {
-                    if (run.environmentState != "expired") confirmMove = true
+                    if (!execution.environmentExpired) confirmMove = true
                     else
                         request(
                             {
                                 api.moveConversationToNode(
-                                    MoveToNodeInput(runId = run.id, nodeId = destination)
+                                    MoveToNodeInput(chatId = chatId, nodeId = destination)
                                 )
                                 moving = false
                             },
@@ -354,7 +307,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
         Confirm(
             title = "Changer de node ?",
             description =
-                "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. Les messages en file et les attentes planifiées reprennent sur la destination ; sinon, la conversation attend le prochain message.",
+                "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. L’attente d’un tour déjà terminé peut reprendre sur la destination. Si un tour s’arrête avec une attente en cours, Cairn conserve l’attente, les résultats enregistrés et les messages en file jusqu’à votre prochain message.",
             busy = busy,
             error = error,
             dismiss = { confirmMove = false },
@@ -363,7 +316,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                 {
                     api.moveConversationToNode(
                         MoveToNodeInput(
-                            runId = run.id,
+                            chatId = chatId,
                             nodeId = destination,
                             discardWorkingFiles = true,
                         )
@@ -378,8 +331,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
 
 private fun storageState(state: String): String =
     when (state) {
-        "storage-unavailable" -> "En attente du stockage"
         "disk-space" -> "En pause : espace disque insuffisant"
-        "integrity" -> "Le disque nécessite une vérification"
+        "storage-observation" -> "En pause : vérification du stockage"
         else -> state
     }

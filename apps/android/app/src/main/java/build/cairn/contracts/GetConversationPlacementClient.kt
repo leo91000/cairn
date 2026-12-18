@@ -5,4 +5,4 @@ import build.cairn.app.data.CairnApi
 import build.cairn.app.data.segment
 
 suspend fun CairnApi.getConversationPlacement(input: GetPlacementInput): ConversationPlacement =
-    send("GET", "/nodes/placement/${segment(input.runId)}")
+    send("GET", "/nodes/placement/${segment(input.chatId)}")

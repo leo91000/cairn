@@ -159,7 +159,7 @@ test('confirming identity keeps other devices signed in until explicit revocatio
     await other.getByLabel('Email code').fill(messages.at(-1)!.match(/\b\d{8}\b/)![0])
     await other.getByRole('button', { name: 'Sign in', exact: true }).click()
     await expect(other).toHaveURL(/\/installations\/[^/]+\/$/)
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Account security', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Revoke other devices', exact: true }).click()

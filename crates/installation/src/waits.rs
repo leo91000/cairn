@@ -4,16 +4,16 @@
 use crate::chats::continuation;
 use crate::{
     config::{id, now},
-    error::{Error, Result},
+    error::{Error, Result, required},
     plugins::conditions,
-    run_status::RunStatus,
-    service::{Service, covers, policy},
+    service::{Service, covers},
     store::Db,
     validation::{text, uuid},
 };
-use cairn_contracts::EventKind;
+use cairn_contracts::{ChatEvent, EventKind};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::{StreamExt, stream};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -21,7 +21,7 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     this agent turn ends, then cairn_workspace.wait_for with job_finished and its jobId. Use \
     managed jobs instead of shell backgrounding or nohup. A job finishes only after its process \
     tree stops; the result includes exit status, duration and a bounded log tail. \
-    wait_for accepts delay, at, job_finished, authorized run/task completion and granted plugin \
+    wait_for accepts delay, at, job_finished, authorized task completion and granted plugin \
     conditions. A single time condition takes no timeoutSeconds. Other waits require a timeout; \
     combine a time condition with job_finished in mode any to resume at the first result. \
     If deferred=false, inspect the observation and continue this turn. If deferred=true, end \
@@ -34,18 +34,6 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
 
 /// Probe one observer-sized batch on registration; the durable observer checks the rest.
 const INITIAL_PLUGIN_CHECKS: usize = 4;
-
-fn run_finished() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": { "const": "run_finished" },
-            "runId": { "type": "string", "format": "uuid" },
-        },
-        "required": ["type", "runId"],
-        "additionalProperties": false,
-    })
-}
 
 fn job_finished() -> Value {
     json!({ "type": "object", "properties": {
@@ -105,10 +93,10 @@ fn date_millis(condition: &Value) -> Result<i64> {
     Ok(date.timestamp_millis() + extra_millisecond)
 }
 
-/// The single wait tool: native time/run conditions and conditions of granted plugins. Only a
+/// The single wait tool: native time/job/task conditions and conditions of granted plugins. Only a
 /// conversation that may delegate is offered the delegated-task condition.
 pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
-    let mut conditions = vec![delay(), at(), run_finished(), job_finished()];
+    let mut conditions = vec![delay(), at(), job_finished()];
     if delegates {
         conditions.push(task_finished());
     }
@@ -116,8 +104,8 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
     json!({
         "name": "wait_for",
         "outputSchema": cairn_contracts::schema_for::<cairn_contracts::WaitForOutput>(cairn_contracts::Contract::Serialize),
-        "description": "Wait durably for a duration (delay), a date (at), an authorized Cairn run \
-            to finish, a managed job to finish (job_finished), a task this conversation delegated to finish (task_finished), or a condition \
+        "description": "Wait durably for a duration (delay), a date (at), \
+            a managed job to finish (job_finished), a task this conversation delegated to finish (task_finished), or a condition \
             provided by a plugin granted to this agent. List one condition, \
             or several conditions with mode all (every result) or any (the first result). \
             A time condition alone takes no timeoutSeconds. Groups may combine time and job conditions; external conditions and groups require \
@@ -127,12 +115,13 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
             conversation when the time or result arrives or the timeout expires, subject to capacity. \
             A time reached is completed, not timed_out. External completion includes failure and \
             cancellation; a group result lists each condition with its result, or null when it has none yet. Plugin-owned result fields are preserved in pluginResult. \
-            Inspect the results before acting. Start local background work with start_job, then wait for its jobId; shell backgrounding is not supervised. Run dependencies require installation access; delegated \
+            Inspect the results before acting. Start local background work with start_job, then wait for its jobId; shell backgrounding is not supervised. Delegated \
             tasks require delegation; plugin \
             conditions use the agent's plugin grants. One wait is stored per conversation. Identical \
             repeated requests preserve the deadline; a different request replaces the previous wait. \
-            Queued follow-ups start after the continuation. A new user message, stop, deletion, \
-            terminal turn failure or manual run resume cancels the wait; queue pause holds it.",
+            Queued follow-ups start after the continuation, unless a person queued one: it then \
+            replaces the wait when the turn ends. A new user message, stop, deletion, \
+            terminal turn failure or manual conversation resume cancels the wait; queue pause holds it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -296,7 +285,9 @@ async fn external(s: &Service, agent_id: &str, condition: &Value) -> Result<Valu
     } else if condition["type"] == "task_finished" {
         (task_finished(), "chatId")
     } else {
-        (run_finished(), "runId")
+        return Err(Error::bad(
+            "Provide supported conditions and a concrete reason. Time conditions take no timeoutSeconds; external conditions require 1 to 86400 seconds.",
+        ));
     };
     if !jsonschema::is_valid(&schema, condition) {
         return Err(Error::bad(
@@ -310,8 +301,8 @@ async fn external(s: &Service, agent_id: &str, condition: &Value) -> Result<Valu
 pub(crate) mod sql;
 
 use cairn_contracts::{
-    ChatWakeup, PluginWaitData, TimeCondition, WaitCondition, WaitMemberProgress, WaitObservation,
-    WaitObservationMember,
+    ChatWakeup, PluginWaitData, TimeCondition, WaitCondition, WaitDisplay, WaitMemberProgress,
+    WaitObservation, WaitObservationMember,
 };
 
 /// The only dynamic input boundary is the extensible plugin protocol. Native
@@ -419,11 +410,7 @@ fn same_request(previous: Option<&ChatWakeup>, run: &Value, request: &Request) -
         return false;
     };
     let same = if let Some(time) = &request.time {
-        previous.condition.is_none()
-            && match &previous.time_condition {
-                Some(old) => old == time,
-                None => matches!(time,TimeCondition::Delay {seconds} if *seconds==previous.seconds),
-            }
+        previous.time_condition.as_ref() == Some(time)
     } else {
         previous.condition == request.condition && Some(previous.seconds) == request.seconds
     };
@@ -503,8 +490,8 @@ fn input_revision(
     chat: &crate::chats::Conversation,
 ) -> Result<(i64, Vec<String>)> {
     let acknowledged = db.0.query_row(
-        "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND type='chat.user'",
-        [text(run, "id")],
+        "SELECT COALESCE(MAX(id),0) FROM events WHERE chat_id=? AND type='chat.user'",
+        [text(run, "chatId")],
         |r| r.get(0),
     )?;
     let submitted =
@@ -529,32 +516,23 @@ fn registering(db: &Db<'_>, bearer: &str, request: &Request) -> Result<(Value, O
     let mut dependencies = Vec::new();
     if let Some(condition) = &request.condition {
         access_typed(db, &run, condition)?;
-        if sources(condition)
-            .iter()
-            .any(|c| matches!(c, WaitCondition::RunFinished { .. }))
-        {
-            crate::installation_mcp::authorize_in(db, bearer)?;
-        }
         for member in sources(condition) {
             if is_native(member)
                 && native_result(db, &run, member, now())?.is_none()
-                && let Some(target) = dependency(db, member)?
+                && let Some(target) = dependency(member)
             {
                 dependencies.push(target);
             }
         }
     }
-    check_dependencies(db, text(&run, "id"), dependencies)?;
+    check_dependencies(db, text(&run, "chatId"), dependencies)?;
     Ok((run, owner))
 }
 
-fn dependency(db: &Db<'_>, condition: &WaitCondition) -> Result<Option<String>> {
+fn dependency(condition: &WaitCondition) -> Option<String> {
     match condition {
-        WaitCondition::RunFinished { run_id } => Ok(Some(run_id.clone())),
-        WaitCondition::TaskFinished { chat_id } => {
-            Ok(db.conversation(chat_id)?.and_then(|c| c.run_id))
-        }
-        _ => Ok(None),
+        WaitCondition::TaskFinished { chat_id } => Some(chat_id.clone()),
+        _ => None,
     }
 }
 
@@ -578,14 +556,7 @@ fn check_dependencies(db: &Db<'_>, caller: &str, targets: Vec<String>) -> Result
             && let Some(condition) = &wakeup.condition
         {
             for member in sources(condition) {
-                if let WaitCondition::RunFinished { run_id } = member
-                    && db
-                        .legacy_wait_occurrence(text(&run, "taskId"), &wakeup.id, run_id)?
-                        .is_some_and(|occurrence| occurrence["status"].is_string())
-                {
-                    continue;
-                }
-                if let Some(target) = dependency(db, member)? {
+                if let Some(target) = dependency(member) {
                     next.push(target);
                 }
             }
@@ -620,18 +591,6 @@ fn access_typed(db: &Db<'_>, run: &Value, condition: &WaitCondition) -> Result<(
                 access_typed(db, run, member)?;
             }
         }
-        WaitCondition::RunFinished { run_id } => {
-            if policy(agent)["installation"] != true {
-                return Err(Error::forbidden(
-                    "Waiting for another run requires installation access.",
-                ));
-            }
-            if run_id == text(run, "id") {
-                return Err(Error::bad("A conversation cannot wait for its own run."));
-            }
-            db.run(run_id)?
-                .ok_or_else(|| Error::not_found("The target run no longer exists."))?;
-        }
         WaitCondition::TaskFinished { chat_id } => {
             crate::delegation::wait_access(db, run, chat_id)?;
         }
@@ -652,12 +611,131 @@ fn access_typed(db: &Db<'_>, run: &Value, condition: &WaitCondition) -> Result<(
 fn is_native(condition: &WaitCondition) -> bool {
     matches!(
         condition,
-        WaitCondition::RunFinished { .. }
-            | WaitCondition::TaskFinished { .. }
+        WaitCondition::TaskFinished { .. }
             | WaitCondition::JobFinished { .. }
             | WaitCondition::Delay { .. }
             | WaitCondition::At { .. }
     )
+}
+
+fn condition_includes_job(condition: &WaitCondition) -> bool {
+    sources(condition)
+        .into_iter()
+        .any(|member| matches!(member, WaitCondition::JobFinished { .. }))
+}
+
+pub(crate) fn waits_for_job(wakeup: &ChatWakeup) -> bool {
+    wakeup
+        .condition
+        .as_ref()
+        .is_some_and(condition_includes_job)
+}
+
+/// Defer observation until the writer has finished changing the target. For
+/// example, sending new input can remove a wakeup and then queue a message.
+pub(crate) fn mark_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    db.0.prepare_cached(
+        "INSERT OR IGNORE INTO wait_dependency_changes(chat_id)
+         SELECT id FROM conversations c WHERE c.id=?1
+           AND EXISTS(SELECT 1 FROM wait_conditions WHERE target_chat_id=c.id AND observation IS NULL)",
+    )?.execute([chat_id])?;
+    Ok(())
+}
+
+pub(crate) fn mark_run_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    mark_dependency_changed(db, chat_id)
+}
+
+pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
+    let changed =
+        db.0.prepare_cached("DELETE FROM wait_dependency_changes RETURNING chat_id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    let time = now();
+    for chat_id in changed {
+        let Some(chat) = db.conversation(&chat_id)? else {
+            continue;
+        };
+        if chat.requested_by.is_some()
+            && let Some(result) = crate::delegation::wait_result(db, &chat.id)?
+        {
+            record_dependency_result(
+                db,
+                &WaitCondition::TaskFinished {
+                    chat_id: chat.id.clone(),
+                },
+                &result,
+                time,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn record_dependency_result(
+    db: &Db<'_>,
+    condition: &WaitCondition,
+    result: &WaitObservation,
+    time: i64,
+) -> Result<()> {
+    let WaitCondition::TaskFinished { chat_id: target_id } = condition else {
+        return Ok(());
+    };
+    let sql = "SELECT w.key,c.position,w.group_mode IS NOT NULL,w.message_id,owner.id
+         FROM wait_conditions c JOIN durable_wakeups w ON w.key=c.wakeup_key
+         JOIN conversations owner ON owner.id=w.chat_id
+         WHERE c.target_chat_id=?1 AND c.observation IS NULL AND w.observation IS NULL
+           AND w.created_at<=?2 AND w.wake_at>=?2 AND owner.lifecycle='active'
+         ORDER BY w.key,c.position";
+    let waiting =
+        db.0.prepare_cached(sql)?
+            .query_map(params![target_id, time], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    let encoded = serde_json::to_string(result)?;
+    for (key, position, grouped, message_id, chat_id) in waiting {
+        let Some(run) = db.run(&chat_id)? else {
+            continue;
+        };
+        if execution_id(&run).as_str() != message_id.as_deref()
+            || crate::delegation::authorize_run(db, &run).is_err()
+            || access_typed(db, &run, condition).is_err()
+        {
+            continue;
+        }
+        if grouped {
+            let changed =
+                db.0.prepare_cached(
+                    "UPDATE wait_conditions SET observation=?,last_error=NULL
+                 WHERE wakeup_key=? AND position=? AND observation IS NULL",
+                )?
+                .execute(params![encoded, key, position])?;
+            if changed == 0 {
+                continue;
+            }
+            if let Some(mut wakeup) = db.wakeup(&chat_id)?
+                && let Some(observation) = current_observation(db, &run, &wakeup, time)?
+                && record_group_completion(db, &run, &mut wakeup, &observation)?
+            {
+                db.save_wakeup(&chat_id, Some(&wakeup))?;
+            }
+        } else {
+            db.0.prepare_cached(
+                "UPDATE durable_wakeups SET observation=?,last_error=NULL WHERE key=?",
+            )?
+            .execute(params![encoded, key])?;
+        }
+        db.0.prepare_cached("UPDATE conversations SET revision=? WHERE id=?")?
+            .execute(params![id(), chat_id])?;
+    }
+    Ok(())
 }
 
 fn native_result(
@@ -667,7 +745,9 @@ fn native_result(
     created_at: i64,
 ) -> Result<Option<WaitObservation>> {
     match condition {
-        WaitCondition::JobFinished { job_id } => crate::worker::jobs::result(db, run, job_id),
+        WaitCondition::JobFinished { job_id } => {
+            crate::worker::jobs::result(db, run, job_id, false)
+        }
         WaitCondition::Delay { seconds } => {
             let deadline = created_at.saturating_add(seconds.saturating_mul(1000));
             Ok((now() >= deadline).then(|| time_result(deadline)))
@@ -677,34 +757,6 @@ fn native_result(
             Ok((now() >= deadline).then(|| time_result(deadline)))
         }
         WaitCondition::TaskFinished { chat_id } => crate::delegation::wait_result(db, chat_id),
-        WaitCondition::RunFinished { run_id } => {
-            let target = db
-                .run(run_id)?
-                .ok_or_else(|| Error::not_found("The target run no longer exists."))?;
-            let status = RunStatus::of(&target)
-                .ok_or_else(|| Error::bad_gateway("Unknown target run state."))?;
-            // A conversation continues while input waits: after a success, or after a
-            // failure that no longer pauses it (ADR-0091).
-            if !status.is_active()
-                && target["trigger"] == "chat"
-                && let Some(chat) = db.conversation_for_run(run_id)?
-                && ((status == RunStatus::Succeeded && chat.wakeup.is_some())
-                    || ((status == RunStatus::Succeeded || !chat.paused)
-                        && continuation::has_pending_input(db, &chat)?))
-            {
-                return Ok(None);
-            }
-            Ok((!status.is_active()).then(|| WaitObservation {
-                state: "completed".into(),
-                kind: Some("run_finished".into()),
-                run_id: Some(run_id.clone()),
-                status: Some(status.as_str().into()),
-                outcome_status: target["outcome"]["status"].as_str().map(str::to_owned),
-                waiting_on: target["outcome"]["waitingOn"].as_str().map(str::to_owned),
-                finished_at: target["finishedAt"].as_i64(),
-                ..Default::default()
-            }))
-        }
         _ => Ok(None),
     }
 }
@@ -714,25 +766,24 @@ fn persisted_native_result(
     run: &Value,
     wakeup: &ChatWakeup,
     condition: &WaitCondition,
+    deadline_elapsed: bool,
 ) -> Result<Option<WaitObservation>> {
-    if let WaitCondition::RunFinished { run_id } = condition
-        && let Some(occurrence) =
-            db.legacy_wait_occurrence(text(run, "taskId"), &wakeup.id, run_id)?
-    {
-        return Ok(occurrence["status"].as_str().map(|status| WaitObservation {
-            state: "completed".into(),
-            kind: Some("run_finished".into()),
-            run_id: Some(run_id.clone()),
-            status: Some(status.into()),
-            outcome_status: occurrence["outcome"]["status"].as_str().map(str::to_owned),
-            waiting_on: occurrence["outcome"]["waitingOn"]
-                .as_str()
-                .map(str::to_owned),
-            finished_at: occurrence["finishedAt"].as_i64(),
-            ..Default::default()
-        }));
+    if let WaitCondition::JobFinished { job_id } = condition {
+        return crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at));
     }
-    native_result(db, run, condition, wakeup.created_at)
+    if deadline_elapsed && matches!(condition, WaitCondition::TaskFinished { .. }) {
+        // Mutable conversation completions are recorded on the outstanding
+        // wait. A last turn's old finish time does not prove timely readiness.
+        return Ok(None);
+    }
+    let Some(result) = native_result(db, run, condition, wakeup.created_at)? else {
+        return Ok(None);
+    };
+    let timely = match result.wake_at.or(result.finished_at) {
+        Some(at) => at <= wakeup.wake_at,
+        None => true,
+    };
+    Ok(timely.then_some(result))
 }
 
 pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
@@ -746,17 +797,24 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         time: request.time.clone(),
         condition: request.condition.clone(),
     };
-    let (run, owner, revision) = s
+    let (run, existing, revision) = s
         .store
         .transaction(move |db| {
             let (run, owner) = registering(db, &token, &prepared)?;
             let revision = input_revision(db, &run, &owner.conversation)?;
-            Ok((run, owner, revision))
+            let existing = if same_request(owner.wakeup.as_ref(), &run, &prepared) {
+                let mut wakeup = owner.wakeup.unwrap();
+                revalidate_wait_observations(db, &run, &mut wakeup);
+                Some(wakeup)
+            } else {
+                None
+            };
+            Ok((run, existing, revision))
         })
         .await?;
-    if same_request(owner.wakeup.as_ref(), &run, &request) {
+    if let Some(wakeup) = existing {
         return Ok(serde_json::to_value(
-            cairn_contracts::WaitForOutput::waiting(owner.wakeup.unwrap()),
+            cairn_contracts::WaitForOutput::waiting(wakeup),
         )?);
     }
     let grouped = matches!(request.condition, Some(WaitCondition::Group { .. }));
@@ -794,6 +852,15 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         checked[index] = Some(value);
     }
     let token = bearer.to_owned();
+    let _receipt = if request
+        .condition
+        .as_ref()
+        .is_some_and(condition_includes_job)
+    {
+        Some(s.worker.lock_job_receipts(text(&run, "chatId")).await.0)
+    } else {
+        None
+    };
     let result = s.store.transaction(move |db| {
         let (run, mut owner) = registering(db, &token, &request)?;
         let current_revision = input_revision(db, &run, &owner.conversation)?;
@@ -801,7 +868,9 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             return Err(Error::conflict("User input changed while the condition was checked. Handle it before registering a wait."));
         }
         if same_request(owner.wakeup.as_ref(), &run, &request) {
-            return Ok(serde_json::to_value(cairn_contracts::WaitForOutput::waiting(owner.wakeup.unwrap()))?);
+            let mut wakeup = owner.wakeup.unwrap();
+            revalidate_wait_observations(db, &run, &mut wakeup);
+            return Ok(serde_json::to_value(cairn_contracts::WaitForOutput::waiting(wakeup))?);
         }
 
         let created = now();
@@ -810,10 +879,14 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             Some(TimeCondition::Delay { seconds }) => created + seconds * 1000,
             None => created + request.seconds.unwrap() * 1000,
         };
+        let wakeup_id = id();
         let mut results = Vec::new();
         let mut slots = Vec::new();
         let condition_sources = request.condition.as_ref().map(sources).unwrap_or_default();
         for (member, checked) in condition_sources.into_iter().zip(&checked) {
+            if let Some(checked) = checked.as_ref() {
+                record_observation_source(db, &run, &wakeup_id, member, checked)?;
+            }
             let result = if is_native(member) {
                 native_result(db, &run, member, now())?
             } else {
@@ -829,10 +902,14 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             slots.push(slot);
         }
 
-        let observed = if matches!(request.time, Some(TimeCondition::At { .. })) && deadline <= created {
+        let time_ready = matches!(request.time, Some(TimeCondition::At { .. })) && deadline <= created;
+        let observed = if time_ready {
             Some(time_result(deadline))
         } else if let Some(condition) = request.condition.as_ref().filter(|_| grouped) {
-            settled(condition, &results).then(|| group_result("completed", condition, &results))
+            settled(condition, &results).then(|| {
+                include_recovering_jobs(db, &run, condition, created, &mut results);
+                group_result("completed", condition, &results)
+            })
         } else {
             results.pop().flatten()
         };
@@ -842,11 +919,13 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             let mut announced = serde_json::to_value(&observed)?;
             announced["reason"] = request.reason.into();
             announced["immediate"] = true.into();
-            db.event(
-                text(&run, "id"),
-                &EventKind::ChatWaitReady,
+            record_ready_event(
+                db,
+                text(&run, "chatId"),
+                &wakeup_id,
                 "Wait condition already completed",
-                Some(&announced),
+                announced,
+                request.condition.as_ref().filter(|_| !time_ready),
             )?;
             return Ok(serde_json::to_value(cairn_contracts::WaitForOutput::ready(observed))?);
         }
@@ -857,7 +936,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             (None, slots.pop().unwrap_or_default())
         };
         let wakeup = ChatWakeup {
-            id: id(),
+            id: wakeup_id,
             message_id: execution_id(&run).as_str().map(str::to_owned),
             reason: request.reason,
             seconds: (deadline - created + 999) / 1000,
@@ -869,11 +948,11 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             progress,
         };
         owner.wakeup = Some(wakeup.clone());
-        crate::nodes::exclusive::release_before_wait(db, text(&run, "id"))?;
+        crate::nodes::exclusive::release_before_wait(db, text(&run, "chatId"))?;
         owner.touch(created);
         owner.save(db)?;
         db.event(
-            text(&run, "id"),
+            text(&run, "chatId"),
             &EventKind::ChatWait,
             &wakeup.reason,
             Some(&serde_json::to_value(&wakeup)?),
@@ -921,6 +1000,7 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
     let Some(condition) = &wakeup.condition else {
         return Vec::new();
     };
+    let deadline_elapsed = now() > wakeup.wake_at;
     sources(condition)
         .into_iter()
         .enumerate()
@@ -942,24 +1022,17 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
             if final_snapshot.is_some() && recorded.is_none() {
                 return None;
             }
-            if let Err(error) = access_typed(db, run, condition) {
-                return Some(unavailable(error));
-            }
             if let Some(recorded) = recorded {
-                if matches!(condition, WaitCondition::TaskFinished { .. }) {
-                    match native_result(db, run, condition, wakeup.created_at) {
-                        Ok(Some(value)) if value.status.as_deref() == Some("deleted") => {
-                            return Some(value);
-                        }
-                        Err(error) => return Some(unavailable(error)),
-                        _ => {}
-                    }
-                }
-                return Some(recorded.clone());
+                let mut observation = recorded.clone();
+                recheck_observation(db, run, &wakeup.id, condition, &mut observation, None);
+                return Some(observation);
+            }
+            if let Err(error) = access_typed(db, run, condition) {
+                return (!deadline_elapsed).then(|| unavailable(error));
             }
             if is_native(condition) {
-                persisted_native_result(db, run, wakeup, condition)
-                    .unwrap_or_else(|e| Some(unavailable(e)))
+                persisted_native_result(db, run, wakeup, condition, deadline_elapsed)
+                    .unwrap_or_else(|error| (!deadline_elapsed).then(|| unavailable(error)))
             } else {
                 None
             }
@@ -967,10 +1040,68 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
         .collect()
 }
 
+fn include_recovering_jobs(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    deadline: i64,
+    results: &mut [Option<WaitObservation>],
+) {
+    // Include reaped receipts at this decision boundary. A result recorded
+    // after the group settles must not change its frozen observation.
+    for (result, member) in results.iter_mut().zip(sources(condition)) {
+        if result.is_none()
+            && let WaitCondition::JobFinished { job_id } = member
+        {
+            *result = crate::worker::jobs::result_before(db, run, job_id, true, Some(deadline))
+                .unwrap_or_else(|error| Some(unavailable(error)));
+        }
+    }
+}
+
 pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Result<bool> {
-    let Some(wakeup) = &owner.wakeup else {
+    let Some(wakeup) = &mut owner.wakeup else {
         return Ok(false);
     };
+    record_group_members(db, run, wakeup)
+}
+
+/// Commit a ready any-group snapshot with its first observable job receipt.
+/// The caller still owns the receipt writer and its database transaction.
+pub(crate) fn record_any_job_observation(db: &Db<'_>, chat_id: &str, job: &str) -> Result<()> {
+    let owner_id =
+        db.0.prepare_cached(
+            "SELECT c.id FROM conversations c JOIN durable_wakeups w ON w.chat_id=c.id
+         JOIN wait_conditions m ON m.wakeup_key=w.key
+         WHERE c.id=?1 AND c.lifecycle='active' AND w.group_mode='any' AND w.observation IS NULL
+           AND m.kind='job_finished' AND m.condition_type=?2 LIMIT 1",
+        )?
+        .query_row(params![chat_id, job], |row| row.get::<_, String>(0))
+        .optional()?;
+    let Some(owner_id) = owner_id else {
+        return Ok(());
+    };
+    let (Some(chat), Some(run)) = (db.conversation(&owner_id)?, db.run(&owner_id)?) else {
+        return Ok(());
+    };
+    let mut owner = Owner::conversation(chat);
+    if owner
+        .wakeup
+        .as_ref()
+        .and_then(|wait| wait.message_id.as_deref())
+        != execution_id(&run).as_str()
+        || crate::delegation::authorize_run(db, &run).is_err()
+    {
+        return Ok(());
+    }
+    if record_members(db, &mut owner, &run)? {
+        owner.touch(now());
+        owner.save(db)?;
+    }
+    Ok(())
+}
+
+fn record_group_members(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) -> Result<bool> {
     let Some(condition) = wakeup
         .condition
         .as_ref()
@@ -981,9 +1112,8 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
     if wakeup.progress.observation.is_some() {
         return Ok(false);
     }
-    let results = results(db, run, wakeup);
+    let mut results = results(db, run, wakeup);
     let condition = condition.clone();
-    let wakeup = owner.wakeup.as_mut().unwrap();
     let mut changed = false;
     for (slot, result) in wakeup.members.as_mut().unwrap().iter_mut().zip(&results) {
         if result.is_some() && slot.observation.is_none() {
@@ -993,20 +1123,43 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
         }
     }
     if settled(&condition, &results) {
+        include_recovering_jobs(db, run, &condition, wakeup.wake_at, &mut results);
         let observed = group_result("completed", &condition, &results);
-        wakeup.progress.observation = Some(observed.clone());
-        db.event(
-            text(run, "id"),
-            &EventKind::ChatWaitReady,
-            "Wait condition resolved",
-            Some(&serde_json::to_value(observed)?),
-        )?;
-        changed = true;
+        changed |= record_group_completion(db, run, wakeup, &observed)?;
     }
     Ok(changed)
 }
 
-fn current_observation(
+pub(crate) fn record_group_completion(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut ChatWakeup,
+    observed: &WaitObservation,
+) -> Result<bool> {
+    if wakeup.progress.observation.is_some()
+        || !matches!(wakeup.condition, Some(WaitCondition::Group { .. }))
+        || observed.state != "completed"
+    {
+        return Ok(false);
+    }
+    if let (Some(members), Some(results)) = (&mut wakeup.members, &observed.members) {
+        for (member, result) in members.iter_mut().zip(results) {
+            member.observation = result.result.as_deref().cloned();
+        }
+    }
+    wakeup.progress.observation = Some(observed.clone());
+    record_ready_event(
+        db,
+        text(run, "chatId"),
+        &wakeup.id,
+        "Wait condition resolved",
+        serde_json::to_value(observed)?,
+        wakeup.condition.as_ref(),
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn current_observation(
     db: &Db<'_>,
     run: &Value,
     wakeup: &ChatWakeup,
@@ -1016,26 +1169,46 @@ fn current_observation(
         return Ok((wakeup.wake_at <= time).then(|| time_result(wakeup.wake_at)));
     };
     if matches!(condition, WaitCondition::Group { .. }) {
-        let results = results(db, run, wakeup);
+        let mut results = results(db, run, wakeup);
         if let Some(observed) = &wakeup.progress.observation {
             return Ok(Some(group_result(&observed.state, condition, &results)));
         }
-        if settled(condition, &results) {
-            return Ok(Some(group_result("completed", condition, &results)));
+        if !settled(condition, &results) && wakeup.wake_at > time {
+            return Ok(None);
         }
-        return Ok((wakeup.wake_at <= time).then(|| group_result("timed_out", condition, &results)));
+        // A time member or overall deadline may wake the agent while quota
+        // verification is underway. Preserve the job's already settled exit.
+        include_recovering_jobs(db, run, condition, wakeup.wake_at, &mut results);
+        let state = if settled(condition, &results) {
+            "completed"
+        } else {
+            "timed_out"
+        };
+        return Ok(Some(group_result(state, condition, &results)));
     }
     if let Err(error) = access_typed(db, run, condition) {
         return Ok(Some(unavailable(error)));
     }
+    if let Some(observed) = &wakeup.progress.observation
+        && !matches!(condition, WaitCondition::JobFinished { .. })
+    {
+        let mut observed = observed.clone();
+        recheck_observation(db, run, &wakeup.id, condition, &mut observed, None);
+        return Ok(Some(observed));
+    }
     if is_native(condition) {
-        match persisted_native_result(db, run, wakeup, condition) {
+        let result = if wakeup.wake_at <= time
+            && let WaitCondition::JobFinished { job_id } = condition
+        {
+            crate::worker::jobs::result_before(db, run, job_id, true, Some(wakeup.wake_at))
+        } else {
+            persisted_native_result(db, run, wakeup, condition, time > wakeup.wake_at)
+        };
+        match result {
             Ok(Some(value)) => return Ok(Some(value)),
             Err(error) => return Ok(Some(unavailable(error))),
             _ => {}
         }
-    } else if let Some(observed) = &wakeup.progress.observation {
-        return Ok(Some(observed.clone()));
     }
     Ok((wakeup.wake_at <= time).then(|| WaitObservation {
         state: "timed_out".into(),
@@ -1044,13 +1217,54 @@ fn current_observation(
     }))
 }
 
+pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bool {
+    wakeup.progress.observation.is_none()
+        && (wakeup.members.is_some()
+            || (time <= wakeup.wake_at
+                && matches!(wakeup.condition, Some(WaitCondition::TaskFinished { .. }))))
+}
+
+pub(crate) fn group_has_progress(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
+    let (Some(members), Some(condition)) = (&wakeup.members, &wakeup.condition) else {
+        return false;
+    };
+    let values = results(db, run, wakeup);
+    settled(condition, &values)
+        || values
+            .iter()
+            .zip(members)
+            .any(|(result, member)| result.is_some() && member.observation.is_none())
+}
+
+/// Record dependency results while the previous turn still owns its execution.
+pub(crate) fn retain_dependency_observation(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut ChatWakeup,
+    time: i64,
+) -> Result<bool> {
+    if !needs_dependency_observation(wakeup, time) {
+        return Ok(false);
+    }
+    if matches!(wakeup.condition, Some(WaitCondition::Group { .. })) {
+        return record_group_members(db, run, wakeup);
+    }
+    let Some(observed) =
+        current_observation(db, run, wakeup, time)?.filter(|result| result.state != "timed_out")
+    else {
+        return Ok(false);
+    };
+    wakeup.progress.observation = Some(observed);
+    Ok(true)
+}
+
 pub(crate) fn observation(
     db: &Db<'_>,
     owner_id: &str,
     run: &Value,
     time: i64,
 ) -> Result<Option<Value>> {
-    let Some(wakeup) = db.wakeup(run["trigger"] == "chat", owner_id)? else {
+    let Some(wakeup) = db.wakeup(owner_id)? else {
         return Ok(None);
     };
     current_observation(db, run, &wakeup, time)?
@@ -1058,12 +1272,425 @@ pub(crate) fn observation(
         .transpose()
 }
 
-pub(crate) fn execution_id(run: &Value) -> &Value {
-    if run["chatExecution"].is_object() {
-        &run["chatExecution"]["messageId"]
-    } else {
-        &run["missionTurnId"]
+pub(crate) fn validate_frozen_observation(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &ChatWakeup,
+    observed: Value,
+) -> Result<Value> {
+    let Some(condition) = &wakeup.condition else {
+        return Ok(observed);
+    };
+    let mut observation = serde_json::from_value(observed)?;
+    let requester_error = crate::delegation::authorize_run(db, run)
+        .err()
+        .map(unavailable);
+    recheck_observation(
+        db,
+        run,
+        &wakeup.id,
+        condition,
+        &mut observation,
+        requester_error.as_ref(),
+    );
+    Ok(serde_json::to_value(observation)?)
+}
+
+pub(crate) fn authorized_job_outcome(
+    db: &Db<'_>,
+    run: &Value,
+    job_id: &str,
+) -> Result<Option<WaitObservation>> {
+    crate::delegation::authorize_run(db, run)?;
+    access_typed(
+        db,
+        run,
+        &WaitCondition::JobFinished {
+            job_id: job_id.to_owned(),
+        },
+    )?;
+    crate::worker::jobs::result_before(db, run, job_id, true, None)
+}
+
+fn observation_digest(condition: &WaitCondition, value: &Value) -> Result<String> {
+    Ok(crate::auth::hex_digest(&serde_json::to_string(&(
+        condition, value,
+    ))?))
+}
+
+pub(crate) fn record_observation_source(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup_id: &str,
+    condition: &WaitCondition,
+    observed: &conditions::Observed,
+) -> Result<()> {
+    let Some(source) = &observed.source else {
+        return Ok(());
+    };
+    source.authorize(db, run, &condition_wire(condition))?;
+    let result = observed
+        .result
+        .as_ref()
+        .map(observed_from_wire)
+        .transpose()?;
+    let result = result.as_ref().map(serde_json::to_value).transpose()?;
+    let display = observed
+        .display
+        .clone()
+        .map(serde_json::from_value::<WaitDisplay>)
+        .transpose()?;
+    let display = display.as_ref().map(serde_json::to_value).transpose()?;
+    for (value, waiting_display) in result
+        .iter()
+        .map(|value| (value, false))
+        .chain(display.iter().map(|value| (value, true)))
+    {
+        // History keeps its first observation. The current waiting display can
+        // be observed again through a different authorized instance.
+        db.0.prepare_cached(
+            "INSERT INTO wait_observation_sources(chat_id,wakeup_id,observation_digest,source,latest_display_source)
+             VALUES(?1,?2,?3,?4,CASE WHEN ?5 THEN ?4 ELSE NULL END)
+             ON CONFLICT(chat_id,wakeup_id,observation_digest)
+             DO UPDATE SET latest_display_source=excluded.latest_display_source
+             WHERE excluded.latest_display_source IS NOT NULL",
+        )?.execute(params![
+            text(run, "chatId"),
+            wakeup_id,
+            observation_digest(condition, value)?,
+            serde_json::to_string(source)?,
+            waiting_display,
+        ])?;
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum DisplaySource {
+    Registration,
+    Live,
+    Resumption,
+}
+
+fn authorize_observation_source(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup_id: &str,
+    condition: &WaitCondition,
+    value: &impl serde::Serialize,
+    display_source: DisplaySource,
+) -> Result<()> {
+    let column = match display_source {
+        DisplaySource::Registration => 0,
+        DisplaySource::Live => 1,
+        DisplaySource::Resumption => 2,
+    };
+    let source: Option<String> =
+        db.0.prepare_cached(
+            "SELECT source, coalesce(latest_display_source,source), resumed_display_source
+             FROM wait_observation_sources WHERE chat_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+        )?
+        .query_row(
+            params![
+                text(run, "chatId"),
+                wakeup_id,
+                observation_digest(condition, &serde_json::to_value(value)?)?,
+            ],
+            |row| row.get::<_, Option<String>>(column),
+        )
+        .optional()?
+        .flatten();
+    let source = source
+        .ok_or_else(|| Error::forbidden("Wait result authorization could not be verified."))?;
+    let source: conditions::ObservationSource = serde_json::from_str(&source)?;
+    source.authorize(db, run, &condition_wire(condition))
+}
+
+/// Keep the display source current at wakeup independently of the earlier
+/// registration and any later reads of historical events.
+pub(crate) fn record_resumed_display_sources(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &ChatWakeup,
+) -> Result<()> {
+    let Some(condition) = &wakeup.condition else {
+        return Ok(());
+    };
+    let record = |condition: &WaitCondition, progress: &WaitMemberProgress| -> Result<()> {
+        if matches!(condition, WaitCondition::Plugin { .. })
+            && let Some(display) = &progress.display
+        {
+            db.0.prepare_cached(
+                "UPDATE wait_observation_sources SET resumed_display_source=coalesce(latest_display_source,source)
+                 WHERE chat_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+            )?.execute(params![
+                text(run, "chatId"),
+                wakeup.id,
+                observation_digest(condition, &serde_json::to_value(display)?)?,
+            ])?;
+        }
+        Ok(())
+    };
+    if let WaitCondition::Group { conditions, .. } = condition {
+        if let Some(members) = &wakeup.members {
+            for (condition, member) in conditions.iter().zip(members) {
+                record(condition, member)?;
+            }
+        }
+    } else {
+        record(condition, &wakeup.progress)?;
+    }
+    Ok(())
+}
+
+/// Apply live wait permissions to an observation and its member previews before publishing it.
+pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
+    revalidate_observations(db, run, wakeup, DisplaySource::Live);
+}
+
+fn revalidate_observations(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut ChatWakeup,
+    display_source: DisplaySource,
+) {
+    let Some(condition) = &wakeup.condition else {
+        return;
+    };
+    let requester_error = crate::delegation::authorize_run(db, run)
+        .err()
+        .map(unavailable);
+    recheck_progress(
+        db,
+        run,
+        &wakeup.id,
+        condition,
+        &mut wakeup.progress,
+        requester_error.as_ref(),
+        display_source,
+    );
+    if let WaitCondition::Group { conditions, .. } = condition
+        && let Some(members) = &mut wakeup.members
+    {
+        for (member, condition) in members.iter_mut().zip(conditions) {
+            recheck_progress(
+                db,
+                run,
+                &wakeup.id,
+                condition,
+                member,
+                requester_error.as_ref(),
+                display_source,
+            );
+        }
+    }
+}
+
+/// Bind the journal snapshot to its condition so later history reads can
+/// revalidate a resolved result even after the conversation consumes the wait.
+pub(crate) fn record_ready_event(
+    db: &Db<'_>,
+    run_id: &str,
+    wakeup_id: &str,
+    text: &str,
+    mut payload: Value,
+    condition: Option<&WaitCondition>,
+) -> Result<()> {
+    payload["waitSourceId"] = wakeup_id.into();
+    // Group results already include the admitted condition for each member.
+    if let Some(condition) =
+        condition.filter(|condition| !matches!(condition, WaitCondition::Group { .. }))
+    {
+        payload["waitCondition"] = serde_json::to_value(condition)?;
+    }
+    db.event(run_id, &EventKind::ChatWaitReady, text, Some(&payload))
+}
+
+/// History applies the same live access checks as the conversation's wait.
+pub(crate) fn revalidate_wait_events(
+    db: &Db<'_>,
+    run_id: &str,
+    events: &mut [ChatEvent],
+) -> Result<()> {
+    let mut waits = events
+        .iter_mut()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                EventKind::ChatWait | EventKind::ChatWaitReady | EventKind::ChatWakeup
+            ) && event.payload.is_some()
+        })
+        .peekable();
+    if waits.peek().is_none() {
+        return Ok(());
+    }
+
+    let run = required(db.run(run_id)?, "Run not found")?;
+    for event in waits {
+        event.payload = event
+            .payload
+            .as_ref()
+            .map(|payload| {
+                if event.kind == EventKind::ChatWaitReady {
+                    return revalidate_ready_event(db, &run, payload.get());
+                }
+                let mut wakeup: ChatWakeup = serde_json::from_str(payload.get())?;
+                let display_source = if event.kind == EventKind::ChatWakeup {
+                    DisplaySource::Resumption
+                } else {
+                    DisplaySource::Registration
+                };
+                revalidate_observations(db, &run, &mut wakeup, display_source);
+                Ok(serde_json::value::to_raw_value(&wakeup)?)
+            })
+            .transpose()
+            // An invalid journal payload cannot safely publish an observation.
+            .unwrap_or_default();
+    }
+    Ok(())
+}
+
+fn revalidate_ready_event(
+    db: &Db<'_>,
+    run: &Value,
+    raw: &str,
+) -> Result<Box<serde_json::value::RawValue>> {
+    let payload: Value = serde_json::from_str(raw)?;
+    let wakeup_id = text(&payload, "waitSourceId");
+    let mut observation: WaitObservation = serde_json::from_value(payload.clone())?;
+    let requester_error = crate::delegation::authorize_run(db, run)
+        .err()
+        .map(unavailable);
+    if let Some(condition) = payload.get("waitCondition") {
+        let condition = serde_json::from_value(condition.clone())?;
+        recheck_observation(
+            db,
+            run,
+            wakeup_id,
+            &condition,
+            &mut observation,
+            requester_error.as_ref(),
+        );
+    } else if let Some(members) = &mut observation.members {
+        for member in members {
+            if let Some(result) = &mut member.result {
+                recheck_observation(
+                    db,
+                    run,
+                    wakeup_id,
+                    &member.condition,
+                    result,
+                    requester_error.as_ref(),
+                );
+            }
+        }
+    } else if observation.plugin_result.is_some() {
+        observation = unavailable(Error::forbidden(
+            "Wait result authorization could not be verified.",
+        ));
+    }
+    let mut visible = serde_json::to_value(observation)?;
+    for label in ["reason", "immediate"] {
+        if let Some(value) = payload.get(label) {
+            visible[label] = value.clone();
+        }
+    }
+    if payload["immediate"] != true && !wakeup_id.is_empty() {
+        visible["wakeupId"] = wakeup_id.into();
+    }
+    Ok(serde_json::value::to_raw_value(&visible)?)
+}
+
+fn recheck_progress(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup_id: &str,
+    condition: &WaitCondition,
+    progress: &mut WaitMemberProgress,
+    requester_error: Option<&WaitObservation>,
+    display_source: DisplaySource,
+) {
+    let has_result = progress.observation.is_some();
+    if !has_result && progress.display.is_none() && progress.last_error.is_none() {
+        return;
+    }
+    let observation = progress
+        .observation
+        .get_or_insert_with(WaitObservation::default);
+    recheck_observation(db, run, wakeup_id, condition, observation, requester_error);
+    if observation.state == "unavailable" {
+        progress.display = None;
+        progress.last_error = None;
+    }
+    if !has_result {
+        progress.observation = None;
+    }
+    if matches!(condition, WaitCondition::Plugin { .. })
+        && progress.display.as_ref().is_some_and(|display| {
+            authorize_observation_source(db, run, wakeup_id, condition, display, display_source)
+                .is_err()
+        })
+    {
+        progress.display = None;
+    }
+}
+
+fn recheck_observation(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup_id: &str,
+    condition: &WaitCondition,
+    observation: &mut WaitObservation,
+    requester_error: Option<&WaitObservation>,
+) {
+    if let Some(error) = requester_error {
+        *observation = error.clone();
+        return;
+    }
+    if let WaitCondition::Group { conditions, .. } = condition {
+        if let Some(members) = &mut observation.members {
+            for (member, condition) in members.iter_mut().zip(conditions) {
+                if let Some(result) = member.result.as_deref_mut() {
+                    recheck_observation(db, run, wakeup_id, condition, result, None);
+                }
+            }
+        }
+        return;
+    }
+
+    let access = access_typed(db, run, condition).and_then(|()| {
+        if matches!(condition, WaitCondition::Plugin { .. }) && observation.plugin_result.is_some()
+        {
+            authorize_observation_source(
+                db,
+                run,
+                wakeup_id,
+                condition,
+                observation,
+                DisplaySource::Registration,
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(error) = access {
+        *observation = unavailable(error);
+    } else if let WaitCondition::TaskFinished { chat_id } = condition {
+        match db.conversation(chat_id) {
+            Ok(Some(chat)) if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active => {}
+            Ok(_) => match crate::delegation::wait_result(db, chat_id) {
+                Ok(Some(value)) if value.status.as_deref() == Some("deleted") => {
+                    *observation = value;
+                }
+                Err(error) => *observation = unavailable(error),
+                _ => {}
+            },
+            Err(error) => *observation = unavailable(error),
+        }
+    }
+}
+
+pub(crate) fn execution_id(run: &Value) -> &Value {
+    &run["chatExecution"]["messageId"]
 }
 
 #[derive(Clone)]
@@ -1082,7 +1709,7 @@ impl Owner {
 
     pub(crate) fn for_run(db: &Db<'_>, run: &Value) -> Result<Self> {
         Ok(Self::conversation(
-            db.conversation_for_run(text(run, "id"))?
+            db.conversation(text(run, "chatId"))?
                 .ok_or_else(|| Error::conflict("The conversation no longer exists."))?,
         ))
     }
@@ -1094,7 +1721,7 @@ impl Owner {
     }
 
     pub(crate) fn run_id(&self) -> &str {
-        self.conversation.run_id.as_deref().unwrap_or_default()
+        &self.conversation.id
     }
 
     pub(crate) fn touch(&mut self, time: i64) {
@@ -1114,35 +1741,32 @@ impl Owner {
 }
 
 pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
+    let active = active.clone();
     let candidates = s
         .store
-        .read(|db| {
-            let mut owners = Vec::new();
-            for record in db.conversations()? {
-                owners.push(Owner::conversation(record));
-            }
+        .read(move |db| {
             let mut changed = Vec::new();
-            for owner in owners {
-                if crate::environment_expiration::pending(db, owner.run_id())? {
-                    continue;
-                }
-                let Some(w) = owner.wakeup.as_ref().filter(|w| {
-                    matches!(w.condition, Some(WaitCondition::Group { .. }))
-                        && w.progress.observation.is_none()
-                }) else {
+            for record in db.conversations()? {
+                let owner = Owner::conversation(record);
+                let Some(w) = owner
+                    .wakeup
+                    .as_ref()
+                    .filter(|w| w.progress.observation.is_none())
+                else {
                     continue;
                 };
+                if active.contains(owner.run_id())
+                    || crate::environment_expiration::pending(db, owner.run_id())?
+                {
+                    continue;
+                }
                 let Some(run) = db.run(owner.run_id())? else {
                     continue;
                 };
                 if !owner.resumable(&run) {
                     continue;
                 }
-                if results(db, &run, w)
-                    .iter()
-                    .zip(w.members.as_ref().unwrap())
-                    .any(|(r, p)| r.is_some() && p.observation.is_none())
-                {
+                if group_has_progress(db, &run, w) {
                     changed.push(owner);
                 }
             }
@@ -1150,9 +1774,11 @@ pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
         })
         .await?;
     for expected in candidates {
-        if active.contains(expected.run_id()) {
-            continue;
-        }
+        let _receipt = if expected.wakeup.as_ref().is_some_and(waits_for_job) {
+            Some(s.worker.lock_job_receipts(expected.run_id()).await.0)
+        } else {
+            None
+        };
         s.store
             .transaction(move |db| {
                 let Some(mut owner) = expected.reload(db)? else {
@@ -1213,6 +1839,77 @@ mod tests {
 mod background_wait_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn job_recovery_retains_the_exit_when_the_wait_deadline_arrives() {
+        use crate::common::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        service.store.transaction(|db| {
+            let id = id();
+            let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+            let run = db.add_run_fixture(&json!({
+                "id": id, "taskId": id, "status": "succeeded", "snapshot": {"agent": agent},
+            }))?;
+            let job = crate::config::id();
+            let outcome = json!({
+                "state": "finished", "diskRecovery": {"state": "pending"},
+                "receipt": {"exitCode": 101, "elapsedMs": 1, "stopped": false, "timedOut": false,
+                    "logTail": "no space left on device", "logTruncated": false},
+            });
+            db.0.execute("INSERT INTO background_jobs VALUES('request',?,'attempt',?,'hash',?)",
+                rusqlite::params![id, job, outcome.to_string()])?;
+            let mut wakeup: ChatWakeup = serde_json::from_value(json!({
+                "id":"wait","messageId":null,"reason":"Build","seconds":1,"createdAt":0,"wakeAt":1000,
+                "condition":{"type":"job_finished","jobId":job},
+            }))?;
+            assert!(current_observation(db, &run, &wakeup, 999)?.is_none());
+            let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
+            assert_eq!(result.state, "completed");
+            assert!(result.display.unwrap().detail.contains("Exit 101"));
+            let second_job = crate::config::id();
+            db.0.execute("INSERT INTO background_jobs VALUES('second',?,'attempt',?,'hash',NULL)",
+                rusqlite::params![id, second_job])?;
+            wakeup.condition = Some(WaitCondition::Group {
+                mode: "all".into(),
+                conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
+                    WaitCondition::JobFinished { job_id: second_job.clone() }],
+            });
+            let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
+            assert_eq!(result.state, "timed_out");
+            let members = result.members.unwrap();
+            assert!(members[0].result.as_ref().unwrap().message.as_ref().unwrap().contains("checking the workspace quota"));
+            assert!(members[1].result.is_none());
+
+            let mut settled = outcome;
+            settled.as_object_mut().unwrap().remove("diskRecovery");
+            settled["receiptObservedAt"] = 1000.into();
+            db.0.execute("UPDATE background_jobs SET outcome=? WHERE job_id=?",
+                rusqlite::params![settled.to_string(), second_job])?;
+            let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
+            assert_eq!(result.state, "completed");
+            let members = result.members.unwrap();
+            assert!(members[0].result.is_some());
+            assert_eq!(members[1].result.as_ref().unwrap().job_id.as_deref(), Some(second_job.as_str()));
+
+            let condition = WaitCondition::Group {
+                mode: "any".into(),
+                conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
+                    WaitCondition::Delay { seconds: 1 }],
+            };
+            // The job was still running when the delay won this wait. A
+            // later completion must not change the durable group snapshot.
+            wakeup.progress.observation = Some(group_result("completed", &condition, &[None, Some(time_result(1000))]));
+            wakeup.condition = Some(condition);
+            db.0.execute("UPDATE background_jobs SET outcome=json_remove(outcome,'$.diskRecovery') WHERE job_id=?", [&job])?;
+            let result = current_observation(db, &run, &wakeup, 1001)?.unwrap();
+            assert!(result.members.unwrap()[0].result.is_none());
+            Ok(())
+        }).await.unwrap();
+    }
+
     #[test]
     fn tool_accepts_job_or_delay_and_rejects_grouped_time_all() {
         let schema = tool(&[], false)["inputSchema"].clone();
@@ -1221,69 +1918,6 @@ mod background_wait_tests {
         assert!(jsonschema::is_valid(&schema, &request));
         request["mode"] = "all".into();
         assert!(!jsonschema::is_valid(&schema, &request));
-    }
-
-    #[tokio::test]
-    async fn a_migrated_wait_resolves_the_original_occurrence_after_the_chat_continues() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let caller = id();
-            let target = id();
-            let target_run = id();
-            db.save_conversation_boundary(&json!({ "id": caller }))?;
-            db.save_conversation_boundary(&json!({ "id": target }))?;
-            let run_state = serde_json::from_value(json!({
-                "id": target_run,
-                "taskId": target,
-                "status": "queued",
-                "trigger": "chat",
-                "createdAt": 1,
-            }))?;
-            db.admit_run(&run_state, None, &json!({}), None)?;
-            db.0.execute(
-                "INSERT INTO hook_rule_conversations(chat_id, creator_account_id, agent_id, rule_id, origin, run_id, created_at)
-                 VALUES(?1,'fixture-owner',?2,?3,?4,?5,1)",
-                rusqlite::params![
-                    target,
-                    crate::config::MAIN_AGENT_ID,
-                    id(),
-                    json!({ "legacyRun": {
-                        "status": "succeeded",
-                        "finishedAt": 50,
-                        "outcome": { "status": "blocked" },
-                    }}).to_string(),
-                    target_run,
-                ],
-            )?;
-            let caller_run = json!({ "taskId": caller });
-            let mut wakeup: ChatWakeup = serde_json::from_value(json!({
-                "id": "stored-wait",
-                "messageId": null,
-                "reason": "Finish the mission",
-                "seconds": 60,
-                "createdAt": 10,
-                "wakeAt": 60_010,
-                "condition": { "type": "run_finished", "runId": target_run },
-            }))?;
-            let condition = wakeup.condition.clone().unwrap();
-            db.save_wakeup(&caller, Some(&wakeup))?;
-            db.0.execute("UPDATE wait_conditions SET kind='legacy_run_finished'", [])?;
-
-            // Resaving a wait updates the same logical condition. The ordinary
-            // follow-up still queued on the run does not hide the old outcome.
-            db.save_wakeup(&caller, Some(&wakeup))?;
-            assert_eq!(db.wakeup(true, &caller)?.unwrap().condition, Some(condition.clone()));
-            let original = persisted_native_result(db, &caller_run, &wakeup, &condition)?.unwrap();
-            assert_eq!(original.status.as_deref(), Some("succeeded"));
-            assert_eq!(original.outcome_status.as_deref(), Some("blocked"));
-            assert_eq!(original.finished_at, Some(50));
-
-            wakeup.id = "new-wait".into();
-            db.save_wakeup(&caller, Some(&wakeup))?;
-            assert!(persisted_native_result(db, &caller_run, &wakeup, &condition)?.is_none());
-            Ok(())
-        }).await.unwrap();
     }
 
     #[test]

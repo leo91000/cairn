@@ -2,7 +2,7 @@
 
 export interface EventPreview {
   id: number
-  runId: string
+  chatId: string
   createdAt: number
   type?: string | null
   text?: string | null

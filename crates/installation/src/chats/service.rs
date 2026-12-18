@@ -1,6 +1,4 @@
 use super::*;
-use std::path::PathBuf;
-use tokio::sync::OwnedMutexGuard;
 
 impl Service {
     pub async fn chat_list(&self) -> Result<Vec<Value>> {
@@ -76,18 +74,11 @@ impl Service {
         }
         let id = id.to_owned();
 
-        // A succeeded run's worker may still be saving its checkpoint: the compaction resets
-        // it, so it waits for that worker to release the run, like resuming does.
+        // A succeeded execution's worker may still be saving its checkpoint: the compaction resets
+        // it, so it waits for that worker to release the conversation, like resuming does.
         let active = self.worker.active.lock().await;
         authorize.recheck().await?;
-        let run_id = self
-            .store
-            .read({
-                let id = id.clone();
-                move |db| Ok(conversation(db, &id)?.run_id.unwrap_or_default())
-            })
-            .await?;
-        if active.contains_key(&run_id) {
+        if active.contains_key(&id) {
             return Err(Error::conflict(
                 "Wait for the current turn to finish before compacting.",
             ));
@@ -126,8 +117,10 @@ impl Service {
         self.expire_attachment_uploads().await?;
         let side_open = self.side_question_chats().await?;
         let expiring = crate::environment_expiration::pending_runs(self).await?;
-        for chat in self.store.conversations().await? {
-            // Before anything holds the conversation (trash, cleaning, a pending agent
+        let chats = self.store.conversations().await?;
+        continuation::prune_wait_checks(&self.wait_checks, &chats);
+        for chat in chats {
+            // Before anything holds the conversation (deletion, cleaning, a pending agent
             // switch): a stopped turn's side questions fail now.
             if side_open.contains(&chat.id) {
                 let chat_id = chat.id.clone();
@@ -143,10 +136,7 @@ impl Service {
                 }
             }
             if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
-                || chat
-                    .run_id
-                    .as_ref()
-                    .is_some_and(|run| expiring.contains(run))
+                || expiring.contains(&chat.id)
             {
                 continue;
             }
@@ -161,51 +151,71 @@ impl Service {
             {
                 continue;
             }
-            let run = match chat.run_id.as_deref() {
-                Some(run) => Some(self.store.run(run).await?),
-                None => None,
-            };
+            let run = self
+                .store
+                .read({
+                    let id = chat.id.clone();
+                    move |db| db.run(&id)
+                })
+                .await?;
             if let Some(run) = run.as_ref().filter(|run| run_is_active(run)) {
                 // Messages sent while compacting wait for the next turn instead of steering.
-                // A queued run has no process to read steering yet: it is claimed once one
+                // A queued execution has no process to read steering yet: it is claimed once one
                 // runs, so a turn that never ran gives it back with its message.
                 if !is_compaction(run) && run["status"] != RunStatus::Queued {
                     self.publish_steering(&chat, run, side_open.contains(&chat.id))
                         .await?;
                 }
+                // An announcement is advisory: it never holds up other conversations.
+                if chat.wakeup.is_some()
+                    && let Err(error) = self.chat_announce_blocked_wait(&chat, run).await
+                {
+                    tracing::warn!(chat_id = %chat.id, error = %error, "Blocked wait announcement unavailable");
+                }
                 continue;
             }
             let busy = run.as_ref().is_some_and(|run| {
-                active.contains(text(run, "id")) || run["recoveryPending"] == true
+                active.contains(text(run, "chatId")) || run["recoveryPending"] == true
             });
             if busy {
                 continue;
             }
             // The provider-active snapshot may predate the final handoff from
             // a held worker. It still owns admission until housekeeping ends.
-            if let Some(run_id) = chat.run_id.as_deref()
-                && self.worker.has_native_cleanup_handoff(run_id).await
-            {
+            if self.worker.has_native_cleanup_handoff(&chat.id).await {
                 continue;
             }
             let id = chat.id.clone();
-            if let Some(run) = run.as_ref().filter(|run| {
-                matches!(
-                    RunStatus::of(run),
-                    Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
-                )
-            }) {
-                let ended = run.clone();
-                let pending = self
+            if chat.wakeup.is_some()
+                && let Some(previous) = run.as_ref().filter(|run| run["environmentExpired"] == true)
+            {
+                let (waiting, previous) = (chat.clone(), previous.clone());
+                if self
                     .store
-                    .read(move |db| retained_inbox_cleanup_pending(db, &ended))
-                    .await?;
-                if pending {
-                    self.schedule_retained_inbox_cleanup(run).await;
+                    .read(move |db| continuation::retirement_blocks_wait(db, &waiting, &previous))
+                    .await?
+                {
                     continue;
                 }
             }
-            if let Some(run) = run.as_ref().filter(|run| needs_attention(&chat, Some(run))) {
+            // Stopping a turn to resume its wait preserves the unclaimed queue.
+            let ended = run
+                .as_ref()
+                .filter(|run| needs_attention(&chat, Some(run)))
+                .cloned();
+            let keeps_queue = match ended {
+                Some(ended) => {
+                    let chat = chat.clone();
+                    self.store
+                        .read(move |db| continuation::preserves_queue(db, &chat, &ended))
+                        .await?
+                }
+                None => false,
+            };
+            if let Some(run) = run
+                .as_ref()
+                .filter(|run| !keeps_queue && needs_attention(&chat, Some(run)))
+            {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.
                 let (chat_id, ended) = (id.clone(), run.clone());
@@ -216,30 +226,27 @@ impl Service {
                 if settling {
                     // The next tick dispatches what remains, unless a pause holds it.
                     let (chat_id, ended) = (id.clone(), run.clone());
-                    let inbox_cleanup_pending = self
-                        .store
-                        .transaction(move |db| {
-                            settle_turn(db, &chat_id, &ended)?;
-                            retained_inbox_cleanup_pending(db, &ended)
-                        })
+                    self.store
+                        .transaction(move |db| settle_turn(db, &chat_id, &ended))
                         .await?;
                     // No turn runs now: steering returned to its author must not wait in the
                     // inbox for the next turn's process.
-                    if inbox_cleanup_pending {
-                        self.schedule_retained_inbox_cleanup(run).await;
-                    } else {
-                        let run_id = text(run, "id");
-                        let directory = self.turn_inbox_directory(run_id);
-                        if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
-                            side_questions::publish_inbox(
-                                &self.store,
-                                run_id,
-                                "",
-                                &directory,
-                                Vec::new(),
-                            )
-                            .await?;
-                        }
+                    let directory = self
+                        .config
+                        .data_dir
+                        .join("runs")
+                        .join(text(run, "chatId"))
+                        .join("chat-input");
+                    if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
+                        side_questions::publish_inbox(
+                            &self.store,
+                            text(run, "chatId"),
+                            "",
+                            &directory,
+                            Vec::new(),
+                            None,
+                        )
+                        .await?;
                     }
                     continue;
                 }
@@ -247,11 +254,13 @@ impl Service {
                     continue;
                 }
             }
-            if let Some(run_id) = chat.run_id.clone()
-                && self
-                    .store
-                    .read(move |db| RunCheckpoint::awaiting_native_retirement_in(db, &run_id))
-                    .await?
+            if self
+                .store
+                .read({
+                    let chat_id = chat.id.clone();
+                    move |db| RunCheckpoint::awaiting_native_retirement_in(db, &chat_id)
+                })
+                .await?
             {
                 continue;
             }
@@ -296,105 +305,6 @@ impl Service {
         Ok(())
     }
 
-    async fn schedule_retained_inbox_cleanup(&self, run: &Value) {
-        let run_id = text(run, "id").to_owned();
-        let preparation = self.worker.run_preparation_lock(&run_id).await;
-        let Ok(guard) = preparation.try_lock_owned() else {
-            return;
-        };
-        let directory = self.turn_inbox_directory(&run_id);
-        let store = self.store.clone();
-        let worker = self.worker.clone();
-        let shutdown = self.shutdown.clone();
-        let ended = run.clone();
-        self.worker.spawn_recovery(async move {
-            if shutdown.is_cancelled() || worker.active.lock().await.contains_key(&run_id) {
-                return;
-            }
-            let result = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return,
-                result = Self::reconcile_retained_turn_inbox(&store, directory, ended, guard) => result,
-            };
-            match result {
-                Ok(true) => worker.notify(),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    run_id,
-                    status = error.status,
-                    "Retained inbox cleanup will be retried",
-                ),
-            }
-        });
-    }
-
-    async fn reconcile_retained_turn_inbox(
-        store: &crate::store::Store,
-        directory: PathBuf,
-        ended: Value,
-        preparation: OwnedMutexGuard<()>,
-    ) -> Result<bool> {
-        let expected = ended.clone();
-        if !store
-            .read(move |db| retained_inbox_cleanup_matches(db, &expected))
-            .await?
-        {
-            return Ok(false);
-        }
-        let _preparation = Self::clear_retained_turn_inbox(directory, preparation).await?;
-        store
-            .transaction(move |db| {
-                if !retained_inbox_cleanup_matches(db, &ended)? {
-                    return Ok(false);
-                }
-                finish_retained_inbox_cleanup(db, &ended)?;
-                Ok(true)
-            })
-            .await
-    }
-
-    fn turn_inbox_directory(&self, run_id: &str) -> PathBuf {
-        self.config
-            .data_dir
-            .join("runs")
-            .join(run_id)
-            .join("chat-input")
-    }
-
-    /// Durably remove old steering before admitting another turn in the retained workspace.
-    async fn clear_retained_turn_inbox(
-        directory: PathBuf,
-        preparation: OwnedMutexGuard<()>,
-    ) -> Result<OwnedMutexGuard<()>> {
-        if !tokio::fs::try_exists(&directory).await? {
-            return Ok(preparation);
-        }
-        crate::skills::private_dir(&directory).await?;
-        // The writer keeps the fence even when shutdown stops awaiting it.
-        let preparation = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-            use std::io::Write;
-            #[cfg(test)]
-            if let Ok(mut gate) =
-                std::os::unix::net::UnixStream::connect(directory.join("fixture-cleanup.sock"))
-            {
-                use std::io::Read;
-                gate.read_exact(&mut [0])?;
-            }
-            let mut replacement = tempfile::NamedTempFile::new_in(&directory)?;
-            replacement.write_all(b"[]")?;
-            replacement.as_file().sync_all()?;
-            replacement
-                .persist(directory.join("messages.json"))
-                .map_err(|error| error.error)?;
-            // Publish durable cleanup before the database releases the turn.
-            std::fs::File::open(directory)?.sync_all()?;
-            Ok(preparation)
-        })
-        .await
-        .map_err(Error::internal)??;
-        Ok(preparation)
-    }
-
     /// Conversations with a side question their reply may still receive.
     pub(super) async fn side_question_chats(&self) -> Result<HashSet<String>> {
         self.store.read(|db| side_questions::open_chats(db)).await
@@ -410,66 +320,73 @@ impl Service {
     ) -> Result<()> {
         let chat_id = chat.id.clone();
         let paused = chat.paused;
-        let claiming = run.clone();
-        // Only a reply that announced side questions, with some to receive, reads them; a
-        // later tick sees an announcement or a question made since this one read them.
+        let selecting = run.clone();
+        let selection_chat = chat_id.clone();
+        // Only a reply that announced side questions, with some to receive, reads them.
         let announced = side_open && run["sideQuestions"] == true;
-        let Some((mut steering, side_turn)) = self
+        let Some((mut candidates, message_count, side_turn)) = self
             .store
-            .transaction(move |db| {
-                let Some(current) = steering_run(db, &claiming)? else {
+            .read(move |db| {
+                let Some(current) = steering_run(db, &selecting)? else {
                     return Ok(None);
                 };
-                let mut steering = claim_steering(db, &chat_id, paused, &current)?;
-                // Side questions are not chat messages: the queue, pause and steering never
-                // hold them, and the adapter answers them beside the turn. The run is read
-                // again here: a launch since the tick read it withdrew its announcement.
+                let mut candidates = steering_candidates(db, &selection_chat, paused, &current)?;
+                let message_count = candidates.len();
                 let mut side_turn = String::new();
                 if announced {
-                    steering.extend(side_questions::deliveries(db, &chat_id, &current)?);
+                    candidates.extend(side_questions::deliveries(db, &selection_chat, &current)?);
                     side_turn = text(&current["chatExecution"], "messageId").to_owned();
                 }
-                Ok(Some((steering, side_turn)))
+                Ok(Some((candidates, message_count, side_turn)))
             })
             .await?
         else {
             return Ok(());
         };
+
+        // Choose the final prefix before claiming it in the database. Messages
+        // omitted from this write stay queued unless an earlier write claimed them.
         let skills = &run["snapshot"]["skills"];
-        for message in &mut steering {
-            let side =
-                message["sideQuestion"].is_object() || message["sideQuestionCancelled"] == true;
-            if side {
-                continue;
-            }
-            self.prepare_chat_files(text(run, "id"), &message["attachments"])
-                .await?;
-            message["text"] = with_invoked_skills(text(message, "text"), skills).into();
-        }
-        // Publish a bounded prefix. Unacknowledged messages remain pending and
-        // join a later batch once the adapter has received this one.
+        let mut steering = Vec::new();
         let mut encoded_bytes = 2;
-        for (index, message) in steering.iter().enumerate() {
-            encoded_bytes += serde_json::to_vec(message)?.len() + usize::from(index != 0);
+        for (index, candidate) in candidates.iter().enumerate() {
+            let mut message = candidate.clone();
+            if index < message_count {
+                message["text"] = with_invoked_skills(text(&message, "text"), skills).into();
+                if let Some(turn) = run["chatExecution"]["messageId"].as_str() {
+                    message["inboxTurn"] = turn.into();
+                }
+            }
+            encoded_bytes += serde_json::to_vec(&message)?.len() + usize::from(index != 0);
             if encoded_bytes > crate::chat_inbox::ADAPTER_LIMIT {
-                steering.truncate(index);
                 break;
             }
+            if index < message_count {
+                self.prepare_chat_files(text(run, "chatId"), &message["attachments"])
+                    .await?;
+            }
+            steering.push(message);
         }
+        candidates.truncate(message_count.min(steering.len()));
         let directory = self
             .config
             .data_dir
             .join("runs")
-            .join(chat.run_id.as_deref().unwrap_or(""))
+            .join(&chat.id)
             .join("chat-input");
         // Nor may this write restore side questions an attempt removed meanwhile, or hand
         // one turn's side questions to the next.
         side_questions::publish_inbox(
             &self.store,
-            text(run, "id"),
+            text(run, "chatId"),
             &side_turn,
             &directory,
             steering,
+            Some(side_questions::SteeringClaim {
+                run: run.clone(),
+                chat_id,
+                candidates,
+            }),
         )
         .await
     }
@@ -482,7 +399,7 @@ impl Service {
     ) -> Result<()> {
         let prompt = if message["questionId"].is_string() {
             // The structured response is carried by chatExecution, not by a
-            // mission prompt constrained to the ordinary composer budget.
+            // task prompt constrained to the ordinary composer budget.
             "Continue from the questionnaire response."
         } else if text(&message, "text").is_empty() {
             "Review the attached files."
@@ -495,9 +412,8 @@ impl Service {
             "prompt": prompt,
             "agentId": chat.agent_id,
             "projectId": chat.project_id,
-            "worktree": true,
         });
-        let mut snapshot = self.snapshot(task, "chat").await?;
+        let mut snapshot = self.snapshot(task).await?;
         snapshot["snapshot"]["delegation"] = crate::delegation::role(
             &serde_json::to_value(&chat)?,
             &snapshot["snapshot"]["agent"],
@@ -511,8 +427,19 @@ impl Service {
             require_plan_turns(provider)?;
         }
         let chat_id = chat.id.clone();
+        let _receipt = if message["wakeup"].is_object()
+            && let Some(run) = &run
+            && chat
+                .wakeup
+                .as_ref()
+                .is_some_and(crate::waits::waits_for_job)
+        {
+            Some(self.worker.lock_job_receipts(text(run, "chatId")).await.0)
+        } else {
+            None
+        };
         self.store
-            .transaction(move |db| launch_turn(db, &chat_id, run.as_ref(), message, snapshot))
+            .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
             .await
     }
 }

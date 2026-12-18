@@ -10,18 +10,18 @@ import build.cairn.contracts.TimelineContent
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 
-internal fun RunEvent.item(): JsonObject? = activityData()?.get("item") as? JsonObject
+internal fun ChatEvent.item(): JsonObject? = activityData()?.get("item") as? JsonObject
 
 internal fun JsonObject?.string(key: String) =
     this?.get(key)?.let { it as? JsonPrimitive }?.contentOrNull.orEmpty()
 
 /** Approval identity is distinct from the row anchored for reading. */
 internal fun proposedPlanApproval(
-    events: List<RunEvent>,
+    events: List<ChatEvent>,
     cards: List<TimelineCard> = emptyList(),
 ): String? {
-    var latest: RunEvent? = null
-    var lastRequest: RunEvent? = null
+    var latest: ChatEvent? = null
+    var lastRequest: ChatEvent? = null
     for (event in events) {
         if (event.type == "chat.user" && event.id > (lastRequest?.id ?: Long.MIN_VALUE))
             lastRequest = event
@@ -54,12 +54,12 @@ internal fun proposedPlanApproval(
         authoredRequest.isBlank() || requestSource != Long.MIN_VALUE && authoredRequest != requestId
     )
         return null
-    return "${proposal.runId}:${proposal.id}"
+    return "${proposal.chatId}:${proposal.id}"
 }
 
 internal data class TimelineEntry(
     val key: String,
-    val events: List<RunEvent>,
+    val events: List<ChatEvent>,
     val message: Boolean,
     val files: List<Deliverable> = emptyList(),
     val notice: Boolean = false,
@@ -91,13 +91,13 @@ internal data class TimelineEntry(
  * present only mark the boundaries of the families still read here.
  */
 internal fun timelineEntries(
-    events: List<RunEvent>,
+    events: List<ChatEvent>,
     chat: Boolean = false,
     pendingWakeup: ChatWakeup? = null,
     cards: List<TimelineCard> = emptyList(),
 ): List<TimelineEntry> =
     Performance.measure(PerfOperation.TIMELINE) {
-        val folded = mutableListOf<RunEvent>()
+        val folded = mutableListOf<ChatEvent>()
         val sources = mutableListOf<MutableList<Long>>()
         val positions = mutableMapOf<List<String>, Int>()
         val proposals = mutableMapOf<List<String>, Int>()
@@ -128,7 +128,7 @@ internal fun timelineEntries(
                 // item ID must not replace the conversation's own proposed plan.
                 val proposalParent =
                     if (itemType == "proposed_plan") item.string("parent_id") else ""
-                val key = listOf(event.runId, itemType, id, proposalParent)
+                val key = listOf(event.chatId, itemType, id, proposalParent)
                 val requestId = if (itemType == "proposed_plan") item.string("request_id") else ""
                 // Authored proposals survive receipt replay across turn boundaries. Legacy
                 // proposals without a request identity stay scoped to their current turn.
@@ -170,7 +170,7 @@ internal fun timelineEntries(
                     }
                     .toMap()
         val result = mutableListOf<TimelineEntry>()
-        var activity = mutableListOf<RunEvent>()
+        var activity = mutableListOf<ChatEvent>()
         var team: Int? = null
         fun flushActivity() {
             team = null
@@ -253,7 +253,7 @@ internal fun timelineEntries(
                     val compaction = result[index].compaction ?: continue
                     if (
                         compaction.state == "running" &&
-                            key.startsWith("compaction:${event.runId}:")
+                            key.startsWith("compaction:${event.chatId}:")
                     )
                         result[index] =
                             result[index].copy(compaction = compaction.copy(state = end))
@@ -288,6 +288,7 @@ internal fun timelineEntries(
                 "chat.wait_ready",
                 "run.wait_ready" -> {
                     val observation = event.activityData()?.let(::presentWaitObservation)
+                    val wakeupId = (event.payload?.get("wakeupId") as? JsonPrimitive)?.content
                     // Right away, the agent never waited, and this call replaced any wait.
                     val immediate = observation?.get("immediate") == JsonPrimitive(true)
                     if (immediate) {
@@ -304,15 +305,25 @@ internal fun timelineEntries(
                             }
                             .firstOrNull {
                                 it.type in listOf("chat.wakeup", "run.wakeup") &&
-                                    (it.payload?.get("observation") as? JsonObject)?.let(
-                                        ::presentWaitObservation
-                                    ) == observation
+                                    if (wakeupId != null) {
+                                        it.wakeupPayload()?.id == wakeupId
+                                    } else {
+                                        (it.payload?.get("observation") as? JsonObject)?.let(
+                                            ::presentWaitObservation
+                                        ) == observation
+                                    }
                             }
                             ?.wakeupPayload()
                     val open =
-                        openWait?.let { result[it].wait?.wakeup }?.takeIf { it.condition != null }
+                        openWait
+                            ?.let { result[it].wait?.wakeup }
+                            ?.takeIf {
+                                it.condition != null && (wakeupId == null || it.id == wakeupId)
+                            }
                     val live = pendingWakeup?.takeIf {
-                        it.condition != null && it.createdAt <= event.createdAt
+                        it.condition != null &&
+                            it.createdAt <= event.createdAt &&
+                            (wakeupId == null || it.id == wakeupId)
                     }
                     val target = if (immediate) null else open ?: resumed ?: live
                     var pending = target?.id?.let(waits::get)
@@ -427,7 +438,7 @@ internal fun timelineEntries(
                 }
             if (compactionItem != null) {
                 val key =
-                    "compaction:${event.runId}:${compactionItem.string("id").ifBlank { event.id.toString() }}"
+                    "compaction:${event.chatId}:${compactionItem.string("id").ifBlank { event.id.toString() }}"
                 val index = compactions[key]
                 val compaction =
                     contextCompaction(
@@ -542,7 +553,7 @@ internal fun timelineEntries(
                         proposal = true,
                         proposalSourceId =
                             if (event.type == "item.completed")
-                                "${event.runId}:${proposalSources.last()}"
+                                "${event.chatId}:${proposalSources.last()}"
                             else null,
                     )
                 )
@@ -659,3 +670,9 @@ internal fun deliveryTimeline(
         }
     }
 }
+
+/** A message keeps its row from the moment it is sent to its delivered copy. */
+internal fun messageKey(entry: TimelineEntry) =
+    (entry.card?.content as? build.cairn.contracts.TimelineContent.A)?.messageId?.let {
+        "message:$it"
+    } ?: entry.key

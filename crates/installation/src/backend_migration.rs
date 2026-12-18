@@ -39,14 +39,11 @@ fn backend(agent: &Value) -> &'static str {
 /// This is only a structural check; principal, node and revocation decisions
 /// remain with each caller's existing transaction-local authorization.
 pub(crate) fn require_lineage(db: &Db<'_>, run: &Value) -> Result<()> {
-    policy::require_acyclic_parent(db, text(run, "id"), run)
+    policy::require_acyclic_parent(db, text(run, "chatId"), run)
 }
 
 fn subject(db: &Db<'_>, key: &str) -> Result<Value> {
     if let Some(chat) = db.conversation_boundary(key)? {
-        return Ok(chat);
-    }
-    if let Some(chat) = crate::chats::chat_for_run(db, key)? {
         return Ok(chat);
     }
     Err(Error::not_found("Conversation not found"))
@@ -65,7 +62,7 @@ fn save_subject(db: &Db<'_>, chat: &Value) -> Result<()> {
 fn chat_run(db: &Db<'_>, chat_id: &str) -> Result<(Value, Value, Value, bool)> {
     let chat = subject(db, chat_id)?;
     require_active(&chat)?;
-    let run = required(db.run(text(&chat, "runId"))?, "Run not found")?;
+    let run = required(db.run(text(&chat, "id"))?, "Run not found")?;
     let mut agent = required(
         db.agent_snapshot(text(&chat, "agentId"))?,
         "Agent not found",
@@ -133,7 +130,7 @@ pub(crate) fn migration_grant(
     source: &Origin,
 ) -> Result<Value> {
     let retained;
-    let source = if matches!(source, Origin::Run(id) if run["id"] == *id) {
+    let source = if matches!(source, Origin::Run(id) if run["chatId"] == *id) {
         retained = Origin::Stored(run.clone());
         &retained
     } else {
@@ -143,7 +140,7 @@ pub(crate) fn migration_grant(
     // Initial/expired migration and the final conversion commit all construct
     // this grant inside their writer transaction. Owner adoption is explicit;
     // delegated callers must not make the target depend on its own descendant.
-    policy::require_acyclic_parent(db, text(run, "id"), &grant)?;
+    policy::require_acyclic_parent(db, text(run, "chatId"), &grant)?;
     if matches!(source, Origin::Human(_)) {
         return Ok(grant);
     }
@@ -152,8 +149,8 @@ pub(crate) fn migration_grant(
     if run["nativeProvenanceUnknown"] != false
         || policy::principals(run).as_array().is_none_or(Vec::is_empty)
         || grant["nativeProvenanceUnknown"] != false
-        || (run["nativeParentRunId"].is_string()
-            && run["nativeParentRunId"] != grant["nativeParentRunId"])
+        || (run["nativeParentChatId"].is_string()
+            && run["nativeParentChatId"] != grant["nativeParentChatId"])
     {
         return Err(Error::forbidden(
             "An installation owner must explicitly adopt this conversation before a delegated agent can migrate it.",
@@ -209,12 +206,11 @@ fn change_expired_backend(
     node: &Value,
     required_tags: &Value,
 ) -> Result<()> {
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     if crate::environment_expiration::pending(db, run_id)? {
         let run = required(db.run_state(run_id)?, "Run not found")?;
-        let completing_chat = run.trigger == "chat"
-            && run.status == crate::run_status::RunStatus::Succeeded
-            && run.recovery_pending;
+        let completing_chat =
+            run.status == crate::run_status::RunStatus::Succeeded && run.recovery_pending;
         if crate::worker::checkpoint::RunCheckpoint::finishing_native_turn_in(
             db,
             run_id,
@@ -289,18 +285,12 @@ fn change_expired_backend(
     Ok(())
 }
 
-pub(crate) async fn chat_id(s: &Service, run: &str) -> Result<String> {
-    let run = run.to_owned();
-    s.store
-        .read(move |db| {
-            Ok(crate::chats::chat_for_run(db, &run)?
-                .map_or(run, |chat| text(&chat, "id").to_owned()))
-        })
-        .await
+pub(crate) async fn chat_id(_s: &Service, chat: &str) -> Result<String> {
+    Ok(chat.to_owned())
 }
 
 async fn refresh_authority(s: &Service, chat: &Value) -> Result<()> {
-    let run = s.store.run(text(chat, "runId")).await?;
+    let run = s.store.run(text(chat, "id")).await?;
     let agent = s.agent_snapshot(text(chat, "agentId")).await?;
     if policy::native(&run["snapshot"]["agent"]) || policy::supports(&agent, "native") {
         policy::refresh(s).await?;
@@ -334,40 +324,42 @@ pub(crate) async fn preview_live(
     refresh_authority(s, &chat).await?;
     authorize.recheck().await?;
     let (chat_id, origin) = (chat_id.to_owned(), origin());
-    s.store.read(move |db| {
-        authorize.authorize(db)?;
-        let (chat, run, agent, automatic) = chat_run(db, &chat_id)?;
-        let from = backend(&run["snapshot"]["agent"]);
-        let to = backend(&agent);
-        let mut nodes = Vec::new();
-        let mut reason = Value::Null;
-        if from != to {
-            match prospective(db, &run, &agent, &origin) {
-                Ok(proposed) => for node in db.nodes_boundary()? {
-                    if allowed(db, &proposed, &node)? {
-                        nodes.push(json!({ "id": node["id"], "name": node["name"] }));
+    s.store
+        .read(move |db| {
+            authorize.authorize(db)?;
+            let (chat, run, agent, automatic) = chat_run(db, &chat_id)?;
+            let from = backend(&run["snapshot"]["agent"]);
+            let to = backend(&agent);
+            let mut nodes = Vec::new();
+            let mut reason = Value::Null;
+            if from != to {
+                match prospective(db, &run, &agent, &origin) {
+                    Ok(proposed) => {
+                        for node in db.nodes_boundary()? {
+                            if allowed(db, &proposed, &node)? {
+                                nodes.push(json!({ "id": node["id"], "name": node["name"] }));
+                            }
+                        }
                     }
-                },
-                Err(error) => reason = error.message.into(),
+                    Err(error) => reason = error.message.into(),
+                }
             }
-        }
-        let expired = run["environmentState"] == "expired";
-        Ok(json!({
-            "chatId": chat["id"],
-            "mission": chat["mission"] == true,
-            "fromBackend": from,
-            "toBackend": to,
-            "required": !automatic && from != to,
-            "optional": automatic && from != to,
-            "environmentExpired": expired,
-            // Present while the environment exists: a change discards its working files.
-            "warning": if expired { Value::Null } else { WARNING.into() },
-            "nodes": nodes,
-            "reason": reason,
-            "pending": crate::environment_expiration::pending(db, text(&run, "id"))?,
-            "error": if run["backendMigrationError"].is_string() { run["backendMigrationError"].clone() } else { run["movementError"].clone() },
-        }))
-    }).await
+            let expired = run["environmentExpired"] == true;
+            Ok(json!({
+                "chatId": chat["id"],
+                "fromBackend": from,
+                "toBackend": to,
+                "required": !automatic && from != to,
+                "optional": automatic && from != to,
+                "environmentExpired": expired,
+                // Present while the environment exists: a change discards its working files.
+                "warning": if expired { Value::Null } else { WARNING.into() },
+                "nodes": nodes,
+                "reason": reason,
+                "pending": crate::environment_expiration::pending(db, text(&run, "chatId"))?,
+            }))
+        })
+        .await
 }
 
 impl Service {
@@ -385,16 +377,6 @@ impl Service {
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
         authorize.recheck().await?;
-        let mut input = input;
-        if let Some(run_id) = input
-            .as_object_mut()
-            .and_then(|input| input.remove("runId"))
-        {
-            if input.get("chatId").is_some() {
-                return Err(Error::bad("Choose chatId or runId, not both."));
-            }
-            input["chatId"] = run_id;
-        }
         let input = parse("mcp:migrate_chat_backend", input)?;
         let chat_id = text(&input, "chatId").to_owned();
         // Check management authority before contacting Beacon or a controller.
@@ -403,7 +385,7 @@ impl Service {
         let chat = load_subject(self, &chat_id).await?;
         refresh_authority(self, &chat).await?;
         authorize.recheck().await?;
-        let retained = self.store.run(text(&chat, "runId")).await?;
+        let retained = self.store.run(text(&chat, "id")).await?;
         let source = origin();
         let chosen = self.node_boundary(text(&input, "nodeId")).await?;
         if chosen["capabilities"]["backend"] != input["backend"] {
@@ -411,7 +393,7 @@ impl Service {
                 "Destination backend does not match the requested backend.",
             ));
         }
-        let expired = retained["environmentState"] == "expired";
+        let expired = retained["environmentExpired"] == true;
         if !expired {
             crate::environment_expiration::require_discard(
                 input["discardWorkingFiles"] == true,
@@ -431,7 +413,7 @@ impl Service {
                     "Choose the backend currently configured on this conversation's agent.",
                 ));
             }
-            if (run["environmentState"] == "expired") != expected_expired {
+            if (run["environmentExpired"] == true) != expected_expired {
                 return Err(Error::conflict(
                     "The working environment changed. Review the migration again.",
                 ));
@@ -471,7 +453,7 @@ impl Service {
             self.worker.notify();
             return Ok(json!({ "status": "migrated", "chatId": chat_id }));
         }
-        let run_id = text(&retained, "id").to_owned();
+        let run_id = text(&retained, "chatId").to_owned();
         let node_id = text(&input, "nodeId").to_owned();
         let expiration = Expiration {
             cause: EnvironmentExpirationCause::NodeChange,
@@ -488,37 +470,6 @@ impl Service {
     }
 }
 
-/// Conversions of an earlier version cannot finish after an update: the original
-/// environment stays where it is, and the conversation leaves its migration pause.
-pub(crate) fn abandon_legacy_conversions(db: &Db<'_>) -> Result<()> {
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs WHERE json_type(boundary,'$.backendMigration')='object'",
-        [],
-    )?;
-    for run in runs {
-        let id = text(&run, "id");
-        let migration = &run["backendMigration"];
-        if let Some(reservation) = migration["reservationId"].as_str() {
-            nodes::placement::release_in(db, reservation)?;
-        }
-        db.update_run_boundary(
-            id,
-            &json!({
-                "backendMigration": null,
-                "resumeMissionAfterConversion": null,
-                "backendMigrationError": "This backend migration was stopped by an update. Changing backend now discards the working files; confirm a new migration to continue.",
-            }),
-        )?;
-        if let Some(mut chat) = crate::chats::chat_for_run(db, id)?
-            && migration["paused"].is_boolean()
-        {
-            chat["paused"] = migration["paused"].clone();
-            db.save_conversation_boundary(&chat)?;
-        }
-    }
-    Ok(())
-}
-
 /// Records the destination backend and authority of an existing environment, whose
 /// expiration follows in the same transaction.
 fn change_backend(
@@ -528,18 +479,9 @@ fn change_backend(
     node: &Value,
     required_tags: &Value,
 ) -> Result<()> {
-    let run_id = text(&chat, "runId").to_owned();
+    let run_id = text(&chat, "id").to_owned();
     let to = backend(&proposed["snapshot"]["agent"]);
-    let mut boundary = json!({ "backendMigrationError": null });
-    let source = required(db.run(&run_id)?, "Run not found")?;
-    // Expiration reads the updated backend. Settle uncertain source input while
-    // its original provider and native launch evidence are still available.
-    if crate::chats::settle_unconfirmed_retained_input(db, text(&chat, "id"), &source)? {
-        chat = subject(db, text(&chat, "id"))?;
-        chat["paused"] = true.into();
-        chat["sessionRestartRequested"] = false.into();
-        boundary["retiredRestartPaused"] = true.into();
-    }
+    let mut boundary = json!({});
     policy::apply(&mut boundary, proposed);
     db.change_run(
         &run_id,
@@ -602,13 +544,10 @@ mod tests {
         store
             .transaction(|db| {
                 let run = id();
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": run, "trigger": "chat", "status": "succeeded",
-                        "recoveryPending": true
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": run, "status": "succeeded",
+                    "recoveryPending": true
+                }))?;
                 let attempt = id();
                 let mut checkpoint = json!({
                     "runnerId": attempt,
@@ -634,7 +573,7 @@ mod tests {
                     }
                     let error = change_expired_backend(
                         db,
-                        json!({ "runId": run }),
+                        json!({ "id": run }),
                         &Value::Null,
                         &Value::Null,
                         &Value::Null,
@@ -643,234 +582,6 @@ mod tests {
                     assert!(error.is_conflict(), "receipt recorded: {receipt_recorded}");
                     assert!(db.run_state(&run)?.unwrap().recovery_pending);
                 }
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn changing_backend_settles_uncertain_native_input_before_expiration() {
-        verify_uncertain_native_input_across_migration(false).await;
-    }
-
-    #[tokio::test]
-    async fn expired_backend_change_keeps_reconciling_the_previous_inbox() {
-        verify_uncertain_native_input_across_migration(true).await;
-    }
-
-    async fn verify_uncertain_native_input_across_migration(expire_first: bool) {
-        use crate::conversation_writers::{EntryWriter, record_message};
-
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
-        let inbox = service
-            .config
-            .data_dir
-            .join("runs/run/chat-input/messages.json");
-        tokio::fs::create_dir_all(inbox.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(&inbox, br#"[{"id":"initial","text":"Previous input"}]"#)
-            .await
-            .unwrap();
-        service
-            .store
-            .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
-                        "startedAt": 1, "finishedAt": 20, "executionBackend": "native", "nodeId": "source",
-                        "error": crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE,
-                        "chatExecution": {"messageId": "initial"},
-                        "snapshot": {"agent": {"provider": "codex", "access": {"backend": "native"}}},
-                    }),
-                    None,
-                )?;
-                db.save_checkpoint_boundary("run", &json!({"launched": true, "launchedTurn": "initial"}))?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
-                }))?;
-                for (id, status, created_at) in [("initial", "sending", 10), ("later", "queued", 30)] {
-                    db.put_message(&json!({
-                        "id": id, "chatId": "chat", "text": "Fixture input",
-                        "status": status, "createdAt": created_at,
-                    }))?;
-                    record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
-                }
-                let mut proposed = db.run("run")?.unwrap();
-                proposed["snapshot"]["agent"]["access"]["backend"] = "firecracker".into();
-                let node = json!({"id": "destination", "runtimeId": "firecracker", "name": "VM"});
-                let expiration = Expiration {
-                    destination: Some("destination".into()),
-                    ..Expiration::new(EnvironmentExpirationCause::NodeChange)
-                };
-                if expire_first {
-                    crate::environment_expiration::request_in(db, "run", &expiration, false)?;
-                    change_expired_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))?;
-                } else {
-                    change_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))?;
-                    crate::environment_expiration::request_in(db, "run", &expiration, false)?;
-                }
-
-                let run = db.run("run")?.unwrap();
-                assert_eq!(run["executionBackend"], "firecracker");
-                assert_eq!(run["environmentState"], "expired");
-                assert_eq!(db.kv(&crate::chats::returned_key("initial"))?, Some(json!("alice")));
-                assert!(crate::chats::conversation(db, "chat")?.paused);
-                assert_eq!(crate::chats::next_queued(db, "chat")?, None);
-                crate::chats::pause_in(db, "chat", false)?;
-                assert_eq!(crate::chats::next_queued(db, "chat")?.unwrap()["id"], "later");
-                Ok(())
-            })
-            .await
-            .unwrap();
-        service
-            .chat_tick(&std::collections::HashSet::new())
-            .await
-            .unwrap();
-        let inbox_cleanup = service.worker.run_preparation_lock("run").await;
-        drop(inbox_cleanup.lock().await);
-        assert_eq!(tokio::fs::read(inbox).await.unwrap(), b"[]");
-    }
-
-    #[tokio::test]
-    async fn live_backend_change_preserves_uncertain_source_input_until_stop() {
-        verify_live_native_retirement_during_backend_change(false).await;
-    }
-
-    #[tokio::test]
-    async fn selecting_backend_during_retirement_preserves_uncertain_source_input() {
-        verify_live_native_retirement_during_backend_change(true).await;
-    }
-
-    async fn verify_live_native_retirement_during_backend_change(select_during_retirement: bool) {
-        use crate::conversation_writers::{EntryWriter, record_message};
-        use crate::run_status::RunStatus;
-
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
-        service
-            .store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "running",
-                        "startedAt": 1, "executionBackend": "native", "nodeId": "source",
-                        "chatExecution": {"messageId": "initial"},
-                        "snapshot": {"agent": {"provider": "codex", "access": {"backend": "native"}}},
-                    }),
-                    None,
-                )?;
-                db.save_checkpoint_boundary("run", &json!({
-                    "launched": true, "launchedTurn": "initial", "startRejected": false,
-                    "requiredNativeWorkspaceNode": "source", "requiredNativeWorkspaceAttempt": id(),
-                }))?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
-                }))?;
-                for (id, status, created_at) in [
-                    ("initial", "sending", 10), ("steering", "sending", 15), ("later", "queued", now() + 1_000),
-                ] {
-                    db.put_message(&json!({
-                        "id": id, "chatId": "chat", "text": "Fixture input",
-                        "status": status, "createdAt": created_at,
-                    }))?;
-                    record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        service
-            .worker
-            .active
-            .lock()
-            .await
-            .insert("run".into(), cancellation.clone());
-        let expiration = Expiration {
-            destination: Some("destination".into()),
-            ..Expiration::new(EnvironmentExpirationCause::NodeChange)
-        };
-        let migrate = move |db: &Db<'_>| {
-            let mut proposed = db.run("run")?.unwrap();
-            proposed["snapshot"]["agent"]["access"]["backend"] = "firecracker".into();
-            let node = json!({"id": "destination", "runtimeId": "firecracker", "name": "VM"});
-            if select_during_retirement {
-                change_expired_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))
-            } else {
-                change_backend(db, subject(db, "chat")?, &proposed, &node, &json!([]))
-            }
-        };
-        if select_during_retirement {
-            service
-                .expire_environment("run", expiration, |db| {
-                    assert_eq!(db.run_state("run")?.unwrap().status, RunStatus::Running);
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            service
-                .store
-                .transaction(move |db| migrate(db))
-                .await
-                .unwrap();
-        } else {
-            service
-                .expire_environment("run", expiration, migrate)
-                .await
-                .unwrap();
-        }
-        assert!(cancellation.is_cancelled());
-        service
-            .store
-            .transaction(|db| {
-                assert!(crate::environment_expiration::pending(db, "run")?);
-                assert_eq!(db.run("run")?.unwrap()["executionBackend"], "firecracker");
-                assert_eq!(db.kv(&crate::chats::returned_key("initial"))?, None);
-                db.change_run(
-                    "run",
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Cancelled),
-                        finished_at: Some(Some(now())),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        service.worker.active.lock().await.remove("run");
-        service.detach_stopped_environments().await.unwrap();
-        service
-            .store
-            .transaction(|db| {
-                assert!(!crate::environment_expiration::pending(db, "run")?);
-                let run = db.run("run")?.unwrap();
-                assert_eq!(run["executionBackend"], "firecracker");
-                assert_eq!(run["environmentState"], "expired");
-                for id in ["initial", "steering"] {
-                    assert_eq!(
-                        db.kv(&crate::chats::returned_key(id))?,
-                        Some(json!("alice"))
-                    );
-                    assert_eq!(
-                        db.conversation_message("chat", id)?.unwrap().status,
-                        cairn_contracts::MessageStatus::Cancelled
-                    );
-                }
-                assert!(crate::chats::conversation(db, "chat")?.paused);
-                assert_eq!(crate::chats::next_queued(db, "chat")?, None);
-                crate::chats::pause_in(db, "chat", false)?;
-                assert_eq!(
-                    crate::chats::next_queued(db, "chat")?.unwrap()["id"],
-                    "later"
-                );
                 Ok(())
             })
             .await
@@ -896,12 +607,12 @@ mod tests {
                 "nativeAuthorityNodes": [node],
                 "nativeProvenanceUnknown": false,
             });
-            db.add_run_fixture(&parent_run, None)?;
+            db.add_run_fixture(&parent_run)?;
             let agent = serde_json::to_value(crate::agent_fixture::profile(json!({ "id": target, "access": { "backend": "native", "nodes": [node] } }))?)?;
             db.save_agent(&serde_json::from_value(agent.clone())?)?;
             db.put_node_fixture(&json!({
                 "id": node,
-                "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+                "capabilities": { "backend": "native" },
                 "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
                 "nativeEnabled": true,
                 "nativeAccounts": ["owner", "editor"],
@@ -914,9 +625,9 @@ mod tests {
             historical["nativePrincipals"] = json!(["editor"]);
             historical["nativeAuthorityNodes"] = json!([node]);
             historical["nativeProvenanceUnknown"] = false.into();
-            historical["nativeParentRunId"] = id().into();
+            historical["nativeParentChatId"] = id().into();
             assert!(prospective(db, &historical, &agent, &origin).is_err());
-            historical["nativeParentRunId"] = parent.clone().into();
+            historical["nativeParentChatId"] = parent.clone().into();
             let candidate = prospective(db, &historical, &agent, &origin)?;
             // The run's speed carries over; a run without one keeps none, whatever the profile's.
             assert!(candidate["snapshot"]["agent"].get("speed").is_none());
@@ -928,10 +639,10 @@ mod tests {
             fast["snapshot"]["agent"]["speed"] = "priority".into();
             assert_eq!(prospective(db, &fast, &agent, &origin)?["snapshot"]["agent"]["speed"], "priority");
             assert_eq!(candidate["nativePrincipals"], json!(["editor", "owner"]));
-            assert_eq!(candidate["nativeParentRunId"], parent);
+            assert_eq!(candidate["nativeParentChatId"], parent);
             assert!(allowed(db, &candidate, &db.node_boundary(&node)?.unwrap())?);
             let mut plugin_bound = historical.clone();
-            plugin_bound["nativeParentRunId"] = Value::Null;
+            plugin_bound["nativeParentChatId"] = Value::Null;
             plugin_bound["nativePluginGrants"] = json!([{
                 "connectionId": id(), "revision": id(), "authorId": "external-person"
             }]);

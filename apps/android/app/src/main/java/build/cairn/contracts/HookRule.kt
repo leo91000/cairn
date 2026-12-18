@@ -29,8 +29,7 @@ data class HookRule(
         java.util.UUID.fromString(id)
         nextRun?.let { require(it in 0L..9007199254740991L) }
         require(
-            Regex("^(app|publicMcp|installationAgent|duplicate|template|migration)\$")
-                .containsMatchIn(source)
+            Regex("^(app|publicMcp|installationAgent|duplicate|template)\$").containsMatchIn(source)
         )
         require(updatedAt in 0L..9007199254740991L)
         require(version >= 0L)

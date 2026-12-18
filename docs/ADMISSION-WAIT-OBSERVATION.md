@@ -9,8 +9,8 @@ the helper uses neither timestamp and performs no additional database query.
 Call `observeAdmissionWaits(sample, previousState, retainedEpisode)` with each fresh bounded manager
 probe and persist its returned `state`. The sample has an epoch-millisecond `at`
 and a manager result containing `ok`, `data.runs`, and `data.runsComplete`. Each
-run supplies only `id`, `status`, `waitClass`, `attemptId`, `activeMessageId`, and
-`missionTurnId`. Technical identifiers are bounded ASCII identifiers; at least
+run supplies only `id`, `status`, `waitClass`, `attemptId` and `activeMessageId`.
+Technical identifiers are bounded ASCII identifiers; at least
 an attempt or logical turn must be known. Unsupported evidence is unknown.
 
 The current producer cannot establish a fresh positive class for a queued row.

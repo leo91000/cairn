@@ -25,6 +25,8 @@ class NodesTest {
                     os = "linux",
                     arch = "x86_64",
                     kvm = true,
+                    backend = "firecracker",
+                    diskTotalMiB = 65536,
                 ),
             agents =
                 listOf(
@@ -107,7 +109,7 @@ class NodesTest {
                         build.cairn.contracts.ExclusiveReservation(
                             id = "reservation",
                             nodeId = ready.id,
-                            ownerRunId = "run",
+                            ownerChatId = "chat",
                             reason = "Benchmark GPU",
                             state = "acquired",
                             createdAt = 0,
@@ -197,27 +199,10 @@ class NodesTest {
             "Dernier contact il y a 2 h",
             nodeHealth(ready.copy(status = "offline", lastSeen = 0), 7_200_000, null, stale).detail,
         )
-        val native =
-            ready.copy(
-                capabilities =
-                    ready.capabilities.copy(
-                        backend = NATIVE_BACKEND,
-                        ublk = true,
-                        nativeModeProtocol = 1,
-                    )
-            )
+        val native = ready.copy(capabilities = ready.capabilities.copy(backend = NATIVE_BACKEND))
         assertEquals(NodeHealthState.SETUP, nodeHealth(native).state)
         val enabled = native.copy(nativeEnabled = true, nativeAccounts = listOf("person"))
-        assertEquals(
-            "Mettez à jour le superviseur pour confirmer les privilèges",
-            nodeHealth(
-                    enabled.copy(
-                        capabilities = enabled.capabilities.copy(nativeModeProtocol = 0),
-                        nativeModeStatus = "pending",
-                    )
-                )
-                .detail,
-        )
+
         assertEquals(
             "Un agent demande Natif administrateur",
             nodeHealth(
@@ -303,12 +288,7 @@ class NodesTest {
         // Time changing privileges does not count either.
         val changing =
             waiting.copy(
-                capabilities =
-                    waiting.capabilities.copy(
-                        backend = NATIVE_BACKEND,
-                        ublk = true,
-                        nativeModeProtocol = 1,
-                    ),
+                capabilities = waiting.capabilities.copy(backend = NATIVE_BACKEND),
                 nativeEnabled = true,
                 nativeAccounts = listOf("person"),
                 nativeModeStatus = "pending",
@@ -382,10 +362,10 @@ class NodesTest {
         val decoded =
             wireJson.decodeFromString<ExecutionNode>(
                 nodeWireFixture(
-                    """{"id":"67096815-500d-5d8e-94fc-396f75f5aedf","name":"Desktop","status":"online","diskAccounting":{"capturedAt":10,"localBytes":4096,"unusedGrantedBytes":8192,"hostFreeBytes":16384,"hostReserveBytes":1024,"poolReserveBytes":512,"unconsolidatedBytes":1024}}"""
+                    """{"id":"67096815-500d-5d8e-94fc-396f75f5aedf","name":"Desktop","status":"online","diskAccounting":{"capturedAt":10,"localBytes":4096,"unusedGrantedBytes":8192,"hostFreeBytes":16384}}"""
                 )
             )
-        assertEquals(1024L, decoded.diskAccounting?.unconsolidatedBytes)
+        assertEquals(16384L, decoded.diskAccounting?.hostFreeBytes)
         assertNull(node.diskAccounting)
     }
 
@@ -407,26 +387,59 @@ class NodesTest {
                 .startsWith("Aucun contact depuis 10 min")
         )
 
-        // Native nodes need ublk rather than KVM, and run under their own service.
+        // Native nodes use their own service.
         val native =
             node.copy(
                 nativeEnabled = true,
                 nativeAccounts = listOf("p"),
-                capabilities =
-                    node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false, ublk = true),
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
             )
         assertEquals(emptyList<String>(), nodeDiagnostics(native))
-        assertEquals(
-            listOf(
-                "ublk indisponible : cette node a besoin d’un runtime natif à jour et du module noyau ublk_drv (/dev/ublk-control) pour monter les disques de conversation locaux."
-            ),
-            nodeDiagnostics(native.copy(capabilities = native.capabilities.copy(ublk = false))),
-        )
         assertTrue(
             nodeDiagnostics(native.copy(status = "offline"), 600_000)
                 .first()
                 .contains("le service cairn-native-node tourne")
         )
+    }
+
+    @Test
+    fun supervisorRecoveryAppearsOnTheNodeEvenDuringAPrivilegeChange() {
+        val native =
+            node.copy(
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
+                nativeModeStatus = "pending",
+                executionReady = false,
+                updateError =
+                    "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.",
+            )
+        val health = nodeHealth(native)
+        assertEquals(NodeHealthState.ATTENTION, health.state)
+        assertTrue(health.detail.contains("superviseur natif"))
+        assertTrue(health.detail.contains("commande d’installation affichée par le manager"))
+        assertTrue(health.detail.contains("redémarrez cairn-native-node"))
+        assertTrue(health.detail.contains("inactif"))
+    }
+
+    @Test
+    fun supervisorRecoveryInstructionSurvivesOlderReadinessWarnings() {
+        val updateError = "Rerun the install command, then restart cairn-native-node."
+        val updating =
+            node.copy(
+                executionReady = false,
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
+                nativeEnabled = true,
+                nativeAccounts = listOf("p"),
+                updateError = updateError,
+            )
+        for (warning in
+            listOf(
+                updating.copy(nativeModeStatus = "pending"),
+                updating.copy(budgetError = "cgroup"),
+            )) {
+            val reasons = nodeDiagnostics(warning)
+            assertFalse(reasons[0].contains(updateError))
+            assertTrue(reasons[1].contains(updateError))
+        }
     }
 
     @Test
@@ -438,7 +451,6 @@ class NodesTest {
                 )
             )
         assertTrue(oldNode.exclusiveAgents.isEmpty())
-        assertFalse(oldNode.exclusiveReservations)
         assertNull(oldNode.exclusiveReservation)
 
         // Omitted, the server keeps the grants saved on each agent.
@@ -466,13 +478,13 @@ class NodesTest {
             ExclusiveReservation(
                 id = "reservation",
                 nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                ownerRunId = "owner",
+                ownerChatId = "owner",
                 reason = "Compilation",
                 state = "acquired",
                 createdAt = 100,
                 expiresAt = 1000,
                 renewalPending = true,
-                pausedRunIds = listOf("neighbor"),
+                pausedChatIds = listOf("neighbor"),
                 minimumAvailableMemoryMiB = 4096,
             )
         val encodedNode =
@@ -484,17 +496,18 @@ class NodesTest {
             reservation,
             wireJson.decodeFromString<ExecutionNode>(encodedNode).exclusiveReservation,
         )
-        val run =
-            Run(
-                id = "neighbor",
+        val execution =
+            ConversationExecution(
+                chatId = "neighbor",
                 status = "running",
                 suspendedByExclusive = reservation,
-                taskId = "",
             )
         assertEquals(
             reservation,
             wireJson
-                .decodeFromString<Run>(wireJson.encodeToString(Run.serializer(), run))
+                .decodeFromString<ConversationExecution>(
+                    wireJson.encodeToString(ConversationExecution.serializer(), execution)
+                )
                 .suspendedByExclusive,
         )
         val chat = Chat(id = "chat", status = "running", suspendedByExclusive = reservation)

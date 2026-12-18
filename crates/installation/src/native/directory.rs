@@ -1,9 +1,13 @@
-//! Retained native directories. Only legacy conversion opens a journal backend.
-use super::{atomic_write, block, quota, workspace};
+//! Retained native directories.
+use super::{atomic_write, quota, workspace};
 use crate::{
     error::{Error, Result},
     skills::private_dir,
-    storage::{self, environment},
+    storage::{
+        self, environment,
+        status::{DiskStatus, StorageMode},
+    },
+    validation::text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,9 +20,262 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Where a native conversation keeps its retained files: one data directory,
+/// on the workload's filesystem, holding its home, workspaces and output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct View {
+    pub data: PathBuf,
+    pub home: PathBuf,
+    pub workspace: PathBuf,
+    pub output: PathBuf,
+}
+
+impl View {
+    pub(super) fn at(data: &Path) -> Self {
+        Self {
+            data: data.to_owned(),
+            home: data.join("home"),
+            workspace: data.join("workspaces"),
+            output: data.join("output"),
+        }
+    }
+
+    pub(super) fn docker_data(&self) -> PathBuf {
+        self.data.join("docker")
+    }
+}
+
+/// Earlier nodes also recorded this layout in `view.json`, which is never read.
+pub(crate) fn view(state: &Path, run: &str) -> Result<View> {
+    Ok(View::at(&workspace::workload(state, run)?.join("data")))
+}
+
+pub(crate) const DISK_BUSY: &str = "Native disk is active.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Completion {
+    Flushed,
+    Aborted,
+    FailedFlush,
+}
+
+impl Completion {
+    pub fn exit_code(self, previous: i32) -> i32 {
+        if self == Self::FailedFlush {
+            return crate::runner::CONTROLLER_FAILED;
+        }
+        previous
+    }
+}
+
+pub async fn sync(path: &Path) -> Result<()> {
+    sync_io(path).await.map_err(Into::into)
+}
+
+pub(super) async fn sync_io(path: &Path) -> std::io::Result<()> {
+    let directory = tokio::fs::File::open(path).await?.into_std().await;
+    sync_opened(directory).await
+}
+
+/// syncfs reports a filesystem writeback error recorded after the descriptor's
+/// last check, but a descriptor opened late starts past any error another
+/// syncfs caller has already seen. Open the directory before writing a tree so
+/// concurrent syncfs callers on the same filesystem cannot hide its errors.
+pub(crate) async fn sync_opened(directory: std::fs::File) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        require_writable(&directory)?;
+        if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // An error can shut down ext4 or make it emergency read-only during
+        // this very flush, while syncfs still returns success and statvfs may
+        // not report read-only. ext4 refuses fsync in both states, and it costs
+        // little once syncfs has committed the journal.
+        directory.sync_all()?;
+        require_writable(&directory)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+pub(super) fn require_writable(directory: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // Native workspaces are mounted writable. ext4 can return success from
+    // syncfs after shutdown, so a read-only mount is also a terminal failure.
+    let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(directory.as_raw_fd(), status.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { status.assume_init() }.f_flag & libc::ST_RDONLY != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-pub(crate) use block::initialize;
-pub(crate) use block::{Completion, DISK_BUSY, free_bytes, view};
+pub async fn initialize(state: &Path, run: &str, plan: &Value, budget: u64) -> Result<()> {
+    initialize_admitted(
+        state,
+        run,
+        plan,
+        budget,
+        None,
+        std::sync::Arc::new(std::sync::Mutex::new(|_| Ok(()))),
+    )
+    .await
+}
+
+pub(super) struct SeedOwner<'a> {
+    pub identity: &'a super::identity::Identity,
+    pub trace: &'a super::bootstrap::Trace,
+    pub stop: &'a CancellationToken,
+}
+
+pub(super) async fn initialize_admitted<F>(
+    state: &Path,
+    run: &str,
+    plan: &Value,
+    budget: u64,
+    owner: Option<SeedOwner<'_>>,
+    admit: std::sync::Arc<std::sync::Mutex<F>>,
+) -> Result<()>
+where
+    F: FnMut(u64) -> Result<()> + Send + 'static,
+{
+    let root = workspace::directory(state, run)?;
+    let data = view(state, run)?.data;
+    if root.join("block-initialized").exists() {
+        return Ok(());
+    }
+    if !data.join(".cairn-seed-complete").exists() {
+        // No writer has been admitted while block-seeding is present. Build the
+        // initial contents off to one side and install only a complete copy.
+        // Observe writeback errors from the first extracted byte, including
+        // errors already observed by another pool user during preparation.
+        let writeback = tokio::fs::File::open(&data).await?.into_std().await;
+        let staged = data.join(".cairn-initial-seed");
+        if staged.exists() {
+            tokio::fs::remove_dir_all(&staged).await?;
+        }
+        admit.lock().map_err(Error::internal)?(5120)?;
+        private_dir(&staged).await?;
+        let workspace_target = data.join("workspaces");
+        let prepared = async {
+            let seed = crate::microvm::plan::Plan::new(plan.clone());
+            let source = seed
+                .imports()
+                .find(|import| import.target == text(plan, "projectRoot"))
+                .ok_or_else(|| Error::bad("Missing native workspace seed."))?;
+            if !crate::project_archives::initialize_admitted(
+                plan,
+                source.source,
+                &staged.join("workspaces"),
+                budget,
+                admit.clone(),
+            )
+            .await?
+            {
+                workspace::copy_admitted(
+                    source.source,
+                    &staged.join("workspaces"),
+                    budget,
+                    &mut |bytes| admit.lock().map_err(Error::internal)?(bytes),
+                )
+                .await?;
+            }
+            if let Some(owner) = &owner {
+                owner.trace.phase(super::bootstrap::Phase::SeedOwnership);
+                super::identity::assign_seed(
+                    &staged.join("workspaces"),
+                    owner.identity,
+                    owner.trace,
+                    owner.stop,
+                )?;
+                owner
+                    .trace
+                    .phase(super::bootstrap::Phase::FilesystemInitialize);
+            }
+            for name in ["home", "output"] {
+                admit.lock().map_err(Error::internal)?(5120)?;
+                private_dir(&data.join(name)).await?;
+            }
+            if workspace_target.try_exists()? {
+                tokio::fs::remove_dir_all(&workspace_target).await?;
+            }
+            tokio::fs::rename(staged.join("workspaces"), &workspace_target).await?;
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(error) = prepared {
+            // Admission counts retained quota before it can enter this
+            // function again. Release only this unpublished seed now.
+            tokio::fs::remove_dir_all(&staged).await?;
+            return Err(error);
+        }
+        let marker = data.join(".cairn-seed-complete");
+        let publication = async {
+            let trace = owner.as_ref().map(|owner| owner.trace);
+            if let Some(trace) = trace {
+                trace.phase(super::bootstrap::Phase::SeedWriteback);
+            }
+            workspace::sync_directories(&data, trace).await?;
+            admit.lock().map_err(Error::internal)?(5120)?;
+            // Only a durable seed may suppress extraction after a crash.
+            sync_opened(writeback).await?;
+            atomic_write(&marker, run.as_bytes()).await
+        }
+        .await;
+        if let Err(error) = publication {
+            // A parent sync may fail after the marker became visible. Never
+            // remove its workspace in that case, or when visibility is unknown.
+            if !marker.try_exists()? {
+                tokio::fs::remove_dir_all(&workspace_target).await?;
+                tokio::fs::remove_dir_all(&staged).await?;
+            }
+            return Err(error);
+        }
+        tokio::fs::remove_dir_all(staged).await?;
+    }
+    atomic_write(&root.join("block-initialized"), b"1").await?;
+    atomic_write(&root.join("initialized"), b"1").await?;
+    // The native host supervisor keeps the release this names installed.
+    atomic_write(
+        &root.join("runtime.json"),
+        &serde_json::to_vec(&format(plan))?,
+    )
+    .await?;
+    tokio::fs::remove_file(root.join("block-seeding")).await?;
+    // Pins protect an archive only until the private disk is durably complete.
+    // Retaining them for every conversation would prevent cache reclamation.
+    if plan["nativeProjectArchives"].is_array() {
+        let seed = crate::microvm::plan::Plan::new(plan.clone());
+        if let Some(source) = seed
+            .imports()
+            .find(|import| import.target == text(plan, "projectRoot"))
+            && let Some(parent) = source.source.parent()
+        {
+            match tokio::fs::remove_dir_all(parent.join("project-archives")).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn free_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(Error::internal)?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
 
 pub(crate) const STORAGE: &str = "local-directory-v1";
 
@@ -27,15 +284,12 @@ pub struct Volume {
     state: PathBuf,
     pub stop: CancellationToken,
     paused: AtomicBool,
+    pause_pending: AtomicBool,
     pressure: AtomicU8,
     observed: AtomicU64,
 }
 
 impl Volume {
-    pub fn activate_attempt(&self, attempt: &str) -> Result<()> {
-        crate::validation::uuid(attempt)
-    }
-
     pub fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::Release);
     }
@@ -53,6 +307,16 @@ impl Volume {
 
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_pause_pending(&self, pending: bool) {
+        self.pause_pending.store(pending, Ordering::Release);
+    }
+
+    pub(super) fn blocks_control(&self) -> bool {
+        self.pause_pending.load(Ordering::Acquire)
+            || self.paused()
+            || matches!(self.cpu_pause_reason(), Ok(Some(_)))
     }
 
     pub fn limit_backing(&self, bytes: u64) -> Result<()> {
@@ -98,7 +362,7 @@ pub struct Mounted {
 }
 
 impl Mounted {
-    pub async fn grow(&mut self, bytes: u64) -> Result<bool> {
+    pub async fn grow(&mut self, bytes: u64) -> Result<()> {
         if self.aborted || self.volume.stop.is_cancelled() {
             return Err(Error::unavailable("Native directory is closing."));
         }
@@ -114,7 +378,7 @@ impl Mounted {
         )
         .await?;
         self.filesystem.store(bytes, Ordering::Release);
-        Ok(true)
+        Ok(())
     }
 
     pub async fn close(&mut self) -> Result<Completion> {
@@ -122,7 +386,7 @@ impl Mounted {
         let completion = if self.aborted {
             Completion::Aborted
         } else {
-            match block::sync_io(&self.volume.root).await {
+            match sync_io(&self.volume.root).await {
                 Ok(()) => Completion::Flushed,
                 Err(error) if matches!(error.raw_os_error(), Some(libc::EROFS | libc::EIO)) => {
                     tracing::error!(%error, "Fenced native directory flush failed; retaining the filesystem crash prefix");
@@ -159,9 +423,36 @@ impl Mounted {
 
 pub async fn exists(state: &Path, run: &str) -> Result<bool> {
     let directory = environment::directory(state, run)?;
-    Ok(directory.join("directory.json").exists()
-        || storage::runtime::exists(&directory)
-        || storage::bootstrap::resize_source(&directory)?.is_some())
+    Ok(directory.join("directory.json").exists())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveSeed {
+    New,
+    Extract,
+    Retained,
+}
+
+/// Directory publication can precede extraction on the cold path, or follow
+/// a complete private base clone. Only a new directory can claim a base.
+pub(crate) async fn archive_seed(state: &Path, run: &str) -> Result<ArchiveSeed> {
+    if workspace::directory(state, run)?
+        .join("block-initialized")
+        .try_exists()?
+    {
+        return Ok(ArchiveSeed::Retained);
+    }
+    if !exists(state, run).await? {
+        return Ok(ArchiveSeed::New);
+    }
+    if view(state, run)?
+        .data
+        .join(".cairn-seed-complete")
+        .try_exists()?
+    {
+        return Ok(ArchiveSeed::Retained);
+    }
+    Ok(ArchiveSeed::Extract)
 }
 
 pub async fn mount(
@@ -183,35 +474,24 @@ pub async fn mount(
     let workload = workspace::workload(state, run)?;
     workspace::require_no_mounts(&workload)?;
     let saved = environment::directory(state, run)?;
-    if !saved.join("directory.json").exists()
-        && storage::bootstrap::resize_source(&saved)?.is_some()
-    {
-        let lease = environment::lock(state, run, DISK_BUSY).await?;
-        storage::bootstrap::recover_resize_source(&lease.directory, &plan["storage"], "native")
-            .await?;
-    }
     if saved.join("directory.json").exists() && root.join("block-initialized").exists() {
         require_retained_tree(&workload)?;
     }
-    if !saved.join("directory.json").exists() && storage::runtime::exists(&saved) {
-        private_dir(&workload).await?;
-        migrate(state, run, plan, stop, &root).await?;
-    }
     let owner = environment::ownership(state, run, DISK_BUSY).await?;
     let physical = crate::file_lock::exclusive(&owner.directory.join("lock"), DISK_BUSY)?;
-    if owner.directory.join("directory.json").exists() {
-        settle_conversion_cleanup(&owner.directory, &root, &workload).await?;
-    }
     if root.join("block-initialized").exists() && !owner.directory.join("directory.json").exists() {
         return Err(Error::conflict(
-            "Native journal is missing; recover or expire the environment explicitly before starting a new one.",
+            "Native directory metadata is missing; recover or expire the environment explicitly before starting a new one.",
         ));
     }
     let runtime = format(plan);
     let marker = owner.directory.join("directory.json");
     if marker.exists() {
         let previous: Value = serde_json::from_slice(&tokio::fs::read(&marker).await?)?;
-        if !same_format(&previous, &runtime) {
+        if ["backend", "storage", "os", "arch"]
+            .iter()
+            .any(|key| previous[*key] != runtime[*key])
+        {
             return Err(Error::conflict("Native directory platform changed."));
         }
     }
@@ -233,15 +513,7 @@ pub async fn mount(
         ));
     }
     quota::prepare(state, &workload, bytes).await?;
-    let data = workload.join("data");
-    private_dir(&data).await?;
-    let view = block::View {
-        home: data.join("home"),
-        workspace: data.join("workspaces"),
-        output: data.join("output"),
-        filesystems: vec![data],
-    };
-    atomic_write(&root.join("view.json"), &serde_json::to_vec(&view)?).await?;
+    private_dir(&workload.join("data")).await?;
     publish_format(&owner.directory, &root, plan, bytes).await?;
     if !root.join("block-initialized").exists() {
         atomic_write(&root.join("block-seeding"), b"1").await?;
@@ -252,6 +524,7 @@ pub async fn mount(
             state: state.to_owned(),
             stop: CancellationToken::new(),
             paused: AtomicBool::new(false),
+            pause_pending: AtomicBool::new(false),
             pressure: AtomicU8::new(2),
             observed: AtomicU64::new(crate::nodes::boot_ms()),
         }),
@@ -272,392 +545,37 @@ pub(super) fn format(plan: &Value) -> Value {
     })
 }
 
-pub(super) fn same_format(stored: &Value, expected: &Value) -> bool {
-    ["backend", "storage", "os", "arch"]
-        .into_iter()
-        .all(|key| stored[key] == expected[key])
-}
-
 /// Caller owns the environment lease, and data publication is already durable.
-/// The authoritative marker is synced before secondary records, so interrupted
-/// publication is recognized as this format and can reconstruct those records.
+/// The format marker, which every reader finds in the environment directory,
+/// is synced before the allowance it records, so an interrupted publication
+/// is recognized as this format and can record the allowance again.
 pub(super) async fn publish_format(
     directory: &Path,
     root: &Path,
     plan: &Value,
     bytes: u64,
 ) -> Result<()> {
-    let encoded = serde_json::to_vec(&format(plan))?;
     tokio::fs::File::open(root).await?.sync_all().await?;
     tokio::fs::File::open(root.parent().unwrap())
         .await?
         .sync_all()
         .await?;
-    atomic_write(&directory.join("directory.json"), &encoded).await?;
+    atomic_write(
+        &directory.join("directory.json"),
+        &serde_json::to_vec(&format(plan))?,
+    )
+    .await?;
     tokio::fs::File::open(directory).await?.sync_all().await?;
     tokio::fs::File::open(directory.parent().unwrap())
         .await?
         .sync_all()
         .await?;
-    atomic_write(&directory.join("runtime.json"), &encoded).await?;
     atomic_write(
         &directory.join("directory-limit"),
         bytes.to_string().as_bytes(),
     )
     .await?;
-    atomic_write(&root.join("directory.json"), &encoded).await?;
     tokio::fs::File::open(directory).await?.sync_all().await?;
-    tokio::fs::File::open(root).await?.sync_all().await?;
-    Ok(())
-}
-
-async fn migrate(
-    state: &Path,
-    run: &str,
-    plan: &Value,
-    stop: &CancellationToken,
-    root: &Path,
-) -> Result<()> {
-    let workload = workspace::workload(state, run)?;
-    let staging = workload.join("directory-conversion");
-    let marker = root.join("directory-conversion-verified");
-    if marker.exists() {
-        quota::usage(&workload)?;
-        let proof = read_conversion_proof(root).await?;
-        let target = if staging.exists() {
-            staging.clone()
-        } else {
-            workload.join("data")
-        };
-        verify_conversion_target(&target, &proof).await?;
-    }
-    if !marker.exists() {
-        if staging.exists() {
-            tokio::fs::remove_dir_all(&staging).await?;
-        }
-        let namespace = storage::ublk::BackendNamespace::create(state)?;
-        let mut legacy = block::mount(state, run, plan, stop, &namespace, None).await?;
-        let copied = async {
-            let requested = plan["resources"]["diskMiB"].as_u64()
-                .ok_or_else(|| Error::bad("Missing native allowance."))? * super::disk::MIB;
-            let original = storage::LazyDisk::geometry(&environment::directory(state, run)?.join("lazy"))?;
-            if requested < original {
-                return Err(Error::conflict("Native conversion cannot shrink its retained allowance."));
-            }
-            let source = root.join("data");
-            let measured = source.clone();
-            let required = tokio::task::spawn_blocking(move || super::bases::clone_footprint(&measured))
-                .await.map_err(Error::internal)??;
-            let fallback = storage::policy::for_node(&plan["storage"]["policy"])?;
-            check_copy_headroom(state, required, &fallback, 0, None).await?;
-            quota::prepare(
-                state,
-                &workload,
-                plan["resources"]["diskMiB"]
-                    .as_u64()
-                    .ok_or_else(|| Error::bad("Missing native allowance."))?
-                    * super::disk::MIB,
-            )
-            .await?;
-            private_dir(&staging).await?;
-            let capacity = CopyCapacity::new(state, &workload, required, fallback);
-            // A different filesystem: copy and checksum every byte.
-            copy_verified_with_capacity(&source, &staging, stop, Some(&capacity), false).await?;
-            // Verify the final allocated total as well as the kernel-enforced
-            // copy. Keep the old journal intact if the grant is insufficient.
-            let allowance = plan["resources"]["diskMiB"].as_u64().unwrap() * super::disk::MIB;
-            if quota::usage(&workload)? > allowance {
-                return Err(Error::conflict("Legacy native data exceeds its migration allowance; increase the grant before conversion."));
-            }
-            capture_conversion_proof(&staging).await
-        }
-        .await;
-        legacy.close().await?;
-        drop(legacy);
-        let proof = match copied {
-            Ok(proof) => proof,
-            Err(error) => {
-                // No writer was admitted to this uncommitted private tree.
-                // The monitored rsync group has settled before returning here.
-                workspace::require_no_mounts(&staging)?;
-                if staging.exists() {
-                    tokio::fs::remove_dir_all(&staging).await?;
-                }
-                tokio::fs::File::open(&workload).await?.sync_all().await?;
-                return Err(error);
-            }
-        };
-        atomic_write(&marker, &serde_json::to_vec(&proof)?).await?;
-    }
-    let owner = environment::lock(state, run, DISK_BUSY).await?;
-    quota::usage(&workload)?;
-    let proof = read_conversion_proof(root).await?;
-    let target = if staging.exists() {
-        staging.clone()
-    } else {
-        workload.join("data")
-    };
-    verify_conversion_target(&target, &proof).await?;
-    if staging.exists() {
-        let data = workload.join("data");
-        if data.exists() {
-            tokio::fs::remove_dir(&data).await?;
-        }
-        tokio::fs::rename(&staging, &data).await?;
-        tokio::fs::File::open(&workload).await?.sync_all().await?;
-        tokio::fs::File::open(root).await?.sync_all().await?;
-    }
-    retire_legacy_temporary(root).await?;
-    let _replacement = storage::runtime::replacement(&owner.directory).await?;
-    atomic_write(&owner.directory.join("directory.json"), &serde_json::to_vec(&json!({
-        "backend": "native", "storage": STORAGE, "os": "linux", "arch": "x86_64", "runtimeId": plan["runtimeId"]
-    }))?).await?;
-    tokio::fs::remove_dir_all(owner.directory.join("lazy")).await?;
-    tokio::fs::File::open(&owner.directory)
-        .await?
-        .sync_all()
-        .await?;
-    remove_conversion_proof(root).await?;
-    cleanup_legacy_directories(state, run).await?;
-    Ok(())
-}
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct ConversionProof {
-    version: u8,
-    filesystem: Vec<u8>,
-    inode: u64,
-    digest: String,
-}
-
-async fn read_conversion_proof(root: &Path) -> Result<ConversionProof> {
-    let bytes = tokio::fs::read(root.join("directory-conversion-verified")).await?;
-    let proof: ConversionProof = serde_json::from_slice(&bytes).map_err(|_| {
-        Error::conflict(
-            "Native conversion verification metadata is unsupported; both sources were retained.",
-        )
-    })?;
-    if proof.version != 1 || proof.digest.len() != 64 {
-        return Err(Error::conflict(
-            "Native conversion verification metadata is unsupported.",
-        ));
-    }
-    Ok(proof)
-}
-
-async fn remove_conversion_proof(root: &Path) -> Result<()> {
-    tokio::fs::remove_file(root.join("directory-conversion-verified")).await?;
-    tokio::fs::File::open(root).await?.sync_all().await?;
-    Ok(())
-}
-
-async fn settle_conversion_cleanup(saved: &Path, root: &Path, workload: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let legacy = saved.join("lazy");
-    let still_retained = legacy.try_exists()?;
-    if !still_retained && !root.join("directory-conversion-verified").try_exists()? {
-        return Ok(());
-    }
-
-    quota::usage(workload)?;
-    let target = workload.join("data");
-    let proof = read_conversion_proof(root).await?;
-    let _replacement = if still_retained {
-        // Destroying the old journal requires the complete byte proof.
-        verify_conversion_target(&target, &proof).await?;
-        let replacement = storage::runtime::replacement(saved).await?;
-        tokio::fs::remove_dir_all(legacy).await?;
-        Some(replacement)
-    } else {
-        // The format was published and the old journal removed. The mounted
-        // tree may already contain subsequent writes. Confirm its identity
-        // without requiring its former contents before retiring the receipt.
-        require_retained_tree(workload)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(target)?;
-        if file.metadata()?.ino() != proof.inode || quota::pool_identity(&file)? != proof.filesystem
-        {
-            return Err(Error::conflict(
-                "Native conversion replacement changed; the verification receipt was retained.",
-            ));
-        }
-        None
-    };
-
-    // Make the journal's absence durable before making the proof dispensable.
-    tokio::fs::File::open(saved).await?.sync_all().await?;
-    remove_conversion_proof(root).await
-}
-
-async fn verify_conversion_target(target: &Path, expected: &ConversionProof) -> Result<()> {
-    let current = capture_conversion_proof(target).await?;
-    if current != *expected {
-        return Err(Error::conflict(
-            "Native conversion replacement changed or is missing; legacy source retained.",
-        ));
-    }
-    Ok(())
-}
-
-async fn capture_conversion_proof(target: &Path) -> Result<ConversionProof> {
-    let target = target.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<ConversionProof> {
-        use std::os::{
-            fd::AsRawFd,
-            unix::fs::{MetadataExt, OpenOptionsExt},
-        };
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&target)?;
-        for name in ["home", "workspaces", "output"] {
-            let metadata = std::fs::symlink_metadata(target.join(name))?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(Error::conflict(
-                    "Native conversion replacement is incomplete; legacy source retained.",
-                ));
-            }
-        }
-        let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", file.as_raw_fd()));
-        let digest = conversion_digest(&pinned)?;
-        let metadata = file.metadata()?;
-        Ok(ConversionProof {
-            version: 1,
-            // Same stable identity as the quota owner record, also across reboots of
-            // an XFS pool whose device number can change.
-            filesystem: quota::pool_identity(&file)?,
-            inode: metadata.ino(),
-            digest,
-        })
-    })
-    .await
-    .map_err(Error::internal)?
-}
-
-fn conversion_digest(root: &Path) -> std::io::Result<String> {
-    use std::{
-        io::Read,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
-    let mut pending = vec![root.to_owned()];
-    let mut hash = blake3::Hasher::new();
-    while let Some(path) = pending.pop() {
-        let metadata = if path == root {
-            std::fs::metadata(&path)?
-        } else {
-            std::fs::symlink_metadata(&path)?
-        };
-        let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
-        let name = relative.as_os_str().as_encoded_bytes();
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name);
-        for value in [
-            metadata.mode() as u64,
-            metadata.uid() as u64,
-            metadata.gid() as u64,
-            metadata.nlink(),
-            metadata.rdev(),
-            metadata.len(),
-            metadata.mtime() as u64,
-            metadata.mtime_nsec() as u64,
-        ] {
-            hash.update(&value.to_le_bytes());
-        }
-        if metadata.is_dir() {
-            let mut entries = std::fs::read_dir(&path)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            entries.sort();
-            pending.extend(entries.into_iter().rev());
-        } else if metadata.is_file() {
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
-            let current = file.metadata()?;
-            if !current.is_file()
-                || (current.dev(), current.ino()) != (metadata.dev(), metadata.ino())
-            {
-                return Err(std::io::Error::other(
-                    "Native conversion entry changed during verification",
-                ));
-            }
-            let mut bytes = [0; 131072];
-            loop {
-                let count = file.read(&mut bytes)?;
-                if count == 0 {
-                    break;
-                }
-                hash.update(&bytes[..count]);
-            }
-        } else if metadata.file_type().is_symlink() {
-            hash.update(std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
-        }
-        hash_conversion_attributes(&path, &mut hash)?;
-    }
-    Ok(hash.finalize().to_hex().to_string())
-}
-
-fn hash_conversion_attributes(path: &Path, hash: &mut blake3::Hasher) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let length = unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
-    if length < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if length > 1024 * 1024 {
-        return Err(std::io::Error::other(
-            "Native conversion attribute list exceeds bound",
-        ));
-    }
-    let mut names = vec![0_u8; length as usize];
-    if length != 0
-        && unsafe { libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len()) }
-            != length
-    {
-        return Err(std::io::Error::other(
-            "Native conversion attributes changed during verification",
-        ));
-    }
-    let mut names = names
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>();
-    names.sort();
-    for name in names {
-        let attribute = std::ffi::CString::new(name)?;
-        let length =
-            unsafe { libc::lgetxattr(path.as_ptr(), attribute.as_ptr(), std::ptr::null_mut(), 0) };
-        if length < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if length > 1024 * 1024 {
-            return Err(std::io::Error::other(
-                "Native conversion attribute exceeds bound",
-            ));
-        }
-        let mut value = vec![0_u8; length as usize];
-        if unsafe {
-            libc::lgetxattr(
-                path.as_ptr(),
-                attribute.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-            )
-        } != length
-        {
-            return Err(std::io::Error::other(
-                "Native conversion attribute changed during verification",
-            ));
-        }
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name);
-        hash.update(&(value.len() as u64).to_le_bytes());
-        hash.update(&value);
-    }
     Ok(())
 }
 
@@ -754,7 +672,6 @@ async fn check_copy_headroom(
     let fallback = fallback.clone();
     let own = own.map(Path::to_owned);
     let sample = tokio::task::spawn_blocking(move || -> Result<()> {
-        let pending = storage::cache::pending_write_bytes();
         let physical = super::disk::data_pool_headroom(&state, &fallback, own.as_deref())?;
         let shared = match std::fs::read(state.join(crate::microvm::budget::FILE)) {
             Ok(bytes) => {
@@ -762,9 +679,7 @@ async fn check_copy_headroom(
                 crate::microvm::budget::invalidate_disk_usage(&state)?;
                 let used =
                     crate::microvm::budget::committed_disk_bytes(&state)?.saturating_sub(reserved);
-                (budget.limits.disk_mi_b * super::disk::MIB)
-                    .saturating_sub(used)
-                    .saturating_sub(pending)
+                (budget.limits.disk_mi_b * super::disk::MIB).saturating_sub(used)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => u64::MAX,
             Err(error) => return Err(error.into()),
@@ -872,7 +787,7 @@ async fn copy_verified_with_capacity(
     // The copy's final capacity check has just run; the verifier allocates
     // nothing, and is still monitored and checked when it finishes.
     verify_copy_with_capacity(source, target, stop, capacity, !reflink, false).await?;
-    block::sync_opened(barrier).await.map_err(Into::into)
+    sync_opened(barrier).await.map_err(Into::into)
 }
 
 pub(super) async fn verify_copy(
@@ -1072,36 +987,67 @@ fn copy_group_remaining(leader: u32) -> std::io::Result<usize> {
     Ok(remaining)
 }
 
-pub async fn status(state: &Path, run: &str) -> Result<Value> {
-    let directory = environment::directory(state, run)?;
-    if !directory.join("directory.json").exists() {
-        if storage::bootstrap::resize_source(&directory)?.is_some() {
-            return Ok(json!({ "mode": "native", "availability": "available",
-                "storage": "legacy-resize-source", "paused": false,
-                "localBytes": crate::microvm::budget::allocated(&directory)? }));
-        }
-        return block::status(state, run).await;
+pub async fn status(state: &Path, run: &str) -> Result<DiskStatus> {
+    if !exists(state, run).await? {
+        return Ok(DiskStatus::missing_native_directory());
     }
     let root = workspace::directory(state, run)?;
     let workload = workspace::workload(state, run)?;
     if root.join("block-initialized").exists() && require_retained_tree(&workload).is_err() {
-        // Keep the established availability code for older clients. It now
-        // identifies missing retained native data, not a transport requirement.
-        return Ok(
-            json!({ "mode": "native", "storage": STORAGE, "availability": "unavailable", "reason": super::MISSING_NATIVE_JOURNAL_CODE }),
-        );
+        return Ok(DiskStatus::missing_native_directory());
     }
-    let used = quota::usage(&workload)?;
-    Ok(
-        json!({ "mode": "native", "storage": STORAGE, "availability": "available", "localBytes": used, "activeLocalBytes": used, "paused": false }),
-    )
+    Ok(DiskStatus::available(
+        StorageMode::Native,
+        quota::usage(&workload)?,
+    ))
 }
 
-pub async fn recover_completed(
-    state: &Path,
-    run: &str,
-    attempt_to_record: Option<&str>,
-) -> Result<()> {
+/// Recovery has fenced the interrupted unit and its directory consumers.
+/// Reclaim a disposable first seed before admission charges quota for its
+/// replacement. Never infer that a retained workspace is disposable from
+/// the absence of a success marker alone.
+async fn recover_unpublished_seed(state: &Path, run: &str) -> Result<()> {
+    let control = workspace::directory(state, run)?;
+    let seeding = control.join("block-seeding");
+    if !seeding.try_exists()? {
+        return Ok(());
+    }
+
+    let _lease = environment::lock(state, run, DISK_BUSY).await?;
+    if !seeding.symlink_metadata()?.is_file()
+        || std::fs::read(seeding)? != b"1"
+        || control.join("block-initialized").try_exists()?
+        || control.join("initialized").try_exists()?
+    {
+        return Ok(());
+    }
+
+    let data = view(state, run)?.data;
+    workspace::require_no_mounts(&workspace::workload(state, run)?)?;
+    if !data.symlink_metadata()?.is_dir() {
+        return Err(Error::conflict("Invalid native seed directory."));
+    }
+    let staged = data.join(".cairn-initial-seed");
+    if !staged.try_exists()? || !staged.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+    match data.join(".cairn-seed-complete").symlink_metadata() {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // The staging directory survives the rename until after publication.
+    // Keep it as evidence until cleanup of the renamed copy is durable.
+    let directory = tokio::fs::File::open(&data).await?;
+    remove_temporary(&data.join("workspaces")).await?;
+    directory.sync_all().await?;
+    remove_temporary(&staged).await?;
+    directory.sync_all().await?;
+    Ok(())
+}
+
+pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result<()> {
     if environment::directory(state, run)?
         .join("directory.json")
         .exists()
@@ -1110,39 +1056,45 @@ pub async fn recover_completed(
         let workload = workspace::workload(state, run)?;
         if workload.exists() && !root.join("quota-retirement.json").exists() {
             super::systemd::directory_consumers::stop(&workload).await?;
+            recover_unpublished_seed(state, run).await?;
         }
         if workload.exists() {
-            block::sync(&workload).await?;
+            sync(&workload).await?;
         }
         // Recovery must settle the same temporary resources as normal close
         // before startup acknowledges this execution and removes its retry flag.
         retire_temporary(&workload, &root).await?;
-        if let Some(attempt) = attempt_to_record {
-            atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
-        }
+        atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
         tokio::fs::File::open(&root).await?.sync_all().await?;
         return Ok(());
     }
-    block::recover_completed(state, run, attempt_to_record).await
+    Ok(())
 }
 
-pub async fn action(state: &Path, run: &str, delete: bool) -> Result<Vec<String>> {
+pub async fn delete(state: &Path, run: &str) -> Result<()> {
     super::cleanup::check(state, run)?;
     let lease = environment::lock(state, run, DISK_BUSY).await?;
-    if delete {
-        cleanup_legacy_directories(state, run).await?;
-        let root = workspace::directory(state, run)?;
-        let workload = workspace::workload(state, run)?;
-        if workload.exists()
-            && root.join("quota-owner.json").exists()
-            && !root.join("quota-retirement.json").exists()
-        {
-            super::systemd::directory_consumers::stop(&workload).await?;
-        }
-        super::spares::settle_for_retirement(state, run).await?;
-        quota::retire(&root).await?;
+    let root = workspace::directory(state, run)?;
+    let workload = workspace::workload(state, run)?;
+    if workload.exists()
+        && root.join("quota-owner.json").exists()
+        && !root.join("quota-retirement.json").exists()
+    {
+        super::systemd::directory_consumers::stop(&workload).await?;
     }
-    block::action_locked(&lease.directory, delete).await
+    super::spares::settle_for_retirement(state, run).await?;
+    quota::retire(&root).await?;
+    let mut entries = tokio::fs::read_dir(&lease.directory).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if !environment::retained(&entry.file_name()) {
+            remove_temporary(&entry.path()).await?;
+        }
+    }
+    tokio::fs::File::open(&lease.directory)
+        .await?
+        .sync_all()
+        .await?;
+    Ok(())
 }
 
 pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64)> {
@@ -1161,69 +1113,9 @@ pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64)> {
     .map_err(Error::internal)?
 }
 
-/// The workload quota includes managed temporary files, while control metadata
-/// remains writable after ENOSPC/EDQUOT. Legacy fixtures retain their old path.
-pub async fn temporary(state: &Path, run: &str) -> Result<PathBuf> {
-    let root = workspace::directory(state, run)?;
-    let workload = workspace::workload(state, run)?;
-    Ok(if workload.is_dir() {
-        workload.join("tmp")
-    } else {
-        root.join("tmp")
-    })
-}
-
-async fn cleanup_legacy_directories(state: &Path, run: &str) -> Result<()> {
-    let base = state.join("native-block");
-    match tokio::fs::symlink_metadata(&base).await {
-        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-            return Err(Error::conflict(
-                "Legacy attachment namespace is not an owned directory.",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
-    let directory = base.join(run);
-    let metadata = match tokio::fs::symlink_metadata(&directory).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A retry may have found an unlink that has yet to reach disk.
-            tokio::fs::File::open(base).await?.sync_all().await?;
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(Error::conflict(
-            "Legacy attachment directory is not an owned directory.",
-        ));
-    }
-    workspace::require_no_mounts(&directory)?;
-    let jail = directory.join("root");
-    for path in [&jail, &directory] {
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-                return Err(Error::conflict(
-                    "Unrecognized legacy attachment alias; cleanup retained for recovery.",
-                ));
-            }
-            Ok(_) => {
-                if path == &jail {
-                    block::retire_orphaned_attachment(state, run, &jail).await?;
-                }
-                tokio::fs::remove_dir(path).await.map_err(|error| {
-                    tracing::warn!(run, path = %path.display(), %error, "Native legacy directory could not be retired");
-                    error
-                })?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    tokio::fs::File::open(base).await?.sync_all().await?;
-    Ok(())
+/// Managed temporary files share the workload's quota.
+pub fn temporary(state: &Path, run: &str) -> Result<PathBuf> {
+    Ok(workspace::workload(state, run)?.join("tmp"))
 }
 
 async fn retire_temporary(workload: &Path, control: &Path) -> Result<()> {
@@ -1233,24 +1125,7 @@ async fn retire_temporary(workload: &Path, control: &Path) -> Result<()> {
     if workload.exists() {
         tokio::fs::File::open(workload).await?.sync_all().await?;
     }
-    retire_legacy_temporary(control).await?;
     remove_temporary(&control.join("docker-runtime")).await?;
-    tokio::fs::File::open(control).await?.sync_all().await?;
-    Ok(())
-}
-
-async fn retire_legacy_temporary(control: &Path) -> Result<()> {
-    let temporary = control.join("tmp");
-    match tokio::fs::symlink_metadata(&temporary).await {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            super::systemd::directory_consumers::require_unused_legacy_temporary(&temporary)
-                .await?;
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    remove_temporary(&temporary).await?;
     tokio::fs::File::open(control).await?.sync_all().await?;
     Ok(())
 }
@@ -1295,7 +1170,6 @@ pub(super) fn require_fresh(saved: &Path, control: &Path, workload: &Path) -> Re
         "initialized",
         "block-initialized",
         "block-seeding",
-        "block-restore.pending.json",
     ] {
         match control.join(name).symlink_metadata() {
             Ok(_) => {
@@ -1356,6 +1230,31 @@ pub(super) fn require_retained_tree(workload: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn work_pool_protected(state: &Path) -> Result<bool> {
+    let (free, reserve) = work_pool_headroom(state)?;
+    Ok(free <= reserve)
+}
+
+pub(super) fn work_pool_headroom(state: &Path) -> Result<(u64, u64)> {
+    // Project statfs can report a virtual quota. Observe the whole
+    // pool here; the independent capacity monitor handles task limits.
+    let pool = workspace::data_root(state);
+    if super::disk::active_allowances_only(state) {
+        let (_, free) = storage::policy::physical_space(&pool)?;
+        return Ok((free, super::disk::METADATA_RESERVE));
+    }
+    let (total, free) = storage::policy::space(&pool)?;
+    let policy = match std::fs::read(state.join("storage-policy.json")) {
+        Ok(bytes) => crate::storage::policy::saved(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            storage::policy::Policy::default()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let reserve = super::disk::physical_reserve(state, &pool, &policy, total);
+    Ok((free, reserve.max(super::disk::MIB)))
+}
+
 fn observe(volume: std::sync::Weak<Volume>) {
     tokio::spawn(async move {
         loop {
@@ -1365,25 +1264,7 @@ fn observe(volume: std::sync::Weak<Volume>) {
             let state = current.state.clone();
             let stop = current.stop.clone();
             drop(current);
-            let sample = tokio::task::spawn_blocking(move || -> Result<bool> {
-                // Project statfs can report a virtual quota. Observe the whole
-                // pool here; the independent capacity monitor handles task limits.
-                let pool = workspace::data_root(&state);
-                if super::disk::active_allowances_only(&state) {
-                    let (_, free) = storage::policy::physical_space(&pool)?;
-                    return Ok(free <= super::disk::METADATA_RESERVE);
-                }
-                let (total, free) = storage::policy::space(&pool)?;
-                let policy = match std::fs::read(state.join("storage-policy.json")) {
-                    Ok(bytes) => storage::policy::from_persisted(&bytes)?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        storage::policy::Policy::default()
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                let reserve = super::disk::physical_reserve(&state, &pool, &policy, total);
-                Ok(free <= reserve.max(super::disk::MIB))
-            });
+            let sample = tokio::task::spawn_blocking(move || work_pool_protected(&state));
             let result = tokio::select! {
                 () = stop.cancelled() => return,
                 result = sample => result,
@@ -1413,6 +1294,68 @@ fn observe(volume: std::sync::Weak<Volume>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_seed_recovery_frees_the_replacement_allowance_only_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        for (renamed, committed) in [(false, false), (true, false), (true, true)] {
+            let run = crate::config::id();
+            let root = workspace::directory(state, &run).unwrap();
+            let data = view(state, &run).unwrap().data;
+            let staged = data.join(".cairn-initial-seed");
+            private_dir(&root).await.unwrap();
+            private_dir(&staged).await.unwrap();
+            let files = if renamed {
+                data.join("workspaces")
+            } else {
+                staged.join("workspaces")
+            };
+            private_dir(&files).await.unwrap();
+            let incoming = 600 * 1024;
+            let allowance = 1024 * 1024;
+            std::fs::write(files.join("project"), vec![1; incoming as usize]).unwrap();
+            std::fs::write(root.join("block-seeding"), b"1").unwrap();
+            if committed {
+                std::fs::write(data.join(".cairn-seed-complete"), &run).unwrap();
+            }
+            assert!(workspace::bytes(&data).await.unwrap() + incoming > allowance);
+            let owner = environment::lock(state, &run, DISK_BUSY).await.unwrap();
+            assert!(recover_unpublished_seed(state, &run).await.is_err());
+            assert!(files.join("project").exists());
+            drop(owner);
+            recover_unpublished_seed(state, &run).await.unwrap();
+            recover_unpublished_seed(state, &run).await.unwrap();
+            assert_eq!(files.join("project").exists(), committed);
+            if !committed {
+                assert!(workspace::bytes(&data).await.unwrap() + incoming <= allowance);
+            }
+        }
+    }
+
+    #[test]
+    fn control_waits_for_confirmed_thaw_after_the_pressure_signal_clears() {
+        let volume = Volume {
+            root: PathBuf::new(),
+            state: PathBuf::new(),
+            stop: CancellationToken::new(),
+            paused: AtomicBool::new(false),
+            pause_pending: AtomicBool::new(false),
+            pressure: AtomicU8::new(0),
+            observed: AtomicU64::new(crate::nodes::boot_ms()),
+        };
+        assert!(!volume.blocks_control());
+        volume.set_pause_pending(true);
+        assert!(volume.blocks_control());
+        volume.set_paused(true);
+        volume.set_pause_pending(false);
+        assert!(volume.blocks_control());
+        volume.pressure.store(2, Ordering::Release);
+        volume.set_paused(false);
+        assert!(volume.blocks_control());
+        volume.pressure.store(0, Ordering::Release);
+        assert!(!volume.blocks_control());
+    }
 
     #[tokio::test]
     async fn shared_copy_headroom_honors_a_peer_reservation_before_bytes_arrive() {
@@ -1812,169 +1755,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversion_proof_survives_rename_and_refuses_changed_or_missing_replacements() {
-        let fixture = tempfile::tempdir().unwrap();
-        let staging = fixture.path().join("staging");
-        for name in ["home", "workspaces", "output"] {
-            private_dir(&staging.join(name)).await.unwrap();
-        }
-        tokio::fs::write(staging.join("workspaces/saved"), b"original user work")
-            .await
-            .unwrap();
-        std::os::unix::fs::symlink("saved", staging.join("workspaces/alias")).unwrap();
-        let fifo = std::ffi::CString::new(
-            staging
-                .join("workspaces/pipe")
-                .as_os_str()
-                .as_encoded_bytes(),
-        )
-        .unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let proof = capture_conversion_proof(&staging).await.unwrap();
-        verify_conversion_target(&staging, &proof).await.unwrap();
-        let data = fixture.path().join("data");
-        tokio::fs::rename(&staging, &data).await.unwrap();
-        verify_conversion_target(&data, &proof).await.unwrap();
-        let file =
-            std::ffi::CString::new(data.join("workspaces/saved").as_os_str().as_encoded_bytes())
-                .unwrap();
-        let attribute = c"user.cairn-conversion-test";
-        assert_eq!(
-            unsafe {
-                libc::lsetxattr(
-                    file.as_ptr(),
-                    attribute.as_ptr(),
-                    b"changed".as_ptr().cast(),
-                    7,
-                    0,
-                )
-            },
-            0
-        );
-        assert!(verify_conversion_target(&data, &proof).await.is_err());
-        assert_eq!(
-            unsafe { libc::lremovexattr(file.as_ptr(), attribute.as_ptr()) },
-            0
-        );
-        verify_conversion_target(&data, &proof).await.unwrap();
-        tokio::fs::write(data.join("workspaces/saved"), b"changed user work")
-            .await
-            .unwrap();
-        assert!(verify_conversion_target(&data, &proof).await.is_err());
-        tokio::fs::remove_dir_all(&data).await.unwrap();
-        assert!(verify_conversion_target(&data, &proof).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn missing_verified_conversion_output_never_erases_its_legacy_source() {
-        let state = tempfile::tempdir().unwrap();
-        let run = crate::config::id();
-        let root = workspace::directory(state.path(), &run).unwrap();
-        let source = environment::directory(state.path(), &run).unwrap();
-        private_dir(&root).await.unwrap();
-        private_dir(&source.join("lazy")).await.unwrap();
-        let retained = source.join("lazy/journal-v2.sqlite");
-        tokio::fs::write(&retained, b"retained legacy source bytes")
-            .await
-            .unwrap();
-        atomic_write(&root.join("directory-conversion-verified"), b"1")
-            .await
-            .unwrap();
-        let plan = json!({ "runtimeId": "fixture", "resources": { "diskMiB": 128 },
-            "storage": { "owner": run, "policy": { "reserveMiB": 64, "reservePercent": 1 } } });
-        for _ in 0..2 {
-            assert!(
-                mount(state.path(), &run, &plan, &CancellationToken::new())
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                tokio::fs::read(&retained).await.unwrap(),
-                b"retained legacy source bytes"
-            );
-            assert!(!source.join("directory.json").exists());
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires scripts/ci/qualify-native-quota.mjs on its dedicated disposable filesystem"]
-    async fn kernel_missing_conversion_replacement_preserves_original_journal() {
-        assert_eq!(
-            std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
-            Ok("1")
-        );
-        let state = PathBuf::from(std::env::var_os("CAIRN_NATIVE_QUOTA_TEST_STATE").unwrap());
-        quota::require(&state).unwrap();
-        let run = crate::config::id();
-        let root = workspace::directory(&state, &run).unwrap();
-        let workload = workspace::workload(&state, &run).unwrap();
-        let source = environment::directory(&state, &run).unwrap();
-        private_dir(&root).await.unwrap();
-        private_dir(&workload).await.unwrap();
-        let context = json!({ "owner": run, "policy": { "memoryCacheMiB": 4, "reserveMiB": 64, "reservePercent": 1 } });
-        let stop = CancellationToken::new();
-        storage::bootstrap::prepare_native(&source, 128 * super::super::disk::MIB, &context, &stop)
-            .await
-            .unwrap();
-        quota::prepare(&state, &workload, 128 * super::super::disk::MIB)
-            .await
-            .unwrap();
-        let staging = workload.join("directory-conversion");
-        for name in ["home", "workspaces", "output"] {
-            private_dir(&staging.join(name)).await.unwrap();
-        }
-        tokio::fs::write(staging.join("workspaces/saved"), b"user work")
-            .await
-            .unwrap();
-        let proof = capture_conversion_proof(&staging).await.unwrap();
-        atomic_write(
-            &root.join("directory-conversion-verified"),
-            &serde_json::to_vec(&proof).unwrap(),
-        )
-        .await
-        .unwrap();
-        tokio::fs::remove_dir_all(staging).await.unwrap();
-        let plan =
-            json!({ "runtimeId": "fixture", "resources": { "diskMiB": 128 }, "storage": context });
-        assert!(migrate(&state, &run, &plan, &stop, &root).await.is_err());
-        assert!(source.join("lazy/journal-v2.sqlite").exists());
-        assert!(!source.join("directory.json").exists());
-
-        // A crash after the committed conversion removed its old journal
-        // can leave a receipt behind. A subsequent write is retained data.
-        let data = workload.join("data");
-        for name in ["home", "workspaces", "output"] {
-            private_dir(&data.join(name)).await.unwrap();
-        }
-        let saved = data.join("workspaces/saved");
-        tokio::fs::write(&saved, b"original bytes").await.unwrap();
-        let proof = capture_conversion_proof(&data).await.unwrap();
-        let receipt = root.join("directory-conversion-verified");
-        atomic_write(&receipt, &serde_json::to_vec(&proof).unwrap())
-            .await
-            .unwrap();
-        atomic_write(
-            &source.join("directory.json"),
-            &serde_json::to_vec(&format(&plan)).unwrap(),
-        )
-        .await
-        .unwrap();
-        tokio::fs::remove_dir_all(source.join("lazy"))
-            .await
-            .unwrap();
-        tokio::fs::write(&saved, b"later user work").await.unwrap();
-        settle_conversion_cleanup(&source, &root, &workload)
-            .await
-            .unwrap();
-        assert!(!receipt.exists());
-        assert_eq!(tokio::fs::read(&saved).await.unwrap(), b"later user work");
-
-        quota::retire(&root).await.unwrap();
-        let lease = environment::lock(&state, &run, DISK_BUSY).await.unwrap();
-        block::action_locked(&lease.directory, true).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn unsupported_native_sources_without_initialization_hints_are_preserved() {
         for name in ["lazy/payload-1", "lazy/journal-v1.sqlite", "runtime.json"] {
             let state = tempfile::tempdir().unwrap();
@@ -1986,7 +1766,7 @@ mod tests {
                 .await
                 .unwrap();
             let plan = json!({ "runtimeId": "fixture", "resources": { "diskMiB": 64 },
-                "storage": { "owner": run, "policy": { "memoryCacheMiB": 4, "reserveMiB": 64, "reservePercent": 1 } } });
+                "storage": { "owner": run, "policy": { "reserveMiB": 64, "reservePercent": 1 } } });
             for _ in 0..2 {
                 assert!(
                     mount(state.path(), &run, &plan, &CancellationToken::new())
@@ -2039,7 +1819,7 @@ mod tests {
             .unwrap();
         drop(owner);
         let status = status(state.path(), &run).await.unwrap();
-        assert_eq!(status["availability"], "unavailable");
+        assert_eq!(status, DiskStatus::missing_native_directory());
         assert!(!workspace::workload(state.path(), &run).unwrap().exists());
     }
 

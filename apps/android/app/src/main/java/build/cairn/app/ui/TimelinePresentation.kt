@@ -1,6 +1,6 @@
 package build.cairn.app.ui
 
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import build.cairn.app.data.TimelineCard
 import build.cairn.app.data.TimelineNotice
 import build.cairn.contracts.TimelineContent
@@ -47,7 +47,10 @@ internal val TimelineNotice.failed: Boolean
  * A notice card as an activity row of the run log, or the conversation's notice. The source event
  * is kept only as the record a reader can open, never read for meaning.
  */
-internal fun presentNotice(notice: TimelineNotice, source: RunEvent? = null): ActivityPresentation {
+internal fun presentNotice(
+    notice: TimelineNotice,
+    source: ChatEvent? = null,
+): ActivityPresentation {
     val detail = notice.detail.orEmpty()
     val (title, subtitle) =
         when (notice.code) {

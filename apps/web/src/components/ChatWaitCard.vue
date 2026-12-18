@@ -20,6 +20,7 @@ import {
   waitMembers,
   waitOutcome,
   waitProgress,
+  waitResumeView,
   waitTarget,
   wakeTime,
 } from '../chat-wait'
@@ -42,8 +43,9 @@ const props = defineProps<{
   wait: ActivityWait
   /** The conversation's pending wakeup; absent where it is unknown, as in a run's history. */
   live?: LiveWait
+  readOnly?: boolean
 }>()
-const emit = defineEmits<{ pause: [] }>()
+const emit = defineEmits<{ pause: [], resume: [wakeupId: string] }>()
 
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | undefined
@@ -77,12 +79,22 @@ const icons: Record<string, IconName> = {
   group: Layers,
 }
 
+// Its result arrived while the turn that scheduled it still runs: that turn may block it.
+const environmentLost = computed(() => current.value && props.live?.resume?.state === 'environment_lost')
+const accepted = computed(() => current.value && props.live?.resume?.state === 'stopping')
+const resume = computed(() => {
+  const live = props.live?.resume
+  return (pending.value || environmentLost.value || accepted.value) && live && live.wakeupId === wakeup.value?.id
+    ? waitResumeView(live, now.value, paused.value)
+    : null
+})
+
 // A grouped wait lists its conditions: the final results once it ended, else Cairn's progress.
 const groupMode = computed(() => {
   const mode = waitGroup(polled.value?.condition)?.mode ?? observation.value?.mode
   return mode === 'any' || mode === 'all' ? mode : null
 })
-const members = computed(() => groupMode.value ? waitMembers(polled.value, finished.value ? observation.value : undefined) : [])
+const members = computed(() => groupMode.value ? waitMembers(polled.value, finished.value ? observation.value : undefined, environmentLost.value) : [])
 
 // Why the agent waits, shown apart from the status: a long one is clamped so the card stays small.
 const reason = computed(() => wakeup.value?.reason ?? props.wait.reason ?? '')
@@ -110,6 +122,25 @@ const view = computed<{
   title: string
   detail: string
 }>(() => {
+  if (environmentLost.value && resume.value) {
+    const outcome = observation.value ? waitOutcome(observation.value) : null
+    return {
+      tone: 'warning',
+      icon: TriangleAlert,
+      title: resume.value.title,
+      detail: [target.value?.short, outcome?.title, outcome?.detail, resume.value.detail].filter(Boolean).join(' · '),
+    }
+  }
+
+  if (accepted.value && resume.value) {
+    return {
+      tone: paused.value ? 'paused' : 'live',
+      icon: paused.value ? Pause : icons[target.value!.kind]!,
+      title: resume.value.title,
+      detail: resume.value.detail,
+    }
+  }
+
   if (finished.value) {
     if (!wakeup.value?.condition && !observation.value) {
       return {
@@ -155,6 +186,15 @@ const view = computed<{
       icon: Pause,
       title: target.value!.title,
       detail: '',
+    }
+  }
+
+  if (resume.value) {
+    return {
+      tone: resume.value.canResume ? 'warning' : 'live',
+      icon: resume.value.canResume ? TriangleAlert : icons[target.value!.kind]!,
+      title: resume.value.title,
+      detail: [target.value!.short, resume.value.detail].filter(Boolean).join(' · '),
     }
   }
 
@@ -263,7 +303,7 @@ const tones: Record<string, string> = {
           </span>
         </p>
       </div>
-      <div v-if="pending && wakeup" class="shrink-0 text-right">
+      <div v-if="pending && wakeup && !resume" class="shrink-0 text-right">
         <p class="m-0! font-heading text-base font-bold tabular-nums leading-tight text-accent">
           {{ waitCountdown(wakeup, now) }}
         </p>
@@ -294,6 +334,16 @@ const tones: Record<string, string> = {
         :folded="finished && !current"
         :now="now"
       />
+    </div>
+    <div v-if="resume?.canResume && wakeup && !readOnly" class="-mt-1 flex justify-end px-3 pb-2.5">
+      <button
+        type="button"
+        class="flex items-center gap-1.5 rounded-lg bg-accent px-2.5 py-1 text-xs font-semibold text-on-brand hover:opacity-90 disabled:opacity-50"
+        :disabled="live?.busy"
+        @click="emit('resume', wakeup.id)"
+      >
+        <Icon :name="RefreshCw" :size="13" />Stop it and resume
+      </button>
     </div>
     <div v-if="pausable" class="-mt-1 flex justify-end px-3 pb-2.5">
       <button

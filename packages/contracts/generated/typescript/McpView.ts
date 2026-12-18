@@ -8,9 +8,9 @@ export interface McpView {
   hasToken: boolean
   hasClientSecret: boolean
   /**
-   * Whether OAuth tokens are stored. Older installations omit this field.
+   * Whether OAuth tokens are stored.
    */
-  signedIn?: boolean
+  signedIn: boolean
   envKeys: Array<string>
   callbackUrl: string
   /**

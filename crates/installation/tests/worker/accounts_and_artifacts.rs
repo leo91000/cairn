@@ -4,7 +4,7 @@ use super::*;
 async fn native_worker_records_artifacts_and_completes_task() {
     let mut fixture = Fixture::new().await;
     let run = fixture.enqueue("Inspect the fixture").await;
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let complete = fixture.until_finished(&id).await;
     assert_eq!(complete["status"], RunStatus::Succeeded, "{complete}");
     assert_eq!(complete["sessionId"], "fixture-chat");
@@ -44,12 +44,12 @@ async fn parallel_managed_tasks_resume_after_restart_without_refresh_credentials
     let second = fixture.enqueue("fixture:chat-hang second task").await;
     for run in [&first, &second] {
         let running = fixture
-            .until(text(run, "id"), |r| r["sessionId"] == "fixture-chat")
+            .until(text(run, "chatId"), |r| r["sessionId"] == "fixture-chat")
             .await;
         assert_eq!(running["accountId"], account_id);
         assert!(
             !fixture
-                .run_directory(text(run, "id"))
+                .run_directory(text(run, "chatId"))
                 .join("codex/auth.json")
                 .exists()
         );
@@ -57,7 +57,7 @@ async fn parallel_managed_tasks_resume_after_restart_without_refresh_credentials
     fixture.stop(true).await;
     fixture.start().await;
     for run in [&first, &second] {
-        let completed = fixture.until_finished(text(run, "id")).await;
+        let completed = fixture.until_finished(text(run, "chatId")).await;
         assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
         assert_eq!(completed["sessionId"], "fixture-chat");
         assert_eq!(completed["accountId"], account_id);
@@ -77,7 +77,7 @@ async fn parallel_managed_tasks_resume_after_restart_without_refresh_credentials
 async fn abrupt_restart_fences_previous_process_and_resumes_workspace() {
     let mut fixture = Fixture::new().await;
     let run = fixture.enqueue("fixture:restart").await;
-    let id = text(&run, "id");
+    let id = text(&run, "chatId");
     let running = fixture.until_restart_ready(id).await;
     fixture.stop(true).await;
     fixture.start().await;
@@ -248,7 +248,10 @@ async fn native_chat_turns_reuse_the_same_run_and_conversation() {
         })
         .await;
     assert_eq!(second["sessionId"], "fixture-chat");
-    assert_eq!(s.chat_detail(&chat_id).await.unwrap()["runId"], run_id);
+    assert_eq!(
+        s.chat_detail(&chat_id).await.unwrap()["execution"]["chatId"],
+        run_id
+    );
     s.chat_send(&chat_id, message("fixture:disconnect"))
         .await
         .unwrap();
@@ -328,7 +331,7 @@ async fn sleeping_chat_survives_worker_restart_and_releases_capacity_before_waki
         .enqueue("Another conversation uses capacity during the wait")
         .await;
     assert_eq!(
-        fixture.until_finished(text(&other, "id")).await["status"],
+        fixture.until_finished(text(&other, "chatId")).await["status"],
         "succeeded"
     );
     assert_eq!(s.chat_detail(&chat).await.unwrap()["wakeup"], wake);
@@ -383,7 +386,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
     let mut fixture = Fixture::with_concurrency(1).await;
     let s = fixture.service.clone();
     s.agent_fixture(
-        json!({ "name": "Main agent", "access": { "installation": true } }),
+        json!({ "name": "Main agent", "access": { "installation": true, "delegation": true } }),
         Some(MAIN_AGENT_ID),
     )
     .await
@@ -405,6 +408,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
     let other = fixture
         .enqueue("Dependency runs while the conversation waits")
         .await;
+    let other_id = text(&other, "chatId").to_owned();
     let token = "synthetic-condition-token";
     s.store
         .transaction({
@@ -416,7 +420,13 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
                 "installation": true,
             }))
             .unwrap();
+            let parent = run.clone();
+            let child = other_id.clone();
             move |db| {
+                db.0.execute(
+                    "INSERT OR REPLACE INTO conversation_lineage(chat_id, requester_chat_id) VALUES(?1, ?2)",
+                    [child, parent],
+                )?;
                 db.save_mcp_run_grant(&cairn_installation::auth::hex_digest(token), &grant, None)
             }
         })
@@ -426,7 +436,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
         &s,
         token,
         &json!({
-            "conditions": [{ "type": "run_finished", "runId": other["id"] }],
+            "conditions": [{ "type": "task_finished", "chatId": other_id }],
             "reason": "Join the dependency",
             "timeoutSeconds": 60,
         }),
@@ -435,7 +445,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
     .unwrap();
     assert_eq!(wait["deferred"], true);
     assert_eq!(
-        fixture.until_finished(text(&other, "id")).await["status"],
+        fixture.until_finished(&other_id).await["status"],
         "succeeded"
     );
     let resumed = fixture
@@ -449,7 +459,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
         now() < wait["wakeup"]["wakeAt"].as_i64().unwrap(),
         "The result resumes the conversation before the fallback timer"
     );
-    assert!(text(&resumed, "summary").contains(text(&other, "id")));
+    assert!(text(&resumed, "summary").contains(&other_id));
     let thread: Value = serde_json::from_slice(
         &std::fs::read(
             fixture

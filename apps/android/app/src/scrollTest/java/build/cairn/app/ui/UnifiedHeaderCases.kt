@@ -51,13 +51,11 @@ abstract class UnifiedHeaderCases {
             title = "Orchestration de la release",
             agentName = "Agent principal",
             projectName = "Cairn",
-            runId = "run",
-            run =
-                Run(
-                    id = "run",
+            execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "succeeded",
                     startedAt = now - 60_000,
-                    taskId = "",
                 ),
             updatedAt = now,
             provider = "claude",
@@ -94,7 +92,7 @@ abstract class UnifiedHeaderCases {
                                         (1..4).map {
                                             Deliverable(
                                                 id = "a$it",
-                                                runId = "run",
+                                                chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                                                 key = "a$it",
                                                 name = "a$it",
                                             )
@@ -106,10 +104,11 @@ abstract class UnifiedHeaderCases {
 
                     val body =
                         when (path) {
-                            "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                             "/api/installations" -> installations
                             "/api/account/session" ->
                                 """{"authenticated":true,"csrf":"fixture","account":{"id":"fixture-account","email":"owner@example.test"},"installations":$installations}"""
+                            "/api/installations/shared/api/usable-agents" -> """{"agentIds":[]}"""
+                            "/api/installations/shared/api/agents",
                             "/api/installations/fixture/api/agents" ->
                                 wireJson.encodeToString(
                                     build.cairn.contracts.ListAgentsOutput(
@@ -135,6 +134,7 @@ abstract class UnifiedHeaderCases {
                                         )
                                     )
                                 )
+                            "/api/installations/shared/api/projects",
                             "/api/installations/fixture/api/projects" ->
                                 wireJson.encodeToString(
                                     build.cairn.contracts.ListProjectsOutput(
@@ -143,7 +143,7 @@ abstract class UnifiedHeaderCases {
                                         )
                                     )
                                 )
-                            "/api/installations/fixture/api/tasks/activity",
+                            "/api/installations/shared/api/skills",
                             "/api/installations/fixture/api/skills" -> "[]"
                             "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                             else -> "{}"
@@ -238,8 +238,7 @@ abstract class UnifiedHeaderCases {
             val vm = fixture(server)
             try {
                 setApp(vm, server)
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 capture("fil")
 
@@ -328,8 +327,7 @@ abstract class UnifiedHeaderCases {
             val vm = fixture(server)
             try {
                 setApp(vm, server, dark = false)
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 compose.onNode(installationHeader("Maison")).performClick()
                 waitText("Réglages de l’installation")
@@ -377,8 +375,7 @@ abstract class UnifiedHeaderCases {
                 )
                 assertTrue("The initial refresh response was exercised", entered.count == 0L)
 
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
+                compose.openRecentFilSection()
                 waitText(chat.title)
                 compose.waitUntil(30000) {
                     compose

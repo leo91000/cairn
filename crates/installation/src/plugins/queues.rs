@@ -1,13 +1,14 @@
 //! Plugin-owned event delivery and opaque contribution storage. Queue lifecycle
 //! fields are typed; plugin payloads, routing/reply state and external HTTP bodies
 //! remain extensible. Question retry snapshots serialize named Rust collections.
+use crate::store::columns;
 use crate::{
     error::Result,
     store::{Db, Store},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE plugin_events(
@@ -55,20 +56,6 @@ CREATE TABLE plugin_storage(
  PRIMARY KEY(instance_id,key)
 ) WITHOUT ROWID;
 ";
-
-fn json<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<T> {
-    let value: String = row.get(index)?;
-    serde_json::from_str(&value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,47 +107,116 @@ pub struct Receipt {
     pub created_at: i64,
 }
 
+fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        id: row.get(0)?,
+        instance_id: row.get(1)?,
+        revision: row.get(2)?,
+        name: row.get(3)?,
+        payload: columns::json(row, 4)?,
+        author_id: row.get(5)?,
+        attempts: row.get(6)?,
+        created_at: row.get(7)?,
+        next_attempt_at: row.get(8)?,
+    })
+}
+
+fn delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
+    Ok(Delivery {
+        id: row.get(0)?,
+        instance_id: row.get(1)?,
+        revision: row.get(2)?,
+        chat_id: row.get(3)?,
+        thread: row.get(4)?,
+        user_id: row.get(5)?,
+        reply: columns::json(row, 6)?,
+        state: columns::json(row, 7)?,
+        asked: columns::json(row, 8)?,
+        question_retry_at: columns::json(row, 9)?,
+        progress_at: row.get(10)?,
+        attempts: row.get(11)?,
+        created_at: row.get(12)?,
+        next_attempt_at: row.get(13)?,
+    })
+}
+
+fn receipt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
+    Ok(Receipt {
+        id: row.get(0)?,
+        instance_id: row.get(1)?,
+        fingerprint: row.get(2)?,
+        response: columns::optional_json(row, 3)?,
+        created_at: row.get(4)?,
+    })
+}
+
 impl Db<'_> {
     pub fn plugin_event(&self, id: &str) -> Result<Option<Event>> {
         let mut stmt = self.0.prepare_cached("SELECT id,instance_id,revision,name,payload,author_id,attempts,created_at,next_attempt_at FROM plugin_events WHERE id=?1")?;
-        Ok(stmt
-            .query_row([id], |row| {
-                Ok(Event {
-                    id: row.get(0)?,
-                    instance_id: row.get(1)?,
-                    revision: row.get(2)?,
-                    name: row.get(3)?,
-                    payload: json(row, 4)?,
-                    author_id: row.get(5)?,
-                    attempts: row.get(6)?,
-                    created_at: row.get(7)?,
-                    next_attempt_at: row.get(8)?,
-                })
-            })
-            .optional()?)
+        Ok(stmt.query_row([id], event_row).optional()?)
     }
 
     pub fn plugin_events(&self, instance: &str, due: i64) -> Result<Vec<Event>> {
         let mut stmt = self.0.prepare_cached("SELECT id,instance_id,revision,name,payload,author_id,attempts,created_at,next_attempt_at FROM plugin_events WHERE instance_id=?1 AND next_attempt_at<=?2 ORDER BY created_at,id")?;
         Ok(stmt
-            .query_map(params![instance, due], |row| {
-                Ok(Event {
-                    id: row.get(0)?,
-                    instance_id: row.get(1)?,
-                    revision: row.get(2)?,
-                    name: row.get(3)?,
-                    payload: json(row, 4)?,
-                    author_id: row.get(5)?,
-                    attempts: row.get(6)?,
-                    created_at: row.get(7)?,
-                    next_attempt_at: row.get(8)?,
-                })
-            })?
+            .query_map(params![instance, due], event_row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn provider_readiness_pending(
+        &self,
+        instance: &str,
+        source: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        self.0.execute(
+            "DELETE FROM plugin_events WHERE instance_id=?1 AND name='provider-ready' AND
+             NOT (json_extract(payload,'$.sourceId') IS ?2 AND json_extract(payload,'$.configurationDigest') IS ?3)",
+            params![instance, source, fingerprint],
+        )?;
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_events WHERE instance_id=?1 AND name='provider-ready'
+             AND json_extract(payload,'$.sourceId')=?2 AND json_extract(payload,'$.configurationDigest')=?3)",
+            params![instance, source, fingerprint],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    pub(super) fn provider_queue_full(
+        &self,
+        instance: &str,
+        repository_source: Option<&str>,
+    ) -> Result<bool> {
+        let instance_full = self.0.query_row(
+            "SELECT count(*) >= 128 FROM (SELECT id FROM plugin_events WHERE instance_id = ?1 LIMIT 128)",
+            [instance], |row| row.get::<_, bool>(0),
+        )?;
+        if instance_full {
+            return Ok(true);
+        }
+        let Some(source) = repository_source else {
+            return Ok(false);
+        };
+        // Leave headroom for other repositories even when this repository must
+        // retry indefinitely within its delivery window.
+        Ok(self.0.query_row(
+            "SELECT count(*) >= 32 FROM (SELECT id FROM plugin_events WHERE instance_id=?1
+             AND name='provider-webhook' AND json_extract(payload,'$.sourceId')=?2 LIMIT 32)",
+            params![instance, source],
+            |row| row.get::<_, bool>(0),
+        )?)
     }
 
     pub fn save_plugin_event(&self, value: &Event) -> Result<()> {
         self.0.execute("INSERT INTO plugin_events(id,instance_id,revision,name,payload,author_id,attempts,created_at,next_attempt_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,revision=excluded.revision,name=excluded.name,payload=excluded.payload,author_id=excluded.author_id,attempts=excluded.attempts,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at",params![value.id,value.instance_id,value.revision,value.name,serde_json::to_string(&value.payload)?,value.author_id,value.attempts,value.created_at,value.next_attempt_at])?;
+        Ok(())
+    }
+
+    pub(super) fn retry_plugin_event(&self, value: &Event) -> Result<()> {
+        self.0.execute(
+            "UPDATE plugin_events SET revision=?2, attempts=?3, next_attempt_at=?4 WHERE id=?1 AND instance_id=?5",
+            params![value.id, value.revision, value.attempts, value.next_attempt_at, value.instance_id],
+        )?;
         Ok(())
     }
 
@@ -172,84 +228,19 @@ impl Db<'_> {
 
     pub fn plugin_delivery(&self, id: &str) -> Result<Option<Delivery>> {
         let mut stmt = self.0.prepare_cached("SELECT id,instance_id,revision,chat_id,thread,user_id,reply,state,asked,question_retry_at,progress_at,attempts,created_at,next_attempt_at FROM plugin_deliveries WHERE id=?1")?;
-        Ok(stmt
-            .query_row([id], |row| {
-                Ok(Delivery {
-                    id: row.get(0)?,
-                    instance_id: row.get(1)?,
-                    revision: row.get(2)?,
-                    chat_id: row.get(3)?,
-                    thread: row.get(4)?,
-                    user_id: row.get(5)?,
-                    reply: json(row, 6)?,
-                    state: json(row, 7)?,
-                    asked: json(row, 8)?,
-                    question_retry_at: json(row, 9)?,
-                    progress_at: row.get(10)?,
-                    attempts: row.get(11)?,
-                    created_at: row.get(12)?,
-                    next_attempt_at: row.get(13)?,
-                })
-            })
-            .optional()?)
+        Ok(stmt.query_row([id], delivery_row).optional()?)
     }
 
     pub fn plugin_deliveries(&self, instance: &str, due: i64) -> Result<Vec<Delivery>> {
         let mut stmt = self.0.prepare_cached("SELECT id,instance_id,revision,chat_id,thread,user_id,reply,state,asked,question_retry_at,progress_at,attempts,created_at,next_attempt_at FROM plugin_deliveries WHERE instance_id=?1 AND next_attempt_at<=?2 ORDER BY created_at,id")?;
         Ok(stmt
-            .query_map(params![instance, due], |row| {
-                Ok(Delivery {
-                    id: row.get(0)?,
-                    instance_id: row.get(1)?,
-                    revision: row.get(2)?,
-                    chat_id: row.get(3)?,
-                    thread: row.get(4)?,
-                    user_id: row.get(5)?,
-                    reply: json(row, 6)?,
-                    state: json(row, 7)?,
-                    asked: json(row, 8)?,
-                    question_retry_at: json(row, 9)?,
-                    progress_at: row.get(10)?,
-                    attempts: row.get(11)?,
-                    created_at: row.get(12)?,
-                    next_attempt_at: row.get(13)?,
-                })
-            })?
+            .query_map(params![instance, due], delivery_row)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_plugin_delivery(&self, value: &Delivery) -> Result<()> {
         self.0.execute("INSERT INTO plugin_deliveries(id,instance_id,revision,chat_id,thread,user_id,reply,state,asked,question_retry_at,progress_at,attempts,created_at,next_attempt_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,revision=excluded.revision,chat_id=excluded.chat_id,thread=excluded.thread,user_id=excluded.user_id,reply=excluded.reply,state=excluded.state,asked=excluded.asked,question_retry_at=excluded.question_retry_at,progress_at=excluded.progress_at,attempts=excluded.attempts,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at",params![value.id,value.instance_id,value.revision,value.chat_id,value.thread,value.user_id,serde_json::to_string(&value.reply)?,serde_json::to_string(&value.state)?,serde_json::to_string(&value.asked)?,serde_json::to_string(&value.question_retry_at)?,value.progress_at,value.attempts,value.created_at,value.next_attempt_at])?;
         Ok(())
-    }
-
-    pub(crate) fn set_retained_plugin_offer_pause(
-        &self,
-        chat: &str,
-        run: &Value,
-        paused: bool,
-    ) -> Result<()> {
-        self.set(
-            &retained_offer_key(chat),
-            &json!({ "turn": retained_offer_turn(run), "paused": paused }),
-            None,
-        )
-    }
-
-    /// An explicit resume keeps the offer from pausing another plugin input for the same turn.
-    pub(crate) fn retained_plugin_offer_pause(
-        &self,
-        chat: &str,
-        run: &Value,
-    ) -> Result<Option<bool>> {
-        Ok(self
-            .kv(&retained_offer_key(chat))?
-            .filter(|offer| offer["turn"] == retained_offer_turn(run))
-            .and_then(|offer| offer["paused"].as_bool()))
-    }
-
-    pub(crate) fn clear_retained_plugin_offer(&self, chat: &str) -> Result<()> {
-        self.delete(&retained_offer_key(chat))
     }
 
     pub fn remove_plugin_delivery(&self, id: &str) -> Result<()> {
@@ -260,51 +251,13 @@ impl Db<'_> {
 
     pub fn plugin_receipt(&self, id: &str) -> Result<Option<Receipt>> {
         let mut stmt = self.0.prepare_cached("SELECT id,instance_id,fingerprint,response,created_at FROM plugin_http_receipts WHERE id=?1")?;
-        Ok(stmt
-            .query_row([id], |row| {
-                Ok(Receipt {
-                    id: row.get(0)?,
-                    instance_id: row.get(1)?,
-                    fingerprint: row.get(2)?,
-                    response: row
-                        .get::<_, Option<String>>(3)?
-                        .map(|v| serde_json::from_str(&v))
-                        .transpose()
-                        .map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                3,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?,
-                    created_at: row.get(4)?,
-                })
-            })
-            .optional()?)
+        Ok(stmt.query_row([id], receipt_row).optional()?)
     }
 
     pub fn plugin_receipts(&self, instance: &str) -> Result<Vec<Receipt>> {
         let mut stmt = self.0.prepare_cached("SELECT id,instance_id,fingerprint,response,created_at FROM plugin_http_receipts WHERE instance_id=?1 ORDER BY id")?;
         Ok(stmt
-            .query_map([instance], |row| {
-                Ok(Receipt {
-                    id: row.get(0)?,
-                    instance_id: row.get(1)?,
-                    fingerprint: row.get(2)?,
-                    response: row
-                        .get::<_, Option<String>>(3)?
-                        .map(|v| serde_json::from_str(&v))
-                        .transpose()
-                        .map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                3,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?,
-                    created_at: row.get(4)?,
-                })
-            })?
+            .query_map([instance], receipt_row)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -332,7 +285,7 @@ impl Db<'_> {
             .0
             .prepare_cached("SELECT value FROM plugin_storage WHERE instance_id=?1 AND key=?2")?;
         Ok(stmt
-            .query_row(params![instance, key], |row| json(row, 0))
+            .query_row(params![instance, key], |row| columns::json(row, 0))
             .optional()?)
     }
 
@@ -357,18 +310,6 @@ impl Db<'_> {
         )?;
         Ok(())
     }
-}
-
-fn retained_offer_key(chat: &str) -> String {
-    format!("plugin-retained-offer:{chat}")
-}
-
-fn retained_offer_turn(run: &Value) -> Value {
-    json!([
-        run["id"],
-        run["finishedAt"],
-        run["chatExecution"]["messageId"]
-    ])
 }
 
 impl Store {

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open Cairn Live</title>
+<style>body{color-scheme:light dark;font:16px system-ui;margin:10vh auto;max-width:28rem;padding:1rem}</style>
+<p role="status">Opening Live…</p>
+<script>
+const ticket = location.hash.slice(1)
+history.replaceState(null, '', location.pathname)
+fetch('/_live/enter', {method:'POST', body:ticket, redirect:'error'}).then(response => {
+  if (!response.ok) throw new Error()
+  location.replace('/')
+}).catch(() => {
+  document.querySelector('p').textContent = 'This link is invalid or expired. Request a new link from Cairn.'
+})
+</script>
+</html>

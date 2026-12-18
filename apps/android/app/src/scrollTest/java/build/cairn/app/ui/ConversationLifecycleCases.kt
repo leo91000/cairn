@@ -3,8 +3,10 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -22,14 +24,6 @@ abstract class ConversationLifecycleCases {
 
     protected open fun captureSwipe() = Unit
 
-    protected open fun captureFreshSession(name: String) = Unit
-
-    @Test
-    fun restoredRunOffersConfirmedFreshSession() = withConversation(false, freshSession = true)
-
-    @Test
-    fun freshSessionAvailabilityComesFromTheServer() = withConversation(false, freshSession = false)
-
     @Test fun swipeRequiresConfirmationAndPermanentlyDeletes() = withConversation(false)
 
     @Test fun swipeFromFilConfirmsBeforePermanentlyDeleting() = withConversation(true)
@@ -37,16 +31,36 @@ abstract class ConversationLifecycleCases {
     @Test
     fun deletingWorkingConversationFromFilRequiresConfirmation() = withConversation(true, true)
 
+    @Test fun forkingOpensTheNewConversation() = withConversation(false, fork = true)
+
+    @Test fun copyAndForkFromAReply() = withConversation(false, fork = true, fromReply = true)
+
+    private fun messageAction(label: String): SemanticsNodeInteraction {
+        compose
+            .onNodeWithContentDescription(label, useUnmergedTree = true)
+            .assertWidthIsEqualTo(16.dp)
+            .assertHeightIsEqualTo(16.dp)
+
+        return compose
+            .onNodeWithContentDescription(label)
+            .assertWidthIsEqualTo(32.dp)
+            .assertHeightIsEqualTo(32.dp)
+            .assertTouchWidthIsEqualTo(48.dp)
+            .assertTouchHeightIsEqualTo(48.dp)
+    }
+
     private fun withConversation(
         fromFil: Boolean,
         working: Boolean = false,
-        freshSession: Boolean? = null,
+        fork: Boolean = false,
+        fromReply: Boolean = false,
     ) {
         MockWebServer().use { server ->
+            val forkId = "00000000-0000-4000-8000-000000000100"
+            val opened = CopyOnWriteArrayList<String>()
+            val forks = CopyOnWriteArrayList<String>()
             val deleted = AtomicBoolean(false)
             val deletes = CopyOnWriteArrayList<String>()
-            val restores = CopyOnWriteArrayList<String>()
-            val restarts = CopyOnWriteArrayList<String>()
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -54,23 +68,6 @@ abstract class ConversationLifecycleCases {
                     agentName = "Agent principal",
                     updatedAt = System.currentTimeMillis(),
                     status = if (working) "running" else "succeeded",
-                    run =
-                        if (freshSession != null)
-                            Run(
-                                id = "run",
-                                status = "failed",
-                                restoredAt = 10,
-                                taskId = "",
-                            )
-                        else null,
-                    restoredAt = if (freshSession == false) 10 else null,
-                    canRequestNewSession = freshSession == true,
-                )
-            val restarted =
-                chat.copy(
-                    canRequestNewSession = false,
-                    sessionRestartRequested = true,
-                    paused = true,
                 )
             server.dispatcher =
                 object : Dispatcher() {
@@ -89,38 +86,56 @@ abstract class ConversationLifecycleCases {
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val current =
-                                (if (restarts.size == 2) restarted else chat).copy(
-                                    lifecycle = if (deleted.get()) "trash" else "active",
-                                    purgeAt =
-                                        if (deleted.get()) System.currentTimeMillis() + 86400000
-                                        else null,
+                                chat.copy(lifecycle = if (deleted.get()) "deleted" else "active")
+                            val entries =
+                                if (fork)
+                                    listOf(
+                                        build.cairn.contracts.TimelineChange.A(
+                                            TimelineCard(
+                                                id = "message:7",
+                                                chatId = chat.id,
+                                                position = 7,
+                                                source = 9,
+                                                revision = 9,
+                                                turn = 1,
+                                                attempt = 0,
+                                                createdAt = 1,
+                                                updatedAt = 2,
+                                                content =
+                                                    build.cairn.contracts.TimelineContent.B(
+                                                        itemId = "reply",
+                                                        state = "done",
+                                                        text = "Une réponse",
+                                                    ),
+                                            )
+                                        )
+                                    )
+                                else emptyList()
+                            val batch =
+                                LiveBatch(
+                                    emptyList(),
+                                    LiveState(chat = current),
+                                    true,
+                                    false,
+                                    entries = entries,
                                 )
                             val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = current), true, false))}\n\n"
+                                "event: batch\nid: ${if (fork) 9 else 0}\ndata: ${wireJson.encodeToString(batch)}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame)
                         }
+                        if (
+                            path == "/api/installations/fixture/api/chats/${chat.id}/fork" &&
+                                request.method == "POST"
+                        ) {
+                            forks += request.body.readUtf8()
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(wireJson.encodeToString(chat.copy(id = forkId)))
+                        }
                         val body =
                             when {
-                                path ==
-                                    "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/new-session" -> {
-                                    restarts += request.body.readUtf8()
-                                    if (restarts.size == 1)
-                                        return MockResponse()
-                                            .setResponseCode(409)
-                                            .setBody(
-                                                """{"error":"Réessayez la nouvelle session."}"""
-                                            )
-                                    wireJson.encodeToString(restarted)
-                                }
-                                path ==
-                                    "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/restore" &&
-                                    request.method == "POST" -> {
-                                    restores += request.body.readUtf8()
-                                    deleted.set(false)
-                                    wireJson.encodeToString(chat)
-                                }
                                 path ==
                                     "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1" &&
                                     request.method == "DELETE" -> {
@@ -138,14 +153,7 @@ abstract class ConversationLifecycleCases {
                                             .setResponseCode(409)
                                             .setBody("""{"error":"Confirmation requise"}""")
                                     deleted.set(true)
-                                    wireJson.encodeToString(chat.copy(lifecycle = "trash"))
-                                }
-                                path == "/api/installations/fixture/api/chats" &&
-                                    request.path!!.contains("view=trash") -> {
-                                    val trashed =
-                                        wireJson.encodeToJsonElement(chat).jsonObject.toMutableMap()
-                                    trashed["lifecycle"] = JsonPrimitive("trash")
-                                    JsonArray(listOf(JsonObject(trashed))).toString()
+                                    wireJson.encodeToString(chat.copy(lifecycle = "deleted"))
                                 }
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
@@ -176,7 +184,7 @@ abstract class ConversationLifecycleCases {
                                     )
                                 path == "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -189,11 +197,6 @@ abstract class ConversationLifecycleCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -229,79 +232,55 @@ abstract class ConversationLifecycleCases {
                                 vm,
                                 state,
                                 selected,
-                                openChat = { selected = it },
-                                openRun = {},
+                                openChat = { opened += it },
                                 back = { selected = null },
                             )
                     }
                 }
             }
-            if (fromFil) {
-                compose.waitUntil(20000) {
-                    compose.onAllNodesWithText("Tout").fetchSemanticsNodes().isNotEmpty()
-                }
-                compose.onNodeWithText("Tout").performClick()
-            }
+            if (fromFil && !working) compose.openRecentFilSection()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText(chat.title).fetchSemanticsNodes().isNotEmpty()
             }
-            if (freshSession != null) {
-                compose.onNodeWithText(chat.title).performClick()
-                val offer = "Repartir avec une nouvelle session agent"
-                if (!freshSession) {
-                    compose.waitUntil(10000) {
-                        compose
-                            .onAllNodesWithTag("conversation-history")
-                            .fetchSemanticsNodes()
-                            .isNotEmpty()
-                    }
-                    compose.onNodeWithText(offer).assertDoesNotExist()
-                } else {
-                    compose.waitUntil(10000) {
-                        compose.onAllNodesWithText(offer).fetchSemanticsNodes().isNotEmpty()
-                    }
-                    captureFreshSession("offer")
-                    compose.onNodeWithText(offer).performClick()
-                    compose.onNodeWithText("Nouvelle session agent ?").assertIsDisplayed()
-                    assertTrue(restarts.isEmpty())
-                    compose.onNodeWithText("Annuler", substring = false).performClick()
-                    assertTrue(restarts.isEmpty())
-                    compose.onNodeWithText(offer).performClick()
-                    compose.onNodeWithText("Confirmer", substring = false).performClick()
-                    compose.waitUntil(10000) {
-                        compose
-                            .onAllNodesWithText("Réessayez la nouvelle session.")
-                            .fetchSemanticsNodes()
-                            .isNotEmpty()
-                    }
-                    compose.onNodeWithText("Nouvelle session agent ?").assertIsDisplayed()
-                    captureFreshSession("retry")
-                    compose.onNodeWithText("Confirmer", substring = false).performClick()
-                    compose.waitUntil(10000) { restarts.size == 2 }
-                    compose.waitUntil(15000) {
-                        compose.onAllNodesWithText(offer).fetchSemanticsNodes().isEmpty()
-                    }
-                    compose.onNodeWithText("Nouvelle session agent ?").assertDoesNotExist()
+            val row = compose.onNodeWithText(chat.title)
+            if (fork) {
+                row.performClick()
+                compose.waitUntil(10000) {
                     compose
-                        .onNodeWithText("Votre prochain message démarre la nouvelle session.")
-                        .assertIsDisplayed()
-                    captureFreshSession("accepted")
-                    restarts.forEach {
-                        assertTrue(
-                            wireJson
-                                .parseToJsonElement(it)
-                                .jsonObject
-                                .getValue("confirm")
-                                .jsonPrimitive
-                                .boolean
-                        )
-                    }
+                        .onAllNodesWithContentDescription("Copier le message")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
                 }
-                vm.api.closeStreams()
+                if (fromReply) {
+                    messageAction("Copier le message").performClick()
+                    messageAction("Message copié")
+                    messageAction("Forker à partir de ce message").performClick()
+                } else {
+                    compose
+                        .onNodeWithContentDescription("Options de la conversation")
+                        .performClick()
+                    compose.onNodeWithText("Forker").performClick()
+                }
+                val choice = if (fromReply) "Agent · Une réponse" else "Dernier message"
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText(choice).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose
+                    .onNodeWithText("Forker")
+                    .assertIsDisplayed()
+                    .assertIsEnabled()
+                    .performSemanticsAction(SemanticsActions.OnClick)
+                compose.waitUntil(10000) {
+                    // Let the main looper resume the request after the HTTP response.
+                    compose.runOnIdle { opened.isNotEmpty() || vm.state.value.error != null }
+                }
+                assertEquals(vm.state.value.error, listOf(forkId), opened.toList())
+                val input =
+                    wireJson.decodeFromString<build.cairn.contracts.ForkChatInput>(forks.single())
+                assertEquals(chat.id, input.chatId)
+                assertEquals(if (fromReply) 9L else null, input.eventId)
                 return
             }
-            compose.onNodeWithText("Corbeille").assertDoesNotExist()
-            val row = compose.onNodeWithText(chat.title)
             // Swiping right, or releasing a slow drag before the threshold, springs the row back.
             row.performTouchInput { swipeRight() }
             row.performTouchInput {
@@ -343,7 +322,6 @@ abstract class ConversationLifecycleCases {
                     .jsonPrimitive
                     .boolean
             )
-            assertTrue("Permanent deletion must never restore", restores.isEmpty())
             compose.waitUntil(10000) {
                 compose
                     .onAllNodesWithText("Annuler", substring = false)

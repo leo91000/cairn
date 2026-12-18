@@ -14,14 +14,16 @@ import {
 } from '../src/history-cache'
 
 vi.mock('../src/api', () => ({
-  api: vi.fn(),
+  apiOnce: vi.fn(),
   state: {
     authenticated: true,
     signingOut: false,
     csrf: 'test-session',
     installationId: '',
   },
-  ApiError: class extends Error {},
+  ApiError: class extends Error {
+    constructor(message: string, readonly status: number, readonly explained = true, readonly retryAfter: string | null = null) { super(message) }
+  },
 }))
 vi.mock('../src/live-connection', () => ({
   liveConnection: vi.fn(() => ({ close: vi.fn(), reconnect: vi.fn() })),
@@ -36,7 +38,7 @@ function saved(): CachedHistory {
     version: 2,
     cursor: 0,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),
@@ -46,13 +48,12 @@ function saved(): CachedHistory {
 it('forgets the saved copies of conversations that leave the server list', async () => {
   const { publishChats } = await import('../src/chat-list')
   const scope = await cacheScope('test-session')
-  for (const path of ['/chats/gone-slug/stream', '/chats/gone/stream', '/runs/gone-run/stream', '/chats/kept/stream'])
+  for (const path of ['/chats/gone-slug/stream', '/chats/gone/stream', '/chats/kept/stream'])
     await writeHistory(scope, path, saved())
 
   const gone = {
     id: 'gone',
     slug: 'gone-slug',
-    runId: 'gone-run',
     createdAt: 1,
   } as ChatView
   const kept = { id: 'kept', slug: '', createdAt: 1 } as ChatView
@@ -67,8 +68,6 @@ it('forgets the saved copies of conversations that leave the server list', async
   publishChats([kept])
   await vi.waitFor(() => expect(peekHistory(scope, '/chats/gone-slug/stream')).toBeUndefined())
   expect(peekHistory(scope, '/chats/gone/stream')).toBeUndefined()
-  // Run logs do not name their conversation: every saved one goes.
-  expect(peekHistory(scope, '/runs/gone-run/stream')).toBeUndefined()
   expect(peekHistory(scope, '/chats/kept/stream')).toBeDefined()
   expect(peekHistory(scope, '/chats/fresh/stream')).toBeUndefined()
 })
@@ -131,4 +130,119 @@ it('saves the list again when only the Plan setting changes', async () => {
   await vi.advanceTimersByTimeAsync(2000)
   expect(await history.readChatList(scope)).toMatchObject({ planTurnsEnabled: true })
   vi.useRealTimers()
+})
+
+it('retries only pending draft confirmations after the server delay and backs off on transient errors', async () => {
+  vi.resetModules()
+  vi.useFakeTimers()
+  const { apiOnce, ApiError, state } = await import('../src/api')
+  const { publishChats } = await import('../src/chat-list')
+  const { captureWorkspaceDraftScope, workspaceDraftKey } = await import('../src/workspace-drafts')
+  const entries = new Map<string, string>()
+  vi.stubGlobal('localStorage', { length: 0, getItem: () => null })
+  vi.stubGlobal('sessionStorage', {
+    get length() { return entries.size },
+    key: (index: number) => [...entries.keys()][index],
+    getItem: (key: string) => entries.get(key) ?? null,
+    removeItem: (key: string) => entries.delete(key),
+  })
+
+  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+  const deleted = workspaceDraftKey(scope, 'deleted', '', '')
+  const active = workspaceDraftKey(scope, 'active', '', '')
+  entries.set(deleted, 'Deleted draft')
+  entries.set(active, 'Active draft')
+  const attempts = [
+    new ApiError('Rate limited', 429, true, '3'),
+    new ApiError('Unavailable', 503),
+    new TypeError('Network interrupted'),
+    new ApiError('Chat not found', 404),
+  ]
+  const request = vi.mocked(apiOnce).mockImplementation(async (path) => {
+    if (path === '/chats/deleted')
+      throw attempts.shift()
+    return { lifecycle: 'active' } as never
+  })
+  const calls = (id: string) => request.mock.calls.filter(([path]) => path === `/chats/${id}`).length
+
+  try {
+    publishChats([])
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('deleted')).toBe(1)
+    expect(calls('active')).toBe(1)
+
+    for (const [delay, beforeRetry] of [[3000, 1], [2000, 2], [4000, 3]] as const) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      publishChats([])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls('deleted')).toBe(beforeRetry)
+      expect(entries.get(deleted)).toBe('Deleted draft')
+      await vi.advanceTimersByTimeAsync(1)
+      publishChats([])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls('deleted')).toBe(beforeRetry + 1)
+    }
+
+    expect(entries.has(deleted)).toBe(false)
+    expect(entries.get(active)).toBe('Active draft')
+    expect(calls('active')).toBe(1)
+  }
+  finally {
+    request.mockReset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('drops drafts of deleted conversations at once, whether or not cleanup has claimed them', async () => {
+  vi.resetModules()
+  vi.useFakeTimers()
+  const { apiOnce, state } = await import('../src/api')
+  const { publishChats } = await import('../src/chat-list')
+  const { captureWorkspaceDraftScope, workspaceDraftKey } = await import('../src/workspace-drafts')
+  const entries = new Map<string, string>()
+  vi.stubGlobal('localStorage', { length: 0, getItem: () => null })
+  vi.stubGlobal('sessionStorage', {
+    get length() { return entries.size },
+    key: (index: number) => [...entries.keys()][index],
+    getItem: (key: string) => entries.get(key) ?? null,
+    removeItem: (key: string) => entries.delete(key),
+  })
+
+  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+  const deleted = workspaceDraftKey(scope, 'deleted', '', '')
+  const purging = workspaceDraftKey(scope, 'purging', '', '')
+  entries.set(deleted, 'Draft of a deleted conversation')
+  entries.set(purging, 'Draft of a conversation being purged')
+
+  const request = vi.mocked(apiOnce).mockImplementation(async (path) => {
+    if (path === '/chats/deleted')
+      return { id: 'deleted', lifecycle: 'deleted' } as never
+
+    if (path === '/chats/purging')
+      return { id: 'purging', lifecycle: 'purging' } as never
+
+    return {} as never
+  })
+  const calls = (id: string) => request.mock.calls.filter(([path]) => path === `/chats/${id}`).length
+
+  try {
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('deleted')).toBe(1)
+    expect(calls('purging')).toBe(1)
+    expect(entries.has(deleted)).toBe(false)
+    expect(entries.has(purging)).toBe(false)
+
+    // Deletion is irreversible: nothing is left to recheck.
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(calls('deleted')).toBe(1)
+    expect(calls('purging')).toBe(1)
+  }
+  finally {
+    request.mockReset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
 })

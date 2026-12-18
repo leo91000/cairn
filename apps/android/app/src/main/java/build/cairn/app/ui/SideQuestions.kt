@@ -44,6 +44,7 @@ import build.cairn.app.data.Workspace
 import build.cairn.contracts.AskChatSideQuestionInput
 import build.cairn.contracts.ChatSideQuestionInput
 import build.cairn.contracts.SideQuestionInput
+import build.cairn.contracts.SideQuestionUnavailable
 import build.cairn.contracts.askChatSideQuestion
 import build.cairn.contracts.cancelChatSideQuestion
 import java.util.UUID
@@ -549,27 +550,23 @@ internal fun ColumnScope.SideQuestionPanel(
             Notice(
                 // The server's reason, worded in French.
                 when (chat.sideQuestionUnavailable) {
-                    "between-replies" ->
+                    SideQuestionUnavailable.BETWEEN_REPLIES ->
                         "Les questions à côté sont possibles pendant que l’agent travaille sur une réponse. Envoyez plutôt un message."
-                    // Reported by earlier servers for every Codex reply.
-                    "codex" ->
-                        "Codex ne peut pas répondre aux questions à côté dans Cairn : ses conversations à côté peuvent encore utiliser des outils. Posez-la dans la conversation."
-                    "codex-release" ->
+                    SideQuestionUnavailable.CODEX_RELEASE ->
                         "Cette version de Codex ne peut pas répondre aux questions à côté dans Cairn : il faut une version stable, 0.172.0 ou plus récente. Posez-la dans la conversation."
-                    "opencode" ->
+                    SideQuestionUnavailable.OPENCODE ->
                         "OpenCode ne peut pas encore répondre aux questions à côté dans Cairn. Posez-la dans la conversation."
-                    "unknown-agent" ->
+                    SideQuestionUnavailable.UNKNOWN_AGENT ->
                         "Cet agent ne peut pas répondre aux questions à côté dans Cairn. Posez-la dans la conversation."
-                    "stopping" ->
+                    SideQuestionUnavailable.STOPPING ->
                         "La réponse s’arrête. Posez-la dans la conversation quand elle reprend."
-                    "compacting" ->
+                    SideQuestionUnavailable.COMPACTING ->
                         "La conversation compacte son contexte. Réessayez une fois la compaction terminée."
-                    "claude-release" ->
+                    SideQuestionUnavailable.CLAUDE_RELEASE ->
                         "Cette version de Claude Code ne peut pas répondre aux questions à côté dans Cairn : il faut une version stable, 2.1.308 ou plus récente. Posez-la dans la conversation."
-                    "not-offered" ->
+                    SideQuestionUnavailable.NOT_OFFERED ->
                         "${engine(chat.provider)} n’a pas encore proposé de questions à côté pour cette réponse. Réessayez dans un instant ; s’il ne le fait jamais, son runtime doit peut-être être mis à jour."
-                    // A reason this version does not know yet: the server's own words.
-                    else ->
+                    null ->
                         chat.sideQuestionReason
                             ?: "Les questions à côté ne sont pas disponibles pour cette réponse."
                 },

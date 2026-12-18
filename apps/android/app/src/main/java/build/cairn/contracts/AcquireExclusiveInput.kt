@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
 data class AcquireExclusiveInput(
     val acquisitionTimeoutSeconds: Int = 300,
     val durationSeconds: Int,
-    val memberRunIds: List<String> = listOf(),
+    val memberChatIds: List<String> = listOf(),
     val minimumAvailableMemoryMiB: Int = 0,
     val reason: String,
     val waitSeconds: Int = 300,
@@ -16,7 +16,7 @@ data class AcquireExclusiveInput(
     init {
         require(acquisitionTimeoutSeconds in 1..3600)
         require(durationSeconds in 1..900)
-        require(memberRunIds.size <= 16)
+        require(memberChatIds.size <= 16)
         require(minimumAvailableMemoryMiB in 0..1073741824)
         require(waitSeconds in 0..3600)
     }

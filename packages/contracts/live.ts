@@ -1,25 +1,25 @@
 import type { Deliverable } from './artifacts'
 import type { ChatDetail, ChatView } from './chats'
-import type { Run, RunEvent } from './contracts'
+import type { ChatEvent, ConversationExecution } from './contracts'
 import type { LargeTimelineReference } from './generated/typescript/LargeTimelineReference'
 import type { TimelineChange } from './generated/typescript/TimelineChange'
 
 export interface LiveState {
   planTurnsEnabled?: boolean
-  /** The conversation owning a standalone run's scheduled continuation is paused. */
-  runConversationPaused?: boolean
-  /** The run's conversation has a pending question, queued input or coding agent change. */
-  workspaceCleanupBlockedByInput?: boolean
-  /** The trash revision clients without `compact=1` follow. */
-  cacheRevision?: string
-  /** Compact streams only: the saved-history revision, which trashing leaves unchanged. */
+  /** The saved-history revision, which deletion leaves unchanged. */
   historyRevision?: string
-  run: Run | null
+  execution: ConversationExecution | null
   chat: ChatDetail | null
+  /** This stream owns the sidebar but delivers its first list after the conversation. */
+  listPending?: boolean
+  /** Active requesting conversation's agent while the list is pending. */
+  requesterAgentId?: string
+  /** The next batch commits exactly this many rows from preceding list-page events. */
+  listCount?: number
   chats?: ChatView[]
   artifacts: Deliverable[]
 }
-/** List changes on a compact stream (`compact=1`), applied to the list it sent first. */
+/** Changes applied to the conversation list sent when the stream opens. */
 export interface ChatChanges {
   /** New conversations and conversations whose summary changed, in full. */
   upserts: ChatView[]
@@ -33,17 +33,17 @@ export interface LiveBatch {
   hasOlder?: boolean
   /** Append-only history identity and retention revision for conversation streams. */
   history?: string
-  events: RunEvent[]
+  events: ChatEvent[]
   /** Timeline cards: the window's snapshot, or the cards these events changed. */
   entries?: TimelineChange[]
   largeEntries?: LargeTimelineReference[]
   /**
    * On a compact stream the state omits an unchanged list, which these changes update,
-   * and its chat omits `run`, which is the state's own `run`.
+   * and its chat omits `execution`, which is the state's own `execution`.
    */
   state?: LiveState
   chatChanges?: ChatChanges
-  /** Replaces the loaded history: an invalid cursor, another run, or a `recent=1` resume past a long backlog. */
+  /** Replaces the loaded history: an invalid cursor, another execution, or a `recent=1` resume past a long backlog. */
   reset: boolean
   more: boolean
 }

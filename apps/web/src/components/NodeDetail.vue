@@ -108,8 +108,8 @@ const banner = computed(() => ({
   reserved: 'bg-power-surface text-power',
   paused: 'bg-hover text-muted',
   revoked: 'bg-hover text-muted',
-  attention: 'bg-coral-soft text-coral',
-  offline: 'bg-coral-soft text-coral',
+  attention: 'bg-coral-soft text-danger',
+  offline: 'bg-coral-soft text-danger',
 })[health.value.state])
 const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? 'Removed agent'))
 // The larger of the two free-space reserves applies.
@@ -181,7 +181,7 @@ const reserve = computed(() => {
                 Open host privileges
               </button>
             </p>
-            <ul v-if="diagnostics.length" class="grid list-disc gap-1 pl-5 text-xs text-coral" :aria-label="`Why ${node.name} cannot take new work`">
+            <ul v-if="diagnostics.length" class="grid list-disc gap-1 pl-5 text-xs text-danger" :aria-label="`Why ${node.name} cannot take new work`">
               <li v-for="reason in diagnostics" :key="reason">
                 {{ reason }}
               </li>
@@ -189,7 +189,7 @@ const reserve = computed(() => {
             <p v-if="node.maintenance" class="text-xs" role="status">
               {{ node.maintenance === 'draining' ? 'Pausing and saving conversations for an update' : 'Ready to restart for the update' }}
             </p>
-            <p v-if="node.maintenance && node.maintenanceError" role="alert" class="text-xs text-coral">
+            <p v-if="node.maintenance && node.maintenanceError" role="alert" class="text-xs text-danger">
               {{ node.maintenanceError }}
             </p>
             <p v-if="node.staleDisks?.count" class="text-xs">
@@ -204,10 +204,10 @@ const reserve = computed(() => {
               </p>
               <p>{{ node.exclusiveReservation.reason }}</p>
               <p class="text-muted">
-                {{ node.exclusiveReservation.pausedRunIds.length }} conversations suspended<span v-if="node.exclusiveReservation.expiresAt"> · until {{ new Date(node.exclusiveReservation.expiresAt).toLocaleTimeString() }}</span>
+                {{ node.exclusiveReservation.pausedChatIds.length }} conversations suspended<span v-if="node.exclusiveReservation.expiresAt"> · until {{ new Date(node.exclusiveReservation.expiresAt).toLocaleTimeString() }}</span>
               </p>
               <div class="mt-1.5 flex flex-wrap items-center gap-3">
-                <RouterLink :to="`/runs/${node.exclusiveReservation.ownerRunId}`" class="font-semibold text-accent hover:underline">
+                <RouterLink :to="`/chats/${node.exclusiveReservation.ownerChatId}`" class="font-semibold text-accent hover:underline">
                   View reservation owner
                 </RouterLink>
                 <UiButton size="small" :disabled="busy || node.exclusiveReservation.state === 'releasing'" @click="emit('release')">
@@ -300,7 +300,11 @@ const reserve = computed(() => {
               <dt class="text-muted">
                 Platform
               </dt>
-              <dd>{{ node.capabilities.os }} {{ node.capabilities.arch }} · {{ native ? `ublk ${node.capabilities.ublk ? 'available' : 'unavailable'}` : `KVM ${node.capabilities.kvm ? 'available' : 'unavailable'}` }}</dd>
+              <dd>
+                {{ node.capabilities.os }} {{ node.capabilities.arch }}<template v-if="!native">
+                  · KVM {{ node.capabilities.kvm ? 'available' : 'unavailable' }}
+                </template>
+              </dd>
               <template v-if="node.tags.length">
                 <dt class="text-muted">
                   Tags
@@ -426,27 +430,9 @@ const reserve = computed(() => {
               <dd class="text-right tabular-nums">
                 {{ formatBytes(node.diskAccounting.hostFreeBytes) }}
               </dd>
-              <dt class="text-muted">
-                Kept free for the host
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatBytes(node.diskAccounting.hostReserveBytes) }}
-              </dd>
-              <dt class="text-muted">
-                Pool reserve
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatBytes(node.diskAccounting.poolReserveBytes) }}
-              </dd>
-              <dt class="text-muted">
-                Awaiting consolidation
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatBytes(node.diskAccounting.unconsolidatedBytes) }}
-              </dd>
             </dl>
             <p class="mt-3 text-xs text-muted">
-              These figures overlap. Disks remain on this node. Local journal consolidation, environment expiration and deletion release space; waiting conversations take priority over further growth.
+              These figures overlap. Disks remain on this node. Environment expiration and deletion release space; waiting conversations take priority over further growth.
             </p>
           </section>
           <section v-if="node.staleDisks?.count" class="flex items-center justify-between gap-3 border-b border-line px-6.5 py-4 text-sm phone:px-5">
@@ -465,12 +451,6 @@ const reserve = computed(() => {
               Storage settings
             </h3>
             <dl v-if="node.storage" class="mb-4 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 text-sm">
-              <dt class="text-muted">
-                Memory cache
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatMiB(node.storage.memoryCacheMiB) }}
-              </dd>
               <dt class="text-muted">
                 Minimum free disk
               </dt>

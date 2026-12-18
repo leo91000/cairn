@@ -3,6 +3,9 @@ mod terminal_tests;
 
 pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
 
+pub(crate) const WAIT_CONTINUATION_UNCERTAIN_MESSAGE: &str =
+    "The wait continuation may already have run. Check its effects before repeating any work.";
+
 use crate::{
     config::now,
     error::Result,
@@ -25,7 +28,7 @@ type Nullable<T> = Option<Option<T>>;
 pub(super) fn antigravity_execution_id(run: &Value) -> Option<&str> {
     crate::waits::execution_id(run)
         .as_str()
-        .or_else(|| run["id"].as_str())
+        .or_else(|| run["chatId"].as_str())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,12 +50,11 @@ pub(crate) struct AntigravityManualResume {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ConfirmedRetainedStartup {
-    pub(super) attempt_id: String,
+pub(crate) struct PausedNativeInput {
     message_id: String,
-    workspace_attempt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unconfirmed_attempt: Option<String>,
+    /// Only preparation is free of controller retries. Keep the input binding
+    /// after dispatch so recovery still requires the provider's saved history.
+    awaiting_dispatch: bool,
 }
 
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
@@ -82,10 +84,16 @@ pub struct RunCheckpoint {
     /// Input at or after this deadline cannot belong to the retired turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retired_environment_deadline: Option<i64>,
+    /// A scheduled wake that still belonged to a live native hold at shutdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retired_native_wake: Option<RetiredNativeWake>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched: Option<bool>,
+    /// Whether a launch was already recorded before this candidate reported startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) launched_before: Option<bool>,
     /// The chat message (or wakeup) whose turn last launched a process, empty for a launch
-    /// without one, such as a mission's. A turn's own message the agent never received goes
+    /// without one. A turn's own message the agent never received goes
     /// back to its author (ADR-0091).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched_turn: Option<String>,
@@ -106,24 +114,15 @@ pub struct RunCheckpoint {
     /// Preserved when an engine session is replaced on the same workspace disk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_initialized: Option<bool>,
-    /// An explicitly restarted session must reuse this node's retained workspace.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) required_native_workspace_node: Option<String>,
-    /// Attempt owning the directory when the workspace was confirmed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) required_native_workspace_attempt: Option<String>,
-    /// Runner that could contact the node under the retained workspace guard.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) retained_native_start_attempt: Option<String>,
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
+    /// Activity error waiting for evidence about a refused native startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_native_start_error: Option<String>,
     /// Canonical capacity refusal before the native attempt started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_preparation_refused_at: Option<i64>,
-    /// The controller refused a retained-only launch before materializing this attempt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) retained_workspace_refused: Option<bool>,
     /// The first admission consumed an explicit target or movement reservation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_destination_admission: Option<bool>,
@@ -144,9 +143,6 @@ pub struct RunCheckpoint {
     /// `null` means the run has no time limit; absent means its budget is spent.
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Nullable<i64>,
-    /// This migrated mission wakeup keeps the previous turn's execution budget.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) migrated_mission_wakeup_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
@@ -164,12 +160,40 @@ pub struct RunCheckpoint {
     /// The adapter confirmed failure, independently of controller transport/exit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_failed: Option<bool>,
+    /// Whether the reported terminal disk failure was observed before expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_disk_failure_in_budget: Option<bool>,
+    /// Retained native continuation for this checkpoint's current environment and input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_resume: Option<NativeResume>,
+    /// Automatic wakeups require fresh project headroom before they dispatch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_resume_quota_required: Option<bool>,
+    /// First native input. The wire turn is distinct from the conversation message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_initial_turn: Option<String>,
+    /// Exact controller turn whose authenticated receipt may settle native dispatch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_recovery_turn: Option<String>,
+    /// An exact, fully drained stop. Consumed on the next execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_native_turn: Option<crate::background_jobs::controller::TurnReceipt>,
+    /// The paused input stays bound across replacement preparation, even
+    /// after the old runner's receipt has been consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_native_input: Option<PausedNativeInput>,
+    /// The current native adapter acknowledged this continuation's input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_steering_ready: Option<bool>,
     /// The adapter stopped in Antigravity's CLI probe, before sending input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_probe_failed: Option<bool>,
     /// A terminated Antigravity turn with steering can only continue with a new input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_fresh_input_for: Option<String>,
+    /// Runner whose unconfirmed Stop provisionally required fresh input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_unobserved_stop_for: Option<String>,
     /// Attempt whose adapter reported its input disposition on Stop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_stop_observed_for: Option<String>,
@@ -201,20 +225,19 @@ pub struct RunCheckpoint {
     /// The execution observed when the adapter authorized replay of its input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_retry_execution: Option<String>,
-    /// The managed Firecracker Codex turn whose receipt can authorize closure.
+    /// Native Codex only uses the managed close protocol for quota rotation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_codex_turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_quota: Option<bool>,
+    /// The managed Codex turn whose receipt can authorize closure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) controller_turn_id: Option<String>,
-    /// The exact provider turn started by a guarded native Codex restart.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) retained_native_codex_turn: Option<String>,
     /// The controller's unique turn id, distinct from the Cairn message id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_controller_turn: Option<String>,
     /// Per-turn failure proof from the controller. The environment may still live.
-    #[serde(
-        alias = "antigravityReceiptConfirmed",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) turn_failure_confirmed: Option<bool>,
     /// A classified turn.failed durably recorded for this exact managed attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,15 +252,9 @@ pub struct RunCheckpoint {
     /// A recovery already charged to the budget, bound to the stopped attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_recovery_reservation: Option<String>,
-    /// A paid move recovery that reached its destination, bound to the stopped attempt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub move_recovery_reservation: Option<String>,
     /// A provider retry already scheduled and charged to this attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_retry_reservation: Option<String>,
-    /// Proof from the last actual launch, independent of automatic retry budgets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) confirmed_retained_startup: Option<ConfirmedRetainedStartup>,
     /// Previously paid admission carried into an attempt until its start is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_paid_admission: Option<PaidAdmission>,
@@ -246,8 +263,6 @@ pub struct RunCheckpoint {
     pub capacity_retry_at: Option<i64>,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub settled: Nullable<Settled>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fresh_session: Option<bool>,
     /// The node domain owns the resource negotiation at this boundary (A9/A10).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::nodes::Resources>,
@@ -297,6 +312,8 @@ pub struct ControllerObservation {
 pub struct ControllerFailure {
     pub attempt: String,
     pub reason: crate::runner::TerminalReason,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub consumed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -316,6 +333,60 @@ pub struct Settled {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_failure_event: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum NativeResume {
+    Preparing {
+        deadline: i64,
+    },
+    WaitingForStorage {
+        deadline: i64,
+    },
+    /// A replacement of a paused first turn has no inherited hold deadline.
+    /// Its dispatch still requires proof before another automatic launch.
+    Dispatched {
+        deadline: Option<i64>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RetiredNativeWake {
+    pub(crate) id: String,
+    pub(crate) deadline: Option<i64>,
+}
+
+impl NativeResume {
+    pub(super) const PREPARATION_EXPIRED: &'static str =
+        "The original native continuation deadline elapsed before startup.";
+
+    pub(crate) const UNCERTAIN_MESSAGE: &'static str = "The native continuation may already have reached the agent. Check its partial output and send a new message to continue.";
+
+    pub(crate) fn failure(self) -> Option<&'static str> {
+        match self {
+            Self::Preparing { .. } => None,
+            Self::WaitingForStorage { .. } => Some(
+                "The native storage wait was interrupted. The agent did not receive this continuation.",
+            ),
+            Self::Dispatched { .. } => Some(Self::UNCERTAIN_MESSAGE),
+        }
+    }
+
+    pub(super) fn preparing_until(self) -> Option<i64> {
+        match self {
+            Self::Preparing { deadline } => Some(deadline),
+            _ => None,
+        }
+    }
+
+    pub(super) fn preparation_expired(self) -> bool {
+        self.preparing_until()
+            .is_some_and(|deadline| now() >= deadline)
+    }
 }
 
 impl Settled {
@@ -325,16 +396,27 @@ impl Settled {
             summary: Some(summary.to_owned()),
             error: Some(summary.to_owned()),
             finished_at: Some(now()),
+            pending_failure_event: false,
+        }
+    }
+
+    /// Publish this failure with the final status after fencing, once a
+    /// concurrent Stop can no longer supersede it.
+    fn pending_failure(message: &str) -> Self {
+        Self {
+            pending_failure_event: true,
+            ..Self::failure(RunStatus::Failed, message)
         }
     }
 
     /// Captures the outcome already recorded by a typed lifecycle transition.
-    pub fn from_state(run: &cairn_contracts::RunState) -> Self {
+    pub fn from_state(run: &cairn_contracts::ExecutionState) -> Self {
         Self {
             status: run.status,
             summary: Some(run.summary.clone()),
             error: None,
             finished_at: run.finished_at,
+            pending_failure_event: false,
         }
     }
 
@@ -350,9 +432,70 @@ impl Settled {
             ..Default::default()
         }
     }
+
+    pub(super) fn publish_status(&self, db: &Db<'_>, id: &str) -> Result<()> {
+        let details = self
+            .error
+            .as_ref()
+            .map(|message| serde_json::json!({ "error": { "message": message } }));
+        db.event(
+            id,
+            &cairn_contracts::EventKind::Status,
+            self.status.as_str(),
+            details.as_ref(),
+        )
+    }
 }
 
 impl RunCheckpoint {
+    pub(super) fn remember_native_wake(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        attempt: &str,
+        deadline: i64,
+    ) -> Result<bool> {
+        if self.runner_id() != Some(attempt) {
+            return Ok(false);
+        }
+        let Some(run) = db.run(run_id)? else {
+            return Ok(false);
+        };
+        if run["status"] != cairn_contracts::RunStatus::Succeeded
+            || !run["sessionId"].is_string()
+            || !run["cancelRequestedAt"].is_null()
+            || !self.native_execution(&run)
+        {
+            return Ok(false);
+        }
+        if let Some(chat) = db.conversation(run_id)?
+            && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
+            && let Some(wake) = chat.wakeup
+            && wake.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
+        {
+            let at = now();
+            // The current condition snapshot is evidence while the hold is
+            // live. After expiry, results may already belong to a later wake.
+            let within_hold = wake.wake_at <= deadline
+                || (at < deadline && crate::waits::observation(db, &chat.id, &run, at)?.is_some());
+            let previous = self
+                .retired_native_wake
+                .as_ref()
+                .filter(|saved| saved.id == wake.id)
+                .and_then(|saved| saved.deadline);
+            let deadline = previous
+                .into_iter()
+                .chain(within_hold.then_some(deadline))
+                .min();
+            self.retired_native_wake = Some(RetiredNativeWake {
+                id: wake.id,
+                deadline,
+            });
+            return Ok(deadline.is_none());
+        }
+        Ok(false)
+    }
+
     pub(crate) fn manual_antigravity_resume_pending(&self, message_id: &str) -> bool {
         self.antigravity_manual_resume
             .as_ref()
@@ -384,6 +527,39 @@ impl RunCheckpoint {
         {
             resume.attempt_id = None;
         }
+    }
+
+    pub(super) fn restore_capacity_rejection(
+        &mut self,
+        state: &cairn_contracts::ExecutionState,
+    ) -> Option<crate::run_retry::Retry> {
+        self.restore_rejected_manual_antigravity_resume();
+        if self.start_rejected != Some(true) {
+            return None;
+        }
+        let mut paid = self.pending_paid_admission.take()?;
+        if self.runner_id() != Some(paid.attempt.as_str()) {
+            return None;
+        }
+        if paid.controller && self.controller_recoveries() > 0 {
+            self.controller_recovery_reservation = Some(paid.attempt.clone());
+            paid.capacity_refused = true;
+        }
+        let mut restored_retry = None;
+        if let Some(cause) = paid.provider_cause.as_ref()
+            && let Some(mut retry) = state.retry.clone()
+            && &retry.cause == cause
+        {
+            retry.next_attempt_at.get_or_insert_with(now);
+            self.retry_cause = Some(Some(cause.clone()));
+            self.provider_retry_reservation = Some(paid.attempt.clone());
+            paid.capacity_refused = true;
+            restored_retry = Some(retry);
+        }
+        if paid.capacity_refused {
+            self.pending_paid_admission = Some(paid);
+        }
+        restored_retry
     }
 
     pub fn reserve_observation(&mut self, attempt: &str) -> bool {
@@ -454,7 +630,7 @@ impl RunCheckpoint {
 
     pub fn load_in(db: &Db<'_>, run_id: &str) -> Result<Option<Self>> {
         let encoded: Option<String> =
-            db.0.prepare_cached("SELECT state FROM run_checkpoints WHERE run_id=?")?
+            db.0.prepare_cached("SELECT state FROM conversation_checkpoints WHERE chat_id=?")?
                 .query_row([run_id], |row| row.get(0))
                 .optional()?;
         let Some(encoded) = encoded else {
@@ -462,7 +638,7 @@ impl RunCheckpoint {
         };
         let mut saved: Self = serde_json::from_str(&encoded)?;
         let progress: Option<String> =
-            db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
+            db.0.prepare_cached("SELECT state FROM conversation_progress WHERE chat_id=?")?
                 .query_row([run_id], |row| row.get(0))
                 .optional()?;
         saved.progress = progress
@@ -499,27 +675,46 @@ impl RunCheckpoint {
     }
 
     /// A display decision must not decode the retained workspace, tool sources,
-    /// process identity and recovery state merely to inspect this flag.
-    pub(crate) fn compaction_flags_in(db: &Db<'_>, run_id: &str) -> Result<(bool, bool)> {
-        let flags = db.0.prepare_cached(
-            "SELECT json_extract(state,'$.freshSession'), json_extract(state,'$.heldEnvironment.expiresAt') FROM run_checkpoints WHERE run_id=?",
-        )?.query_row([run_id], |row| {
-            let fresh: Option<bool> = row.get(0)?;
-            let deadline: Option<i64> = row.get(1)?;
-            Ok((fresh.unwrap_or(false), deadline.is_some_and(|deadline| now() >= deadline)))
-        }).optional()?;
-        Ok(flags.unwrap_or_default())
-    }
-
+    /// process identity and recovery state merely to inspect the hold.
     pub(crate) fn held_deadline_elapsed_in(db: &Db<'_>, run_id: &str, at: i64) -> Result<bool> {
         let deadline: Option<Option<i64>> = db
             .0
             .prepare_cached(
-                "SELECT json_extract(state,'$.heldEnvironment.expiresAt') FROM run_checkpoints WHERE run_id=?",
+                "SELECT json_extract(state,'$.heldEnvironment.expiresAt') FROM conversation_checkpoints WHERE chat_id=?",
             )?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
         Ok(deadline.flatten().is_some_and(|deadline| at >= deadline))
+    }
+
+    /// A native continuation is marked Running before its provider relay is admitted.
+    pub(crate) fn held_steering_blocked_in(
+        db: &Db<'_>,
+        run_id: &str,
+        message: Option<&str>,
+        at: i64,
+    ) -> Result<bool> {
+        let blocked =
+            db.0.prepare_cached(
+                "SELECT COALESCE(json_extract(state,'$.heldEnvironment.expiresAt') <= ?2 OR (
+                json_type(state,'$.heldEnvironment') = 'object'
+                AND json_extract(state,'$.turnPending') = 1
+                AND json_extract(state,'$.prepared.backend') = 'native'
+            ) OR json_extract(state,'$.nativeResume.state') IN ('preparing','waiting_for_storage')
+              OR (
+                json_extract(state,'$.pausedNativeInput.awaitingDispatch') = 1
+                AND json_extract(state,'$.pausedNativeInput.messageId') = ?3
+              )
+              OR (
+                json_extract(state,'$.nativeRecoveryTurn') IS NOT NULL
+                AND COALESCE(json_extract(state,'$.nativeSteeringReady'), 0) = 0
+              ), 0) FROM conversation_checkpoints WHERE chat_id=?1",
+            )?
+            .query_row(rusqlite::params![run_id, at, message], |row| {
+                row.get::<_, bool>(0)
+            })
+            .optional()?;
+        Ok(blocked.unwrap_or(false))
     }
 
     /// An expired live hold owns its wait until retirement, unless ordinary
@@ -531,7 +726,7 @@ impl RunCheckpoint {
                 AND json_extract(state,'$.heldEnvironment.attempt') = json_extract(state,'$.runnerId')
                 AND json_extract(state,'$.closingHeldGeneration') IS NOT json_extract(state,'$.heldEnvironment.generation'),
                 0
-            ) FROM run_checkpoints WHERE run_id=?1",
+            ) FROM conversation_checkpoints WHERE chat_id=?1",
         )?.query_row(rusqlite::params![run_id, at], |row| row.get::<_, bool>(0)).optional()?;
         Ok(owns_wait.unwrap_or(false))
     }
@@ -544,7 +739,7 @@ impl RunCheckpoint {
                     CASE WHEN json_extract(state,'$.heldEnvironment.attempt') = json_extract(state,'$.runnerId')
                          THEN json_extract(state,'$.heldEnvironment.expiresAt') END,
                     json_extract(state,'$.retiredEnvironmentDeadline')
-                ) FROM run_checkpoints WHERE run_id=?",
+                ) FROM conversation_checkpoints WHERE chat_id=?",
             )?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
@@ -558,7 +753,7 @@ impl RunCheckpoint {
 
     pub fn store_in(&self, db: &Db<'_>, run_id: &str) -> Result<()> {
         db.0.prepare_cached(
-            "INSERT INTO run_checkpoints(run_id,state) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state"
+            "INSERT INTO conversation_checkpoints(chat_id,state) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state"
         )?.execute(params![run_id, serde_json::to_string(self)?])?;
         if let Some(progress) = &self.progress {
             progress.store_in(db, run_id)?;
@@ -568,6 +763,55 @@ impl RunCheckpoint {
 
     pub fn launched(&self) -> bool {
         self.launched == Some(true)
+    }
+
+    /// Queue admission freezes an input before the worker creates a
+    /// checkpoint. A Stop while waiting for capacity can leave only this row.
+    pub(crate) fn frozen_before_native_placement(run: &Value) -> bool {
+        run["startedAt"].is_null()
+            && run["chatMessageDigest"].is_string()
+            && Self::default().unlaunched_native_message(run)
+    }
+
+    /// Only an ordinary message can be edited in the queue. A scheduled
+    /// continuation retains its input in the wakeup event across switches.
+    pub(crate) fn unlaunched_native_message(&self, run: &Value) -> bool {
+        // An automatic profile can still be waiting for its first node.
+        // Match the digest recorded at admission until a concrete placement exists.
+        let backend = self
+            .prepared()
+            .and_then(|plan| plan["backend"].as_str())
+            .or_else(|| run["executionBackend"].as_str());
+        let native_candidate = match backend {
+            Some("native") => true,
+            None | Some("auto") => {
+                crate::native::policy::supports(&run["snapshot"]["agent"], "native")
+            }
+            _ => false,
+        };
+        !self.launched()
+            && native_candidate
+            && run["chatExecution"]["operation"].is_null()
+            && run["chatExecution"]["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && run["waitInputId"] != id)
+            && (run["chatMessageDigest"].is_string() || self.start_rejected == Some(true))
+    }
+
+    /// Admission claims a wakeup before sending it. Only a proven refusal
+    /// can restore the earlier launch identity and allow another attempt.
+    pub(crate) fn wait_launch_claimed(&self, boundary: &Value) -> bool {
+        boundary["waitInputId"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && boundary["chatExecution"]["messageId"] == id
+                && self.launched_turn.as_deref() == Some(id)
+        })
+    }
+
+    pub(crate) fn wait_launch_claimed_in(db: &Db<'_>, run: &Value) -> Result<bool> {
+        Ok(run["waitInputId"].is_string()
+            && Self::load_in(db, crate::validation::text(run, "chatId"))?
+                .is_some_and(|saved| saved.wait_launch_claimed(run)))
     }
 
     pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {
@@ -605,9 +849,153 @@ impl RunCheckpoint {
         Ok(())
     }
 
+    /// The native supervisor has not been sent its start command. Keep
+    /// previous launch evidence intact, including a prior use of this input.
+    pub(super) fn defer_native_admission(&mut self) {
+        self.turn_pending = Some(true);
+        self.start_rejected = Some(true);
+        self.restore_rejected_manual_antigravity_resume();
+    }
+
+    pub(super) fn native_admission_deferred(&self) -> bool {
+        self.turn_pending == Some(true)
+            && self.start_rejected == Some(true)
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "native")
+    }
+
+    pub(super) fn native_turn_paused(&self) -> bool {
+        self.paused_native_turn.as_ref().is_some_and(|receipt| {
+            self.runner_id() == Some(receipt.attempt_id.as_str())
+                && receipt.code == crate::background_jobs::environment::NATIVE_TURN_PAUSED
+        })
+    }
+
+    /// Keep the input marked as launched. A stopped provider must continue its
+    /// saved conversation, never take the path for an unsent message.
+    pub(super) fn record_native_pause(
+        &mut self,
+        run: &Value,
+        execution: &str,
+        dispatched: Option<NativeResume>,
+        receipt: crate::background_jobs::controller::TurnReceipt,
+    ) {
+        let Some(message) = run["chatExecution"]["messageId"].as_str() else {
+            return;
+        };
+        if self.runner_id() != Some(&receipt.attempt_id)
+            || receipt.code != crate::background_jobs::environment::NATIVE_TURN_PAUSED
+            || self
+                .progress
+                .as_ref()
+                .is_none_or(|progress| progress.execution_id != execution)
+            || !run["sessionId"].is_string()
+            || !run["cancelRequestedAt"].is_null()
+            || self.wait_launch_claimed(run)
+            || self.completed()
+            || self.provider_failed()
+            || self.output_error().is_some()
+            || self.finalization_error().is_some()
+            || self.settled().is_some()
+        {
+            return;
+        }
+        let antigravity = self.antigravity_controller_turn.as_deref();
+        if antigravity.is_some()
+            && (antigravity != Some(&receipt.turn_id)
+                || self.antigravity_stop_observed_for.as_deref() != Some(execution)
+                || self.antigravity_replay_refused(Some(message)))
+        {
+            return;
+        }
+        // An exact no-send disposition already restored the prior input and
+        // cleared the live dispatch. Keep its original cutoff, and never turn
+        // a previous submission of this same input into a fresh send.
+        let unsent = self.start_rejected == Some(true);
+        if unsent {
+            // A second pause can stop an already authorized history resume
+            // before submission. Rearm only that exact bound attempt.
+            let unsent_resume = self.launched_turn.as_deref() == Some(message)
+                && self
+                    .antigravity_manual_resume
+                    .as_ref()
+                    .is_some_and(|resume| {
+                        resume.message_id == message
+                            && resume.attempt_id.as_deref() == Some(execution)
+                    });
+            if antigravity.is_none()
+                || !(self.antigravity_turn_never_started(message) || unsent_resume)
+                || run["retry"].is_object()
+            {
+                return;
+            }
+        } else if self.launched_turn.as_deref() != Some(message) {
+            return;
+        }
+
+        if let Some(resume) = dispatched {
+            let NativeResume::Dispatched { deadline } = resume else {
+                return;
+            };
+            if !unsent && self.native_recovery_turn.as_deref() != Some(&receipt.turn_id) {
+                return;
+            }
+            self.native_resume = deadline.map(|deadline| NativeResume::Preparing { deadline });
+            self.native_recovery_turn = None;
+            self.native_steering_ready = None;
+        }
+        if antigravity.is_some() {
+            // Reuse the same single-use, session-bound continuation as Resume.
+            // ACP must still verify delivery before continuing from history.
+            self.antigravity_manual_resume = Some(AntigravityManualResume {
+                message_id: message.to_owned(),
+                attempt_id: None,
+            });
+        }
+        self.paused_native_input = Some(PausedNativeInput {
+            message_id: message.to_owned(),
+            awaiting_dispatch: true,
+        });
+        self.paused_native_turn = Some(receipt);
+    }
+
+    pub(super) fn resumes_paused_native_input(&self, run: &Value) -> bool {
+        self.paused_native_input
+            .as_ref()
+            .is_some_and(|input| run["chatExecution"]["messageId"] == input.message_id)
+    }
+
+    pub(crate) fn preparing_paused_native_input(&self, run: &Value) -> bool {
+        self.resumes_paused_native_input(run)
+            && self
+                .paused_native_input
+                .as_ref()
+                .is_some_and(|input| input.awaiting_dispatch)
+    }
+
+    /// Called only when the replacement was proved unsent.
+    pub(super) fn restore_paused_native_preparation(&mut self) {
+        if let Some(input) = &mut self.paused_native_input {
+            input.awaiting_dispatch = true;
+        }
+    }
+
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        self.native_initial_turn = None;
+        if let Some(input) = &mut self.paused_native_input {
+            if Some(input.message_id.as_str()) == turn.as_deref() {
+                input.awaiting_dispatch = false;
+            } else {
+                self.paused_native_input = None;
+            }
+        }
+        self.launched_before = Some(self.launched());
+        self.terminal_disk_failure_in_budget = None;
+        self.native_resume = None;
+        self.native_recovery_turn = None;
+        self.native_steering_ready = None;
         self.antigravity_probe_failed = None;
-        self.confirmed_retained_startup = None;
         let probe_retry = self
             .antigravity_probe_retry
             .take()
@@ -623,34 +1011,268 @@ impl RunCheckpoint {
         self.launched_turn = turn;
     }
 
-    pub(super) fn record_retained_native_launch(&mut self, turn: Option<String>) {
-        let prior = self.confirmed_retained_startup.take().filter(|proof| {
-            proof.unconfirmed_attempt.is_none()
-                && self.launched_turn.as_deref() == Some(proof.message_id.as_str())
-                && turn.as_deref() == Some(proof.message_id.as_str())
-        });
-        self.record_launch(turn);
-        self.retained_native_start_attempt = self.runner_id().map(str::to_owned);
-        if let Some(mut proof) = prior
-            && let Some(attempt) = &self.retained_native_start_attempt
-        {
-            // The new runner could receive the input. Preserve the earlier proof
-            // for a confirmed no-start result, but never authorize replay with it.
-            proof.unconfirmed_attempt = Some(attempt.clone());
-            self.confirmed_retained_startup = Some(proof);
-        }
+    pub(crate) fn record_native_dispatch(
+        &mut self,
+        message: Option<String>,
+        turn: String,
+        deadline: Option<i64>,
+    ) {
+        self.record_launch(message);
+        self.native_resume = Some(NativeResume::Dispatched { deadline });
+        self.native_recovery_turn = Some(turn);
     }
 
-    pub(super) fn restore_startup_proof_after_native_refusal(&mut self) {
-        let Some(attempt) = self.runner_id.as_ref().and_then(Option::as_deref) else {
-            return;
-        };
-        if self.retained_native_start_attempt.as_deref() == Some(attempt)
-            && let Some(proof) = &mut self.confirmed_retained_startup
-            && proof.unconfirmed_attempt.as_deref() == Some(attempt)
-        {
-            proof.unconfirmed_attempt = None;
+    pub(super) fn native_resume_refused(&mut self, prior: Option<NativeResume>) {
+        if let Some(NativeResume::Dispatched { deadline }) = self.native_resume {
+            self.launched_turn = self.launched_turn_before.take();
+            if deadline.is_none() || matches!(prior, Some(NativeResume::Preparing { .. })) {
+                self.restore_paused_native_preparation();
+            }
         }
+        self.native_resume = prior;
+        self.native_recovery_turn = None;
+        self.native_steering_ready = None;
+    }
+
+    pub(super) fn record_native_recovery_refusal(
+        &mut self,
+        refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
+    ) -> bool {
+        let Some(NativeResume::Dispatched { deadline }) = self.native_resume else {
+            return false;
+        };
+        if self.runner_id() != Some(refusal.attempt_id.as_str())
+            || self.native_recovery_turn.as_deref() != Some(refusal.turn_id.as_str())
+            || !self.native_resume_uncertain()
+            || self.native_steering_ready == Some(true)
+        {
+            return false;
+        }
+        self.resolve_unobserved_antigravity_stop();
+        if refusal.capacity {
+            self.refund_provisional_native_recovery(&refusal.attempt_id);
+        }
+        self.native_resume_refused(
+            deadline
+                .filter(|_| refusal.capacity)
+                .map(|deadline| NativeResume::Preparing { deadline }),
+        );
+        self.start_rejected = Some(true);
+        if refusal.capacity {
+            if let Some(paid) = self
+                .pending_paid_admission
+                .as_mut()
+                .filter(|paid| paid.controller && paid.attempt == refusal.attempt_id)
+            {
+                paid.capacity_refused = true;
+                self.controller_recovery_reservation = Some(paid.attempt.clone());
+            }
+            self.native_preparation_refused_at = Some(now());
+            let message = format!(
+                "{} can accept this execution right now. {}",
+                crate::nodes::placement::NO_CAPACITY,
+                refusal.message,
+            );
+            self.last_error = Some(Some(message));
+            self.settled = Some(None);
+        } else {
+            self.last_error = Some(Some(refusal.message.clone()));
+            self.settled = Some(Some(Settled::failure(RunStatus::Failed, &refusal.message)));
+        }
+        true
+    }
+
+    pub(super) fn native_recovery_capacity_refused(&self) -> bool {
+        self.start_rejected == Some(true)
+            && self.native_preparation_refused_at.is_some()
+            && (matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
+                || self
+                    .paused_native_input
+                    .as_ref()
+                    .is_some_and(|input| input.awaiting_dispatch))
+    }
+
+    /// Refusing the current attempt cannot undo an older delivery claim.
+    pub(crate) fn initial_native_input(&self) -> Option<&str> {
+        if self.launched_before != Some(false)
+            || self.launched_turn_before.is_some()
+            || !self.is_native_start()
+        {
+            return None;
+        }
+        // Older Codex checkpoints kept the controller turn for quota handling.
+        // Automatic recovery always needs the exact wire turn and its receipt.
+        self.native_initial_turn
+            .as_deref()
+            .or(self.native_codex_turn.as_deref())
+    }
+
+    /// Manual queue recovery may also use an older checkpoint that kept
+    /// the message and progress but did not record the controller turn.
+    pub(crate) fn is_native_start(&self) -> bool {
+        let repeated =
+            self.launched_turn.is_some() && self.launched_turn_before == self.launched_turn;
+        self.prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+            && (self.launched_before == Some(false) || repeated)
+            && self.launched()
+            && self.turn_pending != Some(true)
+            && self.held_environment.is_none()
+            && self.native_resume.is_none()
+            && !self.completed()
+            && !self.provider_failed()
+    }
+
+    fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str) -> Result<bool> {
+        let Some(record) = db.run_record(id)? else {
+            return Ok(false);
+        };
+        let run = &record.state;
+        let mut execution = record.boundary["chatExecution"].clone();
+        if run.session_id.is_some()
+            || !(run.recovery_pending || run.status.is_resumable())
+            || self.launched_turn.is_none()
+            || self.launched_turn.as_deref() != execution["messageId"].as_str()
+            || self.wait_launch_claimed(&record.boundary)
+        {
+            return Ok(false);
+        }
+
+        // The controller sealed dispatch for this exact input. Undo only the
+        // relay claim so even Stop or exhaustion can return it under ADR-0091.
+        let lost_start = self.pending_native_start_error.take().is_some();
+        let interrupted =
+            (lost_start || self.settled().is_none()) && self.terminal_code().is_none();
+        let restored_stop = self.resolve_unobserved_antigravity_stop();
+        self.native_initial_turn = None;
+        self.launched = Some(false);
+        self.launched_turn = None;
+        self.start_rejected = Some(true);
+        if restored_stop && run.status == RunStatus::Cancelled {
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    summary: Some("Run stopped before the agent received your message.".into()),
+                    error: Some(None),
+                    ..Default::default()
+                },
+            )?;
+        }
+        execution["recovery"] = false.into();
+        db.update_run_boundary(id, &serde_json::json!({ "chatExecution": execution }))?;
+
+        // A controlled mode change has already reserved this restart. Its
+        // old controller may exit with 143 or lose the relay. Leave settlement
+        // (including cancellation, deadline and flush checks) to finish_recovery.
+        if run.status == RunStatus::Queued
+            && record.placement.native_mode_interruption.is_some()
+            && self.has_controller_recovery_reservation()
+            && self.settled().is_none()
+        {
+            return Ok(true);
+        }
+
+        // A no-send proof alone says nothing about whether retry can help.
+        // Only a transient loss of the relay while awaiting startup qualifies.
+        // A completed refusal, Stop or time-limit outcome stays terminal.
+        if !interrupted && self.settled().is_none() && run.status == RunStatus::Queued {
+            let failure = Settled::pending_failure(
+                "Native preparation failed before delivery. Your message and workspace were preserved.",
+            );
+            self.settled = Some(Some(failure));
+        }
+        if !interrupted
+            || run.status != RunStatus::Queued
+            || run.cancel_requested_at.is_some()
+            || self.finalization_error().is_some()
+            || self.output_error().is_some()
+            || matches!(self.remaining_ms, Some(Some(i64::MIN..=0)))
+            || self
+                .recovery_deadline_ms
+                .is_some_and(|deadline| now() >= deadline)
+        {
+            return Ok(true);
+        }
+
+        let cause = crate::run_retry::Cause {
+            kind: crate::run_retry::FailureKind::Connection,
+            message: "Native startup was interrupted before the agent received your message."
+                .into(),
+            startup: true,
+        };
+        self.retry_cause = Some(Some(cause.clone()));
+        if super::retry::schedule_in(db, id, self, run, &record.boundary, cause)? {
+            self.settled = Some(None);
+        } else {
+            self.settled = Some(Some(Settled::pending_failure(
+                "Native preparation stopped before delivery. Automatic retries are exhausted. Your message and workspace were preserved.",
+            )));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn settle_native_recovery_refusal_in(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
+    ) -> Result<bool> {
+        if self.runner_id() == Some(&refusal.attempt_id)
+            && self.initial_native_input() == Some(&refusal.turn_id)
+        {
+            return self.settle_initial_refusal(db, run_id);
+        }
+        let had_unobserved_stop = self.antigravity_unobserved_stop_for.is_some();
+        let input = self.launched_turn.clone();
+        if !self.record_native_recovery_refusal(refusal) {
+            return Ok(false);
+        }
+        let Some(run) = db.run_state(run_id)? else {
+            return Ok(true);
+        };
+        let restored_stop = (had_unobserved_stop && self.antigravity_unobserved_stop_for.is_none())
+            || run.cancel_requested_at.is_some();
+        let resume_available = (restored_stop || !refusal.capacity)
+            && !self.antigravity_replay_refused(input.as_deref())
+            && !self.native_replay_refused()
+            && self.finalization_error().is_none()
+            && self.output_error().is_none()
+            && run.session_id.is_some();
+        let retry = if refusal.capacity && run.cancel_requested_at.is_none() {
+            self.restore_capacity_rejection(&run)
+        } else {
+            None
+        };
+        if resume_available || retry.is_some() {
+            let cancelled = resume_available && restored_stop && run.cancel_requested_at.is_some();
+            db.change_run(
+                run_id,
+                crate::runs::RunChanges {
+                    resume_available: resume_available.then_some(true),
+                    summary: cancelled
+                        .then(|| "Run stopped. You can resume this conversation.".into()),
+                    error: cancelled.then_some(None),
+                    retry: retry.map(Some),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn native_replay_refused(&self) -> bool {
+        matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))
+            && !self
+                .confirmed_provider_failure()
+                .is_some_and(|cause| cause.startup)
+    }
+
+    pub(crate) fn native_resume_uncertain(&self) -> bool {
+        self.native_replay_refused() && !self.completed()
+    }
+
+    pub(crate) fn native_replay_refused_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
+        Ok(Self::load_in(db, run_id)?.is_some_and(|saved| saved.native_replay_refused()))
     }
 
     pub(super) fn retries_antigravity_without_session(&self, message: Option<&str>) -> bool {
@@ -673,63 +1295,8 @@ impl RunCheckpoint {
         self.provider_failed == Some(true)
     }
 
-    fn is_stopped_retained_codex_run(run: &Value) -> bool {
-        matches!(
-            RunStatus::of(run),
-            Some(RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled)
-        ) && run["snapshot"]["agent"]["provider"] == "codex"
-            && run["executionBackend"] == "native"
-            && run["sessionId"].is_null()
-    }
-
-    pub(crate) fn confirmed_retained_codex_startup(&self, run: &Value) -> bool {
-        let Some(proof) = &self.confirmed_retained_startup else {
-            return false;
-        };
-        proof.unconfirmed_attempt.is_none()
-            && run["snapshot"]["agent"]["provider"] == "codex"
-            && run["executionBackend"] == "native"
-            && run["sessionId"].is_null()
-            && self.required_native_workspace_node.as_deref() == Some(crate::nodes::owner_node(run))
-            && self.required_native_workspace_attempt.as_deref()
-                == Some(proof.workspace_attempt.as_str())
-            && run["chatExecution"]["messageId"].as_str() == Some(proof.message_id.as_str())
-            && self.launched_turn.as_deref() == Some(proof.message_id.as_str())
-    }
-
-    pub(crate) fn requires_native_start_disposition(&self, run: &Value, attempt: &str) -> bool {
-        run["sessionId"].is_null()
-            && self.retained_native_start_attempt.as_deref() == Some(attempt)
-            && self.start_rejected == Some(false)
-    }
-
-    pub(crate) fn retained_codex_replay_refused(&self, run: &Value) -> bool {
-        let confirmed_workspace = run["freshSessionWorkspaceNode"].is_string()
-            && run["freshSessionWorkspaceAttempt"].is_string();
-        let guarded_workspace = self.required_native_workspace_node.is_some()
-            && self.required_native_workspace_attempt.is_some();
-        Self::is_stopped_retained_codex_run(run)
-            && (confirmed_workspace
-                || guarded_workspace
-                || crate::conversation_lifecycle::retained_codex_session_lookup_failed(run))
-            && self.launched()
-            && self.start_rejected != Some(true)
-            && !self.confirmed_retained_codex_startup(run)
-            && run["chatExecution"]["messageId"]
-                .as_str()
-                .is_some_and(|message| {
-                    self.launched_turn
-                        .as_deref()
-                        .is_none_or(|launched| launched == message)
-                })
-    }
-
-    pub(crate) fn retained_codex_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
-        if !Self::is_stopped_retained_codex_run(run) {
-            return Ok(false);
-        }
-        let id = crate::validation::text(run, "id");
-        Ok(Self::load_in(db, id)?.is_some_and(|saved| saved.retained_codex_replay_refused(run)))
+    pub(super) fn confirmed_disk_failure_before_expiry(&self) -> bool {
+        self.provider_failed() && self.terminal_disk_failure_in_budget == Some(true)
     }
 
     pub(crate) fn antigravity_replay_refused(&self, turn: Option<&str>) -> bool {
@@ -763,6 +1330,19 @@ impl RunCheckpoint {
             return false;
         }
         self.antigravity_fresh_input_for = Some(turn.into());
+        self.antigravity_unobserved_stop_for = self.runner_id().map(str::to_owned);
+        true
+    }
+
+    pub(super) fn resolve_unobserved_antigravity_stop(&mut self) -> bool {
+        if self.antigravity_unobserved_stop_for.is_none()
+            || self.antigravity_unobserved_stop_for.as_deref() != self.runner_id()
+            || self.antigravity_fresh_input_for != self.launched_turn
+        {
+            return false;
+        }
+        self.antigravity_fresh_input_for = None;
+        self.antigravity_unobserved_stop_for = None;
         true
     }
 
@@ -792,10 +1372,13 @@ impl RunCheckpoint {
         previously_launched: bool,
     ) -> Result<()> {
         let turn = self.launched_turn.clone();
-        if self.reject_unstarted_antigravity_launch(execution, previously_launched)
-            && turn.is_some()
-            && self.antigravity_paid_turn == turn
-        {
+        if !self.reject_unstarted_antigravity_launch(execution, previously_launched) {
+            return Ok(());
+        }
+        self.native_resume = None;
+        self.native_recovery_turn = None;
+        self.native_steering_ready = None;
+        if turn.is_some() && self.antigravity_paid_turn == turn {
             // The automatic attempt remains spent. Its exact no-send proof
             // restores only the owner's ability to Resume a saved session.
             self.antigravity_paid_turn = None;
@@ -820,7 +1403,7 @@ impl RunCheckpoint {
         let Some(turn) = run["chatExecution"]["messageId"].as_str() else {
             return Ok(false);
         };
-        let id = crate::validation::text(run, "id");
+        let id = crate::validation::text(run, "chatId");
         Ok(
             Self::load_in(db, id)?
                 .is_some_and(|saved| saved.antigravity_replay_refused(Some(turn))),
@@ -829,6 +1412,45 @@ impl RunCheckpoint {
 
     pub fn terminal_code(&self) -> Option<i32> {
         self.terminal_code.flatten()
+    }
+
+    pub(super) fn native_workspace_rejected(&self) -> bool {
+        self.native_workspace_refusal()
+            .is_some_and(|failure| !failure.consumed)
+    }
+
+    pub(crate) fn native_start_outcome_unknown(&self) -> bool {
+        self.prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+            && self.managed_start_outcome_unknown()
+    }
+
+    pub(crate) fn managed_start_outcome_unknown(&self) -> bool {
+        self.managed()
+            && self.isolated()
+            && self.runner_id().is_some()
+            && self.held_environment.is_none()
+            && self.terminal_code().is_none()
+            && self.start_rejected != Some(true)
+            && !self.completed()
+            && !self.provider_failed()
+            && self.output_error().is_none()
+            && self.finalization_error().is_none()
+    }
+
+    fn native_workspace_refusal(&self) -> Option<&ControllerFailure> {
+        self.controller_failure.as_ref().filter(|failure| {
+            self.runner_id() == Some(failure.attempt.as_str())
+                && failure.reason == crate::runner::TerminalReason::NativeWorkspaceBusy
+        })
+    }
+
+    pub(super) fn consume_native_workspace_refusal(&mut self) {
+        if self.native_workspace_refusal().is_some()
+            && let Some(failure) = &mut self.controller_failure
+        {
+            failure.consumed = true;
+        }
     }
 
     /// A relay status can infer success only for a completed environment.
@@ -863,11 +1485,9 @@ impl RunCheckpoint {
         let managed_proof = if self.controller_turn_id.is_some() {
             // Exit 1 from a managed helper can denote a cleanup error.
             receipt_confirmed && self.terminal_code() == Some(0)
-        } else if self.retained_native_startup_turn().is_some() {
-            // A native environment can remain open after a failed provider turn.
-            receipt_confirmed
         } else {
-            self.terminal_code() == Some(1) || receipt_confirmed
+            let native_startup = self.native_startup_receipt_turn().is_some();
+            receipt_confirmed || (!native_startup && self.terminal_code() == Some(1))
         };
         let managed_failure = self.managed()
             && self.runner_id().is_some()
@@ -889,12 +1509,14 @@ impl RunCheckpoint {
             })
     }
 
-    fn retained_native_startup_turn(&self) -> Option<&str> {
-        self.retained_native_codex_turn.as_deref().filter(|_| {
-            self.retry_cause
-                .as_ref()
-                .and_then(Option::as_ref)
-                .is_some_and(|cause| cause.startup)
+    fn native_startup_receipt_turn(&self) -> Option<&str> {
+        self.native_recovery_turn.as_deref().filter(|_| {
+            self.native_steering_ready != Some(true)
+                && self
+                    .retry_cause
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|cause| cause.startup)
         })
     }
 
@@ -904,7 +1526,7 @@ impl RunCheckpoint {
         }
         self.controller_turn_id
             .as_deref()
-            .or_else(|| self.retained_native_startup_turn())
+            .or_else(|| self.native_startup_receipt_turn())
             .or_else(|| {
                 self.antigravity_controller_turn
                     .as_deref()
@@ -914,10 +1536,6 @@ impl RunCheckpoint {
 
     pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {
         self.retry_receipt_attempt()?;
-        self.unconfirmed_receipt_turn()
-    }
-
-    fn unconfirmed_receipt_turn(&self) -> Option<&str> {
         if self.turn_failure_confirmed == Some(true)
             || (self.controller_turn_id.is_some() && self.terminal_code().is_some())
             || self.confirmed_provider_failure().is_some()
@@ -927,77 +1545,44 @@ impl RunCheckpoint {
         self.retry_receipt_turn()
     }
 
-    pub(crate) fn retired_native_startup_receipt(&self) -> Option<&str> {
-        self.provider_failure_receipt_attempt()?;
-        let turn = self.unconfirmed_receipt_turn()?;
-        (self.settled().is_none_or(|outcome| {
-            matches!(outcome.status, RunStatus::Cancelled | RunStatus::Failed)
-        }) && self.retained_native_startup_turn() == Some(turn)
-            && self.required_native_workspace_node.is_some()
-            && self.required_native_workspace_attempt.is_some()
-            && self
-                .prepared()
-                .is_some_and(|plan| plan["backend"] == "native"))
-        .then_some(turn)
-    }
-
     pub(super) fn record_provider_retry_receipt(
         &mut self,
         receipt: &crate::background_jobs::controller::TurnReceipt,
     ) -> bool {
-        if self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str()) {
-            return false;
-        }
-        self.record_matching_retry_receipt(receipt)
-    }
-
-    pub(crate) fn record_retired_native_startup_receipt(
-        &mut self,
-        receipt: &crate::background_jobs::controller::TurnReceipt,
-    ) -> bool {
-        if self.retired_native_startup_receipt() != Some(receipt.turn_id.as_str()) {
-            return false;
-        }
-        self.record_matching_retry_receipt(receipt)
-    }
-
-    fn record_matching_retry_receipt(
-        &mut self,
-        receipt: &crate::background_jobs::controller::TurnReceipt,
-    ) -> bool {
-        if receipt.code != 1 || self.runner_id() != Some(receipt.attempt_id.as_str()) {
+        if receipt.code != 1
+            || self.runner_id() != Some(receipt.attempt_id.as_str())
+            || self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str())
+        {
             return false;
         }
         self.turn_failure_confirmed = Some(true);
-        if self.retained_native_startup_turn() == Some(receipt.turn_id.as_str())
-            && self.required_native_workspace_node.is_some()
-            && let (Some(message_id), Some(workspace_attempt)) =
-                (&self.launched_turn, &self.required_native_workspace_attempt)
-        {
-            self.confirmed_retained_startup = Some(ConfirmedRetainedStartup {
-                attempt_id: receipt.attempt_id.clone(),
-                message_id: message_id.clone(),
-                workspace_attempt: workspace_attempt.clone(),
-                unconfirmed_attempt: None,
-            });
-        }
         true
     }
 
-    fn retry_receipt_attempt(&self) -> Option<&str> {
-        if self.settled().is_some() {
-            return None;
-        }
-        self.provider_failure_receipt_attempt()
+    /// Changing accounts requires the failed turn's own receipt and a clean
+    /// environment close. A transient retry budget is unrelated to capacity.
+    pub(super) fn confirmed_codex_quota(&self) -> bool {
+        self.codex_quota == Some(true)
+            && self.retry_receipt_attempt().is_some()
+            && self.retry_receipt_turn().is_some()
+            && self.turn_failure_confirmed == Some(true)
+            && self.terminal_code() == Some(0)
+            && self.finalization_error().is_none()
+            && (self.native_resume.is_none()
+                || (self.native_recovery_turn.is_some()
+                    && self.native_recovery_turn == self.controller_turn_id
+                    && matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))))
     }
 
-    fn provider_failure_receipt_attempt(&self) -> Option<&str> {
+    fn retry_receipt_attempt(&self) -> Option<&str> {
         let attempt = self.runner_id()?;
         (self.managed()
             && !self.completed()
+            && self.settled().is_none()
             && self.turn_pending != Some(true)
             && self.provider_failure_attempt.as_deref() == Some(attempt)
-            && self.retry_cause.as_ref().and_then(Option::as_ref).is_some())
+            && (self.codex_quota == Some(true)
+                || self.retry_cause.as_ref().and_then(Option::as_ref).is_some()))
         .then_some(attempt)
     }
 
@@ -1012,9 +1597,10 @@ impl RunCheckpoint {
 
     pub(super) fn needs_codex_close_recovery(&self) -> bool {
         self.controller_turn_id.is_some()
-            && self
-                .prepared()
-                .is_some_and(|plan| plan["backend"] == "firecracker")
+            && self.prepared().is_some_and(|plan| {
+                plan["backend"] == "firecracker"
+                    || (plan["backend"] == "native" && self.codex_quota == Some(true))
+            })
             && (self.codex_failure_close_attempt().is_some()
                 || self.provider_receipt_to_observe().is_some())
     }
@@ -1027,13 +1613,23 @@ impl RunCheckpoint {
         })
     }
 
+    pub(super) fn pause_recovery_budget(&mut self, at: i64) {
+        if let Some(deadline) = self.recovery_deadline_ms.take() {
+            let remaining = deadline.saturating_sub(at).max(0);
+            let remaining = self
+                .remaining_ms
+                .flatten()
+                .map_or(remaining, |budget| budget.min(remaining));
+            self.remaining_ms = Some(Some(remaining));
+        }
+    }
+
     pub(super) fn record_manager_startup_failure(
         &mut self,
         error: &crate::error::Error,
         cause: Option<crate::run_retry::Cause>,
     ) {
-        let closing_codex_turn = self.controller_turn_id.take().is_some();
-        if self.retained_native_codex_turn.take().is_some() || closing_codex_turn {
+        if self.controller_turn_id.take().is_some() {
             self.provider_failure_attempt = None;
             self.turn_failure_confirmed = None;
         }
@@ -1075,7 +1671,7 @@ impl RunCheckpoint {
                  OR (?2 AND json_extract(state,'$.heldEnvironment') IS NULL
                         AND json_extract(state,'$.prepared.backend')='native'
                         AND json_extract(state,'$.settled.status')='succeeded')
-             FROM run_checkpoints WHERE run_id=?1",
+             FROM conversation_checkpoints WHERE chat_id=?1",
             )?
             .query_row(params![run_id, completing_chat], |row| {
                 row.get::<_, Option<bool>>(0)
@@ -1085,6 +1681,19 @@ impl RunCheckpoint {
         Ok(finishing.unwrap_or_default())
     }
 
+    pub(super) fn supervision_error(&self) -> Option<&str> {
+        let failure = self.controller_failure.as_ref()?;
+        (self.runner_id() == Some(failure.attempt.as_str())
+            && matches!(
+                failure.reason,
+                crate::runner::TerminalReason::UnstoppedProcess(_)
+            )
+            && self.turn_pending != Some(true)
+            && !self.provider_failed()
+            && !self.last_error().is_empty())
+        .then(|| self.last_error())
+    }
+
     pub fn finalization_error(&self) -> Option<&str> {
         if self.runner_id().is_some()
             && self.runner_id() == self.finalization_failure_attempt.as_deref()
@@ -1092,6 +1701,9 @@ impl RunCheckpoint {
             return Some(self.last_error().strip_prefix("Native cleanup: ").unwrap_or(
                 "The filesystem could not be flushed. Working files were preserved; automatic replay was stopped.",
             ));
+        }
+        if let Some(message) = self.supervision_error() {
+            return Some(message);
         }
         if !self.managed()
             || !self.completed()
@@ -1137,26 +1749,6 @@ impl RunCheckpoint {
         self.native_flushed_attempt = None;
     }
 
-    pub(crate) fn record_fenced_native_start(&mut self) {
-        if self.required_native_workspace_node.is_none() {
-            return;
-        }
-        if self.native_cleanup_failure() {
-            // An earlier wait could have observed provisional cleanup. The
-            // typed fence proves this attempt never replaced the generation.
-            self.reset_finalization_observation();
-            self.last_error = Some(None);
-            self.terminal_code = None;
-        }
-        self.retained_workspace_refused = Some(true);
-        self.restore_startup_proof_after_native_refusal();
-        if self.start_rejected != Some(true) {
-            self.start_rejected = Some(true);
-            self.launched_turn = self.launched_turn_before.take();
-            self.launched = Some(self.launched_turn.is_some());
-        }
-    }
-
     pub fn acknowledge_finalization_observation(&mut self) {
         if let Some(attempt) = &self.finalization_failure_attempt {
             self.acknowledged_finalization_failure_attempt = Some(attempt.clone());
@@ -1171,7 +1763,7 @@ impl RunCheckpoint {
 
     pub(crate) fn awaiting_native_retirement_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
         Ok(db.0.prepare_cached(
-            "SELECT 1 FROM run_checkpoints WHERE run_id=?
+            "SELECT 1 FROM conversation_checkpoints WHERE chat_id=?
               AND json_extract(state,'$.pendingNativeCleanup.attempt')=json_extract(state,'$.runnerId')
               AND json_extract(state,'$.pendingNativeCleanup.state')='awaitingRetirement'",
         )?.exists([run_id])?)
@@ -1238,6 +1830,18 @@ impl RunCheckpoint {
         Ok(())
     }
 
+    fn refund_provisional_native_recovery(&mut self, attempt: &str) {
+        let already_restored = self.pending_paid_admission.as_ref().is_some_and(|paid| {
+            paid.attempt == attempt && paid.controller && paid.capacity_refused
+        });
+        if self.has_controller_recovery_reservation() && !already_restored {
+            // A transport failure may have reserved another recovery before
+            // the no-start receipt arrived. Undo only that provisional charge.
+            self.controller_recoveries = Some(self.controller_recoveries().saturating_sub(1));
+            self.controller_recovery_reservation = None;
+        }
+    }
+
     /// Commit the controller's typed finalization evidence with its status.
     pub fn record_controller_result(
         &mut self,
@@ -1261,6 +1865,25 @@ impl RunCheckpoint {
             return Err(crate::error::Error::conflict(
                 "Execution attempt changed during observation.",
             ));
+        }
+        if result.as_ref().is_some_and(|result| {
+            result.terminal_reason == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
+        }) && self
+            .prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+        {
+            if self.native_workspace_refusal().is_none() {
+                self.refund_provisional_native_recovery(attempt);
+                self.terminal_code = Some(Some(crate::runner::CONTROLLER_INTERRUPTED));
+                super::output::record_workspace_start_refusal(self, db, id)?;
+                self.output_interrupted = None;
+                self.controller_failure = Some(ControllerFailure {
+                    attempt: attempt.to_owned(),
+                    reason: crate::runner::TerminalReason::NativeWorkspaceBusy,
+                    consumed: false,
+                });
+            }
+            return Ok(());
         }
         self.terminal_code = Some(result.as_ref().map(|result| result.code));
         if result
@@ -1307,17 +1930,46 @@ impl RunCheckpoint {
             }
         }
         if let Some(result) = result
-            && result.code == crate::runner::CONTROLLER_FAILED
-            && result.physical_finalized
-            && !result.finalization_failed
-            && self
-                .prepared()
-                .is_some_and(|prepared| prepared["backend"] == "native")
+            && result.code != 0
+            && result.native_cleanup.is_none()
             && let Some(reason) = result.terminal_reason
-            && !self
-                .controller_failure
-                .as_ref()
-                .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
+            && (matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+                || (result.code == crate::runner::CONTROLLER_FAILED
+                    && !result.finalization_failed
+                    && result.physical_finalized
+                    && self
+                        .prepared()
+                        .is_some_and(|prepared| prepared["backend"] == "native")))
+        {
+            if self.native_cleanup_failure()
+                && result.physical_finalized
+                && matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+            {
+                // A later DELETE can confirm retirement after /wait reported
+                // pending cleanup. Preserve the attempt's no-replay marker.
+                self.last_error = Some(Some(format!(
+                    "Native cleanup: Native disk cleanup completed. {}",
+                    reason.message()
+                )));
+            }
+            self.record_terminal_reason(db, id, attempt, reason)?;
+        }
+        Ok(())
+    }
+
+    /// The caller has verified the attempt. A pending disk close can carry
+    /// a process failure before its physical retirement is known.
+    pub(crate) fn record_terminal_reason(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        reason: crate::runner::TerminalReason,
+    ) -> Result<()> {
+        if !self
+            .controller_failure
+            .as_ref()
+            .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
         {
             let message = reason.message();
             let payload = serde_json::json!({
@@ -1327,17 +1979,22 @@ impl RunCheckpoint {
             db.event(
                 id,
                 &cairn_contracts::EventKind::RunnerFailed,
-                message,
+                &message,
                 Some(&payload),
             )?;
             self.controller_failure = Some(ControllerFailure {
                 attempt: attempt.to_owned(),
                 reason,
+                consumed: false,
             });
-            // The provider's earlier error remains authoritative. This adds
-            // diagnostics without changing cancellation or controller retries.
-            if !self.provider_failed() && self.last_error().is_empty() {
-                self.last_error = Some(Some(message.to_owned()));
+            // A confirmed process failure supersedes a generic relay error.
+            // Keep the provider's own failure authoritative.
+            if !self.provider_failed()
+                && self.finalization_failure_attempt.as_deref() != Some(attempt)
+                && (self.last_error().is_empty()
+                    || matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_)))
+            {
+                self.last_error = Some(Some(message));
             }
         }
         Ok(())
@@ -1346,6 +2003,15 @@ impl RunCheckpoint {
     /// The prepared execution, when the workspace has been prepared.
     pub fn prepared(&self) -> Option<&Value> {
         self.prepared.as_ref()?.as_ref().filter(|p| p.is_object())
+    }
+
+    pub(crate) fn native_execution(&self, run: &Value) -> bool {
+        self.prepared()
+            .and_then(|plan| plan["backend"].as_str())
+            .map_or_else(
+                || crate::native::policy::native(&run["snapshot"]["agent"]),
+                |backend| backend == "native",
+            )
     }
 
     pub(crate) fn prepared_before_placement(&self) -> bool {
@@ -1368,7 +2034,7 @@ impl RunCheckpoint {
             return Ok(false);
         }
         let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
-        Ok(!db.run_attempts(&run.state.id)?.iter().any(|attempt| {
+        Ok(!db.run_attempts(&run.state.chat_id)?.iter().any(|attempt| {
             crate::nodes::is_active_attempt(attempt)
                 || attempt.disk_materialized && attempt.created_at >= environment_since
         }))
@@ -1424,11 +2090,9 @@ impl RunCheckpoint {
 
     /// Transfer a paid authorization to a candidate attempt, without allowing
     /// it to be reused until an explicit capacity rejection proves no start.
-    pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
+    pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::ExecutionState) {
         if self.runner_id() != Some(runner) {
-            self.retained_native_start_attempt = None;
-            let refused_retained = self.retained_workspace_refused.take().is_some();
-            if self.native_preparation_refused_at.take().is_some() || refused_retained {
+            if self.native_preparation_refused_at.take().is_some() {
                 self.start_rejected = None;
             }
             self.acknowledged_finalization_failure_attempt = None;
@@ -1467,11 +2131,12 @@ impl RunCheckpoint {
         self.retired_environment_deadline = None;
         self.closing_held_generation = None;
         self.provider_failure_attempt = None;
-        self.retained_native_codex_turn = None;
+        self.codex_quota = None;
+        self.native_initial_turn = None;
+        self.native_codex_turn = None;
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();
         self.controller_recovery_reservation = None;
-        self.move_recovery_reservation = None;
         self.provider_retry_reservation = None;
     }
 
@@ -1489,8 +2154,17 @@ impl RunCheckpoint {
         self.settled.as_ref()?.as_ref()
     }
 
+    /// Time spent waiting for a replacement account consumes the same run budget.
+    pub(super) fn account_wait_deadline(&self) -> Option<i64> {
+        self.recovery_deadline_ms
+            .filter(|_| self.codex_quota == Some(true))
+    }
+
     /// Absolute deadline for a checkpoint resumed now.
     fn deadline(&self) -> Option<i64> {
+        if let Some(deadline) = self.account_wait_deadline() {
+            return Some(deadline);
+        }
         if let Some(held) = &self.held_environment {
             return Some(held.expires_at);
         }
@@ -1507,6 +2181,7 @@ impl RunCheckpoint {
 pub struct EventChanges {
     pub run: Option<crate::runs::RunChanges>,
     pub failure: Option<(String, Option<crate::run_retry::Cause>, bool)>,
+    pub quota_failure: bool,
     pub antigravity_quota_refusal: bool,
     /// An eligible Antigravity failure, with its optional provider delay.
     pub antigravity_retry: Option<Option<i64>>,
@@ -1514,6 +2189,7 @@ pub struct EventChanges {
     pub antigravity_paid_outcome: bool,
     pub antigravity_probe_failed: bool,
     pub completed: bool,
+    pub finalizing: bool,
     pub progress_complete: bool,
     pub last_message: Option<String>,
 }
@@ -1740,8 +2416,11 @@ impl Checkpoint {
         changes: EventChanges,
     ) -> Result<()> {
         let mut state = self.state.lock().await;
+        let terminal_disk_failure = payload["runtimeDiskFailure"] == true;
+        let disk_failure_in_budget = terminal_disk_failure.then(|| !self.expired());
         let failure = changes.failure.filter(|(_, _, provider)| {
-            state.last_error().is_empty() || (*provider && !state.provider_failed())
+            state.last_error().is_empty()
+                || (*provider && (!state.provider_failed() || terminal_disk_failure))
         });
         let refusal_id = payload["error"]["refusalId"]
             .as_str()
@@ -1752,10 +2431,13 @@ impl Checkpoint {
             && (refusal_id.is_none() || refusal_id != state.antigravity_account_refusal);
         let mut progress = state.progress.clone();
         let progress_changed = progress.as_mut().is_some_and(|progress| {
+            // This terminal evidence came from the original adapter frame. A
+            // redacted journal must not hide that the worker is finalizing.
+            let finalizing = changes.finalizing && progress.mark_finalizing(now());
             if !changes.progress_complete {
-                return progress.mark_incomplete();
+                return progress.mark_incomplete() || finalizing;
             }
-            progress.observe(&payload, now())
+            progress.observe(&payload, now()) || finalizing
         });
         let publish_progress = progress_changed
             && progress.as_ref().is_some_and(|next| {
@@ -1793,7 +2475,19 @@ impl Checkpoint {
                 if antigravity_quota_refusal {
                     saved.antigravity_account_refusal = refusal_id;
                 }
-                if provider_failure && cause.is_some() {
+                let codex_quota = changes.quota_failure
+                    && provider_failure
+                    && (saved.controller_turn_id.is_some() || saved.native_codex_turn.is_some());
+                saved.codex_quota = codex_quota.then_some(true);
+                if codex_quota && saved.controller_turn_id.is_none() {
+                    saved.controller_turn_id = saved.native_codex_turn.take();
+                }
+                if terminal_disk_failure {
+                    if saved.terminal_disk_failure_in_budget != Some(true) {
+                        saved.terminal_disk_failure_in_budget = disk_failure_in_budget;
+                    }
+                    saved.provider_failure_attempt = None;
+                } else if provider_failure && (cause.is_some() || codex_quota) {
                     saved.provider_failure_attempt = saved.runner_id().map(str::to_owned);
                 }
                 saved.last_error = Some(Some(message));
@@ -1808,9 +2502,10 @@ impl Checkpoint {
                         .as_ref()
                         .map(|progress| progress.execution_id.clone())
                 });
-                saved.retry_cause = Some(cause);
+                saved.retry_cause = Some(if codex_quota { None } else { cause });
                 if changes.antigravity_requires_fresh_input {
                     saved.antigravity_fresh_input_for = saved.launched_turn.clone();
+                    saved.antigravity_unobserved_stop_for = None;
                 }
                 saved.antigravity_probe_failed = changes.antigravity_probe_failed.then_some(true);
                 if provider_failure {
@@ -1872,11 +2567,17 @@ impl Checkpoint {
                     // reattach a session to the environment already detached.
                     db.change_run(&id, changes)?;
                 }
-                if let Some(saved) = &saved {
+                if let Some(saved) = &mut saved {
+                    if saved.codex_quota == Some(true)
+                        && !changes.completed
+                        && !db.record_lease_exhaustion(&id, crate::provider::Provider::Codex)?
+                    {
+                        saved.codex_quota = None;
+                    }
                     saved.store_in(db, &id)?;
                 }
                 if antigravity_quota_refusal {
-                    db.record_antigravity_exhaustion(&id)?;
+                    db.record_lease_exhaustion(&id, crate::provider::Provider::Antigravity)?;
                 }
                 db.event(&id, &kind, &text, Some(&payload))?;
                 Ok(saved)
@@ -1992,8 +2693,10 @@ impl Db<'_> {
     }
 
     pub fn delete_checkpoint(&self, run_id: &str) -> Result<()> {
-        self.0
-            .execute("DELETE FROM run_checkpoints WHERE run_id=?", [run_id])?;
+        self.0.execute(
+            "DELETE FROM conversation_checkpoints WHERE chat_id=?",
+            [run_id],
+        )?;
         Ok(())
     }
 }
@@ -2045,7 +2748,6 @@ mod tests {
             "settled": null,
             "prepared": { "isolated": true, "backend": "firecracker" },
             "runnerId": "runner",
-            "freshSession": true,
             "administrativePauseObservation": {"attempt":"attempt", "totalMs":123},
         });
         let checkpoint = RunCheckpoint::from_value(stored.clone()).unwrap();
@@ -2093,7 +2795,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "deadline-fixture", "taskId": "deadline", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2160,7 +2861,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "budget-fixture", "taskId": "budget", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2206,7 +2906,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "paid-binding", "taskId": "task", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2263,7 +2962,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "replacement", "taskId": "task", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2296,7 +2994,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "pause-decision", "taskId": "pause", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2332,7 +3029,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "ownership", "taskId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }), None)?;
+            db.add_run_fixture(&json!({ "id": "ownership", "taskId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }))?;
             Ok(())
         }).await.unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -2376,10 +3073,7 @@ mod tests {
             .decide(|saved, db| {
                 db.change_run(
                     "ownership",
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::status(RunStatus::Queued),
                 )?;
                 saved.release_observation("attempt-a");
                 saved.record_controller_result(
@@ -2429,10 +3123,7 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "run", "taskId": "task", "status": "queued" }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "queued" }))?;
                 Ok(())
             })
             .await
@@ -2455,13 +3146,7 @@ mod tests {
                 .update_and_publish(
                     |saved| saved.capacity_retry_at = None,
                     |db| {
-                        db.change_run(
-                            "run",
-                            crate::runs::RunChanges {
-                                status: Some(RunStatus::Running),
-                                ..Default::default()
-                            },
-                        )?;
+                        db.change_run("run", crate::runs::RunChanges::status(RunStatus::Running))?;
                         db.event(
                             "run",
                             &cairn_contracts::EventKind::Status,
@@ -2558,6 +3243,96 @@ mod tests {
             .unwrap();
         assert_eq!(started["antigravityManualResume"], true);
         assert!(started["antigravityInputNeverStarted"].is_null());
+    }
+
+    #[test]
+    fn planned_native_pause_requires_the_current_safe_antigravity_disposition() {
+        let run = serde_json::json!({
+            "sessionId": "session",
+            "chatExecution": { "messageId": "message" },
+        });
+        let receipt = crate::background_jobs::controller::TurnReceipt {
+            attempt_id: "runner".into(),
+            generation: "generation".into(),
+            turn_id: "turn".into(),
+            code: crate::background_jobs::environment::NATIVE_TURN_PAUSED,
+            log_start: 10,
+            log_end: 20,
+        };
+        let saved = RunCheckpoint {
+            progress: Some(super::super::progress::Progress::launched(
+                "execution".into(),
+                Some("runner".into()),
+                None,
+                Some("message".into()),
+                0,
+            )),
+            runner_id: Some(Some("runner".into())),
+            launched_turn: Some("message".into()),
+            native_resume: Some(NativeResume::Dispatched {
+                deadline: Some(now() + 60_000),
+            }),
+            native_recovery_turn: Some("turn".into()),
+            antigravity_controller_turn: Some("turn".into()),
+            antigravity_stop_observed_for: Some("execution".into()),
+            ..Default::default()
+        };
+        let mut confirmed = saved.clone();
+        confirmed.record_native_pause(&run, "execution", saved.native_resume, receipt.clone());
+        assert!(confirmed.native_turn_paused());
+        assert!(confirmed.bind_manual_antigravity_resume("message", "replacement"));
+        assert!(!confirmed.bind_manual_antigravity_resume("message", "another"));
+
+        let mut replacement = confirmed.clone();
+        let other = serde_json::json!({ "chatExecution": { "messageId": "other" } });
+        assert!(replacement.preparing_paused_native_input(&run));
+        assert!(!replacement.preparing_paused_native_input(&other));
+        let preparation = replacement.native_resume;
+        replacement.record_launch(Some("message".into()));
+        replacement.native_resume = saved.native_resume;
+        assert!(replacement.resumes_paused_native_input(&run));
+        assert!(!replacement.preparing_paused_native_input(&run));
+        replacement.native_resume_refused(preparation);
+        assert!(replacement.preparing_paused_native_input(&run));
+        replacement.record_launch(Some("other".into()));
+        assert!(!replacement.resumes_paused_native_input(&run));
+
+        let mut repeated = saved.clone();
+        repeated.start_rejected = Some(true);
+        repeated.record_native_pause(&run, "execution", saved.native_resume, receipt.clone());
+        assert!(!repeated.native_turn_paused());
+        assert!(repeated.native_replay_refused());
+
+        for reason in [
+            "missing",
+            "stale",
+            "unconfirmed",
+            "cancelled",
+            "wait",
+            "failed",
+            "signal",
+        ] {
+            let mut interrupted = saved.clone();
+            let mut current = run.clone();
+            let mut proof = receipt.clone();
+            match reason {
+                "missing" => interrupted.antigravity_stop_observed_for = None,
+                "stale" => interrupted.antigravity_stop_observed_for = Some("old".into()),
+                "unconfirmed" => interrupted.antigravity_fresh_input_for = Some("message".into()),
+                "cancelled" => current["cancelRequestedAt"] = now().into(),
+                "wait" => current["waitInputId"] = "message".into(),
+                "failed" => interrupted.provider_failed = Some(true),
+                "signal" => proof.code = 143,
+                _ => unreachable!(),
+            }
+            interrupted.record_native_pause(&current, "execution", saved.native_resume, proof);
+            assert!(!interrupted.native_turn_paused(), "{reason}");
+            assert!(interrupted.native_replay_refused(), "{reason}");
+            assert!(
+                !interrupted.manual_antigravity_resume_pending("message"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

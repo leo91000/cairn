@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 pub fn node(mut value: Value) -> Result<ExecutionNode> {
     let mut complete = json!({
         "id": id(), "name":"Fixture node", "revision": id(), "createdAt":now(),
-        "capabilities":{"os":"linux","arch":"x86_64","backend":"firecracker","kvm":true,"cpu":8,"memoryMiB":16384,"diskMiB":102400},
+        "capabilities":{"os":"linux","arch":"x86_64","backend":"firecracker","kvm":true,"cpu":8,"memoryMiB":16384,"diskMiB":102400,"diskTotalMiB":102400},
         "storage":cairn_contracts::NodeStoragePolicy::default(), "staleDisks":cairn_contracts::StaleDisks::default(),
         "limits":{"cpu":4,"memoryMiB":8192,"diskMiB":81920}
     });
@@ -39,8 +39,7 @@ pub trait StoreNodeFixture {
 
 impl StoreNodeFixture for Store {
     async fn put_node_fixture(&self, value: Value) -> Result<Value> {
-        let node = node(value)?;
-        self.transaction(move |db| Ok(serde_json::to_value(db.save_node(&node)?)?))
+        self.transaction(move |db| db.put_node_fixture(&value))
             .await
     }
 }
@@ -51,9 +50,47 @@ pub trait DbNodeFixture {
 
 impl DbNodeFixture for Db<'_> {
     fn put_node_fixture(&self, value: &Value) -> Result<Value> {
-        Ok(serde_json::to_value(
-            self.save_node(&node(value.clone())?)?,
-        )?)
+        let mut node = node(value.clone())?;
+        if node.capabilities.backend == cairn_contracts::NodeBackend::Native
+            && node.execution_ready
+            && (value.get("diskCapacity").is_none() || node.disk_capacity.is_some())
+        {
+            let used = node.usage.as_ref().map_or(0, |usage| {
+                usage
+                    .disk_bytes
+                    .unwrap_or_else(|| usage.disk_mi_b.saturating_mul(1_048_576))
+            });
+            let sample =
+                node.disk_capacity
+                    .get_or_insert_with(|| cairn_contracts::NodeDiskObservation {
+                        captured_at: now(),
+                        used_bytes: used,
+                        free_bytes: node.capabilities.disk_mi_b.saturating_mul(1_048_576),
+                        owned_bytes: std::collections::BTreeMap::new(),
+                        retained_bytes: std::collections::BTreeMap::new(),
+                        requests: Vec::new(),
+                    });
+            let key = format!("native-capacity-samples:{}", node.id);
+            if self
+                .get("native-capacity-samples", &key)?
+                .is_none_or(|details| details["capturedAt"] != sample.captured_at)
+            {
+                self.put(
+                    "native-capacity-samples",
+                    &json!({
+                        "id": key,
+                        "capturedAt": sample.captured_at,
+                        "stamp": { "bootId": node.id, "bootMs": 1 },
+                        "reclaimable": {},
+                        "measuringReclaimable": false,
+                        "canMeasureReclaimable": false,
+                        "reflinkPool": false,
+                        "preparationBytes": {},
+                    }),
+                )?;
+            }
+        }
+        Ok(serde_json::to_value(self.save_node(&node)?)?)
     }
 }
 

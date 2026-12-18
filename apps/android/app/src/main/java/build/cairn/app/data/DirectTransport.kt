@@ -220,7 +220,7 @@ class DirectChannel(
                 segments.size == 6 &&
                     segments[0].isEmpty() &&
                     segments[1] == "api" &&
-                    segments[2] == "runs" &&
+                    segments[2] == "chats" &&
                     segments[3].isNotEmpty() &&
                     segments[4] == "artifacts" &&
                     segments[5].isNotEmpty()

@@ -19,17 +19,11 @@ SPEC.loader.exec_module(host)
 
 def release(**changes):
     value = dict(sha256='a' * 64, toolsSha256='b' * 64, size=3, toolsSize=3,
-                 os='linux', arch='x86_64', nativeHostProtocol=2, executionProtocol=2,
+                 os='linux', arch='x86_64', nativeHostProtocol=3,
                  runtimeId='synthetic-runtime',
                  binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools')
     value.update(changes)
     return value
-
-
-def extra(**changes):
-    value = dict(extraToolsSha256='c' * 64, extraToolsSize=3, extraToolsPath='/internal/nodes/native-extra-tools')
-    value.update(changes)
-    return release(**value)
 
 
 def write_bundle(archive, files, **manifest):
@@ -43,7 +37,7 @@ def write_bundle(archive, files, **manifest):
     return entries
 
 
-MAIN_TOOLS = ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host')
+TOOLS = ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host', 'agy')
 
 
 class NativeHostTests(unittest.TestCase):
@@ -129,7 +123,7 @@ class NativeHostTests(unittest.TestCase):
             files = []
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('bin/', b'')
-                for name in ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host'):
+                for name in TOOLS:
                     files.append(dict(path='bin/' + name, size=len(payload), sha256=digest))
                     bundle.writestr('bin/' + name, payload)
                 bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', files=files)))
@@ -146,84 +140,60 @@ class NativeHostTests(unittest.TestCase):
                 host.verify_installed(root, metadata)
 
     def test_workload_probe_executes_the_companion_as_the_managed_user(self):
-        files = [{'path': 'bin/' + name} for name in
-                 ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host')]
-        manifest = dict(version=1, os='linux', arch='x86_64', files=files)
+        files = [{'path': 'bin/' + name} for name in TOOLS]
+        manifests = {'manifest.json': dict(version=1, os='linux', arch='x86_64', files=files)}
         workload = Mock(pw_uid=1234, pw_gid=5678)
         with patch.object(host.pwd, 'getpwnam', return_value=workload), \
                 patch.object(host.os, 'chown'), \
-                patch.object(host.Path, 'read_text', return_value=json.dumps(manifest)), \
+                patch.object(host.Path, 'read_text', autospec=True, side_effect=lambda path: json.dumps(manifests[path.name])), \
                 patch.object(host.subprocess, 'run') as run:
             host.verify_workload_tools(Path('/synthetic'))
-        companion = run.call_args_list[-1]
+        companion = next(call for call in run.call_args_list if call.args[0][0].endswith('codex-code-mode-host'))
         self.assertEqual(['/synthetic/tools/bin/codex-code-mode-host', '--help'], companion.args[0])
         self.assertEqual(1234, companion.kwargs['user'])
         self.assertEqual(5678, companion.kwargs['group'])
         self.assertEqual([], companion.kwargs['extra_groups'])
 
-    def test_extra_tool_bundle_is_optional_but_complete_when_named(self):
-        self.assertEqual(extra(), host.validate_release(extra()))
-        self.assertFalse(host.has_extra_tools(host.validate_release(release())))
+    def test_release_names_one_binary_and_one_tool_bundle(self):
+        self.assertEqual(release(), host.validate_release(release()))
         self.assertEqual('a' * 64 + '-' + 'b' * 64, host.version_name(release()))
-        self.assertEqual('a' * 64 + '-' + 'b' * 64 + '-' + 'c' * 64, host.version_name(extra()))
-        partial = extra()
-        partial.pop('extraToolsSize')
-        for value in (partial, extra(extraToolsSha256='../escape'), extra(extraToolsPath='/internal/nodes/native-tools'),
-                      extra(extraToolsSize=256 * 1024 * 1024 + 1), extra(extraToolsSize=0), extra(extraToolsSize='3')):
+        partial = [release() for _ in range(3)]
+        for value, field in zip(partial, ('toolsSha256', 'toolsSize', 'toolsPath')):
+            value.pop(field)
+        for value in (*partial, release(toolsSha256='../escape'), release(toolsPath='/internal/nodes/native-binary'),
+                      release(toolsSize=768 * 1024 * 1024 + 1), release(toolsSize=0), release(toolsSize='3')):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 host.validate_release(value)
+        self.assertEqual(release(toolsSize=768 * 1024 * 1024), host.validate_release(release(toolsSize=768 * 1024 * 1024)))
 
-    def test_extra_tools_join_the_workload_bin_directory_and_are_rechecked(self):
+    def test_antigravity_joins_the_workload_bin_directory_and_is_rechecked(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             payload = b'approved executable'
-            write_bundle(root / 'tools.zip', {name: payload for name in MAIN_TOOLS})
+            write_bundle(root / 'tools.zip', {**{name: payload for name in TOOLS}, 'agy': b'approved antigravity'})
             host.unpack_tools(root / 'tools.zip', root)
-            write_bundle(root / 'extra-tools.zip', {'agy': b'approved antigravity'}, bundle='extra')
-            host.unpack_extra_tools(root / 'extra-tools.zip', root)
             agy = root / 'tools/bin/agy'
             self.assertEqual(b'approved antigravity', agy.read_bytes())
             self.assertEqual(0o555, agy.stat().st_mode & 0o777)
-            self.assertEqual(['bin/agy'], [entry['path'] for entry in json.loads((root / 'tools/extra-manifest.json').read_text())['files']])
             (root / 'cairn').write_bytes(payload)
-            metadata = extra(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+            metadata = release(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
             host.verify_installed(root, metadata)
             agy.chmod(0o755)
             agy.write_bytes(b'corrupted antigravity')
             with self.assertRaisesRegex(ValueError, 'Installed native'):
                 host.verify_installed(root, metadata)
-            (root / 'tools/extra-manifest.json').unlink()
-            with self.assertRaises(OSError):
-                host.verify_installed(root, metadata)
 
-    def test_extra_tool_bundle_cannot_replace_or_add_unlisted_tools(self):
-        for files, manifest in [({'agy': b'x', 'codex': b'x'}, dict(bundle='extra')), ({'codex': b'x'}, dict(bundle='extra')),
-                                ({'agy': b'x'}, {}), ({'agy': b'x'}, dict(bundle='main'))]:
-            with self.subTest(files=list(files), manifest=manifest), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                write_bundle(root / 'tools.zip', {name: b'approved' for name in MAIN_TOOLS})
-                host.unpack_tools(root / 'tools.zip', root)
-                write_bundle(root / 'extra-tools.zip', files, **manifest)
-                with self.assertRaisesRegex(ValueError, 'native tool'):
-                    host.unpack_extra_tools(root / 'extra-tools.zip', root)
-                self.assertEqual(b'approved', (root / 'tools/bin/codex').read_bytes())
-                self.assertFalse((root / 'tools/extra-manifest.json').exists())
-
-    def test_prepare_installs_the_extra_bundle_named_by_the_release(self):
+    def test_prepare_installs_the_tool_bundle_named_by_the_release(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             stage = root / 'stage'
             stage.mkdir()
             binary = b'#!/bin/sh\nexit 0\n'
-            write_bundle(stage / 'tools.zip', {name: b'tool' for name in MAIN_TOOLS})
-            write_bundle(stage / 'extra-tools.zip', {'agy': b'antigravity'}, bundle='extra')
-            payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes(),
-                        '/internal/nodes/native-extra-tools': (stage / 'extra-tools.zip').read_bytes()}
+            write_bundle(stage / 'tools.zip', {**{name: b'tool' for name in TOOLS}, 'agy': b'antigravity'})
+            payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes()}
             digest = lambda data: hashlib.sha256(data).hexdigest()
-            metadata = extra(sha256=digest(binary), size=len(binary),
-                             toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']),
-                             extraToolsSha256=digest(payloads['/internal/nodes/native-extra-tools']),
-                             extraToolsSize=len(payloads['/internal/nodes/native-extra-tools']))
+            metadata = release(sha256=digest(binary), size=len(binary),
+                             toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']))
             requested = []
 
             def request(_manager, endpoint, _payload=None, _token=None):
@@ -235,33 +205,26 @@ class NativeHostTests(unittest.TestCase):
             self.assertEqual(host.version_name(metadata), directory.name)
             self.assertEqual(list(payloads), requested)
             self.assertEqual(b'antigravity', (directory / 'tools/bin/agy').read_bytes())
-            self.assertFalse((directory / 'extra-tools.zip').exists())
+            self.assertFalse((directory / 'tools.zip').exists())
             host.verify_installed(directory, metadata)
 
-    def test_version_installed_without_the_extra_bundle_is_replaced(self):
+    def test_installed_version_matches_every_release_digest(self):
         with tempfile.TemporaryDirectory() as temporary:
-            versions = Path(temporary)
-            metadata = extra()
-            legacy = versions / (metadata['sha256'] + '-' + metadata['toolsSha256'])
-            current = versions / host.version_name(metadata)
-            for directory in (legacy, current):
-                directory.mkdir()
-                # Supervisors record the full release they were offered, including fields they ignore.
-                (directory / 'release.json').write_text(json.dumps(metadata))
-            self.assertFalse(host.installed_matches(legacy, metadata))
+            metadata = release()
+            current = Path(temporary) / host.version_name(metadata)
+            current.mkdir()
+            (current / 'release.json').write_text(json.dumps(metadata))
             self.assertTrue(host.installed_matches(current, metadata))
-            self.assertFalse(host.installed_matches(current, extra(extraToolsSha256='d' * 64)))
-            (legacy / 'release.json').write_text(json.dumps(release()))
-            self.assertTrue(host.installed_matches(legacy, release()))
+            for field in ('sha256', 'toolsSha256'):
+                with self.subTest(field=field):
+                    self.assertFalse(host.installed_matches(current, release(**{field: 'd' * 64})))
 
-    def test_workload_probe_runs_extra_tools_without_self_updates(self):
+    def test_workload_probe_runs_antigravity_without_self_updates(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'tools').mkdir()
             (root / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64',
-                                                                        files=[{'path': 'bin/' + name} for name in MAIN_TOOLS])))
-            (root / 'tools/extra-manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', bundle='extra',
-                                                                              files=[{'path': 'bin/agy'}])))
+                                                                        files=[{'path': 'bin/' + name} for name in TOOLS])))
             with patch.object(host.pwd, 'getpwnam', return_value=Mock(pw_uid=1234, pw_gid=5678)), \
                     patch.object(host.os, 'chown'), patch.object(host.subprocess, 'run') as run:
                 host.verify_workload_tools(root)
@@ -270,11 +233,13 @@ class NativeHostTests(unittest.TestCase):
             self.assertEqual('true', agy.kwargs['env']['AGY_CLI_DISABLE_AUTO_UPDATE'])
 
     def test_inventory_rejects_unlisted_companions_and_duplicate_entries(self):
-        files = [{'path': 'bin/' + name} for name in ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host')]
+        files = [{'path': 'bin/' + name} for name in TOOLS]
         manifest = dict(version=1, os='linux', arch='x86_64', files=files)
-        for extra in ('bin/unapproved-host', 'bin/codex'):
+        for extra in ('bin/unapproved-host', 'bin/codex', 'bin/agy'):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'inventory'):
                 host.tool_inventory(dict(manifest, files=files + [{'path': extra}]))
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            host.tool_inventory(dict(manifest, files=[entry for entry in files if entry['path'] != 'bin/agy']))
 
     def test_unsupported_cgroups_are_rejected_before_enrollment_or_downloads(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -290,57 +255,16 @@ class NativeHostTests(unittest.TestCase):
                     enrollment.assert_not_called()
                     prepare.assert_not_called()
 
-    def test_native_storage_loads_only_its_missing_driver_and_checks_control(self):
+    def test_native_storage_checks_tools_without_loading_a_block_driver(self):
         with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=True):
-            with patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
-                    patch.object(host.Path, 'is_dir', return_value=False), \
-                    patch.object(host.Path, 'stat', return_value=Mock(st_mode=host.stat.S_IFCHR)), \
-                    patch.object(host.subprocess, 'run') as run:
-                host.require_storage()
-                self.assertEqual(['modprobe', 'ublk_drv'], run.call_args.args[0])
-
-    def test_loaded_storage_driver_does_not_need_its_module_file_again(self):
-        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=True):
-            with patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
-                    patch.object(host.Path, 'is_dir', return_value=True), \
-                    patch.object(host.Path, 'stat', return_value=Mock(st_mode=host.stat.S_IFCHR)), \
-                    patch.object(host.subprocess, 'run') as run:
-                host.require_storage()
-                run.assert_not_called()
-
-    def test_missing_storage_tooling_or_wrong_control_device_fail_closed(self):
-        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=True):
-            with patch.object(host.shutil, 'which', side_effect=lambda name: '/synthetic/rsync' if name == 'rsync' else None), self.assertRaisesRegex(ValueError, 'e2fsprogs'):
-                host.require_storage()
-            with patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
-                    patch.object(host.Path, 'is_dir', return_value=True), \
-                    patch.object(host.Path, 'stat', return_value=Mock(st_mode=host.stat.S_IFREG)), \
-                    self.assertRaisesRegex(ValueError, 'character device'):
-                host.require_storage()
-
-    def test_interrupted_resize_sources_require_the_legacy_driver_after_reboot(self):
-        for base in ('disks', 'environments'):
-            with self.subTest(base=base), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                journal = root / 'state' / base / 'fixture-environment' / 'resize-source/journal-v2.sqlite'
-                journal.parent.mkdir(parents=True)
-                journal.write_bytes(b'fixture metadata presence')
-                with patch.object(host, 'ROOT', root):
-                    self.assertTrue(host.legacy_storage_present())
-                journal.unlink()
-                with patch.object(host, 'ROOT', root):
-                    self.assertFalse(host.legacy_storage_present())
-
-    def test_fresh_directory_storage_never_loads_a_block_driver(self):
-        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=False), \
                 patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
                 patch.object(host.subprocess, 'run') as run:
             host.require_storage()
             run.assert_not_called()
+        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
+                patch.object(host.shutil, 'which', side_effect=lambda name: '/synthetic/rsync' if name == 'rsync' else None), \
+                self.assertRaisesRegex(ValueError, 'e2fsprogs'):
+            host.require_storage()
 
     def test_quota_preflight_requires_a_separate_protected_ext4_pool(self):
         from types import SimpleNamespace
@@ -372,11 +296,22 @@ class NativeHostTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'prjquota'):
                     host.require_data_pool()
 
-    def test_legacy_release_metadata_is_refused(self):
+    def test_protocol_refusals_only_report_local_recovery_instructions(self):
+        refusal = host.urllib.error.HTTPError('https://manager.test', 422, 'synthetic-private-credential',
+                                              {}, io.BytesIO(b'{"code":"native_supervisor_incompatible"}'))
+        with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.PrerequisiteError) as error:
+            host.json_request('https://manager.test', '/internal/nodes/native-release')
+        self.assertIn('installation command shown by the manager', error.exception.diagnostic)
+        self.assertIn('restart cairn-native-node', error.exception.diagnostic)
+        self.assertNotIn('synthetic-private-credential', error.exception.diagnostic)
+        with self.assertRaises(host.PrerequisiteError):
+            host.validate_release(release(nativeHostProtocol=4))
+        with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.urllib.error.HTTPError):
+            host.json_request('https://manager.test', '/internal/nodes/maintenance')
+
+    def test_release_metadata_without_the_host_protocol_is_refused(self):
         value = release()
         value.pop('nativeHostProtocol')
-        value.pop('executionProtocol')
-        value['nodeProtocol'] = 2
         with self.assertRaisesRegex(ValueError, 'protocol'):
             host.validate_release(value)
 
@@ -390,7 +325,7 @@ class NativeHostTests(unittest.TestCase):
     def test_only_exact_compatible_release_artifacts_are_accepted(self):
         self.assertEqual(release(), host.validate_release(release()))
         for change in ({'sha256': '../escape'}, {'size': 1 << 40}, {'arch': 'aarch64'},
-                       {'os': 'windows'}, {'nativeHostProtocol': 1}, {'executionProtocol': 3}, {'toolsPath': 'https://elsewhere.test/tool'},
+                       {'os': 'windows'}, {'nativeHostProtocol': 2}, {'toolsPath': 'https://elsewhere.test/tool'},
                        {'runtimeId': 'bad%runtime'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 host.validate_release(release(**change))
@@ -432,7 +367,7 @@ class NativeHostTests(unittest.TestCase):
             files = []
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('bin/', b'')
-                for name in ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host'):
+                for name in TOOLS:
                     payload = b'synthetic executable'
                     files.append(dict(path='bin/' + name, size=len(payload), sha256=hashlib.sha256(payload).hexdigest()))
                     bundle.writestr('bin/' + name, payload)
@@ -454,7 +389,7 @@ class NativeHostTests(unittest.TestCase):
             digest = hashlib.sha256(payload).hexdigest()
             (root / 'cairn').write_bytes(payload)
             entries = []
-            for name in ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host'):
+            for name in TOOLS:
                 (root / 'tools/bin' / name).write_bytes(payload)
                 entries.append(dict(path='bin/' + name, size=len(payload), sha256=digest))
             (root / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=entries)))
@@ -529,6 +464,8 @@ class NativeHostTests(unittest.TestCase):
                 def request(_manager, path, body=None, token=None):
                     nonlocal maintenance
                     if path.endswith('/native-release'):
+                        # The manager learns that this supervisor speaks the current protocol.
+                        self.assertEqual({'nativeHostProtocol': 3}, body)
                         return candidate_release
                     self.assertEqual(token, 'synthetic-node-token')
                     if body['action'] == 'drain':
@@ -1047,6 +984,25 @@ class PoolMigrationTests(unittest.TestCase):
                         Mock(st_uid=uid, st_mode=mode) if current == path else metadata(current))), \
                     self.assertRaisesRegex(host.MigrationError, 'root-owned'):
                 self.require_root_path(image)
+
+    def test_boot_accepts_growth_of_the_migrated_image_on_the_same_inode(self):
+        image = self.root / 'data.xfs'
+        with image.open('wb') as original:
+            os.posix_fallocate(original.fileno(), 0, 4096)
+            identity = host.image_identity(original.fileno())
+            host.save_migration(dict(phase='complete', target={'image': str(image), 'size': 4096},
+                                     uuid='f00d', imageLoop=identity))
+            os.posix_fallocate(original.fileno(), 4096, 4096)
+        self.assertEqual(image.stat().st_size, 8192)
+        device = Path('/dev/synthetic')
+        with patch.object(host, 'attached_loop', return_value=device), \
+                patch.object(host, 'pin_image_loop', return_value=(42, True)), \
+                patch.object(host, 'filesystem_uuid', return_value='f00d'), \
+                patch.object(host, 'configure_image_loop') as configure, \
+                patch.object(host, 'image_device_link', return_value=self.root / 'device'):
+            host.boot_image_loop('attach', str(image), 'f00d', str(host.migration_directory() / 'state.json'))
+        configure.assert_called_once_with(device, True)
+        self.assertEqual((self.root / 'device').readlink(), device)
 
     def test_boot_rejects_a_replaced_image_before_looking_for_any_loop(self):
         image = self.root / 'data.xfs'

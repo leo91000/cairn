@@ -57,21 +57,21 @@ pub struct CodingAgentModel {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ModelCatalog {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub native_defaults: Option<crate::CodingAgentPreferences>,
+    #[serde(default)]
     pub models: Vec<CodingAgentModel>,
     #[ts(type = "number | null")]
     pub checked_at: Option<i64>,
+    #[serde(default)]
     pub stale: bool,
+    #[serde(default)]
     pub error: String,
     /// Whether runs of the coding agent can start without connecting or resuming an account.
-    /// Absent from installations that predate it, where clients assume it can.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub connected: Option<bool>,
+    pub connected: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]

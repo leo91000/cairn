@@ -95,7 +95,8 @@ data class Workspace(
     val transportRoute: String = "relay",
     val protocolError: String? = null,
 ) {
-    fun modelCatalog(provider: String): ModelCatalog = modelCatalogs[provider] ?: ModelCatalog()
+    fun modelCatalog(provider: String): ModelCatalog =
+        modelCatalogs[provider] ?: ModelCatalog(connected = true)
 
     val isOwner: Boolean
         get() = installation?.role == InstallationRole.Owner
@@ -126,10 +127,7 @@ internal constructor(
     val ruleDrafts by lazy { RuleDraftStore.encrypted(application) }
     private val retentionPreferences = application.getSharedPreferences("conversation-cache", 0)
 
-    /**
-     * Compact streams carry the history revision, kept under its own key: the trash revision that
-     * earlier versions stored never clears this cache after an update, as on the web.
-     */
+    /** Clears saved history when the server invalidates it. */
     suspend fun acceptCacheRevision(revision: String?) {
         if (revision == null) return
         val key = "history:${api.cacheScope}"
@@ -140,12 +138,61 @@ internal constructor(
         }
     }
 
+    private val readsAhead = ReadAhead(historyCache, viewModelScope)
+
+    /**
+     * Reads a conversation ahead of opening it, as a pressed Fil row or a pager neighbour does,
+     * when online and it has no saved copy. Returns the read, which opening the conversation can
+     * wait for.
+     */
+    fun readAhead(
+        chatId: String,
+        press: Boolean = false,
+    ): kotlinx.coroutines.Deferred<CachedHistory?>? {
+        val api = connection ?: return null
+        val workspace = state.value
+        if (
+            !workspace.session.authenticated ||
+                workspace.signingOut ||
+                workspace.installation?.online != true
+        )
+            return null
+        val key = historyCache.key(api.cacheScope, api.csrf, savedChatPath(chatId))
+        return readsAhead.start(key, press) {
+            if (connection === api) api.readOpening(chatId) else null
+        }
+    }
+
+    /** The read ahead in progress for a saved stream path, if any. */
+    fun pendingReadAhead(path: String): kotlinx.coroutines.Deferred<CachedHistory?>? =
+        connection?.let {
+            readsAhead.pending(historyCache.key(it.cacheScope, it.csrf, path))
+        }
+
     val files = Files(application)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
+    // Retained pages may still try to save on disposal after deletion.
+    private val deletedChatDrafts = mutableSetOf<String>()
+
+    fun discardDeletedChatDraft(chatId: String) {
+        deletedChatDrafts.add(chatId)
+        chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
+    }
+
+    fun canSaveChatDraft(key: String): Boolean =
+        key !in deletedChatDrafts && state.value.session.authenticated && !state.value.signingOut
+
+    /**
+     * The first message of a conversation this device just created, handed to its screen so the
+     * conversation opens on it rather than on a loading outline, even when the screen is composed
+     * again while it opens.
+     */
+    val firstMessages = mutableMapOf<String, FirstMessage>()
 
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
+        deletedChatDrafts.clear()
     }
 
     val notifications = NotificationPreferences(application)
@@ -831,20 +878,50 @@ internal constructor(
         }
     }
 
+    suspend fun setInstallationSubdomain(id: String, slug: String) {
+        val selectedConnection = api
+        val account = checkNotNull(accountConnection)
+        check(selectedConnection.installationId == id && state.value.isOwner)
+        // Beacon remains available even when the installation protocol needs an update.
+        try {
+            account.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
+        } catch (e: ApiException) {
+            if (connection !== selectedConnection || accountConnection !== account) return
+            if (e.status != 401) throw e
+            report(e)
+            return
+        }
+
+        if (connection !== selectedConnection || accountConnection !== account) return
+        mutable.update { current ->
+            val selected = current.installation ?: return@update current
+            if (selected.id != id || !current.isOwner) return@update current
+            val updated = selected.copy(slug = slug)
+            val installations =
+                current.session.installations.map { if (it.id == id) updated else it }
+            current.copy(
+                installation = updated,
+                session = current.session.copy(installations = installations),
+            )
+        }
+    }
+
     suspend fun refreshInstallations() {
         val account = accountConnection ?: return
         if (!state.value.session.authenticated) return
         val currentConnection = connection
         val wasBusy = state.value.busy
+        val previous = state.value.installation
         val installations = account.get<List<Installation>>("/installations")
         if (
             accountConnection !== account ||
                 connection !== currentConnection ||
                 state.value.busy != wasBusy ||
+                // A successful address change supersedes a poll already in flight.
+                state.value.installation?.slug != previous?.slug ||
                 !state.value.session.authenticated
         )
             return
-        val previous = state.value.installation
         val selected = installations.find { it.id == previous?.id }
         mutable.update { it.copy(session = it.session.copy(installations = installations)) }
 
@@ -964,17 +1041,9 @@ internal constructor(
         val mcps = async {
             if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
         }
-        // An older installation without the route offers every agent: the server decides.
-        // Any other failure fails the refresh like the other lists, offering nothing more.
         val usable = async {
             if (owner) null
-            else
-                try {
-                    target.listUsableAgents(build.cairn.contracts.ListAgentsInput()).agentIds
-                } catch (e: ApiException) {
-                    if (e.status != 404) throw e
-                    null
-                }
+            else target.listUsableAgents(build.cairn.contracts.ListAgentsInput()).agentIds
         }
         val catalogs = codingAgents.associate { agent ->
             agent.provider to
@@ -1086,10 +1155,7 @@ internal constructor(
                 report(e)
                 return null
             }
-            if (availabilityOnly)
-                return if (e is ApiException && e.status == 404 && e.message == "Not found")
-                    ModelCatalog()
-                else null
+            if (availabilityOnly) return null
             mutable.update {
                 val cached = it.modelCatalog(provider)
                 val unavailable =
@@ -1134,3 +1200,6 @@ data class ChatDraft(
     val plan: Boolean = false,
     val speed: String = "",
 )
+
+/** A conversation's first message, sent from this device when it opened the conversation. */
+data class FirstMessage(val message: ChatMessage, val openedAt: Long)

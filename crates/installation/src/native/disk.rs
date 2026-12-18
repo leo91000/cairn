@@ -46,7 +46,7 @@ async fn staging_lock_path(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(locks.join(run))
 }
 
-pub(super) const METADATA_RESERVE: u64 = MIB;
+pub(crate) const METADATA_RESERVE: u64 = MIB;
 
 pub(crate) fn available(limit: u64, used: u64) -> u64 {
     limit.saturating_sub(used).saturating_sub(METADATA_RESERVE)
@@ -91,7 +91,7 @@ pub(super) fn physical_headroom_and_deficit(
     peers: u64,
 ) -> Result<(u64, u64, u64)> {
     let policy = match std::fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
+        Ok(bytes) => crate::storage::policy::saved(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
         Err(error) => return Err(error.into()),
     };
@@ -107,9 +107,7 @@ pub(super) fn physical_headroom_for_policy(
     policy.validate().map_err(Error::bad)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
     let reserve = physical_reserve(state, filesystem, policy, total);
-    let committed = reserve
-        .saturating_add(crate::storage::cache::pending_write_bytes())
-        .saturating_add(peers);
+    let committed = reserve.saturating_add(peers);
     Ok((
         free.saturating_sub(committed),
         committed.saturating_sub(free),
@@ -126,8 +124,20 @@ const INDEPENDENT_GENERATION: &str = "native-independent-storage-generation";
 pub(crate) async fn begin_independent_storage_write(
     state: &Path,
 ) -> Result<crate::file_lock::Guard> {
+    let guard = lock_independent_storage_write(state).await?;
+    super::atomic_write(
+        &state.join(INDEPENDENT_GENERATION),
+        crate::config::id().as_bytes(),
+    )
+    .await?;
+    Ok(guard)
+}
+
+pub(super) async fn lock_independent_storage_write(
+    state: &Path,
+) -> Result<crate::file_lock::Guard> {
     let path = state.join(INDEPENDENT_WRITES);
-    let guard = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match crate::file_lock::shared(&path, "Native independent storage is being observed.") {
                 Err(error) if error.is_conflict() => {
@@ -138,13 +148,7 @@ pub(crate) async fn begin_independent_storage_write(
         }
     })
     .await
-    .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))??;
-    super::atomic_write(
-        &state.join(INDEPENDENT_GENERATION),
-        crate::config::id().as_bytes(),
-    )
-    .await?;
-    Ok(guard)
+    .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))?
 }
 
 pub(super) fn independent_storage_generation(state: &Path) -> Option<String> {
@@ -324,7 +328,7 @@ pub(crate) fn usage_scans_of(state: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Count file-backed staging conservatively, but charge journal/cache blocks
+/// Count file-backed staging conservatively and charge retained files
 /// by allocated bytes. Mounted views refer to those same blocks and add no charge.
 /// Base contents live on the data pool and are counted there; `native-bases`
 /// holds only their small control records.
@@ -446,24 +450,9 @@ fn measure_usage(
                 if !conversation.file_type()?.is_dir() {
                     continue;
                 }
-                let root = conversation.path();
-                let block = !root.join("directory.json").exists()
-                    && (root.join("block-initialized").exists()
-                        || root.join("block-seeding").exists());
-                if block {
-                    for file in std::fs::read_dir(&root)? {
-                        let file = file?;
-                        if file.file_name() != "data" {
-                            used = used.saturating_add(size(&file.path(), false, &mut seen)?);
-                        }
-                    }
-                } else {
-                    used = used.saturating_add(size(
-                        &root,
-                        root.join("directory.json").exists(),
-                        &mut seen,
-                    )?);
-                }
+                // Charge allocated blocks for the control files. The retained
+                // working directory is accounted for in the native data pool.
+                used = used.saturating_add(size(&conversation.path(), true, &mut seen)?);
             }
         } else if name == "native-preparations" {
             continue;
@@ -1276,6 +1265,24 @@ async fn staging_sample_from(client: &reqwest::Client, origin: &str) -> Result<S
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_control_files_are_charged_by_allocated_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let control = state.join("native").join(crate::config::id());
+        std::fs::create_dir_all(&control).unwrap();
+        let marker = control.join("block-initialized");
+        std::fs::write(&marker, b"1").unwrap();
+
+        let allocated = std::fs::metadata(marker).unwrap().blocks() * 512;
+        assert_eq!(
+            actual_usage_sync(&state.join("manager-data"), state).unwrap(),
+            allocated
+        );
+    }
+
     #[tokio::test]
     async fn independent_storage_observation_requires_a_quiescent_generation() {
         let root = tempfile::tempdir().unwrap();
@@ -1615,53 +1622,6 @@ mod tests {
         assert!(available(1024 * MIB, charged) < 700 * MIB);
         drop(first);
         assert!(used(data.path(), state.path()).await.unwrap() < MIB);
-    }
-
-    #[tokio::test]
-    async fn native_block_pool_counts_retained_journals_and_staging_without_scanning_the_mounted_view()
-     {
-        use std::os::unix::fs::MetadataExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let (data, state) = (fixture.path().join("data"), fixture.path().join("state"));
-        crate::skills::private_dir(&data).await.unwrap();
-        crate::skills::private_dir(&state).await.unwrap();
-        for _ in 0..2 {
-            let run = crate::config::id();
-            let journal = state.join("disks").join(&run).join("lazy");
-            crate::skills::private_dir(&journal).await.unwrap();
-            tokio::fs::write(journal.join("segment"), vec![1; 20 * MIB as usize])
-                .await
-                .unwrap();
-            let root = super::super::workspace::directory(&state, &run).unwrap();
-            crate::skills::private_dir(&root.join("data"))
-                .await
-                .unwrap();
-            tokio::fs::write(root.join("block-initialized"), b"1")
-                .await
-                .unwrap();
-            let view = root.join("data/virtual-model");
-            tokio::fs::File::create(&view)
-                .await
-                .unwrap()
-                .set_len(20 * 1024 * MIB)
-                .await
-                .unwrap();
-            assert_eq!(std::fs::metadata(view).unwrap().blocks(), 0);
-        }
-        let retained = used(&data, &state).await.unwrap();
-        assert!((40 * MIB..41 * MIB).contains(&retained));
-        assert_eq!(
-            available(32 * MIB, retained),
-            0,
-            "both retained conversations must be charged"
-        );
-        crate::skills::private_dir(&data.join("seed"))
-            .await
-            .unwrap();
-        tokio::fs::write(data.join("seed/incoming"), vec![2; MIB as usize])
-            .await
-            .unwrap();
-        assert!(used(&data, &state).await.unwrap() >= retained + MIB);
     }
 
     #[tokio::test]

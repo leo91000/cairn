@@ -105,6 +105,9 @@ fn guest_exports() -> Router {
                 response
             }
             "/tmp/second.md" => "# Second revision\n".into_response(),
+            "/tmp/movie.mp4" => include_bytes!("../../../tests/fixtures/artifacts/walkthrough.mp4")
+                .as_slice()
+                .into_response(),
             "/tmp/diagram.svg" => "<svg onload='alert(1)'></svg>".into_response(),
             "/tmp/preview.png" => include_bytes!("../../../tests/fixtures/artifacts/thumbnail.png")
                 .as_slice()
@@ -136,11 +139,8 @@ async fn start_run(s: &Arc<Service>, _name: &str, prompt: &str) -> Value {
         .unwrap();
     s.store
         .change_run(
-            text(&run, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            text(&run, "chatId"),
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -165,7 +165,7 @@ impl Fixture {
         .unwrap();
         common::relay_fixture::claimed(&s).await.unwrap();
         let run = start_run(&s, "Artifacts", "Create a report").await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         common::set_checkpoint(&s.store, &run_id, json!({ "runnerId": id() })).await;
         let token = run_token(&s, &run).await;
         Self {
@@ -184,6 +184,40 @@ impl Fixture {
     async fn listed(&self) -> Vec<Value> {
         artifacts::list(&self.s, &self.run).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn workspace_returns_copyable_media_references_for_the_published_version() {
+    let f = Fixture::new().await;
+    for (path, label) in [
+        ("/tmp/preview.png", Some("Image")),
+        ("/tmp/movie.mp4", Some("Video")),
+        ("/tmp/report.md", None),
+    ] {
+        let call = json!({
+            "name": "publish_artifact",
+            "arguments": {
+                "path": path,
+                "title": "Title](https://example.test)",
+                "key": path.rsplit('/').next().unwrap()
+            }
+        });
+        let rpc = project_workspaces::rpc(&f.s, &f.token, "tools/call", &call)
+            .await
+            .unwrap();
+        let file = &rpc["structuredContent"];
+        assert_eq!(file["chatId"], f.run);
+        let id = file["id"].as_str().unwrap();
+        assert_eq!(file["url"], format!("/api/chats/{}/artifacts/{id}", f.run));
+        if let Some(label) = label {
+            let markdown = format!("![{label}](artifact:{id})");
+            assert_eq!(file["inlineMarkdown"], markdown);
+            assert!(text(&rpc["content"][0], "text").contains(&format!("`{markdown}`")));
+        } else {
+            assert!(file.get("inlineMarkdown").is_none());
+        }
+    }
+    f.server.abort();
 }
 
 #[tokio::test]
@@ -385,10 +419,7 @@ async fn publication_is_idempotent_versioned_and_readable_after_restart_without_
     s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -436,7 +467,7 @@ async fn publication_checks_grants_and_downloads_require_authentication_and_corr
     let item = f.publish(&args).await.unwrap();
     let app = router(s.clone()).await.unwrap();
     for path in [
-        format!("/api/runs/{}/artifacts", f.run),
+        format!("/api/chats/{}/artifacts", f.run),
         text(&item, "url").to_owned(),
     ] {
         assert_eq!(
@@ -451,7 +482,7 @@ async fn publication_checks_grants_and_downloads_require_authentication_and_corr
     assert_eq!(
         artifacts::http(
             s,
-            text(&other, "id"),
+            text(&other, "chatId"),
             Some(text(&item, "id")),
             Request::new(Body::empty())
         )
@@ -721,7 +752,7 @@ async fn assert_public_link_is_scoped(app: &Router, run: &str, item: &Value, pub
         (url.to_owned(), StatusCode::UNAUTHORIZED),
         (format!("{url}/../"), StatusCode::UNAUTHORIZED),
         (
-            format!("/api/runs/{run}/artifacts"),
+            format!("/api/chats/{run}/artifacts"),
             StatusCode::UNAUTHORIZED,
         ),
         (
@@ -869,5 +900,246 @@ async fn agent_publication_is_explicit_per_version_and_idempotent() {
         .await
         .unwrap();
     assert_eq!(rpc["structuredContent"]["visibility"], "private");
+    f.server.abort();
+}
+
+async fn delete_files(
+    app: &Router,
+    session: &RelayContext,
+    chat: &str,
+    ids: Value,
+) -> axum::response::Response {
+    let request = session
+        .authorize(request(
+            "POST",
+            &format!("/api/chats/{chat}/delete-artifacts"),
+        ))
+        .body(Body::from(
+            json!({
+                "chatId": chat,
+                "latestArtifactIds": ids,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    send(app, request).await
+}
+
+#[tokio::test]
+async fn owner_deletes_all_versions_originals_previews_and_public_links_but_keeps_history() {
+    let f = Fixture::new().await;
+    let app = router(f.s.clone()).await.unwrap();
+    let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
+    let member = RelayContext::new(&common::relay_fixture::member_context(&f.s, "reader").await);
+    let publish = async |path: &str, key: &str| {
+        f.publish(&json!({
+            "path": path,
+            "key": key,
+            "title": key,
+            "visibility": "public",
+        }))
+        .await
+        .unwrap()
+    };
+    let first = publish("/tmp/report.md", "report").await;
+    let second = publish("/tmp/second.md", "report").await;
+    let other = publish("/tmp/report.md", "other").await;
+    let keep = publish("/tmp/report.md", "keep").await;
+    let directory = f.s.config.data_dir.join("artifacts");
+    let thumbnail = directory.join(format!("{}.jpg", text(&first, "id")));
+    std::fs::write(&thumbnail, b"preview").unwrap();
+    let public = |file: &Value| {
+        url::Url::parse(text(file, "publicUrl"))
+            .unwrap()
+            .path()
+            .to_owned()
+    };
+    let selection = json!([second["id"], other["id"]]);
+    let denied = delete_files(&app, &member, &f.run, selection.clone()).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for ids in [
+        json!([]),
+        json!([first["id"], other["id"]]),
+        json!([other["id"], id()]),
+        json!([second["id"], second["id"]]),
+    ] {
+        let response = delete_files(&app, &owner, &f.run, ids).await;
+        assert!(response.status().is_client_error());
+        assert_eq!(f.listed().await.len(), 4);
+    }
+    let events = async || {
+        let run = f.run.clone();
+        f.s.store
+            .read(move |db| db.events_fixture(&run, 0, 100))
+            .await
+            .unwrap()
+    };
+    let history = events().await;
+    let response = delete_files(&app, &owner, &f.run, selection.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let output: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(
+        output,
+        json!({
+            "deletedArtifacts": 2,
+            "deletedVersions": 3,
+            "deletedBytes": first["size"].as_u64().unwrap() * 2 + second["size"].as_u64().unwrap(),
+        })
+    );
+    assert_eq!(events().await, history);
+    assert_eq!(f.listed().await, vec![keep.clone()]);
+    assert!(!thumbnail.exists());
+    for file in [&first, &second, &other] {
+        assert!(!directory.join(text(file, "id")).exists());
+        assert_eq!(
+            send(&app, anonymous_get(&public(file))).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            artifacts::http(
+                &f.s,
+                &f.run,
+                Some(text(file, "id")),
+                anonymous_get(text(file, "url"))
+            )
+            .await
+            .unwrap_err()
+            .status,
+            404
+        );
+    }
+    assert_eq!(
+        send(&app, anonymous_get(&public(&keep))).await.status(),
+        StatusCode::OK
+    );
+    let replaced = publish("/tmp/report.md", "report").await;
+    assert_eq!(replaced["version"], 1);
+    assert_ne!(replaced["id"], first["id"]);
+    assert_eq!(
+        delete_files(&app, &owner, &f.run, selection).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(f.listed().await.len(), 2);
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn deletion_reopens_both_publication_limits_and_accepts_a_full_selection() {
+    for (count, size) in [(500, 1_u64), (4, file::MAX_FILE)] {
+        let f = Fixture::new().await;
+        let app = router(f.s.clone()).await.unwrap();
+        let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
+        let chat = f.run.clone();
+        let mut ids =
+            f.s.store
+                .transaction(move |db| {
+                    let mut ids = Vec::new();
+                    for index in 0..count {
+                        let id = id();
+                        db.insert_artifact(&common::deliverable(
+                            &chat,
+                            &id,
+                            &json!({
+                                "key": format!("report-{index}"),
+                                "size": size,
+                            }),
+                        ))?;
+                        ids.push(id);
+                    }
+                    Ok(ids)
+                })
+                .await
+                .unwrap();
+        let args = json!({
+            "path": "/tmp/report.md",
+            "key": "new",
+            "title": "New",
+        });
+        assert_eq!(f.publish(&args).await.unwrap_err().status, 413);
+        let one = delete_files(&app, &owner, &f.run, json!([ids.pop()])).await;
+        assert_eq!(one.status(), StatusCode::OK);
+        let published = f.publish(&args).await.unwrap();
+        ids.push(text(&published, "id").to_owned());
+        let all = delete_files(&app, &owner, &f.run, json!(ids)).await;
+        assert_eq!(all.status(), StatusCode::OK);
+        assert!(f.listed().await.is_empty());
+        assert_ne!(f.publish(&args).await.unwrap()["id"], published["id"]);
+        f.server.abort();
+    }
+}
+
+#[tokio::test]
+async fn failed_file_cleanup_retries_without_republishing_or_waiting_for_orphan_expiry() {
+    let f = Fixture::new().await;
+    let app = router(f.s.clone()).await.unwrap();
+    let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
+    let file = f
+        .publish(&json!({
+            "path": "/tmp/report.md",
+            "key": "report",
+            "title": "Report",
+        }))
+        .await
+        .unwrap();
+    let dir = f.s.config.data_dir.join("artifacts");
+    let preview = dir.join(format!("{}.jpg", text(&file, "id")));
+    std::fs::create_dir(&preview).unwrap();
+
+    let response = delete_files(&app, &owner, &f.run, json!([file["id"]])).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(f.listed().await.is_empty());
+    assert!(!dir.join(text(&file, "id")).exists());
+    assert_eq!(f.s.store.keys("artifact-cleanup:").await.unwrap().len(), 1);
+
+    std::fs::remove_dir(&preview).unwrap();
+    std::fs::write(&preview, "preview").unwrap();
+    f.s.cleanup_conversations().await.unwrap();
+    assert!(!preview.exists());
+    assert!(
+        f.s.store
+            .keys("artifact-cleanup:")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn owner_can_remove_files_after_native_execution_access_ends() {
+    use common::{AgentFixture, run_fixture::RunFixture};
+
+    let f = Fixture::new().await;
+    let app = router(f.s.clone()).await.unwrap();
+    let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
+    let file = f
+        .publish(&json!({
+            "path": "/tmp/report.md",
+            "key": "report",
+            "title": "Report",
+        }))
+        .await
+        .unwrap();
+
+    let native = json!({
+        "backend": "native",
+        "nodes": [],
+    });
+    f.s.agent_fixture(json!({ "access": native }), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
+    f.s.store
+        .change_run_fixture(
+            &f.run,
+            json!({
+                "snapshot": { "agent": { "access": native } },
+            }),
+        )
+        .await
+        .unwrap();
+
+    let response = delete_files(&app, &owner, &f.run, json!([file["id"]])).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(f.listed().await.is_empty());
     f.server.abort();
 }

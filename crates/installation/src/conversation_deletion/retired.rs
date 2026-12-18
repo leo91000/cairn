@@ -84,10 +84,9 @@ const DETACHED: &str = "namespaces-detached";
 
 /// A durable phase precedes replacement-directory creation, so a crash before
 /// its manager marker never makes the two namespaces ambiguous on replay.
-async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<()> {
+pub(crate) async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<()> {
     crate::validation::uuid(run)?;
     crate::validation::uuid(retirement)?;
-    super::ensure_local_retirement_protocol(s).await?;
     let retired = directory(s, retirement);
     crate::skills::private_dir(&retired).await?;
     let phase = retired.join(DETACHED);
@@ -98,10 +97,8 @@ async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<(
         Err(error) => return Err(error.into()),
     };
     if !detached {
-        for kind in ["runs", "node-backups"] {
-            let source = s.config.data_dir.join(kind).join(run);
-            quarantine(&source, &retired.join(kind)).await?;
-        }
+        let source = s.config.data_dir.join("runs").join(run);
+        quarantine(&source, &retired.join("runs")).await?;
         crate::skills::atomic_write(&phase, retirement.as_bytes()).await?;
     }
     // Re-sync even when an interrupted caller left the phase file visible.

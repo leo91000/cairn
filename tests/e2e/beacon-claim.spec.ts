@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from '@playwright/test'
+import { openSettings } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 // Claim journeys must leave the automatic claim variable absent, even when inherited.
@@ -300,23 +301,42 @@ test('claims, detaches and reclaims the same private installation through the ap
     const refused = start('target/debug/cairn', ['claim'], managerEnv)
     await expect.poll(() => refused.exitCode).toBe(1)
     expect(JSON.stringify(JSON.parse(await readFile(join(root, 'data/installation-relay/identity.json'), 'utf8'))) === JSON.stringify(old)).toBe(true)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
     await page.getByRole('button', { name: 'Cancel detachment', exact: true }).click()
     await page.goto(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Data survives detachment', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Confirm identity before detaching this installation', exact: true })).toBeVisible()
+    const identity = page.getByRole('dialog', { name: 'Confirm identity', exact: true })
+    const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
+    await expect(identity.getByRole('heading', { name: 'Confirm identity before detaching this installation', exact: true })).toBeVisible()
+    await page.keyboard.press('Control+k')
+    await expect(palette).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(identity).toBeVisible()
+    await page.keyboard.press('Control+k')
+    await expect(palette.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(identity).toHaveCount(0)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+    await page.goBack()
+    await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Confirm detachment', exact: true })).toBeVisible()
     const detached = page.waitForResponse(response => response.url() === `${url}/api/installations/${old.installationId}/detach` && response.request().method() === 'POST')
     await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
     expect((await detached).ok()).toBe(true)
     await page.waitForURL(`${url}/`)
+    // The account landing page opens the remaining installation. Finish that
+    // navigation before starting another device claim in this tab.
+    const remaining = await (await page.request.get(`${url}/api/installations`)).json()
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0].name).toBe('Other machine')
+    await expect(page).toHaveURL(`${url}/installations/${remaining[0].slug}/`)
     const denied = await page.request.get(`${url}/api/installations/${old.installationId}/api/chats`)
     expect(denied.status()).toBe(404)
     await stopClaimProcess(manager)
@@ -326,11 +346,21 @@ test('claims, detaches and reclaims the same private installation through the ap
     manager = start('target/debug/cairn', [], managerEnv)
     await page.getByRole('button', { name: /^Claimed machine · (Online|Offline)$/ }).click()
     await waitForOnlineInstallation(renewed.installationId)
+    // Detachment retires even the original generated address. The same machine
+    // and conversation remain reachable through their existing identifiers.
+    await page.goto(conversationUrl)
+    await expect(page.getByRole('alert')).toContainText('unavailable or no longer accessible')
+    const recovered = new URL(conversationUrl)
+    const previousSlug = recovered.pathname.split('/')[2]!
+    recovered.pathname = recovered.pathname.replace(`/installations/${previousSlug}/`, `/installations/${renewed.installationId}/`)
     await expect(async () => {
-      await page.goto(conversationUrl)
+      await page.goto(recovered.href)
       await expect(page.getByRole('heading', { name: 'Data survives detachment', exact: true })).toBeVisible()
     }).toPass()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    const currentSlug = new URL(page.url()).pathname.split('/')[2]
+    expect(currentSlug).not.toBe(previousSlug)
+    expect(currentSlug).not.toBe(renewed.installationId)
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()

@@ -151,7 +151,6 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
       // full 32 GiB only for the nested Android guest that needs that capacity.
       resources: { cpu: 2, memoryMiB: envelopeMiB, diskMiB: android && mode === 'victim' ? 32768 : 1024 },
       command: ['node', `${runRoot}/workspace/probe.mjs`],
-      chat: { provider: 'codex' },
       imports: [
         { source: `${runRoot}/workspace`, target: `${runRoot}/workspace` },
         { source: `${runRoot}/home`, target: '/home/node' },

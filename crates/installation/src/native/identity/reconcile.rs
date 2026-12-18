@@ -4,7 +4,7 @@ use super::{Identity, translate};
 use crate::native::bootstrap::{Cost, Counter, Trace};
 use crate::{
     error::{Error, Result},
-    native::{atomic_write, block},
+    native::{atomic_write, directory},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,7 +113,7 @@ fn remap_attribute(
     previous: Option<&Identity>,
     target: &Identity,
 ) -> Result<()> {
-    // A legacy disk has no namespace mapping. Its ACL qualifiers are opaque
+    // A previously unmapped tree has no namespace mapping. Its ACL qualifiers are opaque
     // host IDs, not all aliases of the file owner; retain their exact values.
     if previous.is_none() {
         return Ok(());
@@ -289,12 +289,46 @@ async fn replay(data: &Path, observation: &Trace) -> Result<()> {
         apply(data, &entry)?;
         observation.add(Counter::EntriesApplied, 1);
     }
-    observation.measure(Cost::Syncfs, block::sync(data)).await?;
+    observation
+        .measure(Cost::Syncfs, directory::sync(data))
+        .await?;
     observation.add(Counter::SyncfsCompleted, 1);
     observation
         .measure(Cost::PendingRetire, remove(data, PENDING, observation))
         .await?;
     observation.add(Counter::PendingRetired, 1);
+    Ok(())
+}
+
+/// Only for the disposable, unpublished workspace under .cairn-initial-seed.
+/// An interrupted seed is discarded and extracted anew. The seed publication
+/// barrier covers these changes. Never use this for retained ownership changes.
+pub(in crate::native) fn assign_seed(
+    staged: &Path,
+    target: &Identity,
+    trace: &Trace,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let transition = Transition {
+        previous: None,
+        target: target.clone(),
+    };
+    let mut pending = vec![staged.to_owned()];
+    while let Some(path) = pending.pop() {
+        if stop.is_cancelled() {
+            return Err(Error::unavailable("Native preparation stopped."));
+        }
+        let entry = capture(staged, &path, &transition)?;
+        if entry.mode & libc::S_IFMT == libc::S_IFDIR {
+            for child in std::fs::read_dir(&path)? {
+                pending.push(child?.path());
+            }
+        }
+        if entry.needs_apply {
+            apply(staged, &entry)?;
+        }
+        trace.add(Counter::SeedEntries, 1);
+    }
     Ok(())
 }
 
@@ -479,6 +513,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_seed_ownership_precedes_publication_and_keeps_retained_replay_separate() {
+        use crate::native::{bootstrap::Registry, directory, workspace};
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let run = crate::config::id();
+        let root = workspace::directory(state, &run).unwrap();
+        let data = directory::view(state, &run).unwrap().data;
+        let input = state.join("input");
+        for path in [&root, &data, &input] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(root.join("block-seeding"), b"1").unwrap();
+        for index in 0..65 {
+            std::fs::write(input.join(index.to_string()), b"payload").unwrap();
+        }
+        let plan = serde_json::json!({
+            "projectRoot": "/work",
+            "imports": [{ "target": "/work", "source": input }],
+        });
+        let metadata = std::fs::metadata(&input).unwrap();
+        let target = Identity::storage((metadata.uid(), metadata.gid()));
+        let registry = Registry::new("fixture-runtime".into(), None);
+        let id = crate::config::id();
+        let scope = registry.begin(&id);
+        let trace = scope.trace();
+        for (cancelled, refuse_marker) in [(true, false), (false, true), (false, false)] {
+            let output = data.join("output");
+            let stop = CancellationToken::new();
+            if cancelled {
+                stop.cancel();
+            }
+            let result = directory::initialize_admitted(
+                state,
+                &run,
+                &plan,
+                128 * 1024 * 1024,
+                Some(directory::SeedOwner {
+                    identity: &target,
+                    trace: &trace,
+                    stop: &stop,
+                }),
+                std::sync::Arc::new(std::sync::Mutex::new(move |_| {
+                    if refuse_marker && output.exists() {
+                        return Err(Error::unavailable("Stopped during seed publication."));
+                    }
+                    Ok(())
+                })),
+            )
+            .await;
+            if cancelled || refuse_marker {
+                assert!(result.is_err());
+                assert!(!data.join("workspaces").exists());
+                assert!(!data.join(".cairn-initial-seed").exists());
+                assert!(!data.join(".cairn-seed-complete").exists());
+                assert!(!root.join("block-initialized").exists());
+            } else {
+                result.unwrap();
+            }
+        }
+        reconcile(&data, &target, &trace).await.unwrap();
+        let report = serde_json::to_value(registry.get(&id).unwrap()).unwrap();
+        // The rejected publication and its retry each visited the full tree.
+        assert_eq!(count(&report, Counter::SeedEntries), 2 * 66);
+        assert!(count(&report, Counter::BatchesPublished) <= 1);
+        assert_eq!(stored_owner(&data).await.unwrap(), Some(target));
+        assert_eq!(
+            std::fs::read(data.join("workspaces/64")).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[tokio::test]
     async fn observation_counts_real_batches_and_preserves_the_identity_fast_path() {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path();
@@ -595,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_acl_qualifiers_are_preserved_without_collapsing_distinct_users() {
+    fn unmapped_acl_qualifiers_are_preserved_without_collapsing_distinct_users() {
         let target = Identity {
             user: "new".into(),
             root_uid: 902,

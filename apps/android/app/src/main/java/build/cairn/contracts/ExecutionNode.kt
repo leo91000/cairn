@@ -21,13 +21,9 @@ data class ExecutionNode(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val diskCapacity: NodeDiskObservation? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val diskGrowthProtocol: Long? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val exclusiveAgents: List<String> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val exclusiveReservation: ExclusiveReservation? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val exclusiveReservations: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val executionReady: Boolean = false,
     val id: String,
@@ -91,7 +87,6 @@ data class ExecutionNode(
 ) {
     init {
         require(availableSlots >= 0L)
-        diskGrowthProtocol?.let { require(it >= 0L) }
         java.util.UUID.fromString(id)
         require(occupiedSlots >= 0L)
         runtimeSlots?.let { require(it >= 0L) }

@@ -42,7 +42,7 @@ pub fn applied(node: &Value) -> bool {
     if !valid_generation {
         return false;
     }
-    if node["capabilities"]["nativeModeProtocol"] != 1 {
+    if !crate::native::policy::node_native(node) {
         return false;
     }
     node["nativeModeObserved"]["status"] == "applied"
@@ -211,8 +211,6 @@ struct ReviewConversation {
     pinned_node_id: Option<String>,
     preferred_node_id: Option<String>,
     target_node_id: Option<String>,
-    // Explicit A10 movement boundary; the node approval has no movement writer.
-    move_request: Option<Value>,
     reservations: Vec<String>,
 }
 
@@ -253,11 +251,11 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
         .map(|attempt| json!({ "id": attempt.id, "runId": attempt.run_id }))
         .collect::<Vec<_>>();
     reservations.sort_by(|left, right| text(left, "id").cmp(text(right, "id")));
-    for run in db.runs(None, None, i64::MAX, 0, true)? {
-        let checkpoint = super::db_checkpoint(db, text(&run, "id"))?;
+    for run in db.all_executions()? {
+        let checkpoint = super::db_checkpoint(db, text(&run, "chatId"))?;
         let reserved = reservations
             .iter()
-            .filter(|attempt| attempt["runId"] == run["id"])
+            .filter(|attempt| attempt["runId"] == run["chatId"])
             .map(|attempt| attempt["id"].clone())
             .collect::<Vec<_>>();
         let already_associated = run["nodeId"] == node_id
@@ -265,7 +263,6 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
             || run["pinnedNodeId"] == node_id
             || run["preferredNodeId"] == node_id
             || run["targetNodeId"] == node_id
-            || run["moveRequest"]["nodeId"] == node_id
             || !reserved.is_empty();
         // Automatic queued work has no node yet. Include every potential first
         // placement covered by the displayed agent grants, even at capacity or
@@ -284,12 +281,12 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
             && (already_associated || unplaced_candidate)
         {
             conversations.push(serde_json::from_value::<ReviewConversation>(json!({
-                "id": run["id"], "agentId": super::run_agent(&run),
+                "id": run["chatId"], "agentId": super::run_agent(&run),
                 "name": run["snapshot"]["task"]["name"], "status": run["status"],
                 "nativePrincipals": run["nativePrincipals"],
                 "nodeId": run["nodeId"], "checkpointNodeId": checkpoint["nodeId"],
                 "pinnedNodeId": run["pinnedNodeId"], "preferredNodeId": run["preferredNodeId"],
-                "targetNodeId": run["targetNodeId"], "moveRequest": run["moveRequest"],
+                "targetNodeId": run["targetNodeId"],
                 "reservations": reserved,
             }))?);
         }
@@ -300,14 +297,17 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
             continue;
         };
         let mut started = Vec::new();
-        crate::rules::validation::visit_actions(&version.definition.steps, &mut |action| {
-            if let cairn_contracts::RuleAction::StartAgent { agent_id, .. } = action {
-                let id = agent_id.to_string();
-                if agents.iter().any(|agent| agent.id == id) && !started.contains(&id) {
-                    started.push(id);
+        crate::rules::validation::visit_actions(
+            &crate::rules::validation::targets(&version.definition),
+            &mut |action| {
+                if let cairn_contracts::RuleAction::StartAgent { agent_id, .. } = action {
+                    let id = agent_id.to_string();
+                    if agents.iter().any(|agent| agent.id == id) && !started.contains(&id) {
+                        started.push(id);
+                    }
                 }
-            }
-        });
+            },
+        );
         for agent_id in started {
             tasks.push(ReviewTask {
                 id: rule.id.clone(),
@@ -364,9 +364,6 @@ pub(crate) async fn change_live(
         let mut node = db.node(&node_id)?.ok_or_else(|| Error::not_found("Node not found."))?;
         if node.revoked || node.capabilities.backend != cairn_contracts::NodeBackend::Native {
             return Err(Error::conflict("Choose an enrolled native node."));
-        }
-        if node.capabilities.native_mode_protocol != 1 {
-            return Err(Error::conflict("Update the native supervisor before changing host privileges."));
         }
         let view = snapshot(db, &node, change.mode)?;
         let wire_view = serde_json::to_value(&view)?;
@@ -430,13 +427,13 @@ mod tests {
 
     #[test]
     fn protected_mode_requires_the_current_controller_acknowledgement() {
-        let mut node = json!({ "capabilities": { "nativeModeProtocol": 1 } });
+        let mut node = json!({ "capabilities": { "backend": "native" } });
         assert!(!applied(&node));
         node["nativeModeObserved"] = json!({
             "mode": "protected", "generation": null, "status": "applied",
         });
         assert!(applied(&node));
-        node["capabilities"]["nativeModeProtocol"] = Value::Null;
+        node["capabilities"]["backend"] = "firecracker".into();
         assert!(!applied(&node));
     }
 
@@ -453,7 +450,7 @@ mod tests {
         let mode = json!({ "mode": "protected", "generation": generation });
         let node = json!({
             "id": node_id, "nativeEnabled": true, "nativeAccounts": [person],
-            "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+            "capabilities": { "backend": "native" },
             "nativeModeRequest": mode, "nativeModeObserved": { "mode": "protected", "generation": generation, "status": "applied" },
         });
         let agent =
@@ -475,7 +472,7 @@ mod tests {
             .unwrap();
         let saved = run.clone();
         store
-            .transaction(move |db| db.add_run_fixture(&saved, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&saved).map(|_| ()))
             .await
             .unwrap();
         store.put_attempt_fixture(json!({ "id": attempt_id, "runId": run_id, "nodeId": node_id, "nativeMode": mode, "released": false })).await.unwrap();

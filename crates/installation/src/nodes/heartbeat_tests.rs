@@ -5,108 +5,6 @@ use crate::{
 };
 
 #[tokio::test]
-async fn incompatible_node_heartbeat_invalidates_retained_inventory() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let node_id = id();
-            let retained_run = id();
-            let empty_run = id();
-            let attempt = id();
-            let finished_at = now() - 120_000;
-            db.put_node_fixture(&json!({
-                "id": node_id, "runtimeId": component_runtime(), "executionReady": true,
-                "capabilities": {"backend": "native"},
-            }))?;
-            for run in [&retained_run, &empty_run] {
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": id(), "status": "failed", "finishedAt": finished_at,
-                        "executionBackend": "native", "nodeId": node_id,
-                    }),
-                    None,
-                )?;
-            }
-            db.put_attempt_fixture(&json!({
-                "id": attempt, "runId": retained_run, "nodeId": node_id,
-                "createdAt": finished_at - 10, "releasedAt": finished_at,
-                "released": true, "diskMaterialized": true,
-            }))?;
-            let key = "node-token:inventory-fixture";
-            db.set(key, &json!(node_id), None)?;
-            let expected = Expectations {
-                data_root: String::new(),
-                image: None,
-                lease_ms: 60_000,
-            };
-            let mut matching = json!({
-                "runtimeId": component_runtime(), "nodeProtocol": 2, "nativeCapacityReport": true,
-                "diskGrowth": {
-                    "protocol": 1, "capturedAt": now(),
-                    "usedBytes": 4096, "freeBytes": 8192, "ownedBytes": {}, "requests": [],
-                },
-                "nativeDiskCapacity": {
-                    "stamp": {"bootId": "fixture", "bootMs": 1},
-                    "retainedWorkspaceAttempts": { (&retained_run): attempt },
-                },
-            });
-            let verify_inventory = |available: bool| -> Result<()> {
-                let node = db.node_boundary(&node_id)?.unwrap();
-                let retained = db.run(&retained_run)?.unwrap();
-                let empty = db.run(&empty_run)?.unwrap();
-                let owner = disk_capacity::retained_workspace_attempt(db, &node, &retained)?;
-                let absent =
-                    disk_capacity::retained_inventory_resolution(db, &node, &empty)?.is_some();
-                assert_eq!(
-                    (owner, absent),
-                    (available.then(|| attempt.clone()), available)
-                );
-                Ok(())
-            };
-            record_heartbeat(db, key, &matching, None, &expected, None)??;
-            verify_inventory(true)?;
-
-            // After a manager upgrade this stored report precedes the first heartbeat.
-            let mut old_node = db.node_boundary(&node_id)?.unwrap();
-            old_node["runtimeId"] = "preceding-controller-version".into();
-            assert!(
-                disk_capacity::retained_workspace_attempt(
-                    db,
-                    &old_node,
-                    &db.run(&retained_run)?.unwrap(),
-                )?
-                .is_none()
-            );
-
-            let incompatible = json!({"runtimeId": "incompatible-controller", "nodeProtocol": 2});
-            assert!(matches!(
-                record_heartbeat(db, "node-token:wrong", &incompatible, None, &expected, None),
-                Err(error) if error.status == 401,
-            ));
-            verify_inventory(true)?;
-            assert!(matches!(
-                record_heartbeat(db, key, &incompatible, None, &expected, None)?,
-                Err(error) if error.status == 409,
-            ));
-            assert!(!db.node(&node_id)?.unwrap().execution_ready);
-            verify_inventory(false)?;
-
-            let matching_without_inventory = json!({
-                "runtimeId": component_runtime(), "nodeProtocol": 2, "nativeCapacityReport": true,
-            });
-            record_heartbeat(db, key, &matching_without_inventory, None, &expected, None)??;
-            verify_inventory(false)?;
-            matching["diskGrowth"]["capturedAt"] = json!(now());
-            matching["nativeDiskCapacity"]["stamp"]["bootMs"] = 2.into();
-            record_heartbeat(db, key, &matching, None, &expected, None)??;
-            verify_inventory(true)
-        })
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn remote_codex_close_recovery_caps_the_lease_even_with_a_held_generation() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
@@ -125,7 +23,7 @@ async fn remote_codex_close_recovery_caps_the_lease_even_with_a_held_generation(
             db.add_run_fixture(&json!({
                 "id": run, "status": "queued", "recoveryPending": true, "taskId": id(),
                 "snapshot": { "agent": agent },
-            }), None)?;
+            }))?;
             db.put_attempt_fixture(&json!({ "id": attempt, "runId": run, "nodeId": node }))?;
             let mut checkpoint = json!({
                 "runnerId": attempt, "nodeId": node,
@@ -182,7 +80,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
                 "id": node_id,
                 "nativeEnabled": true,
                 "nativeAccounts": [account],
-                "capabilities": { "backend": "native", "kvm": false, "nativeModeProtocol": 1 },
+                "capabilities": { "backend": "native", "kvm": false },
                 "nativeModeObserved": { "mode": "protected", "status": "applied" },
             }))?;
             let agent = agent_fixture::profile(json!({
@@ -201,7 +99,6 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
                     "nativePrincipals": [account],
                     "nativeAuthorityNodes": [node_id],
                 }),
-                None,
             )?;
             let attempt = id();
             db.save_checkpoint_boundary(
@@ -228,7 +125,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
 
             let key = "node-token:fixture";
             db.set(key, &json!(node_id), None)?;
-            let body = json!({ "runtimeId": component_runtime(), "nodeProtocol": 2 });
+            let body = json!({ "runtimeId": component_runtime() });
             let expected = Expectations {
                 data_root: String::new(),
                 image: None,

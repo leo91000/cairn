@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use axum::{Json, Router, body::Bytes};
 use cairn_installation::{plugins::oauth, service::Service};
 use common::{RelayedInstallation, login};
@@ -13,13 +15,7 @@ use std::{
 
 fn post(relay: &RelayedInstallation, value: &Value) -> reqwest::RequestBuilder {
     relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/plugins/oauth/callback",
-        )
+        .owner_request(Method::POST, "/api/plugins/oauth/callback")
         .json(value)
 }
 
@@ -49,20 +45,10 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
     std::fs::write(config.home.join(".codex/cairn-managed-auth"), "1").unwrap();
     let second = Service::new(config).await.unwrap();
     let claim: Value = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/installations/claim-code",
-        )
+        .owner_request(Method::POST, "/api/installations/claim-code")
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let identity = second.config.data_dir.join("installation-relay");
     cairn_installation::relay::claim(
         &relay.beacon_origin,
@@ -97,9 +83,8 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
                     relay.app.url,
                 ))
                 .header("cookie", &relay.cookie)
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             if response.status() == StatusCode::OK {
                 break;
             }
@@ -159,17 +144,12 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
             .unwrap()
             .unwrap();
         let response = relay
-            .app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
+            .owner_request(
                 Method::GET,
                 &format!("/api/installations/{id}/api/plugins/gmail/oauth/{encoded}"),
             )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         assert_eq!(response.json::<Value>().await.unwrap()["state"], "pending");
     }
 
@@ -178,17 +158,12 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
         .as_str()
         .unwrap()
         .replace(&second_id, first_id);
-    assert_eq!(
-        post(
-            &relay,
-            &json!({ "state": altered, "code": "wrong-destination" })
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NOT_FOUND
-    );
+    post(
+        &relay,
+        &json!({ "state": altered, "code": "wrong-destination" }),
+    )
+    .expect_status(StatusCode::NOT_FOUND)
+    .await;
     assert_eq!(
         second
             .plugins
@@ -201,10 +176,8 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
 
     for (service, flow) in [(&second, &second_flow), (&relay.installation, &first_flow)] {
         let response = post(&relay, &json!({ "state": flow["id"], "code": "verified" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         assert_eq!(
             response.json::<Value>().await.unwrap()["flowId"],
             flow["id"]
@@ -217,14 +190,9 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
                 .unwrap()["state"],
             "completed"
         );
-        assert_eq!(
-            post(&relay, &json!({ "state": flow["id"], "code": "replay" }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+        post(&relay, &json!({ "state": flow["id"], "code": "replay" }))
+            .expect_status(StatusCode::NOT_FOUND)
+            .await;
     }
     let calls = exchanged.lock().unwrap().clone();
     assert_eq!(calls.len(), 2);
@@ -239,17 +207,12 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
         url::form_urlencoded::byte_serialize(cancelled["id"].as_str().unwrap().as_bytes())
             .collect();
     let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::DELETE,
             &format!("/api/installations/{second_id}/api/plugins/gmail/oauth/{encoded}"),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.json::<Value>().await.unwrap()["cancelled"], true);
 
     stop.cancel();
@@ -270,50 +233,35 @@ async fn central_callback_requires_current_owner_session_csrf_and_valid_routing_
     let flow = start(&relay.installation, &binding).await;
     let parameters = json!({ "state": flow["id"], "error": "access_denied" });
     let endpoint = format!("{}/api/plugins/oauth/callback", relay.app.url);
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(&endpoint)
-            .header("origin", &relay.app.url)
-            .json(&parameters)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(&endpoint)
-            .header("origin", &relay.app.url)
-            .header("cookie", &relay.cookie)
-            .json(&parameters)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    relay
+        .app
+        .client
+        .post(&endpoint)
+        .header("origin", &relay.app.url)
+        .json(&parameters)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    relay
+        .app
+        .client
+        .post(&endpoint)
+        .header("origin", &relay.app.url)
+        .header("cookie", &relay.cookie)
+        .json(&parameters)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     let (outsider_cookie, outsider_session) = login(&relay.app, "outsider@example.test").await;
-    assert_eq!(
-        relay
-            .app
-            .authenticated(
-                &outsider_cookie,
-                &outsider_session,
-                Method::POST,
-                "/api/plugins/oauth/callback"
-            )
-            .json(&parameters)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .app
+        .authenticated(
+            &outsider_cookie,
+            &outsider_session,
+            Method::POST,
+            "/api/plugins/oauth/callback",
+        )
+        .json(&parameters)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     // A member has installation access but cannot complete owner-only OAuth.
     let cookies = common::stream_accounts_with_members(&relay, 1).await;
     let member_session: Value = relay
@@ -321,28 +269,19 @@ async fn central_callback_requires_current_owner_session_csrf_and_valid_routing_
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", &cookies[1])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        relay
-            .app
-            .authenticated(
-                &cookies[1],
-                &member_session,
-                Method::POST,
-                "/api/plugins/oauth/callback"
-            )
-            .json(&parameters)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+        .response_json()
+        .await;
+    relay
+        .app
+        .authenticated(
+            &cookies[1],
+            &member_session,
+            Method::POST,
+            "/api/plugins/oauth/callback",
+        )
+        .json(&parameters)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     for state in [
         "",
         "plugin:../outside:abc",
@@ -350,26 +289,16 @@ async fn central_callback_requires_current_owner_session_csrf_and_valid_routing_
         "plugin:00000000-0000-4000-8000-000000000001:short",
         "arbitrary-state",
     ] {
-        assert_eq!(
-            post(&relay, &json!({ "state": state, "code": "ignored" }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
+        post(&relay, &json!({ "state": state, "code": "ignored" }))
+            .expect_status(StatusCode::BAD_REQUEST)
+            .await;
     }
-    assert_eq!(
-        post(
-            &relay,
-            &json!({ "state": flow["id"], "code": "x".repeat(20_000) })
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    post(
+        &relay,
+        &json!({ "state": flow["id"], "code": "x".repeat(20_000) }),
+    )
+    .expect_status(StatusCode::PAYLOAD_TOO_LARGE)
+    .await;
     assert_eq!(
         relay
             .installation
@@ -379,10 +308,9 @@ async fn central_callback_requires_current_owner_session_csrf_and_valid_routing_
             .unwrap()["state"],
         "pending"
     );
-    assert_eq!(
-        post(&relay, &parameters).send().await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
+    post(&relay, &parameters)
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert_eq!(
         relay
             .installation

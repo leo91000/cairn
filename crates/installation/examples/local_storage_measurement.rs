@@ -1,8 +1,13 @@
 //! Reproducible local block-interface comparison, without VMM or filesystem IO.
 //! This complements the disposable native/VM end-to-end qualifications.
-use cairn_installation::storage::{Disk, LazyDisk, LocalDisk};
 use serde_json::{Value, json};
-use std::{fs::File, io, os::fd::AsRawFd, path::Path, time::Instant};
+use std::{
+    fs::File,
+    io,
+    os::{fd::AsRawFd, unix::fs::FileExt},
+    path::Path,
+    time::Instant,
+};
 
 const MIB: usize = 1024 * 1024;
 const SIZE: usize = 16 * MIB;
@@ -41,13 +46,13 @@ fn cold_hint(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn reads(disk: &dyn Disk, asset: &[u8], text: &[u8]) -> io::Result<Value> {
+fn reads(disk: &File, asset: &[u8], text: &[u8]) -> io::Result<Value> {
     measured(|| {
         let mut read = vec![0; asset.len()];
-        disk.read_at(0, &mut read)?;
+        disk.read_exact_at(&mut read, 0)?;
         assert_eq!(read, asset);
         let mut read = vec![0; text.len()];
-        disk.read_at(asset.len() as u64, &mut read)?;
+        disk.read_exact_at(&mut read, asset.len() as u64)?;
         assert_eq!(read, text);
         Ok(())
     })
@@ -69,53 +74,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .take(128 * 4096)
         .collect();
     for sample in 0..3 {
-        for mode in ["legacy-journal", "direct-file"] {
-            let root = fixture.path().join(format!("{mode}-{sample}"));
-            std::fs::create_dir(&root)?;
-            let open = || -> io::Result<Box<dyn Disk>> {
-                Ok(if mode == "legacy-journal" {
-                    Box::new(LazyDisk::open(&root.join("lazy"))?)
-                } else {
-                    Box::new(LocalDisk::open(&root.join("data.ext4"), true)?)
-                })
-            };
-            if mode == "legacy-journal" {
-                let disk = LazyDisk::create(
-                    &root.join("lazy"),
-                    &json!({
-                        "version": 1, "size": SIZE, "blockSize": 4 * MIB,
-                        "blocks": (0..4).map(|index| json!({"offset": index * 4 * MIB, "size": 4 * MIB, "hash": null})).collect::<Vec<_>>()
-                    }),
-                )?;
-                disk.set_context(&json!({ "owner": cairn_installation::config::id(),
-                    "policy": { "memoryCacheMiB": 4, "reserveMiB": 64, "reservePercent": 1 } }))?;
-            } else {
-                File::create(root.join("data.ext4"))?.set_len(SIZE as u64)?;
+        let root = fixture.path().join(format!("direct-file-{sample}"));
+        std::fs::create_dir(&root)?;
+        let path = root.join("data.ext4");
+        let disk = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        disk.set_len(SIZE as u64)?;
+        let asset_write = measured(|| disk.write_all_at(&asset, 0))?;
+        let writes = measured(|| {
+            for (index, bytes) in text.chunks(4096).enumerate() {
+                disk.write_all_at(bytes, (asset.len() + index * 4096) as u64)?;
             }
-            let disk = open()?;
-            let asset_write = measured(|| disk.write_at(0, &asset))?;
-            let writes = measured(|| {
-                for (index, bytes) in text.chunks(4096).enumerate() {
-                    disk.write_at((asset.len() + index * 4096) as u64, bytes)?;
-                }
-                disk.sync()
-            })?;
-            drop(disk);
-            cold_hint(&root)?;
-            let disk = open()?;
-            let cold = reads(disk.as_ref(), &asset, &text)?;
-            let warm = reads(disk.as_ref(), &asset, &text)?;
-            drop(disk);
-            let allocated = cairn_installation::microvm::budget::allocated(&root)?;
-            let encoded: u64 = walk_lengths(&root)?;
-            println!(
-                "{}",
-                json!({ "mode": mode, "sample": sample, "logicalCapacity": SIZE,
+            disk.sync_all()
+        })?;
+        drop(disk);
+        cold_hint(&root)?;
+        let disk = File::open(&path)?;
+        let cold = reads(&disk, &asset, &text)?;
+        let warm = reads(&disk, &asset, &text)?;
+        drop(disk);
+        let allocated = cairn_installation::microvm::budget::allocated(&root)?;
+        let encoded: u64 = walk_lengths(&root)?;
+        println!(
+            "{}",
+            json!({ "mode": "direct-file", "sample": sample, "logicalCapacity": SIZE,
                 "payloadBytes": asset.len() + text.len(), "encodedBytes": encoded, "allocatedBytes": allocated,
                 "assetWrite": asset_write, "writes128x4KiBThenSync": writes, "coldHintRead": cold, "warmRead": warm,
-                "conditions": "One process, local block-interface IO, identical deterministic BLAKE3 asset/text; development build; no VMM, ext4 guest, cgroup or WAN. Cold uses reopen + POSIX_FADV_DONTNEED, not a guaranteed hardware-cold cache. Journal remains unconsolidated." })
-            );
-        }
+                "conditions": "One process, local block-interface IO, identical deterministic BLAKE3 asset/text; development build; no VMM, ext4 guest, cgroup or WAN. Cold uses reopen + POSIX_FADV_DONTNEED, not a guaranteed hardware-cold cache." })
+        );
     }
     Ok(())
 }

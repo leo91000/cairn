@@ -2,12 +2,21 @@
 import type { AgentId } from './AgentId'
 import type { HookRuleLimits } from './HookRuleLimits'
 import type { HookRuleTrigger } from './HookRuleTrigger'
+import type { RuleHandler } from './RuleHandler'
 import type { RuleNode } from './RuleNode'
 
 /**
  * Everything its creator writes. A saved definition becomes an immutable version.
  */
 export interface HookRuleDefinition {
+/**
+ * With handler, code is the async event body and steps must be empty.
+ */
+  handler?: RuleHandler
+  /**
+   * Event JavaScript, or the legacy definition builder when handler is absent.
+   */
+  code?: string
   name: string
   description: string
   trigger: HookRuleTrigger
@@ -17,4 +26,5 @@ export interface HookRuleDefinition {
   executionAgentId: AgentId
   steps: Array<RuleNode>
   limits: HookRuleLimits
+
 }

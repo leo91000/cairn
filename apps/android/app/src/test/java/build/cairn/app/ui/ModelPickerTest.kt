@@ -28,11 +28,12 @@ class ModelPickerTest : ModelPickerCases() {
     fun resumeSelectionUsesTheDisplayedDefaultModelId() {
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(model = "gpt-6-sol", isDefault = true),
                         CodingAgentModel(model = "gpt-6-luna"),
-                    )
+                    ),
             )
         val selected = selectedModel(catalog, "", "")
 
@@ -43,6 +44,7 @@ class ModelPickerTest : ModelPickerCases() {
     fun resumeSelectionUsesModelDefaultAfterChangeAndKeepsSavedEffortWhenUnchanged() {
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -54,7 +56,7 @@ class ModelPickerTest : ModelPickerCases() {
                             model = "gpt-6-luna",
                             defaultReasoningEffort = "low",
                         ),
-                    )
+                    ),
             )
         val changedModel = selectedModel(catalog, "gpt-6-luna", "gpt-6-sol")
         val unchangedModel = selectedModel(catalog, "", "gpt-6-sol")
@@ -107,6 +109,7 @@ class ModelPickerTest : ModelPickerCases() {
     fun resumeSelectionPreservesExplicitGroupedRouteIds() {
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -118,7 +121,7 @@ class ModelPickerTest : ModelPickerCases() {
                                     ModelRoute(model = "opencode-go/sonnet"),
                                 ),
                         )
-                    )
+                    ),
             )
         val selected = selectedModel(catalog, "opencode/sonnet", "auto/sonnet")
 
@@ -149,6 +152,7 @@ class ModelPickerTest : ModelPickerCases() {
             listOf("low", "medium", "high", "xhigh").map { ReasoningOption(reasoningEffort = it) }
         val codex =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -166,10 +170,11 @@ class ModelPickerTest : ModelPickerCases() {
                             defaultReasoningEffort = "low",
                             supportedReasoningEfforts = efforts,
                         ),
-                    )
+                    ),
             )
         val claude =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -194,7 +199,7 @@ class ModelPickerTest : ModelPickerCases() {
                             defaultReasoningEffort = "medium",
                             supportedReasoningEfforts = efforts,
                         ),
-                    )
+                    ),
             )
         var theme by mutableStateOf("light")
         compose.setContent {
@@ -245,6 +250,7 @@ class ModelPickerTest : ModelPickerCases() {
         val shared = listOf("medium", "high").map { ReasoningOption(reasoningEffort = it) }
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -272,7 +278,7 @@ class ModelPickerTest : ModelPickerCases() {
                             isDefault = true,
                             supportedReasoningEfforts = shared,
                         )
-                    )
+                    ),
             )
         var chosen = "auto/claude-sonnet-4-5" to "high"
         compose.setContent {
@@ -310,6 +316,7 @@ class ModelPickerTest : ModelPickerCases() {
             listOf("low", "medium", "high", "xhigh").map { ReasoningOption(reasoningEffort = it) }
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -327,7 +334,7 @@ class ModelPickerTest : ModelPickerCases() {
                             defaultReasoningEffort = "low",
                             supportedReasoningEfforts = efforts.take(2),
                         ),
-                    )
+                    ),
             )
         var chosen = "" to ""
         compose.setContent {
@@ -378,6 +385,7 @@ class ModelPickerTest : ModelPickerCases() {
             )
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -397,7 +405,7 @@ class ModelPickerTest : ModelPickerCases() {
                                 listOf(ReasoningOption(reasoningEffort = "low")),
                             serviceTiers = emptyList(),
                         ),
-                    )
+                    ),
             )
         var chosen = Triple("", "", "")
         compose.setContent {

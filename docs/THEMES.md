@@ -1,8 +1,8 @@
 # Appearance
 
 Cairn defaults to the device's preferred color scheme. Choose **System**, **Light**,
-or **Dark** from the navigation rail, on the sign-in/setup screen, or in
-**Atelier → Appearance** and **Settings → Appearance**. The preference belongs to this browser and origin;
+or **Dark** on the sign-in/setup screen or in **Settings → Account** (Appearance).
+The preference belongs to this browser and origin;
 it does not change another person's device or workspace settings.
 
 System mode responds immediately when the OS changes its appearance. An explicit

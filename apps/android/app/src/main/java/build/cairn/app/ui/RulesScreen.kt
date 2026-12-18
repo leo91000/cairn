@@ -7,8 +7,6 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -18,6 +16,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -131,7 +131,7 @@ fun RulesScreen(
                 error = e.message.orEmpty()
             }
     }
-    fun changed(saved: JsonObject?) {
+    fun applyChange(saved: JsonObject?, open: Boolean) {
         refresh++
         rules =
             if (saved == null) rules.filter { it.text("id") != selected }
@@ -152,9 +152,42 @@ fun RulesScreen(
                                 .toTypedArray()
                         )
                 }
-        detail = saved
-        selected = saved.text("id")
+        if (open || selected == saved.text("id")) {
+            detail = saved
+            selected = saved.text("id")
+        }
     }
+    fun changed(saved: JsonObject?) = applyChange(saved, true)
+
+    var toggling by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val account = vm.api.cacheScope
+    fun toggle(rule: JsonObject) {
+        if (toggling) return
+        val id = rule.text("id")
+        toggling = true
+        scope.launch {
+            try {
+                val saved: JsonObject =
+                    vm.api.send(
+                        "POST",
+                        "/hook-rules/${segment(id)}/enabled",
+                        ruleObject(
+                            "ruleId" to JsonPrimitive(id),
+                            "enabled" to JsonPrimitive(rule.list("blocks").isNotEmpty()),
+                        ),
+                    )
+                if (account == vm.api.cacheScope) applyChange(saved, false)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error = e.message.orEmpty()
+            } finally {
+                toggling = false
+            }
+        }
+    }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var creating by remember { mutableStateOf(false) }
     var scheduling by rememberSaveable { mutableStateOf(false) }
     val scheduleCatalog = catalog
     if (scheduling && scheduleCatalog != null && scheduleCatalog.agents.isNotEmpty())
@@ -175,21 +208,56 @@ fun RulesScreen(
                     Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    ScreenTitle("Règles", "Quand ceci arrive, faire cela.") {
-                        FilledTonalButton(
-                            onClick = { edit("") },
-                            enabled = catalog?.agents?.isNotEmpty() == true,
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Règles",
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.headlineLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        IconButton(
+                            onClick = {
+                                searching = !searching
+                                if (!searching) query = ""
+                            }
                         ) {
-                            Text("+ Créer")
+                            if (searching) Icon(CairnIcons.Close, "Fermer la recherche")
+                            else Icon(CairnIcons.Search, "Rechercher une règle")
+                        }
+                        Box {
+                            val canSchedule = instanceFilter.isBlank() || scopeCleared
+                            Button(
+                                onClick = { if (canSchedule) creating = true else edit("") },
+                                enabled = catalog?.agents?.isNotEmpty() == true,
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                            ) {
+                                Icon(CairnIcons.Plus, null, Modifier.size(18.dp))
+                                Text("Créer", Modifier.padding(horizontal = 4.dp))
+                                if (canSchedule) Icon(CairnIcons.Down, null, Modifier.size(16.dp))
+                            }
+                            DropdownMenu(
+                                expanded = creating && canSchedule,
+                                onDismissRequest = { creating = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Programmer un agent") },
+                                    leadingIcon = { Icon(CairnIcons.Clock, null) },
+                                    onClick = {
+                                        creating = false
+                                        scheduling = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Créer une règle") },
+                                    leadingIcon = { Icon(CairnIcons.Bolt, null) },
+                                    onClick = {
+                                        creating = false
+                                        edit("")
+                                    },
+                                )
+                            }
                         }
                     }
-                    if (instanceFilter.isBlank() || scopeCleared)
-                        OutlinedButton(
-                            onClick = { scheduling = true },
-                            enabled = catalog?.agents?.isNotEmpty() == true,
-                        ) {
-                            Text("Programmer un agent")
-                        }
                     if (
                         !scopeCleared && (agentFilter.isNotBlank() || instanceFilter.isNotBlank())
                     ) {
@@ -204,23 +272,58 @@ fun RulesScreen(
                             Text("Afficher toutes les règles")
                         }
                     }
-                    OutlinedTextField(
-                        query,
-                        { query = it },
-                        Modifier.fillMaxWidth(),
-                        label = { Text("Rechercher une règle") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(24.dp),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (searching) {
+                        val focus = remember { FocusRequester() }
+                        OutlinedTextField(
+                            query,
+                            { query = it },
+                            Modifier.fillMaxWidth().focusRequester(focus),
+                            label = { Text("Rechercher une règle") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                        )
+                        LaunchedEffect(Unit) { focus.requestFocus() }
+                    }
+                    val filters =
                         listOf("all" to "Toutes", "mine" to "Les miennes", "blocked" to "Arrêtées")
-                            .forEach { (id, title) ->
-                                FilterChip(
-                                    selected = filter == id,
-                                    onClick = { filter = id },
-                                    label = { Text(title) },
-                                )
+                    PrimaryTabRow(
+                        selectedTabIndex = filters.indexOfFirst { it.first == filter },
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ) {
+                        filters.forEach { (id, title) ->
+                            val count =
+                                when (id) {
+                                    "all" -> rules.size
+                                    "blocked" -> rules.count { it.list("blocks").isNotEmpty() }
+                                    else -> null
+                                }
+                            Tab(selected = filter == id, onClick = { filter = id }) {
+                                Row(
+                                    Modifier.heightIn(min = 48.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(title, style = MaterialTheme.typography.labelLarge)
+                                    if (count != null)
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color =
+                                                if (filter == id)
+                                                    MaterialTheme.colorScheme.secondaryContainer
+                                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        ) {
+                                            Text(
+                                                count.toString(),
+                                                Modifier.padding(
+                                                    horizontal = 5.dp,
+                                                    vertical = 1.dp,
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        }
+                                }
                             }
+                        }
                     }
                     if (catalogError.isNotEmpty()) {
                         Text(catalogError, color = MaterialTheme.colorScheme.error)
@@ -231,62 +334,17 @@ fun RulesScreen(
                     if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
                     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                LazyColumn(
-                    Modifier.weight(1f),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(visible, key = { it.text("id") }) { rule ->
-                        val blocks = rule.list("blocks")
-                        Surface(
-                            onClick = { selected = rule.text("id") },
-                            shape = RoundedCornerShape(22.dp),
-                            color =
-                                if (selected == rule.text("id") && wide)
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                else MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                val trigger = describeTrigger(rule.obj("trigger"), catalog)
-                                Text(
-                                    "${trigger.first} · ${trigger.second}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Text(
-                                    rule.text("name"),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    if (blocks.isEmpty()) "● Active"
-                                    else
-                                        "● ${ruleBlockTitles[blocks.first().text("kind")] ?: "Arrêtée"}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color =
-                                        if (blocks.isEmpty()) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.error,
-                                )
-                                Text(
-                                    "${ruleAgentName(state, rule.text("executionAgentId"))} · v${rule.text("version")} · ${creatorName(rule.text("creatorAccountId"))}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                rule["nextRun"]?.jsonPrimitive?.longOrNull?.let { next ->
-                                    Text(
-                                        "Prochaine exécution ${upcomingStamp(next)}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (!loading && visible.isEmpty())
-                        item {
+                key(vm.api.cacheScope, listPath, filter, query) {
+                    RuleAgenda(
+                        Modifier.weight(1f),
+                        visible,
+                        catalog,
+                        if (wide) selected else "",
+                        toggling,
+                        { selected = it },
+                        ::toggle,
+                    ) {
+                        if (!loading) {
                             Column(
                                 Modifier.fillMaxWidth().padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -298,7 +356,7 @@ fun RulesScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Text(
-                                    "Réagissez à un événement avec des étapes visuelles.",
+                                    "Écrivez une règle JavaScript pour réagir à un événement.",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 if (rules.isEmpty())
@@ -310,6 +368,7 @@ fun RulesScreen(
                                     }
                             }
                         }
+                    }
                 }
             }
             if (wide) {
@@ -375,7 +434,7 @@ internal fun RuleDetailPanel(
     creator: String,
 ) {
     val scope = rememberCoroutineScope()
-    var tab by rememberSaveable(rule.text("id")) { mutableStateOf("flow") }
+    var tab by rememberSaveable(rule.text("id")) { mutableStateOf("code") }
     var latestTriggering by rememberSaveable(rule.text("id")) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -564,23 +623,22 @@ internal fun RuleDetailPanel(
         }
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        TabRow(selectedTabIndex = listOf("flow", "history", "versions").indexOf(tab)) {
-            listOf("flow" to "Arbre", "history" to "Historique", "versions" to "Versions")
-                .forEach { (key, title) ->
-                    Tab(selected = tab == key, onClick = { tab = key }, text = { Text(title) })
-                }
+        TabRow(selectedTabIndex = listOf("code", "history", "versions").indexOf(tab)) {
+            listOf("code" to "Code", "history" to "Historique", "versions" to "Versions").forEach {
+                (key, title) ->
+                Tab(selected = tab == key, onClick = { tab = key }, text = { Text(title) })
+            }
         }
         when (tab) {
-            "flow" ->
-                RuleFlowTree(
-                    definition.list("steps"),
-                    "/steps",
-                    catalog,
-                    { ruleAgentName(state, it) },
-                )
+            "code" -> SavedRuleSource(JsonObject(definition))
             "history" -> key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
             "versions" ->
-                RuleVersionsPanel(vm, id, catalog, { ruleAgentName(state, it) }, openConversation)
+                key(id) {
+                    RuleVersionsPanel(openConversation) { cursor ->
+                        val query = cursor?.let { "?cursor=${segment(it)}" }.orEmpty()
+                        vm.api.get<JsonObject>("/hook-rules/${segment(id)}/versions$query")
+                    }
+                }
         }
     }
     if (deleting)
@@ -613,24 +671,32 @@ internal fun RuleDetailPanel(
 }
 
 @Composable
-private fun RuleVersionsPanel(
-    vm: CairnViewModel,
-    id: String,
-    catalog: HookRuleCatalog?,
-    agentName: (String) -> String,
+internal fun RuleVersionsPanel(
     openConversation: (String) -> Unit,
+    fetch: suspend (String?) -> JsonObject,
 ) {
-    var versions by remember(id) { mutableStateOf<List<JsonElement>>(emptyList()) }
+    var versions by remember { mutableStateOf<List<JsonElement>>(emptyList()) }
+    var cursor by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    LaunchedEffect(id) {
+    val scope = rememberCoroutineScope()
+    suspend fun loadPage() {
+        if (loading) return
+        loading = true
+        error = ""
         try {
-            versions =
-                vm.api.get<JsonObject>("/hook-rules/${segment(id)}/versions").list("versions")
+            val page = fetch(cursor)
+            versions = versions + page.list("versions")
+            cursor = page["nextCursor"]?.jsonPrimitive?.contentOrNull
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             error = e.message.orEmpty()
+        } finally {
+            loading = false
         }
     }
+
+    LaunchedEffect(Unit) { loadPage() }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         versions.forEach { version ->
@@ -652,7 +718,6 @@ private fun RuleVersionsPanel(
                             "publicMcp" -> "depuis le MCP public"
                             "duplicate" -> "par duplication"
                             "template" -> "depuis un modèle"
-                            "migration" -> "depuis une mission migrée"
                             else -> "depuis les applications"
                         }
                     Text("Enregistrée $source", style = MaterialTheme.typography.bodySmall)
@@ -660,13 +725,21 @@ private fun RuleVersionsPanel(
                         TextButton(onClick = { openConversation(version.text("conversationId")) }) {
                             Text("Ouvrir la conversation d’origine")
                         }
-                    version.obj("definition")?.let {
-                        Text(it.text("name"))
-                        RuleFlowTree(it.list("steps"), "/steps", catalog, agentName)
+                    version.obj("definition")?.let { definition ->
+                        Text(definition.text("name"))
+                        var expanded by remember { mutableStateOf(false) }
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(if (expanded) "Masquer le code" else "Voir le code")
+                        }
+                        if (expanded) SavedRuleSource(definition)
                     }
                 }
             }
         }
+        if (cursor != null || error.isNotEmpty())
+            TextButton(onClick = { scope.launch { loadPage() } }, enabled = !loading) {
+                Text(if (error.isEmpty()) "Charger les versions précédentes" else "Réessayer")
+            }
     }
 }
 
@@ -802,21 +875,6 @@ internal fun RuleHistoryPanel(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         else {
-                            val event = loaded.obj("event")
-                            val migrated =
-                                event
-                                    ?.takeIf {
-                                        it.text("hook") == "clock" &&
-                                            it.text("instanceId").isBlank()
-                                    }
-                                    ?.obj("payload")
-                                    ?.obj("migratedConversation")
-                            val conversationId = migrated.text("id")
-                            if (conversationId.isNotBlank()) {
-                                TextButton(onClick = { openConversation(conversationId) }) {
-                                    Text("Ouvrir la conversation · ${migrated.text("title")}")
-                                }
-                            }
                             loaded.list("steps").forEachIndexed { index, step ->
                                 Text(
                                     "${index + 1}. ${step.text("label").ifBlank { step.text("nodeId") }} · ${triggeringStatusTitles[step.text("status")] ?: step.text("status")}",
@@ -850,7 +908,7 @@ internal fun RuleHistoryPanel(
                                 RuleDataDisclosure("Résultat", step.jsonObject["result"])
                             }
                             RuleDataDisclosure(
-                                if (migrated == null) "Événement reçu" else "Exécution d’origine",
+                                "Événement reçu",
                                 loaded["event"],
                             )
                         }

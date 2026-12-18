@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -27,17 +28,22 @@ data class ReadingPosition(
     val firstEvent: Long? = null,
 )
 
+// Schema 4 holds calls as summaries, with folded runs and each subagent's latest step only;
+// schema 5 merges runs into conversations (`LiveState.execution` and `ChatEvent`). Copies saved
+// under earlier schemas are dropped.
+internal const val SAVED_HISTORY_SHAPE = 5
+
 @Serializable
 data class CachedHistory(
     val cursor: Long,
     val history: String,
     val state: LiveState,
-    val events: List<RunEvent>,
+    val events: List<ChatEvent>,
     /** Timeline cards the server interpreted; never derived from the events. */
     val entries: List<TimelineCard> = emptyList(),
     val savedAt: Long = System.currentTimeMillis(),
     val position: ReadingPosition? = null,
-    val version: Int = 2,
+    @Required val version: Int = SAVED_HISTORY_SHAPE,
     val oldest: Long = 0,
     val hasOlder: Boolean = false,
 )
@@ -58,6 +64,8 @@ class HistoryCache(
 
     private data class Position(val history: String, val value: ReadingPosition)
 
+    private data class DiskEntry(val file: File, val modifiedAt: Long)
+
     internal class PendingSave(val key: String, val value: CachedHistory, val generation: Long)
 
     private val memory = linkedMapOf<String, Entry>()
@@ -67,19 +75,16 @@ class HistoryCache(
     private val forgotten = mutableSetOf<String>()
     private val positions = mutableMapOf<String, Position>()
     private val written = mutableMapOf<String, Long>()
+    // Files can share a timestamp. Disk write order outlives eviction from memory.
+    private val diskWriteOrder = linkedMapOf<String, Long>()
+    private var diskWriteSequence = 0L
     private val dirty = mutableSetOf<String>()
     private val maxEntry = 4 * 1024 * 1024
     private val maxTotal = 20L * 1024 * 1024
     private val ttl = 7L * 24 * 60 * 60 * 1000
 
-    fun key(origin: String, session: String, path: String): String {
-        val digest = digest("$origin\n$session\n$path")
-        // Run logs are named apart, so they can be dropped without reading them.
-        return if (path.startsWith("/runs/")) runLogPrefix(origin, session) + digest else digest
-    }
-
-    private fun runLogPrefix(origin: String, session: String) =
-        "run-" + digest("$origin\n$session").take(16) + "-"
+    fun key(origin: String, session: String, path: String): String =
+        digest("$origin\n$session\n$path")
 
     private fun digest(value: String) =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") {
@@ -87,7 +92,7 @@ class HistoryCache(
         }
 
     private fun valid(value: CachedHistory) =
-        value.version == 2 &&
+        value.version == SAVED_HISTORY_SHAPE &&
             value.history.startsWith("v2:") &&
             value.cursor >= 0 &&
             System.currentTimeMillis() - value.savedAt < ttl &&
@@ -113,7 +118,7 @@ class HistoryCache(
                                     .decodeFromString<CachedHistory>(
                                         String(unseal(key, file.readBytes()), Charsets.UTF_8)
                                     )
-                                    .let { it.copy(state = it.state.withChatRun()) }
+                                    .let { it.copy(state = it.state.withChatExecution()) }
                             }
                                 .getOrNull()
                     if (value == null || !valid(value)) {
@@ -248,58 +253,6 @@ class HistoryCache(
             }
         }
 
-    /**
-     * Drops every saved run log of a session, by name. A run does not name its conversation, so a
-     * deleted conversation's earlier runs cannot be told apart; a run log opens from its stream
-     * again, as on the web.
-     */
-    suspend fun removeRunLogs(origin: String, session: String) =
-        withContext(Dispatchers.IO) {
-            val prefix = runLogPrefix(origin, session)
-            lock.withLock {
-                dropUnnamedRunLogs()
-                val keys =
-                    memory.keys.filter { it.startsWith(prefix) } +
-                        synchronized(pendingLock) {
-                            pending.keys.filter { it.startsWith(prefix) }
-                        } +
-                        root.list().orEmpty().filter { it.startsWith(prefix) }
-                for (key in keys.toSet()) {
-                    synchronized(pendingLock) { pending.remove(key) }
-                    removeLocked(key)
-                }
-            }
-        }
-
-    /**
-     * Run logs saved before they were named apart can only be told by reading them: this happens
-     * once, at the first removal, and a marker records it.
-     */
-    private fun dropUnnamedRunLogs() {
-        val marker = File(root, RUN_LOGS_NAMED)
-        if (marker.exists()) return
-        root
-            .listFiles()
-            .orEmpty()
-            .filter { it.isFile && !it.name.startsWith("run-") && !it.name.startsWith(".") }
-            .filter { file ->
-                runCatching {
-                        val value =
-                            memory[file.name]?.value
-                                ?: wireJson.decodeFromString<CachedHistory>(
-                                    String(unseal(file.name, file.readBytes()), Charsets.UTF_8)
-                                )
-                        value.state.chat == null && value.state.run != null
-                    }
-                    .getOrDefault(false)
-            }
-            .forEach { removeLocked(it.name) }
-        runCatching {
-            root.mkdirs()
-            marker.createNewFile()
-        }
-    }
-
     suspend fun clear() =
         withContext(Dispatchers.IO) {
             lock.withLock {
@@ -311,13 +264,9 @@ class HistoryCache(
                 positions.clear()
                 memory.clear()
                 written.clear()
+                diskWriteOrder.clear()
                 dirty.clear()
                 root.listFiles()?.forEach { it.delete() }
-                // Nothing saved before run logs were named apart remains.
-                runCatching {
-                    root.mkdirs()
-                    File(root, RUN_LOGS_NAMED).createNewFile()
-                }
             }
         }
 
@@ -326,6 +275,7 @@ class HistoryCache(
         positions.remove(key)
         // Passive cleanup preserves newer requests offered while a disk operation was in flight.
         written.remove(key)
+        diskWriteOrder.remove(key)
         dirty.remove(key)
         AtomicFile(File(root, key)).delete()
     }
@@ -360,9 +310,11 @@ class HistoryCache(
         if (key !in dirty) return
         val value = memory[key]?.value ?: return
         runCatching {
-            // The chat's run is the state's own `run`, restored when the file is read.
+            // The chat's execution is the state's own `execution`, restored when the file is read.
             val stored =
-                value.copy(state = value.state.copy(chat = value.state.chat?.copy(run = null)))
+                value.copy(
+                    state = value.state.copy(chat = value.state.chat?.copy(execution = null))
+                )
             val bytes = wireJson.encodeToString(stored).toByteArray()
             if (bytes.size > maxEntry) {
                 removeLocked(key)
@@ -378,24 +330,36 @@ class HistoryCache(
                 atomic.failWrite(stream)
                 throw e
             }
-            written[key] = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            written[key] = now
+            diskWriteOrder.remove(key)
+            diskWriteOrder[key] = ++diskWriteSequence
+            // Allow one new entry beyond capacity even if a directory scan fails.
+            if (diskWriteOrder.size > MAX_COUNT + 1)
+                diskWriteOrder.remove(diskWriteOrder.keys.first())
             dirty.remove(key)
+
+            val files = root.listFiles() ?: return
             var total = 0L
-            root
-                .listFiles()
-                .orEmpty()
+            val retained = mutableSetOf<String>()
+            files
                 // Markers are not saved conversations.
                 .filterNot { it.name.startsWith(".") }
-                .sortedByDescending { it.lastModified() }
-                .forEachIndexed { index, file ->
+                .map { DiskEntry(it, it.lastModified()) }
+                .sortedWith(
+                    compareByDescending<DiskEntry> { it.modifiedAt }
+                        .thenByDescending { diskWriteOrder[it.file.name] ?: 0L }
+                        .thenBy { it.file.name }
+                )
+                .forEachIndexed { index, (file, modifiedAt) ->
                     total += file.length()
-                    if (
-                        index >= MAX_COUNT ||
-                            total > maxTotal ||
-                            System.currentTimeMillis() - file.lastModified() >= ttl
-                    )
+                    if (index >= MAX_COUNT || total > maxTotal || now - modifiedAt >= ttl) {
                         file.delete()
+                    } else {
+                        retained.add(file.name)
+                    }
                 }
+            diskWriteOrder.keys.retainAll(retained)
         } // Storage/key invalidation is a cache miss, never a failed conversation.
     }
 
@@ -404,8 +368,6 @@ class HistoryCache(
         private const val MAX_COUNT = 60
 
         /** Marks a cache whose run logs are all named apart. */
-        private const val RUN_LOGS_NAMED = ".run-logs-named"
-
         fun encrypted(context: Context): HistoryCache {
             fun key(): SecretKey {
                 val alias = "cairn.history.v1"

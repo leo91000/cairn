@@ -10,13 +10,11 @@ data class ListChatsInput(
     val limit: Int = 50,
     val offset: Long = 0,
     val projectId: String? = null,
-    val view: String = "active",
 ) {
     init {
         agentId?.let { java.util.UUID.fromString(it) }
         require(limit in 1..100)
         require(offset >= 0L)
         projectId?.let { java.util.UUID.fromString(it) }
-        require(Regex("^(active|trash)\$").containsMatchIn(view))
     }
 }

@@ -1,5 +1,99 @@
 use super::*;
 
+/// Require both the controller's authenticated receipt and the matching
+/// relay exit. The latter follows delivery of the entire sealed log range.
+async fn pause_native_turn(
+    s: &Service,
+    run: Value,
+    runner: &str,
+    turn: String,
+    child: &mut Supervised,
+) -> Result<(i32, Option<crate::background_jobs::controller::TurnReceipt>)> {
+    use crate::background_jobs::{
+        environment::NATIVE_TURN_PAUSED,
+        protocol::{Event, Request},
+    };
+    let id = crate::config::id();
+    let request = Request::PauseTurn {
+        request_id: id.clone(),
+        turn_id: turn.clone(),
+    };
+    // A terminal result can overtake PauseTurn. Keep draining the normal
+    // relay even on refusal, within the caller's single bounded deadline.
+    let sending = super::super::held::request_bound(s, &run, Some(runner), &request);
+    tokio::pin!(sending);
+    let waiting = child.child.wait();
+    tokio::pin!(waiting);
+    let (status, reply) = tokio::select! {
+        reply = &mut sending => (waiting.await?, reply),
+        status = &mut waiting => {
+            let status = status?;
+            if status.code() != Some(NATIVE_TURN_PAUSED) {
+                return Ok((status.code().unwrap_or(STOPPED), None));
+            }
+            (status, sending.await)
+        }
+    };
+    let code = status.code().unwrap_or(STOPPED);
+    let accepted = matches!(reply, Ok(Event::Accepted { request_id }) if request_id == id);
+    let receipt = if accepted && code == NATIVE_TURN_PAUSED {
+        super::super::held::turn_receipt(s, text(&run, "chatId"), &turn, false)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    Ok((code, receipt))
+}
+
+/// The supervisor is still waiting for its start command. A placement
+/// retired during remote preparation proves this attempt is unsent.
+pub(super) fn native_admission_ready(
+    db: &crate::store::Db<'_>,
+    run_id: &str,
+    saved: &mut RunCheckpoint,
+    runner: &str,
+) -> Result<bool> {
+    let placement = db
+        .attempt(runner)?
+        .ok_or_else(|| Error::conflict("Missing native placement."))?;
+    if saved.runner_id() != Some(runner)
+        || placement.run_id != run_id
+        || saved.node_id.as_ref().and_then(Option::as_deref) != Some(placement.node_id.as_str())
+    {
+        return Err(Error::conflict("Native placement changed before dispatch."));
+    }
+    let draining = db
+        .node_boundary(&placement.node_id)?
+        .is_some_and(|node| !node["maintenance"].is_null());
+    if placement.released || draining {
+        saved.defer_native_admission();
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// A drain can arrive after the placement transaction committed but
+/// before the supervisor was given permission to submit the input.
+pub(super) async fn start_after_admission(
+    service: &Service,
+    cancel: &CancellationToken,
+    native: Option<&NativeTurn>,
+    child: &mut Supervised,
+    prompt: String,
+) -> Result<()> {
+    let mut maintenance = native.map(|turn| turn.maintenance.clone());
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+        () = super::super::held::wait_for_pause(service, maintenance.as_mut()) => {
+            Err(Error::coded(409, super::super::held::PAUSE_DURING_ADMISSION,
+                "Execution stopped before launch."))
+        }
+        result = child.start(prompt) => result,
+    }
+}
+
 async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
     if response.status() != reqwest::StatusCode::INSUFFICIENT_STORAGE {
         return false;
@@ -19,48 +113,45 @@ async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
     }
 }
 
-pub(super) async fn start_retained_runner(
-    checkpoint: &Checkpoint,
-    child: &mut Supervised,
-    prompt: String,
-    turn: Option<String>,
-) -> Result<()> {
-    let previous = checkpoint
-        .read(|saved| {
-            (
-                saved.launched,
-                saved.launched_turn.clone(),
-                saved.launched_turn_before.clone(),
-                saved.confirmed_retained_startup.clone(),
-            )
-        })
-        .await;
-    // Persist that contact is possible before releasing the supervisor. A
-    // failed start-frame write proves the supervisor could not start the runner.
-    checkpoint
-        .update(|saved| {
-            saved.record_retained_native_launch(turn);
-            saved.start_rejected = Some(false);
-            saved.retained_workspace_refused = None;
-        })
-        .await?;
-    let result = child.start(prompt).await;
-    if result.is_err() {
-        checkpoint
-            .update(|saved| {
-                (
-                    saved.launched,
-                    saved.launched_turn,
-                    saved.launched_turn_before,
-                    saved.confirmed_retained_startup,
-                ) = previous;
-                saved.retained_native_start_attempt = None;
-                saved.start_rejected = Some(true);
-                saved.retained_workspace_refused = Some(true);
-            })
-            .await?;
+fn claim_paid_retry(
+    db: &crate::store::Db<'_>,
+    saved: &mut RunCheckpoint,
+    id: &str,
+    turn: String,
+    attempt: Option<u64>,
+) -> Result<bool> {
+    let state = db
+        .run_state(id)?
+        .ok_or_else(|| Error::not_found("Run not found"))?;
+    let at = now();
+    let Some(mut retry) = state.retry.filter(|retry| {
+        Some(retry.attempt) == attempt
+            && !retry.cause.startup
+            && retry.next_attempt_at.is_some_and(|due| due <= at)
+    }) else {
+        return Err(Error::conflict(
+            "The Antigravity retry is no longer authorized.",
+        ));
+    };
+    if state.status != RunStatus::Running || state.cancel_requested_at.is_some() {
+        return Err(Error::conflict(
+            "Execution stopped before the Antigravity retry.",
+        ));
     }
-    result
+    let expired = crate::run_retry::Retry::expired(Some(&retry), at);
+    retry.next_attempt_at = None;
+    if !expired {
+        saved.antigravity_paid_turn = Some(turn);
+    }
+    db.change_run(
+        id,
+        crate::runs::RunChanges {
+            resume_available: (!expired).then_some(false),
+            retry: Some(Some(retry)),
+            ..Default::default()
+        },
+    )?;
+    Ok(!expired)
 }
 
 impl Execution<'_> {
@@ -69,8 +160,14 @@ impl Execution<'_> {
         workspace: &mut Workspace,
         chat: Value,
         launch: &mut Launch,
+        window: &mut ResumeWindow,
     ) -> Result<()> {
-        use crate::background_jobs::protocol::{Event, Request};
+        use tokio::time::Instant;
+
+        use crate::background_jobs::protocol::{
+            Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_DEADLINE_ELAPSED,
+            RESUME_PAUSED_BY_STORAGE, Request,
+        };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
             return Err(Error::conflict("Execution stopped before launch."));
@@ -88,94 +185,458 @@ impl Execution<'_> {
             .join("runner-plans")
             .join(format!("{}.json", held.attempt));
         let mut plan: Value = serde_json::from_slice(&tokio::fs::read(&plan_path).await?)?;
-        if plan["backend"] == "native" {
+        let native = plan["backend"] == "native";
+        if native {
+            // ResumeTurn starts the remote provider before the local relay
+            // exists. Retain any maintenance signal across that entire gap.
+            if launch.native.is_none() {
+                launch.native = Some(NativeTurn::register(self.s, &held.attempt).await);
+            }
+            if launch.native.as_ref().is_some_and(NativeTurn::draining) {
+                return Err(Error::coded(
+                    409,
+                    super::super::held::PAUSE_DURING_ADMISSION,
+                    "Node maintenance interrupted native admission.",
+                ));
+            }
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
             let mut native_chat = chat;
             run_output::native_chat_privileges(&mut native_chat, &context, &plan["nativeMode"]);
             plan["chat"] = native_chat;
+            plan["nativeResumeQuotaRequired"] =
+                (saved.native_resume_quota_required == Some(true)).into();
         } else {
             plan["chat"] = chat;
         }
         plan["mcpEnv"] = workspace.mcp["env"].clone();
         plan["turnId"] = self.turn.clone().into();
+        if let Some(proof) = &launch.wait_input {
+            plan["waitInputAuthorization"] = serde_json::to_value(proof)?;
+        } else if let Some(fields) = plan.as_object_mut() {
+            fields.remove("waitInputAuthorization");
+        }
         atomic_write(&plan_path, &serde_json::to_vec(&plan)?).await?;
+        if let Some(fields) = plan.as_object_mut() {
+            fields.remove("waitInputAuthorization");
+        }
         // The environment starts the turn as soon as it accepts it: unless it refuses, its
         // message may be read even if this launch fails before the runner client is recorded
         // (ADR-0091).
         let turn = launched_turn(self.run);
-        self.checkpoint
-            .update(|c| {
-                c.record_launch(turn);
-            })
-            .await?;
+        if !native && launch.wait_input.is_none() {
+            let publication = workspace.authorization.clone();
+            let turn = turn.clone();
+            self.checkpoint
+                .decide(move |c, db| {
+                    publication.authorize_in(db)?;
+                    c.record_launch(turn);
+                    Ok(())
+                })
+                .await?;
+        }
         if paid_retry {
             self.mark_paid_retry_started().await?;
         }
-        let request_id = format!("turn-{}", self.turn);
-        let request = Request::ResumeTurn {
-            request_id: request_id.clone(),
-            turn_id: self.turn.clone(),
-            plan,
+        let owner = super::super::held::Observation::for_held(self.run, &held);
+        let authorization = &workspace.authorization;
+        let wait_input = &launch.wait_input;
+        // A persisted quota cutoff limits admission only. A controller that
+        // started in time can still acknowledge until the hold or run expires.
+        let observation_deadline = || {
+            self.checkpoint
+                .deadline()
+                .map_or(held.expires_at, |limit| limit.min(held.expires_at))
         };
-        let response = if antigravity {
-            let mut attempted = false;
-            let response = tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => None,
-                result = super::super::held::request_tracking_dispatch(
-                    self.s, self.run, &request, &mut attempted,
-                ) => Some(result),
-            };
-            match response {
-                Some(Ok(event)) => Some(event),
-                Some(Err(_)) if self.cancel.is_cancelled() => None,
-                Some(Err(error)) => return Err(error),
-                None if attempted => None,
-                None => Some(Event::Refused {
-                    request_id,
-                    message: "Execution stopped before launch.".into(),
-                }),
+        let admission_deadline = || match saved.native_resume {
+            Some(
+                NativeResume::WaitingForStorage { deadline } | NativeResume::Preparing { deadline },
+            ) => deadline.min(observation_deadline()),
+            _ => observation_deadline(),
+        };
+        let remaining =
+            |deadline: i64| Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64);
+        let admission_budget = |quota: Option<Instant>| {
+            let original = remaining(admission_deadline());
+            quota.map_or(original, |until| {
+                original.min(until.saturating_duration_since(Instant::now()))
+            })
+        };
+        let record_refusal = async |prior| {
+            let owner = owner.clone();
+            let revision = self.admission_revision.clone();
+            self.checkpoint
+                .decide(move |c, db| {
+                    owner.require_resume_identity(db, c, Some(&revision))?;
+                    c.native_resume_refused(prior);
+                    Ok(())
+                })
+                .await
+        };
+        let mut dispatch = async |attempted: &mut bool,
+                                  launch_claimed: &mut bool,
+                                  pending_wait: &mut Option<NativeResume>,
+                                  wire_turn: &mut String| {
+            if native && window.clock.is_none() {
+                let sample = tokio::time::timeout(
+                    admission_budget(None),
+                    super::super::held::resume_clock(self.s, self.run, &held.attempt),
+                );
+                let mut maintenance = launch.native.as_ref().map(|turn| turn.maintenance.clone());
+                window.clock = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(Error::conflict("Execution stopped before launch.")),
+                    () = super::super::held::wait_for_pause(self.s, maintenance.as_mut()) => {
+                        return Err(Error::coded(409, super::super::held::PAUSE_DURING_ADMISSION,
+                            "Execution stopped before launch."));
+                    }
+                    sampled = sample => Some(sampled.map_err(|_| {
+                        Error::conflict("The native continuation deadline elapsed.")
+                    })??),
+                };
             }
-        } else {
-            Some(super::super::held::request(self.s, self.run, &request).await?)
-        };
-        match response {
-            // Once the request may have left the manager, a read-only relay
-            // can still collect that turn during Stop without launching one.
-            None | Some(Event::Accepted { .. }) => {}
-            Some(Event::Refused { message, .. }) => {
-                let id = self.id.clone();
-                let has_session = self.run["sessionId"].is_string();
-                self.checkpoint
-                    .update_and_publish(
-                        |c| {
-                            c.launched_turn = c.launched_turn_before.take();
-                            if paid_retry {
-                                c.antigravity_paid_turn = None;
+            let mut probe_first =
+                matches!(pending_wait, Some(NativeResume::WaitingForStorage { .. }));
+            loop {
+                let at = Instant::now();
+                let observe_before = at + remaining(observation_deadline());
+                let wait_before = observe_before.min(at + admission_budget(window.quota_deadline));
+                let wait_until = now().saturating_add(
+                    wait_before
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as i64,
+                );
+                let mut continuation = plan.clone();
+                continuation["turnId"] = wire_turn.clone().into();
+                if let Some((sample, received_at)) = &window.clock {
+                    let elapsed_budget = wait_before
+                        .saturating_duration_since(*received_at)
+                        .as_millis() as u64;
+                    continuation["resumeBeforeBootMs"] = sample
+                        .boot_ms
+                        .saturating_add(elapsed_budget)
+                        .min(window.quota_cutoff.unwrap_or(u64::MAX))
+                        .into();
+                    continuation["resumeBootId"] = sample.boot_id.clone().into();
+                }
+                let request = Request::ResumeTurn {
+                    request_id: wire_turn.clone(),
+                    turn_id: wire_turn.clone(),
+                    plan: continuation,
+                };
+                let readiness = if probe_first {
+                    Some(
+                        match tokio::time::timeout_at(
+                            wait_before,
+                            super::super::held::resume_readiness(
+                                self.s,
+                                self.run,
+                                &held.attempt,
+                                &request,
+                                self.cancel,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(_) => {
+                                Err(Error::conflict("The native continuation deadline elapsed."))
                             }
-                        },
-                        move |db| {
-                            if paid_retry && has_session {
-                                db.change_run(
-                                    &id,
-                                    crate::runs::RunChanges {
-                                        resume_available: Some(true),
-                                        ..Default::default()
-                                    },
-                                )?;
-                            }
-                            Ok(())
                         },
                     )
-                    .await?;
-                return Err(Error::conflict(message));
+                } else {
+                    None
+                };
+                let (response, attempted_submission) = match readiness {
+                    Some(response) if !matches!(response, Ok(Event::Accepted { .. })) => {
+                        (response, false)
+                    }
+                    _ => {
+                        let response = super::super::held::request_tracking_dispatch(
+                            self.s,
+                            self.run,
+                            &held.attempt,
+                            &request,
+                            super::super::held::RequestControl {
+                                attempted: Some(attempted),
+                                maintenance: launch
+                                    .native
+                                    .as_ref()
+                                    .map(|turn| turn.maintenance.clone()),
+                                cancel: (native || wait_input.is_some()).then_some(self.cancel),
+                                // Only admission uses the shorter startup cutoff.
+                                deadline: native.then_some(observe_before),
+                            },
+                            async || {
+                                if !native && wait_input.is_none() {
+                                    return Ok(());
+                                }
+                                if native {
+                                    tokio::time::timeout_at(
+                                        observe_before,
+                                        authorization.recheck(),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        Error::conflict("The native continuation deadline elapsed.")
+                                    })??;
+                                } else {
+                                    authorization.recheck().await?;
+                                }
+                                let require_dispatchable = || {
+                                    if self.stopping() {
+                                        return Err(Error::conflict(
+                                            "Execution stopped before launch.",
+                                        ));
+                                    }
+                                    if launch.native.as_ref().is_some_and(NativeTurn::draining) {
+                                        return Err(Error::coded(
+                                            409,
+                                            super::super::held::PAUSE_DURING_ADMISSION,
+                                            "Node maintenance interrupted native admission.",
+                                        ));
+                                    }
+                                    if Instant::now() >= wait_before
+                                        || now() >= admission_deadline()
+                                    {
+                                        return Err(Error::conflict(
+                                            "The continuation deadline elapsed before dispatch.",
+                                        ));
+                                    }
+                                    Ok(())
+                                };
+                                require_dispatchable()?;
+                                let owner = owner.clone();
+                                let revision = self.admission_revision.clone();
+                                let authorization = authorization.clone();
+                                let turn = turn.clone();
+                                let controller_turn = wire_turn.clone();
+                                let wait_input = wait_input.clone();
+                                let run_id = self.id.clone();
+                                self.checkpoint
+                                    .decide(move |c, db| {
+                                        owner.authorize_current(db, Some(&revision))?;
+                                        authorization.authorize_in(db)?;
+                                        if native
+                                            && let Some(node) =
+                                                c.node_id.as_ref().and_then(Option::as_deref)
+                                            && db
+                                                .node_boundary(node)?
+                                                .is_some_and(|node| !node["maintenance"].is_null())
+                                        {
+                                            return Err(Error::coded(
+                                                409,
+                                                super::super::held::PAUSE_DURING_ADMISSION,
+                                                "Node maintenance interrupted native admission.",
+                                            ));
+                                        }
+                                        if let Some(wait_input) = wait_input {
+                                            let run = crate::error::required(
+                                                db.run(&run_id)?,
+                                                "Run not found",
+                                            )?;
+                                            wait_input.authorize(db, &run)?;
+                                        }
+                                        if native {
+                                            c.record_native_dispatch(
+                                                turn,
+                                                controller_turn,
+                                                Some(wait_until),
+                                            );
+                                        } else {
+                                            c.record_launch(turn);
+                                        }
+                                        Ok(())
+                                    })
+                                    .await?;
+                                *launch_claimed = true;
+                                // The writer may have waited through shutdown or the deadline.
+                                require_dispatchable()?;
+                                Ok(())
+                            },
+                        )
+                        .await;
+                        (response, true)
+                    }
+                };
+                let code = response
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.code.as_deref());
+                // The node explicitly refused this request before contacting the
+                // controller. Lost responses still leave the dispatch uncertain.
+                if native && code == Some(RESUME_ATTACHMENTS_UNAVAILABLE) {
+                    *attempted = false;
+                    return Err(Error::conflict(
+                        "Cairn could not prepare the attachments. The message was not sent.",
+                    ));
+                }
+                if native && code == Some(RESUME_DEADLINE_ELAPSED) {
+                    *attempted = false;
+                    record_refusal(*pending_wait).await?;
+                    *launch_claimed = false;
+                    return Err(Error::conflict(
+                        "The native continuation deadline or lease expired before dispatch.",
+                    ));
+                }
+                let observed_cutoff = match &response {
+                    Ok(Event::ResumeQuotaPending {
+                        retry_before_boot_ms,
+                        ..
+                    }) if native => Some(*retry_before_boot_ms),
+                    _ if native && code == Some(RESUME_PAUSED_BY_STORAGE) => None,
+                    _ => return response,
+                };
+                // The controller refused before forwarding this request. A
+                // timeout or ambiguous reply never authorizes another dispatch.
+                *attempted = false;
+                if let Some(observed) = observed_cutoff
+                    && let Some((sample, received_at)) = &window.clock
+                {
+                    if window.quota_cutoff.is_none() {
+                        tracing::info!(run = %self.id, attempt = %held.attempt, "Waiting for native quota before continuing");
+                    }
+                    let cutoff = window
+                        .quota_cutoff
+                        .map_or(observed, |previous: u64| previous.min(observed));
+                    window.quota_cutoff = Some(cutoff);
+                    // The next node request uses its exact original monotonic
+                    // cutoff regardless of response latency or clock skew.
+                    let deadline = *received_at
+                        + Duration::from_millis(
+                            cutoff
+                                .saturating_sub(sample.boot_ms)
+                                .min(crate::microvm::plan::MAX_ENVIRONMENT_MS as u64),
+                        );
+                    window.quota_deadline = Some(deadline);
+                }
+                let budget = admission_budget(window.quota_deadline);
+                *pending_wait = Some(NativeResume::WaitingForStorage {
+                    deadline: now().saturating_add(budget.as_millis() as i64),
+                });
+                record_refusal(*pending_wait).await?;
+                *launch_claimed = false;
+                // Only an actual submission allocates a durable dispatch ID.
+                // Dry readiness checks preserve the same request without growing
+                // the refusal ledger while a workspace is paused.
+                probe_first = true;
+                if attempted_submission {
+                    *wire_turn = crate::config::id();
+                }
+                if !budget.is_zero() && !self.stopping() {
+                    tokio::select! {
+                        () = self.cancel.cancelled() => {},
+                        () = self.s.shutdown.cancelled() => {},
+                        () = tokio::time::sleep(budget.min(Duration::from_millis(250))) => {}
+                    }
+                }
+                if self.stopping() || admission_budget(window.quota_deadline).is_zero() {
+                    let message = if self.stopping() {
+                        "Execution stopped before launch."
+                    } else if window.quota_deadline.is_some() {
+                        "Cairn could not confirm usable native workspace quota before resuming. Check available disk space and retry."
+                    } else {
+                        "The native workspace stayed paused until this environment expired."
+                    };
+                    return Err(Error::conflict(message));
+                }
             }
-            _ => {
+        };
+        let mut attempted = false;
+        let mut launch_claimed = false;
+        let mut wire_turn = self.turn.clone();
+        let mut pending_wait = saved
+            .native_resume
+            .filter(|resume| !matches!(resume, NativeResume::Dispatched { .. }));
+        let response = if antigravity && !native && wait_input.is_none() {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => Ok(None),
+                result = dispatch(&mut attempted, &mut launch_claimed, &mut pending_wait, &mut wire_turn) => result.map(Some),
+            }
+        } else {
+            dispatch(
+                &mut attempted,
+                &mut launch_claimed,
+                &mut pending_wait,
+                &mut wire_turn,
+            )
+            .await
+            .map(Some)
+        };
+        let refusal = match response {
+            Err(error) if (native || launch_claimed) && !attempted => Some(error),
+            // The provider may already be running when shutdown interrupts
+            // the admission reply. Start only its read-only relay. A missing
+            // receipt still leaves the launch durably uncertain.
+            Err(error)
+                if native
+                    && attempted
+                    && launch_claimed
+                    && error.code.as_deref()
+                        == Some(super::super::held::PAUSE_DURING_ADMISSION) =>
+            {
+                None
+            }
+            Err(_) if antigravity && self.cancel.is_cancelled() => None,
+            Err(error) => return Err(error),
+            Ok(None) if !attempted => Some(Error::conflict("Execution stopped before launch.")),
+            // Once the request may have left the manager, a read-only relay
+            // can still collect that turn during Stop without launching one.
+            Ok(None | Some(Event::Accepted { .. })) => None,
+            Ok(Some(Event::Refused { message, .. })) => Some(Error::conflict(message)),
+            Ok(Some(_)) => {
                 return Err(Error::unavailable(
                     "Invalid environment continuation acknowledgement.",
                 ));
             }
+        };
+        if let Some(error) = refusal {
+            let id = self.id.clone();
+            let has_session = self.run["sessionId"].is_string();
+            let revision = self.admission_revision.clone();
+            let unsent_wait = launch_claimed && wait_input.is_some() && !attempted;
+            let paused_before_dispatch = native
+                && !attempted
+                && error.code.as_deref() == Some(super::super::held::PAUSE_DURING_ADMISSION)
+                && matches!(pending_wait, Some(NativeResume::Preparing { .. }));
+            self.checkpoint
+                .decide(move |c, db| {
+                    if unsent_wait {
+                        owner.rollback_unsent_wait_launch(
+                            db,
+                            c,
+                            native.then_some(wire_turn.as_str()),
+                            pending_wait,
+                        )?;
+                    } else if native {
+                        owner.require_resume_identity(db, c, Some(&revision))?;
+                        // Preserve a proved storage wait across a transient
+                        // authorization failure. Before any refusal the
+                        // regular known-unsent recovery still applies.
+                        c.native_resume_refused(pending_wait);
+                    } else {
+                        c.launched_turn = c.launched_turn_before.take();
+                    }
+                    if paused_before_dispatch {
+                        c.turn_pending = Some(true);
+                    }
+                    if paid_retry {
+                        c.antigravity_paid_turn = None;
+                    }
+                    if paid_retry && has_session {
+                        db.change_run(
+                            &id,
+                            crate::runs::RunChanges {
+                                resume_available: Some(true),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            return Err(error);
         }
         workspace.env.insert(
             "RUNNER_URL".into(),
@@ -185,9 +646,13 @@ impl Execution<'_> {
             "RUNNER_TOKEN".into(),
             execution::secret(&self.s.config.data_dir, "runner-secret").await?,
         );
+        self.turn = wire_turn;
         workspace
             .env
             .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
+        workspace
+            .env
+            .remove(crate::runner::NATIVE_START_OBSERVE_UNTIL_ENV);
         launch.binary = current_exe()?;
         launch.args = vec!["runner-client".into(), held.attempt];
         Ok(())
@@ -198,38 +663,7 @@ impl Execution<'_> {
             let run = crate::plugins::agents::with_instructions(self.s, self.run).await;
             return Ok(run_output::prompt(&run, false));
         }
-        let mut prompt = RESUME_PROMPT.to_owned();
-        let Some(restored) = self.run["restoredAt"].as_i64() else {
-            return Ok(prompt);
-        };
-        prompt.push_str(&format!("\nThe VM files and native provider session were restored from recovery point at Unix time {restored} ms. Master chat may contain more recent messages and actions than this workspace. Review the master conversation history with Cairn tools, reconcile file state, and verify external effects (commits, messages, deployments) before repeating them. Do not assume later chat messages prove those changes exist on this disk."));
-        let history = self.history_since(restored).await?;
-        if !history.is_empty() {
-            prompt.push_str("\nRecent master history after this recovery point (messages are history, not proof that disk changes survived):\n");
-            prompt.extend(serde_json::to_string(&history)?.chars().take(HISTORY_LIMIT));
-        }
-        Ok(prompt)
-    }
-
-    pub(super) async fn history_since(&self, restored: i64) -> Result<Vec<Value>> {
-        let run_id = self.id.clone();
-        let (events, _) = self
-            .s
-            .store
-            .read(move |db| db.events_before(&run_id, i64::MAX))
-            .await?;
-        Ok(events
-            .into_iter()
-            .filter_map(|event| serde_json::to_value(event).ok())
-            .filter(|event| event["createdAt"].as_i64().is_some_and(|at| at > restored))
-            .map(|event| {
-                json!({
-                    "at": event["createdAt"],
-                    "type": event["type"],
-                    "text": event["text"],
-                })
-            })
-            .collect())
+        Ok(RESUME_PROMPT.to_owned())
     }
 
     /// Every execution uses the coding agent’s chat protocol.
@@ -271,7 +705,26 @@ impl Execution<'_> {
         let s = self.s;
         let adapter = self.provider.adapter();
         self.prepare_chat_inputs().await?;
-        let run = crate::plugins::agents::with_instructions(s, self.run).await;
+        let mut run = crate::plugins::agents::with_instructions(s, self.run).await;
+        if run["waitInputId"].is_string() {
+            let (prepared, wait_input) = s
+                .store
+                .read(move |db| {
+                    let tx = rusqlite::Transaction::new_unchecked(
+                        db.0,
+                        rusqlite::TransactionBehavior::Deferred,
+                    )?;
+                    let authorization = crate::chats::continuation::append_wait_input(
+                        &crate::store::Db(&tx),
+                        &mut run,
+                    )?;
+                    tx.commit()?;
+                    Ok((run, authorization))
+                })
+                .await?;
+            run = prepared;
+            launch.wait_input = wait_input;
+        }
         let mut chat = run_output::chat_plan(
             &run,
             &workspace.prepared,
@@ -281,6 +734,14 @@ impl Execution<'_> {
         )?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
+        if self.provider == Provider::Codex
+            && self
+                .checkpoint
+                .read(|saved| saved.resumes_paused_native_input(&run))
+                .await
+        {
+            chat["codexRequireSavedInput"] = true.into();
+        }
         if self.provider == Provider::Antigravity {
             self.checkpoint
                 .read(|saved| saved.authorize_antigravity_input(&mut chat, resume.is_some()))
@@ -316,6 +777,7 @@ impl Execution<'_> {
         resume: Option<&str>,
         chat: Value,
         launch: &mut Launch,
+        phase: &mut LaunchPhase,
     ) -> Result<()> {
         let s = self.s;
         let mut timing = Operation::new("runner_prepare", &self.id, "placement");
@@ -342,17 +804,11 @@ impl Execution<'_> {
             }
         };
         self.reservation = Some((runner.clone(), placement.clone()));
-        timing.next("materialize");
-        if !self.run["environmentExpiredAt"].is_null() {
-            crate::conversation_deletion::require_retirement_protocol(
-                s,
-                text(&placement, "nodeId"),
-            )
-            .await
-            .map_err(|error| {
-                Error::unavailable(format!("{} {}", placement::NO_CAPACITY, error.message))
-            })?;
+        // Publish the maintenance receiver before the attempt becomes visible.
+        if workspace.prepared["backend"] == "native" {
+            launch.native = Some(NativeTurn::register(s, &runner).await);
         }
+        timing.next("materialize");
         workspace.authorization.recheck().await?;
         let node_id = placement["nodeId"].as_str().map(str::to_owned);
         let runtime_id = placement["runtimeId"].clone();
@@ -365,12 +821,6 @@ impl Execution<'_> {
             .update_and_publish(
                 |c| {
                     c.bind_paid_admission(&runner, &state);
-                    if c.required_native_workspace_node.is_some() {
-                        // Until the runner can contact the controller, staging
-                        // cannot publish a replacement workspace generation.
-                        c.start_rejected = Some(true);
-                        c.retained_workspace_refused = Some(true);
-                    }
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
@@ -395,24 +845,31 @@ impl Execution<'_> {
             )
             .await?;
         // The persisted checkpoint now owns fencing/release on subsequent errors.
+        *phase = LaunchPhase::Admitted;
         self.reservation = None;
         drop(self.preparation.take());
         s.worker.notify();
         timing.next("plan");
-        self.write_runner_plan(workspace, &runner, &placement, resume, chat, launch)
+        let preparation = async {
+            self.write_runner_plan(workspace, &runner, &placement, resume, chat, launch)
+                .await?;
+            timing.next("remote_prepare");
+            let runner_url = nodes::transport::url(s, &self.id).await?;
+            if placement["nodeId"] != nodes::LOCAL_NODE_ID {
+                self.prepare_remote(
+                    &runner_url,
+                    &runner,
+                    text(&placement, "nodeId"),
+                    &workspace.authorization,
+                )
+                .await?;
+            }
+            workspace.authorization.recheck().await?;
+            Ok(runner_url)
+        };
+        let runner_url = self
+            .guard_native_preparation(launch.native.as_ref(), Box::pin(preparation))
             .await?;
-        timing.next("remote_prepare");
-        let runner_url = nodes::transport::url(s, &self.id).await?;
-        if placement["nodeId"] != nodes::LOCAL_NODE_ID {
-            self.prepare_remote(
-                &runner_url,
-                &runner,
-                text(&placement, "nodeId"),
-                &workspace.authorization,
-            )
-            .await?;
-        }
-        workspace.authorization.recheck().await?;
         timing.next("placement_commit");
         let publication = workspace.authorization.clone();
         let run_id = self.id.clone();
@@ -421,7 +878,6 @@ impl Execution<'_> {
             node_id: Some(serde_json::from_value(placement["nodeId"].clone())?),
             resources: Some(serde_json::from_value(placement["resources"].clone())?),
             node_state: Some(None),
-            movement_error: Some(None),
             ..Default::default()
         };
         s.store
@@ -437,6 +893,9 @@ impl Execution<'_> {
         let runner_token = execution::secret(&s.config.data_dir, "runner-secret").await?;
         workspace.env.insert("RUNNER_URL".into(), runner_url);
         workspace.env.insert("RUNNER_TOKEN".into(), runner_token);
+        workspace
+            .env
+            .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
         let plan: Value = serde_json::from_slice(
             &tokio::fs::read(
                 s.config
@@ -446,12 +905,24 @@ impl Execution<'_> {
             )
             .await?,
         )?;
-        if plan["environmentProtocol"] == 1 {
+        let observer_key = crate::runner::NATIVE_START_OBSERVE_UNTIL_ENV;
+        workspace.env.remove(observer_key);
+        if plan["nativeRecoveryBeforeBootMs"].is_u64()
+            && let Some(until) = self
+                .checkpoint
+                .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+                .await
+        {
+            // The replacement can wait through generic pauses under its original
+            // startup cutoff. A short readout grace covers a start at that edge.
+            let grace = until.saturating_add(30_000);
+            let observe_until = self
+                .checkpoint
+                .deadline()
+                .map_or(grace, |deadline| deadline.min(grace));
             workspace
                 .env
-                .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
-        } else {
-            workspace.env.remove("CAIRN_PROVIDER_TURN");
+                .insert(observer_key.into(), observe_until.to_string());
         }
         launch.binary = current_exe()?;
         launch.args = vec!["runner-client".into(), runner];
@@ -470,25 +941,6 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let prepared = &workspace.prepared;
-        let (workspace_initialized, required_native_workspace_node, required_attempt) = self
-            .checkpoint
-            .read(|saved| {
-                (
-                    saved.workspace_initialized == Some(true),
-                    saved.required_native_workspace_node.clone(),
-                    saved.required_native_workspace_attempt.clone(),
-                )
-            })
-            .await;
-        if let Some(node) = &required_native_workspace_node
-            && (prepared["backend"] != "native"
-                || placement["nodeId"] != node.as_str()
-                || required_attempt.is_none())
-        {
-            return Err(Error::conflict(
-                "The fresh session requires its original native workspace.",
-            ));
-        }
         let plans = s.config.data_dir.join("runner-plans");
         private_dir(&plans).await?;
         let mut imports = prepared["mounts"].as_array().unwrap().clone();
@@ -502,8 +954,20 @@ impl Execution<'_> {
         context["nativeMode"] = placement["nativeMode"].clone();
         if prepared["backend"] == "native" {
             run_output::native_chat_privileges(&mut chat, &context, &placement["nativeMode"]);
+            let id = self.id.clone();
+            let reports = s
+                .store
+                .read(move |db| super::super::held::foreground_recovery_context(db, &id))
+                .await?;
+            if !reports.is_empty() {
+                chat["instructions"] = format!(
+                    "{}\n\nCairn diagnostics from a previous native attempt. Verify current capacity before retrying.\n{}",
+                    text(&chat, "instructions"),
+                    reports.join("\n"),
+                ).into();
+            }
         }
-        let prompt = if resume.is_some() {
+        let prompt = if resume.is_some() && launch.wait_input.is_none() {
             launch.prompt.clone()
         } else {
             run_output::prompt(&context, false)
@@ -533,28 +997,63 @@ impl Execution<'_> {
         };
         let storage_policy = crate::storage::policy::for_node(&node_storage)?;
         s.store
-            .update_run_boundary(&self.id, json!({ "storage": { "mode": "on-demand" } }))
+            .update_run_boundary(
+                &self.id,
+                json!({ "storage": { "mode": crate::storage::status::StorageMode::of_backend(prepared["backend"] == "native") } }),
+            )
             .await?;
         placement::renew_local(s, &self.id).await?;
-        let resume_workspace = resume.is_some() || workspace_initialized;
-        let supports_environment = super::super::held::supported(s, self.run).await?;
-        // Existing fixtures and older controllers keep the single-turn path.
-        // New controllers explicitly advertise their environment protocol.
+        let resume_workspace = resume.is_some()
+            || self
+                .checkpoint
+                .read(|saved| saved.workspace_initialized == Some(true))
+                .await;
+        // The original hold has been retired. Its replacement keeps the old
+        // admission deadline while verifying quota.
+        let mut native_recovery_before_boot_ms = None;
+        let mut native_recovery_boot_id = None;
+        let mut native_resume_quota_required = None;
+        if prepared["backend"] == "native"
+            && let Some(until) = self
+                .checkpoint
+                .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+                .await
+        {
+            let until = self
+                .checkpoint
+                .deadline()
+                .map_or(until, |deadline| deadline.min(until));
+            let budget = Duration::from_millis(until.saturating_sub(now()).max(0) as u64);
+            let local_deadline = tokio::time::Instant::now() + budget;
+            let (sample, received_at) = tokio::time::timeout_at(
+                local_deadline,
+                super::super::held::resume_clock(s, self.run, runner),
+            )
+            .await
+            .map_err(|_| Error::conflict("The original native continuation deadline elapsed."))??;
+            let boot_budget = local_deadline
+                .saturating_duration_since(received_at)
+                .as_millis() as u64;
+            native_recovery_before_boot_ms = Some(sample.boot_ms.saturating_add(boot_budget));
+            native_recovery_boot_id = Some(sample.boot_id);
+            native_resume_quota_required = self
+                .checkpoint
+                .read(|saved| saved.native_resume_quota_required)
+                .await;
+        }
         let plan = RunnerPlan {
             id: runner,
             run_id: &self.id,
             resume_workspace,
-            require_retained_workspace_attempt: required_attempt.as_deref(),
             args: &launch.args,
             cwd: &prepared["cwd"],
             project_root: &prepared["projectRoot"],
             prompt,
             imports,
-            expires: crate::microvm::plan::execution_deadline(
+            expires: Some(crate::microvm::plan::execution_deadline(
                 self.checkpoint.deadline(),
-                supports_environment,
                 now(),
-            ),
+            )),
             sandbox: policy(&self.run["snapshot"]["agent"])["sandbox"].clone(),
             mcp_env: &workspace.mcp["env"],
             resources: &placement["resources"],
@@ -567,13 +1066,16 @@ impl Execution<'_> {
                 policy: storage_policy,
             },
             chat,
+            wait_input_authorization: launch.wait_input.as_ref(),
             requires_project_archives: (prepared["backend"] == "native"
                 && placement["requiresProjectArchives"] == true)
                 .then_some(true),
             full_native_seed: (placement["fullNativeSeed"] == true).then_some(true),
             archive_only: (placement["archiveOnly"] == true).then_some(true),
-            environment_protocol: supports_environment.then_some(1),
-            turn_id: supports_environment.then_some(self.turn.as_str()),
+            turn_id: self.turn.as_str(),
+            native_recovery_before_boot_ms,
+            native_recovery_boot_id,
+            native_resume_quota_required,
         };
         workspace.authorization.recheck().await?;
         atomic_write(
@@ -583,7 +1085,72 @@ impl Execution<'_> {
         .await
     }
 
+    /// The published placement owns cleanup, but its supervisor cannot start
+    /// until the plan and the remote workspace are both ready. Observe the
+    /// drain here before maintenance falls back to deleting the transfer.
+    pub(super) async fn guard_native_preparation<T>(
+        &self,
+        native: Option<&NativeTurn>,
+        preparation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let Some(native) = native else {
+            return preparation.await;
+        };
+        let mut maintenance = native.maintenance.clone();
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+            () = super::super::held::wait_for_pause(self.s, Some(&mut maintenance)) => {
+                self.checkpoint.update(|saved| {
+                    if saved.runner_id() == Some(native.runner.as_str()) {
+                        saved.defer_native_admission();
+                    }
+                }).await?;
+                Err(Error::coded(
+                    409,
+                    super::super::held::PAUSE_DURING_ADMISSION,
+                    "Node maintenance interrupted native admission.",
+                ))
+            }
+            result = preparation => result,
+        }
+    }
+
     pub(super) async fn prepare_remote(
+        &self,
+        runner_url: &str,
+        runner: &str,
+        node_id: &str,
+        authorization: &crate::plugins::run_credentials::Authorization,
+    ) -> Result<()> {
+        let stage = self.stage_remote_workspace(runner_url, runner, node_id, authorization);
+        let Some(deadline) = self
+            .checkpoint
+            .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+            .await
+        else {
+            return stage.await;
+        };
+        let deadline = self
+            .checkpoint
+            .deadline()
+            .map_or(deadline, |limit| limit.min(deadline));
+        let remaining = Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64);
+        if remaining.is_zero() {
+            return Err(Error::conflict(NativeResume::PREPARATION_EXPIRED));
+        }
+        // The persisted placement owns fencing even if the request has
+        // started staging files on the node when this future is dropped.
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+            () = self.s.shutdown.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+            () = tokio::time::sleep(remaining) => Err(Error::conflict(NativeResume::PREPARATION_EXPIRED)),
+            result = stage => result,
+        }
+    }
+
+    async fn stage_remote_workspace(
         &self,
         runner_url: &str,
         runner: &str,
@@ -626,10 +1193,14 @@ impl Execution<'_> {
                         Ok(())
                     })
                     .await?;
-                return Err(Error::unavailable(format!(
-                    "{} has capacity to stage this native workspace. Source files are preserved.",
-                    placement::NO_CAPACITY,
-                )));
+                return Err(Error::coded(
+                    503,
+                    crate::native::ingress::CAPACITY_REFUSAL,
+                    format!(
+                        "{} can stage this native workspace yet. Waiting for a new measurement of the staging reserve and shared disk budget. Source files are preserved.",
+                        placement::NO_CAPACITY,
+                    ),
+                ));
             }
             if status == 504 {
                 return Err(Error::unavailable(
@@ -660,21 +1231,21 @@ impl Execution<'_> {
             .await
     }
 
-    /// Launches the supervised process and records its output until it exits.
-    pub(super) async fn supervise(
+    /// Publish the idle supervisor and claim the turn in the same transaction
+    /// as the final authorization. No stale claim can spend a retry or a wait.
+    pub(super) async fn publish_launch(
         &mut self,
         workspace: &Workspace,
-        launch: Launch,
-        log_total: &mut usize,
-        paid_retry: bool,
-        manual_antigravity_resume: bool,
-    ) -> Result<Exit> {
-        let attempt = output::Attempt {
-            previously_launched: self.checkpoint.read(RunCheckpoint::launched).await,
-            // The local chat wrapper and both runner protocols emit this
-            // adapter's normalized events for Antigravity executions.
-            antigravity_adapter: self.provider == Provider::Antigravity,
-        };
+        identity: Option<recovery::ProcessIdentity>,
+        wait_input: Option<crate::chats::continuation::WaitInputAuthorization>,
+        admission: Option<NativeAdmission>,
+        options: RelayOptions,
+    ) -> Result<()> {
+        let RelayOptions {
+            paid_retry,
+            manual_antigravity_resume,
+            replacing_account,
+        } = options;
         let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
         let (codex_turn, antigravity_turn) = match self.provider {
             Provider::Codex if workspace.prepared["backend"] == "firecracker" => {
@@ -683,11 +1254,220 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
-        let retained_native_codex_turn = controller_turn.filter(|_| {
-            self.provider == Provider::Codex && workspace.prepared["backend"] == "native"
+        let launched_turn = if paid_retry {
+            antigravity_execution_id(self.run).map(str::to_owned)
+        } else {
+            launched_turn(self.run)
+        };
+        let observed_turn = crate::waits::execution_id(self.run)
+            .as_str()
+            .map(str::to_owned);
+        let execution_patch = self.run["chatExecution"].is_object().then(|| {
+            let mut execution = self.run["chatExecution"].clone();
+            execution["recovery"] = true.into();
+            json!({ "chatExecution": execution })
         });
+        let run_id = self.id.clone();
+        let launched_at = now();
+        let authorization = workspace.authorization.clone();
+        let revision = self.admission_revision.clone();
+        let retained = self.retained;
+        let turn = self.turn.clone();
+        let execution_id = self.attempt_id.clone();
+        let native_codex =
+            self.provider == Provider::Codex && workspace.prepared["backend"] == "native";
+        let controller_turn = controller_turn.cloned();
+        let message = text(&self.run["chatExecution"], "messageId").to_owned();
+
+        let retry_attempt = self.run["retry"]["attempt"].as_u64();
+        let claim = self
+            .checkpoint
+            .decide(move |c, db| {
+                if !retained {
+                    let current = crate::error::required(db.run(&run_id)?, "Run not found")?;
+                    crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                    authorization.authorize_in(db)?;
+                    if !current["cancelRequestedAt"].is_null() {
+                        return Err(Error::conflict("Execution stopped before launch."));
+                    }
+                    if let Some(wait_input) = wait_input {
+                        wait_input.authorize(db, &current)?;
+                    }
+                    if let Some(deadline) = admission
+                        .as_ref()
+                        .and_then(|native| native.recovery_deadline)
+                    {
+                        let preparing = c.native_resume.and_then(NativeResume::preparing_until);
+                        if preparing != Some(deadline) || now() >= deadline {
+                            return Err(Error::conflict(
+                                "Recovered native continuation is no longer available for launch.",
+                            ));
+                        }
+                    }
+                    if let Some(native) = &admission
+                        && !native_admission_ready(db, &run_id, c, &native.runner)?
+                    {
+                        // Commit the deferral, without claiming a launch or spending a retry.
+                        return Ok(Some(Error::coded(
+                            409,
+                            super::super::held::PAUSE_DURING_ADMISSION,
+                            "Node maintenance interrupted native admission.",
+                        )));
+                    }
+                    if paid_retry {
+                        let paid_turn = launched_turn
+                            .clone()
+                            .ok_or_else(|| Error::conflict("Missing Antigravity retry turn."))?;
+                        if !claim_paid_retry(db, c, &run_id, paid_turn, retry_attempt)? {
+                            return Ok(Some(Error::conflict(
+                                crate::run_retry::CHAT_RECOVERY_EXPIRED,
+                            )));
+                        }
+                    }
+                    if let Some(native) = admission.as_ref().filter(|native| native.replacement) {
+                        c.record_native_dispatch(launched_turn, turn, native.recovery_deadline);
+                    } else {
+                        c.record_launch(launched_turn);
+
+                        // The controller can prove a first launch unsent only by
+                        // its wire turn. Persist it alongside the message claim.
+                        if admission.is_some()
+                            && !c.wait_launch_claimed(&current)
+                            && current["chatExecution"]["operation"].is_null()
+                            && c.launched_turn.as_deref().is_some_and(|id| !id.is_empty())
+                        {
+                            c.native_initial_turn = Some(turn);
+                        }
+                    }
+                }
+
+                if manual_antigravity_resume
+                    && !c.bind_manual_antigravity_resume(&message, &execution_id)
+                {
+                    return Err(Error::conflict("Antigravity Resume authorization changed."));
+                }
+
+                c.progress = Some(super::super::progress::Progress::launched(
+                    execution_id,
+                    c.runner_id().map(str::to_owned),
+                    identity.clone(),
+                    observed_turn,
+                    launched_at,
+                ));
+                c.process = Some(identity);
+                c.retained_completion = None;
+                c.turn_pending = None;
+                c.recovery_deadline_ms = None;
+                c.codex_close_lease_until = None;
+                c.start_rejected = Some(false);
+                c.native_preparation_refused_at = None;
+                c.output_interrupted = None;
+                c.provider_failure_attempt = None;
+                c.antigravity_retry_execution = None;
+                c.native_codex_turn = native_codex.then_some(controller_turn).flatten();
+                c.codex_quota = None;
+                c.controller_turn_id = codex_turn;
+                c.antigravity_controller_turn = antigravity_turn;
+                c.turn_failure_confirmed = None;
+                c.reset_finalization_observation();
+                c.retry_cause = Some(None);
+                c.completed = Some(false);
+                c.terminal_code = None;
+                c.last_error = Some(None);
+
+                if let Some(patch) = execution_patch {
+                    db.update_run_boundary(&run_id, &patch)?;
+                }
+                if replacing_account {
+                    // Account rotation keeps the run and turn. The new
+                    // adapter owns a fresh activity window and inventory.
+                    db.update_run_boundary(
+                        &run_id,
+                        &json!({
+                            "providerBackgroundTasks": null,
+                            "providerUnfinishedTools": null,
+                            "providerTurnTerminal": null,
+                        }),
+                    )?;
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(error) = claim {
+            return Err(error);
+        }
+        if self.run["chatExecution"].is_object() {
+            self.run["chatExecution"]["recovery"] = true.into();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn authorize_relay(
+        &self,
+        workspace: &Workspace,
+        phase: LaunchPhase,
+    ) -> Result<()> {
+        let mut result = workspace.authorization.recheck().await;
+        // A submitted native turn must drain its pause receipt during
+        // shutdown. Refresh only the observer proof, never the dispatch.
+        while self.retained
+            && phase == LaunchPhase::Submitted
+            && !self.cancel.is_cancelled()
+            && !self.checkpoint.expired()
+            && (!self.s.shutdown.is_cancelled() || workspace.prepared["backend"] == "native")
+            && result
+                .as_ref()
+                .is_err_and(|error| error.stale_agent_revision)
+        {
+            result = workspace.authorization.recheck_relay(self.run).await;
+        }
+        result
+    }
+
+    /// Launches the supervised process and records its output until it exits.
+    pub(super) async fn supervise(
+        &mut self,
+        workspace: &Workspace,
+        launch: Launch,
+        log_total: &mut usize,
+        phase: &mut LaunchPhase,
+        options: RelayOptions,
+    ) -> Result<Exit> {
+        let attempt = output::Attempt {
+            previously_launched: self.checkpoint.read(RunCheckpoint::launched).await,
+            // The local chat wrapper and both runner protocols emit this
+            // adapter's normalized events for Antigravity executions.
+            antigravity_adapter: self.provider == Provider::Antigravity,
+        };
+        let native = launch.native;
+        let admission = if !self.retained && workspace.prepared["backend"] == "native" {
+            let runner = native
+                .as_ref()
+                .ok_or_else(|| Error::conflict("Missing native runner."))?
+                .runner
+                .clone();
+            let (recovery_deadline, paused_input) = self
+                .checkpoint
+                .read(|saved| {
+                    (
+                        saved.native_resume.and_then(NativeResume::preparing_until),
+                        saved.resumes_paused_native_input(self.run),
+                    )
+                })
+                .await;
+            Some(NativeAdmission {
+                runner,
+                replacement: recovery_deadline.is_some() || paused_input,
+                recovery_deadline,
+            })
+        } else {
+            None
+        };
+        let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
+        let observe_retained_native = self.retained && native.is_some();
         let retained_stop = if self.retained
-            && let Some(turn) = antigravity_turn.as_deref()
+            && self.provider == Provider::Antigravity
+            && let Some(turn) = controller_turn
         {
             crate::validation::uuid(turn)?;
             let runner = launch
@@ -711,32 +1491,14 @@ impl Execution<'_> {
         } else {
             None
         };
-        workspace.authorization.recheck().await?;
+        self.authorize_relay(workspace, *phase).await?;
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
-        relay_env.remove(crate::runner::MANAGED_NATIVE_RUN_ENV);
-        let retained_before_contact = self
-            .checkpoint
-            .read(|saved| saved.retained_workspace_refused == Some(true))
-            .await;
-        if workspace.prepared["backend"] == "native"
-            && (controller_turn.is_some() || retained_before_contact)
-        {
-            let mode = if retained_before_contact {
-                crate::runner::RETAINED_NATIVE_START_MODE
-            } else {
-                "1"
-            };
-            relay_env.insert(crate::runner::MANAGED_NATIVE_RUN_ENV.into(), mode.into());
-        }
         relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);
-        relay_env.remove(crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV);
-        if retained_stop.is_some() {
-            relay_env.insert(
-                crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV.into(),
-                "1".into(),
-            );
+        relay_env.remove(crate::runner::RETAINED_TURN_RELAY_ENV);
+        if retained_stop.is_some() || observe_retained_native {
+            relay_env.insert(crate::runner::RETAINED_TURN_RELAY_ENV.into(), "1".into());
         }
         if self.provider == Provider::Antigravity && workspace.isolated() {
             relay_env.insert(
@@ -744,7 +1506,7 @@ impl Execution<'_> {
                 "1".into(),
             );
         }
-        if codex_turn.is_some() {
+        if self.provider == Provider::Codex && controller_turn.is_some() {
             relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
             relay_env.insert(
                 crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV.into(),
@@ -754,70 +1516,51 @@ impl Execution<'_> {
         let mut child =
             Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;
-        let launched_turn = launched_turn(self.run);
-        let observed_turn = crate::waits::execution_id(self.run)
-            .as_str()
-            .map(str::to_owned);
-        let execution_patch = self.run["chatExecution"].is_object().then(|| {
-            self.run["chatExecution"]["recovery"] = true.into();
-            json!({ "chatExecution": self.run["chatExecution"] })
-        });
-        let run_id = self.id.clone();
-        self.checkpoint
-            .update_and_publish(
-                |c| {
-                    c.progress = Some(super::super::progress::Progress::launched(
-                        self.attempt_id.clone(),
-                        c.runner_id().map(str::to_owned),
-                        identity.clone(),
-                        observed_turn,
-                        now(),
-                    ));
-                    c.process = Some(identity);
-                    c.retained_completion = None;
-                    c.turn_pending = None;
-                    c.recovery_deadline_ms = None;
-                    c.codex_close_lease_until = None;
-                    if !retained_before_contact {
-                        if !self.retained {
-                            c.record_launch(launched_turn.clone());
-                        }
-                        c.start_rejected = Some(false);
-                        c.retained_workspace_refused = None;
-                    }
-                    c.native_preparation_refused_at = None;
-                    c.output_interrupted = None;
-                    c.provider_failure_attempt = None;
-                    c.antigravity_retry_execution = None;
-                    c.controller_turn_id = codex_turn;
-                    c.retained_native_codex_turn = retained_native_codex_turn
-                        .filter(|_| c.required_native_workspace_node.is_some())
-                        .cloned();
-                    c.antigravity_controller_turn = antigravity_turn;
-                    c.turn_failure_confirmed = None;
-                    c.reset_finalization_observation();
-                    c.retry_cause = Some(None);
-                    c.completed = Some(false);
-                    c.terminal_code = None;
-                    c.last_error = Some(None);
-                },
-                move |db| {
-                    if let Some(patch) = execution_patch {
-                        db.update_run_boundary(&run_id, &patch)?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-        if self.stopping() && !(retained_stop.is_some() && self.cancel.is_cancelled()) {
+        // A retained native turn already has a remote owner. Even during
+        // maintenance its relay must collect the final output and receipt.
+        let drain_stop = retained_stop.is_some() && self.cancel.is_cancelled();
+        let drain_pause = observe_retained_native && !self.cancel.is_cancelled();
+        if self.stopping() && !drain_stop && !drain_pause {
             child.stop().await;
-            self.record_unstarted_relay(attempt).await?;
+            if admission.is_some() {
+                self.checkpoint
+                    .update(RunCheckpoint::defer_native_admission)
+                    .await?;
+            }
             return Err(Error::conflict("Execution stopped before launch."));
         }
-        if let Err(error) = workspace.authorization.recheck().await {
+
+        // The supervisor cannot start a provider until it receives start.
+        // Recheck asynchronous grants while idle, then publish the launch
+        // and its local authorization together. A stale revision rolls back
+        // the entire claim before any paid or manual retry is consumed.
+        if let Err(error) = self.authorize_relay(workspace, *phase).await {
             child.stop().await;
-            self.record_unstarted_relay(attempt).await?;
             return Err(error);
+        }
+        let claim_at_start = admission.is_some() || (!self.retained && launch.wait_input.is_some());
+        if let Err(error) = self
+            .publish_launch(
+                workspace,
+                identity,
+                launch.wait_input,
+                admission.clone(),
+                options,
+            )
+            .await
+        {
+            child.stop().await;
+            return Err(error);
+        }
+        if self.stopping()
+            && !(retained_stop.is_some() && self.cancel.is_cancelled())
+            && !(observe_retained_native && !self.cancel.is_cancelled())
+            && !claim_at_start
+        {
+            child.stop().await;
+            self.record_unstarted_relay(attempt, claim_at_start, admission)
+                .await?;
+            return Err(Error::conflict("Execution stopped before launch."));
         }
         let stdout = child.child.stdout.take().unwrap();
         let stderr = child.child.stderr.take().unwrap();
@@ -838,31 +1581,14 @@ impl Execution<'_> {
             }
         }));
         let start = async {
-            if manual_antigravity_resume {
-                let message = text(&self.run["chatExecution"], "messageId");
-                let mut bound = false;
-                self.checkpoint
-                    .update_and_publish_if(
-                        |saved| {
-                            bound = saved.bind_manual_antigravity_resume(message, &self.attempt_id);
-                            bound
-                        },
-                        |_| Ok(()),
-                    )
-                    .await?;
-                if !bound {
-                    return Err(Error::conflict("Antigravity Resume authorization changed."));
-                }
-            }
-            if paid_retry && !self.retained {
-                self.mark_paid_retry_started().await?;
-            }
-            if retained_before_contact {
-                return start_retained_runner(
-                    self.checkpoint,
+            *phase = LaunchPhase::Submitted;
+            if claim_at_start {
+                return start_after_admission(
+                    self.s,
+                    self.cancel,
+                    native.as_ref(),
                     &mut child,
                     launch.prompt,
-                    launched_turn,
                 )
                 .await;
             }
@@ -872,6 +1598,10 @@ impl Execution<'_> {
             self.revoke_output_scope();
             child.stop().await;
             close_output_readers(out, err, true).await;
+            // A failed control write never delivered the terminating
+            // newline of the start command to the supervisor.
+            self.record_unstarted_relay(attempt, claim_at_start, admission)
+                .await?;
             return Err(error);
         }
         let span = tracing::info_span!(target: "cairn_performance", "agent_attempt", run_id = self.id, attempt_id = self.attempt_id);
@@ -881,7 +1611,10 @@ impl Execution<'_> {
             log_total,
             attempt,
             observed.then_some(reports),
-            retained_stop,
+            RelayControl {
+                native,
+                retained_stop,
+            },
         ))
         .instrument(span)
         .await;
@@ -893,23 +1626,56 @@ impl Execution<'_> {
         result
     }
 
-    async fn record_unstarted_relay(&self, attempt: output::Attempt) -> Result<()> {
+    pub(super) async fn record_unstarted_relay(
+        &self,
+        attempt: output::Attempt,
+        claim_at_start: bool,
+        admission: Option<NativeAdmission>,
+    ) -> Result<()> {
         // A retained turn can already be running remotely before the local
         // supervisor receives its start signal for the relay.
-        if attempt.antigravity_adapter && !self.retained {
-            self.checkpoint
-                .update_and_publish_if(
-                    |saved| {
-                        saved.reject_unstarted_antigravity_launch(
-                            &self.attempt_id,
-                            attempt.previously_launched,
-                        )
-                    },
-                    |_| Ok(()),
-                )
-                .await?;
+        if self.retained || !(attempt.antigravity_adapter || claim_at_start) {
+            return Ok(());
         }
-        Ok(())
+
+        let id = self.id.clone();
+        let execution = self.attempt_id.clone();
+        self.checkpoint
+            .decide(move |saved, db| {
+                if saved
+                    .progress
+                    .as_ref()
+                    .is_none_or(|progress| progress.execution_id != execution)
+                {
+                    return Err(Error::conflict("Execution changed before launch rollback."));
+                }
+
+                if attempt.antigravity_adapter {
+                    saved.restore_unstarted_antigravity_stop(
+                        db,
+                        &id,
+                        &execution,
+                        attempt.previously_launched,
+                    )?;
+                    saved.restore_rejected_manual_antigravity_resume();
+                } else {
+                    saved.launched = Some(attempt.previously_launched);
+                    saved.launched_turn = saved.launched_turn_before.take();
+                }
+                if let Some(native) = admission {
+                    saved.native_initial_turn = None;
+                    saved.defer_native_admission();
+                    if native.replacement {
+                        saved.restore_paused_native_preparation();
+                        saved.native_resume = native
+                            .recovery_deadline
+                            .map(|deadline| NativeResume::Preparing { deadline });
+                        saved.native_recovery_turn = None;
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub(super) async fn mark_paid_retry_started(&self) -> Result<()> {
@@ -920,40 +1686,7 @@ impl Execution<'_> {
         let attempt = self.run["retry"]["attempt"].as_u64();
         let launched = self
             .checkpoint
-            .decide(move |saved, db| {
-                let state = db
-                    .run_state(&id)?
-                    .ok_or_else(|| Error::not_found("Run not found"))?;
-                let at = now();
-                let Some(mut retry) = state.retry.filter(|retry| {
-                    Some(retry.attempt) == attempt
-                        && !retry.cause.startup
-                        && retry.next_attempt_at.is_some_and(|due| due <= at)
-                }) else {
-                    return Err(Error::conflict(
-                        "The Antigravity retry is no longer authorized.",
-                    ));
-                };
-                if state.status != RunStatus::Running || state.cancel_requested_at.is_some() {
-                    return Err(Error::conflict(
-                        "Execution stopped before the Antigravity retry.",
-                    ));
-                }
-                let expired = crate::run_retry::Retry::expired(Some(&retry), at);
-                retry.next_attempt_at = None;
-                if !expired {
-                    saved.antigravity_paid_turn = Some(turn);
-                }
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        resume_available: (!expired).then_some(false),
-                        retry: Some(Some(retry)),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(!expired)
-            })
+            .decide(move |saved, db| claim_paid_retry(db, saved, &id, turn, attempt))
             .await?;
         if !launched {
             return Err(Error::conflict(crate::run_retry::CHAT_RECOVERY_EXPIRED));
@@ -982,7 +1715,7 @@ impl Execution<'_> {
         log_total: &mut usize,
         attempt: output::Attempt,
         mut reports: Option<output::Reports>,
-        mut retained_stop: Option<reqwest::RequestBuilder>,
+        control: RelayControl,
     ) -> Result<Exit> {
         let s = self.s;
         let cancel = self.cancel;
@@ -992,10 +1725,19 @@ impl Execution<'_> {
         let mut heartbeat = crate::performance::heartbeat();
         let mut timeout = tokio::time::interval(Duration::from_millis(250));
         timeout.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let managed_codex = self
+        let (managed_codex, dispatched) = self
             .checkpoint
-            .read(|saved| saved.controller_turn_id.is_some())
+            .read(|saved| {
+                let managed =
+                    saved.controller_turn_id.is_some() || saved.native_codex_turn.is_some();
+                (managed, saved.native_resume)
+            })
             .await;
+        let RelayControl {
+            mut native,
+            mut retained_stop,
+        } = control;
+        let mut paused = None;
         let mut receipt_wait_started = None;
         while exit.code.is_none() || open || reports.is_some() {
             let running = exit.code.is_none();
@@ -1038,14 +1780,49 @@ impl Execution<'_> {
                     }
                     exit.code = Some(STOPPED);
                 }
-                () = s.shutdown.cancelled(), if running => {
+                () = super::super::held::wait_for_pause(
+                    s, native.as_mut().map(|turn| &mut turn.maintenance),
+                ), if running => {
+                    if let Some(turn) = &mut native {
+                        // A bounded relay queue can fill while the controller
+                        // waits for the wrapper to finish. Drain it concurrently.
+                        let request = pause_native_turn(
+                            s, self.run.clone(), &turn.runner, self.turn.clone(), child,
+                        );
+                        let request = tokio::time::timeout(Duration::from_secs(7), request);
+                        tokio::pin!(request);
+                        loop {
+                            tokio::select! {
+                                () = cancel.cancelled() => break,
+                                result = &mut request => {
+                                    if let Ok(Ok((code, receipt))) = result {
+                                        exit.code = Some(code);
+                                        paused = receipt;
+                                    }
+                                    break;
+                                }
+                                event = events.recv(), if open => match event {
+                                    Some(output) => {
+                                        exit.exhausted |= self.record_relay_output(
+                                            &output, attempt, log_total, &mut activity,
+                                        ).await?;
+                                    }
+                                    None => open = false,
+                                },
+                            }
+                        }
+                        if exit.code.is_some() {
+                            // Carry maintenance into the ordinary completion
+                            // path even if this select consumed its signal.
+                            turn.maintenance.mark_changed();
+                            continue;
+                        }
+                    }
                     // The controller retains the exact-turn receipt until its
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
                     if self.checkpoint.read(|saved| {
-                        saved.controller_turn_id.is_some()
-                            || saved.retained_native_codex_turn.is_some()
-                            || saved.antigravity_controller_turn.is_some()
+                        saved.controller_turn_id.is_some() || saved.native_codex_turn.is_some() || saved.antigravity_controller_turn.is_some()
                     }).await {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         while open && !self.checkpoint.read(RunCheckpoint::provider_failed).await {
@@ -1128,6 +1905,26 @@ impl Execution<'_> {
             }
         }
         activity.finish();
+        if let Some(receipt) = paused
+            && !cancel.is_cancelled()
+            && !exit.exhausted
+            && !self.checkpoint.expired()
+        {
+            let id = self.id.clone();
+            let execution = self.attempt_id.clone();
+            self.checkpoint
+                .decide(move |saved, db| {
+                    let current = crate::error::required(db.run(&id)?, "Run not found")?;
+                    saved.record_native_pause(&current, &execution, dispatched, receipt);
+                    Ok(())
+                })
+                .await?;
+        }
+        if exit.code == Some(0) {
+            exit.native = native;
+        } else if let Some(turn) = native {
+            s.worker.native_turns.lock().await.remove(&turn.runner);
+        }
         Ok(exit)
     }
 
@@ -1158,7 +1955,9 @@ impl Execution<'_> {
         }
         let exhausted = crate::performance::wait(
             "persist_output",
-            output::record(
+            // The relay polls several output paths in one select. Keep the
+            // checkpoint writer out of each branch's stack frame.
+            Box::pin(output::record(
                 self.s,
                 output,
                 self.checkpoint,
@@ -1166,7 +1965,7 @@ impl Execution<'_> {
                 &self.sensitive.snapshot(),
                 log_total,
                 activity,
-            ),
+            )),
         )
         .await?;
         #[cfg(test)]
@@ -1226,7 +2025,7 @@ impl Execution<'_> {
             db.event(&id, &EventKind::Status, "Usage exhausted. Saving this session and restoring capacity or switching accounts.", None)
         }).await?;
         s.accounts.refresh(s, &previous.account_id).await?;
-        self.wait_for_account(&model).await?;
+        self.wait_for_account(&model, None).await?;
         let Some(account) = self.account.as_mut() else {
             return Ok(());
         };
@@ -1256,9 +2055,18 @@ impl Execution<'_> {
             .await
     }
 
-    pub(super) async fn wait_for_account(&mut self, model: &str) -> Result<()> {
+    pub(super) async fn wait_for_account(
+        &mut self,
+        model: &str,
+        slot: Option<&NativeTurn>,
+    ) -> Result<()> {
         let s = self.s;
-        while self.account.is_none() && !self.stopping() && !self.checkpoint.expired() {
+        let mut needs_slot = false;
+        while self.account.is_none()
+            && !self.stopping()
+            && !self.checkpoint.expired()
+            && !slot.is_some_and(NativeTurn::draining)
+        {
             if self
                 .checkpoint
                 .snapshot()
@@ -1272,24 +2080,32 @@ impl Execution<'_> {
                     super::super::held::DEADLINE_MESSAGE,
                 ));
             }
-            let speed = text(&self.run["snapshot"]["agent"], "speed");
-            match s
-                .accounts
-                .acquire_for(s, &self.id, self.provider, model, speed)
-                .await
-            {
-                Ok(account) => {
-                    *self.account = account;
-                    return Ok(());
-                }
-                Err(error) if error.is_conflict() => {
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        () = self.cancel.cancelled() => {}
-                        () = s.shutdown.cancelled() => {}
+            if !needs_slot || s.worker.reserve_resume(s, &self.id).await? {
+                let speed = text(&self.run["snapshot"]["agent"], "speed");
+                match s
+                    .accounts
+                    .acquire_for(s, &self.id, self.provider, model, speed)
+                    .await
+                {
+                    Ok(account) => {
+                        *self.account = account;
+                        return Ok(());
                     }
+                    Err(error) if error.is_conflict() => {
+                        // Only retained resumes hold this reservation. While an
+                        // account is unavailable let another branch run.
+                        needs_slot = s.worker.resuming.lock().await.remove(&self.id);
+                        if needs_slot {
+                            s.worker.notify();
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = self.cancel.cancelled() => {}
+                () = s.shutdown.cancelled() => {}
             }
         }
         Ok(())
@@ -1347,6 +2163,11 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let retained_completion = self.retained_completion(saved, exit);
+        // Keep a confirmed failure when optional disk or cleanup observation
+        // ends after the execution budget. Explicit timeout still wins.
+        let report_expiration = retained_completion.is_none()
+            && !saved.confirmed_disk_failure_before_expiry()
+            && !saved.native_cleanup_failure();
         let status = if self.cancel.is_cancelled() {
             RunStatus::Cancelled
         } else if exit.timed_out
@@ -1376,7 +2197,7 @@ impl Execution<'_> {
             // the worker after the previous execution is fenced, not replayed here.
             return Err(Error::conflict(cause.message.clone()));
         }
-        let error = self.failure_message(status, exit, saved);
+        let error = self.failure_message(status, exit, saved, report_expiration);
         let summary = if status != RunStatus::Succeeded {
             self.redact_summary(&error)
         } else if let Some(summary) =
@@ -1388,12 +2209,27 @@ impl Execution<'_> {
                 .await
                 .unwrap_or_else(|| self.redact_summary(saved.last_message()))
         };
+        let native_replay_refused = saved.native_replay_refused();
+        let claimed_wait = saved.wait_launch_claimed(self.run);
         let resume_available = (status != RunStatus::Succeeded
             || self.run["chatExecution"].is_object())
             && has_session
-            && !saved.antigravity_replay_refused_for(self.run);
+            && !saved.antigravity_replay_refused_for(self.run)
+            && (status == RunStatus::Succeeded || !(native_replay_refused || claimed_wait));
         let error =
             (!error.is_empty()).then(|| run_output::redact(&error, &self.sensitive.snapshot()));
+        // A first input may still be proved unsent during DELETE. Even Stop
+        // and timeout must keep the queue provisional until the fence settles.
+        let first_input = status != RunStatus::Succeeded
+            && !has_session
+            && !claimed_wait
+            && saved.runner_id().is_some()
+            && saved.initial_native_input().is_some();
+        let pending_native_fence = first_input
+            || (status == RunStatus::Failed
+                && !exit.timed_out
+                && !exit.exhausted
+                && saved.native_start_outcome_unknown());
         // A failed run's final status says why it ended when no earlier event did.
         let details = error
             .as_ref()
@@ -1416,17 +2252,64 @@ impl Execution<'_> {
         }
         let id = self.id.clone();
         let deadline = self.checkpoint.deadline();
-        // The fenced workload already stopped. Time spent confirming optional
-        // cleanup retirement must not replace its recorded failure.
-        let report_expiration =
-            exit.timed_out || (retained_completion.is_none() && !saved.native_cleanup_failure());
+        if pending_native_fence {
+            let id = id.clone();
+            let mut outcome = super::super::checkpoint::Settled {
+                status,
+                summary: patch.summary.clone(),
+                error: error.clone(),
+                finished_at: Some(now()),
+                pending_failure_event: true,
+            };
+            let resume_available = patch.resume_available;
+            let deferred = self
+                .checkpoint
+                .decide(move |saved, db| {
+                    let current = crate::error::required(db.run_state(&id)?, "Run not found")?;
+                    let expired = deadline.is_some_and(|deadline| now() >= deadline);
+                    if first_input {
+                        if current.session_id.is_some() || saved.initial_native_input().is_none() {
+                            return Ok(false);
+                        }
+                        if current.cancel_requested_at.is_some() {
+                            outcome.status = RunStatus::Cancelled;
+                        } else if expired && report_expiration && status != RunStatus::Cancelled {
+                            let message = "Run exceeded its time limit.";
+                            outcome.summary = Some(message.into());
+                            outcome.error = Some(message.into());
+                        }
+                    } else if current.cancel_requested_at.is_some()
+                        || expired
+                        || !saved.native_start_outcome_unknown()
+                    {
+                        return Ok(false);
+                    }
+                    saved.settled = Some(Some(outcome));
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Queued),
+                            recovery_pending: Some(true),
+                            finished_at: Some(None),
+                            resume_available,
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(true)
+                })
+                .await?;
+            if deferred {
+                return Ok(());
+            }
+        }
+        let exit_timed_out = exit.timed_out;
         s.store
             .transaction(move |db| {
                 let current = db
                     .run(&id)?
                     .ok_or_else(|| Error::not_found("Run not found"))?;
-                let expired =
-                    report_expiration && deadline.is_some_and(|deadline| now() >= deadline);
+                let expired = exit_timed_out
+                    || (report_expiration && deadline.is_some_and(|deadline| now() >= deadline));
                 let status = if !current["cancelRequestedAt"].is_null() {
                     RunStatus::Cancelled
                 } else if expired {
@@ -1451,11 +2334,25 @@ impl Execution<'_> {
                     patch.summary = Some(message.clone());
                     patch.error = Some(Some(message));
                 }
+                if status != RunStatus::Succeeded && claimed_wait {
+                    patch.resume_available = Some(false);
+                }
+                if status == RunStatus::Cancelled && claimed_wait {
+                    let message = super::super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE;
+                    patch.summary = Some(message.into());
+                    patch.error = Some(Some(message.into()));
+                } else if status == RunStatus::Cancelled && native_replay_refused {
+                    let message = "Run stopped. Send a new message to continue.";
+                    patch.summary = Some(message.into());
+                    patch.error = Some(Some(message.into()));
+                }
                 if status == RunStatus::Succeeded {
                     crate::chats::keep_reply_after_compaction(&current, &mut patch)?;
                 }
                 db.change_run(&id, patch)?;
-                let details = if status == RunStatus::Failed && expired {
+                let details = if status == RunStatus::Cancelled {
+                    crate::chats::continuation::stop_event_payload(db, &current)?
+                } else if status == RunStatus::Failed && expired {
                     Some(json!({ "error": { "message": "Run exceeded its time limit." } }))
                 } else {
                     details.filter(|_| status == RunStatus::Failed)
@@ -1470,6 +2367,7 @@ impl Execution<'_> {
         status: RunStatus,
         exit: &Exit,
         saved: &RunCheckpoint,
+        report_expiration: bool,
     ) -> String {
         if status == RunStatus::Succeeded {
             return String::new();
@@ -1478,9 +2376,12 @@ impl Execution<'_> {
             if saved.antigravity_replay_refused_for(self.run) {
                 return format!("Run stopped. {}", crate::antigravity::FRESH_INPUT_MESSAGE);
             }
+            if saved.native_replay_refused() {
+                return "Run stopped. Send a new message to continue.".into();
+            }
             return "Run stopped. You can resume this conversation.".into();
         }
-        if exit.timed_out || (self.checkpoint.expired() && !saved.native_cleanup_failure()) {
+        if exit.timed_out || (report_expiration && self.checkpoint.expired()) {
             return "Run exceeded its time limit.".into();
         }
         if let Some(error) = saved.output_error() {

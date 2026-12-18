@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -99,9 +101,8 @@ async fn filter_tunnel_with_pause(
                 let response = reqwest::Client::new()
                     .get(format!("{origin}/api/relay/{id}/task-authors"))
                     .header("authorization", headers["authorization"].clone())
-                    .send()
-                    .await
-                    .unwrap();
+                    .response()
+                    .await;
                 (response.status(), response.bytes().await.unwrap())
             }
         }),
@@ -132,7 +133,7 @@ async fn filter_tunnel_with_pause(
         relay.direct.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::OK {
+        while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -183,7 +184,7 @@ async fn signaling_keeps_early_answers_and_admits_only_one_reader_per_connection
         relay.app.url, grant.claims.installation_id, grant.claims.connection_id
     );
     let request = || relay.app.client.get(&route).header("cookie", &relay.cookie);
-    let mut reader = request().send().await.unwrap();
+    let mut reader = request().response().await;
     assert_eq!(reader.status(), StatusCode::OK);
     let chunk = tokio::time::timeout(Duration::from_secs(1), reader.chunk())
         .await
@@ -191,14 +192,13 @@ async fn signaling_keeps_early_answers_and_admits_only_one_reader_per_connection
         .unwrap()
         .unwrap();
     assert!(String::from_utf8_lossy(&chunk).contains("answer"));
-    assert_eq!(
-        request().send().await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    request()
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
     drop(reader);
     let mut reopened = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let response = request().send().await.unwrap();
+            let response = request().response().await;
             if response.status() == StatusCode::OK {
                 break response;
             }
@@ -226,11 +226,8 @@ async fn signaling_keeps_early_answers_and_admits_only_one_reader_per_connection
 async fn signaling_rejects_conversation_content_disguised_as_an_ice_candidate() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let grant = authorization(&relay, &relay.cookie, &relay.session).await;
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!(
                 "/api/installations/{}/direct/{}/signal",
@@ -243,10 +240,8 @@ async fn signaling_rejects_conversation_content_disguised_as_an_ice_candidate() 
             "sdp_mid": "0",
             "sdp_m_line_index": 0,
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert!(
         relay
             .direct
@@ -268,18 +263,13 @@ async fn owner_receives_a_session_bound_grant_verified_by_the_real_installation(
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/direct/authorize"),
         )
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let grant: Value = response.json().await.unwrap();
     assert_eq!(grant["available"], true);
     assert!(grant["grant"]["signature"].is_string());
@@ -300,10 +290,7 @@ async fn owner_receives_a_session_bound_grant_verified_by_the_real_installation(
         )
         .unwrap();
     assert!(!lease.closed.is_cancelled());
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -322,10 +309,8 @@ async fn authorization(
             &format!("/api/installations/{id}/direct/authorize"),
         )
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     serde_json::from_value(response.json::<Value>().await.unwrap()["grant"].clone()).unwrap()
 }
 
@@ -364,17 +349,12 @@ async fn a_refused_renewal_preserves_the_peer_and_allows_a_verified_retry() {
     );
     let request = || {
         relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+            .owner_request(Method::POST, &route)
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
     };
-    assert_eq!(
-        request().send().await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
+    request().expect_status(StatusCode::FORBIDDEN).await;
     assert!(!lease.closed.is_cancelled());
-    let response = request().send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = request().expect_status(StatusCode::OK).await;
     let renewed: cairn_protocol::direct::DirectAuthorization =
         serde_json::from_value(response.json::<Value>().await.unwrap()["grant"].clone()).unwrap();
     assert_ne!(renewed.claims.nonce, grant.claims.nonce);
@@ -412,23 +392,14 @@ async fn logout_revokes_only_that_sessions_direct_lease_and_preserves_the_relay(
             relay.app.url, grant.claims.installation_id, grant.claims.connection_id
         ))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(client_events.status(), StatusCode::OK);
     let mut events = relay.direct.subscribe();
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/account/logout",
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    relay
+        .owner_request(Method::POST, "/api/account/logout")
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(1), lease.closed.cancelled())
         .await
         .unwrap();
@@ -511,12 +482,8 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", member_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let member_grant = authorization(&relay, member_cookie, &member_session).await;
     assert_eq!(member_grant.claims.role, cairn_protocol::Role::Member);
     let lease = relay
@@ -532,24 +499,20 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
         cairn_installation::auth::InstallationRole::Member
     ));
     let (foreign_cookie, foreign_session) = login(&relay.app, "foreign@example.test").await;
-    let response = relay
+    relay
         .app
         .authenticated(&foreign_cookie, &foreign_session, Method::POST, &route)
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = relay
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    relay
         .app
         .client
         .post(format!("{}{route}", relay.app.url))
         .header("origin", &relay.app.url)
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     for (origin, csrf) in [
         (
             "https://foreign.test",
@@ -557,7 +520,7 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
         ),
         (relay.app.url.as_str(), "wrong-csrf"),
     ] {
-        let response = relay
+        relay
             .app
             .client
             .post(format!("{}{route}", relay.app.url))
@@ -565,10 +528,8 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
             .header("origin", origin)
             .header("x-csrf-token", csrf)
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
     let owner_grant = authorization(&relay, &relay.cookie, &relay.session).await;
     let owner_lease = relay
@@ -576,21 +537,16 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
         .accept_peer(&owner_grant, &owner_grant.claims.session_id, &fingerprint())
         .unwrap();
     let mut events = relay.direct.subscribe();
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::DELETE,
             &format!(
                 "/api/installations/{id}/sharing/members/{}",
                 member_grant.claims.account_id
             ),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(std::time::Duration::from_secs(1), lease.closed.cancelled())
         .await
         .unwrap();
@@ -612,14 +568,12 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
     }
     assert!(events.try_recv().is_err());
     assert!(!owner_lease.closed.is_cancelled());
-    let response = relay
+    relay
         .app
         .authenticated(member_cookie, &member_session, Method::POST, &route)
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
 }
 
@@ -689,12 +643,10 @@ async fn session_revocation_preserves_other_devices_and_denies_further_grants_or
             grant.claims.installation_id, grant.claims.connection_id
         );
         let foreign_renewal = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &renew_route)
+            .owner_request(Method::POST, &renew_route)
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             foreign_renewal.status(),
             StatusCode::NOT_FOUND,
@@ -712,13 +664,10 @@ async fn session_revocation_preserves_other_devices_and_denies_further_grants_or
                 format!("/api/account/sessions/{}", grant.claims.session_id),
             )
         };
-        let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, method, &route)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        relay
+            .owner_request(method, &route)
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         tokio::time::timeout(Duration::from_secs(1), lease.closed.cancelled())
             .await
             .unwrap();
@@ -741,19 +690,14 @@ async fn session_revocation_preserves_other_devices_and_denies_further_grants_or
                 grant.claims.installation_id
             ),
         ] {
-            let response = relay
+            relay
                 .app
                 .authenticated(&other_cookie, &other_session, Method::POST, &route)
                 .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                .expect_status(StatusCode::UNAUTHORIZED)
+                .await;
         }
-        assert_eq!(
-            relay.get("/chats").send().await.unwrap().status(),
-            StatusCode::OK
-        );
+        relay.get("/chats").expect_status(StatusCode::OK).await;
         relay.close().await;
     }
 }
@@ -785,43 +729,22 @@ async fn installation_removal_rotation_and_owner_deletion_send_only_installation
             }
             "detach" => Some(
                 relay
-                    .app
-                    .authenticated(
-                        &relay.cookie,
-                        &relay.session,
-                        Method::POST,
-                        &format!("/api/installations/{id}/detach"),
-                    )
-                    .send()
-                    .await
-                    .unwrap(),
+                    .owner_request(Method::POST, &format!("/api/installations/{id}/detach"))
+                    .response()
+                    .await,
             ),
             "forget" => Some(
                 relay
-                    .app
-                    .authenticated(
-                        &relay.cookie,
-                        &relay.session,
-                        Method::DELETE,
-                        &format!("/api/installations/{id}"),
-                    )
-                    .send()
-                    .await
-                    .unwrap(),
+                    .owner_request(Method::DELETE, &format!("/api/installations/{id}"))
+                    .response()
+                    .await,
             ),
             "delete-owner" => Some(
                 relay
-                    .app
-                    .authenticated(
-                        &relay.cookie,
-                        &relay.session,
-                        Method::POST,
-                        "/api/account/delete",
-                    )
+                    .owner_request(Method::POST, "/api/account/delete")
                     .json(&json!({ "email": "relay-owner@example.test" }))
-                    .send()
-                    .await
-                    .unwrap(),
+                    .response()
+                    .await,
             ),
             _ => unreachable!(),
         };
@@ -848,19 +771,14 @@ async fn installation_removal_rotation_and_owner_deletion_send_only_installation
                 .is_err()
         );
         if action == "detach" {
-            let response = relay
-                .app
-                .authenticated(
-                    &relay.cookie,
-                    &relay.session,
+            relay
+                .owner_request(
                     Method::POST,
                     &format!("/api/installations/{id}/direct/authorize"),
                 )
                 .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                .expect_status(StatusCode::NOT_FOUND)
+                .await;
         }
         relay.close().await;
     }
@@ -882,27 +800,21 @@ async fn authorization_and_signaling_limits_preserve_the_fallback_relay() {
         sdp_m_line_index: Some(0),
     };
     for _ in 0..120 {
-        let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+        relay
+            .owner_request(Method::POST, &route)
             .json(&candidate)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         tokio::time::timeout(Duration::from_secs(1), installation_events.recv())
             .await
             .unwrap()
             .unwrap();
     }
-    let response = relay
-        .app
-        .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+    relay
+        .owner_request(Method::POST, &route)
         .json(&candidate)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
     assert!(installation_events.try_recv().is_err());
     let route = format!(
         "/api/installations/{}/direct/authorize",
@@ -910,27 +822,18 @@ async fn authorization_and_signaling_limits_preserve_the_fallback_relay() {
     );
     for _ in 1..30 {
         let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+            .owner_request(Method::POST, &route)
             .json(&json!({ "fingerprint": fingerprint(), "version": 3 }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+            .expect_status(StatusCode::UPGRADE_REQUIRED)
+            .await;
         assert!(response.text().await.unwrap().contains("Update required"));
     }
-    let response = relay
-        .app
-        .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+    relay
+        .owner_request(Method::POST, &route)
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -979,21 +882,16 @@ async fn installation_verification_rejects_wire_tampering_and_replayed_nonces() 
     for case in 1..=7 {
         scenario.store(case, Ordering::SeqCst);
         let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+            .owner_request(Method::POST, &route)
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::FORBIDDEN,
             "tampering case {case}"
         );
-        assert_eq!(
-            relay.get("/chats").send().await.unwrap().status(),
-            StatusCode::OK
-        );
+        relay.get("/chats").expect_status(StatusCode::OK).await;
     }
     relay
         .direct
@@ -1021,8 +919,7 @@ async fn tunnel_loss_denies_new_peers_and_existing_leases_expire_without_renewal
     let mut events = relay.direct.subscribe();
     relay.stop.cancel();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::SERVICE_UNAVAILABLE
-        {
+        while relay.get("/chats").response_status().await != StatusCode::SERVICE_UNAVAILABLE {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1057,11 +954,8 @@ async fn tunnel_loss_denies_new_peers_and_existing_leases_expire_without_renewal
         grant.claims.expires_at + 1,
     ))
     .await;
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!(
                 "/api/installations/{}/direct/authorize",
@@ -1069,10 +963,8 @@ async fn tunnel_loss_denies_new_peers_and_existing_leases_expire_without_renewal
             ),
         )
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     assert!(!relay.installation.shutdown.is_cancelled());
     relay.close().await;
 }
@@ -1086,20 +978,15 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
     cookies.remove(0);
     let (cookie, session) = login(&relay.app, "capacity-member@example.test").await;
     let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/sharing/invitations"),
         )
         .json(&json!({ "email": "capacity-member@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     let invitation: Value = response.json().await.unwrap();
-    let response = relay
+    relay
         .app
         .authenticated(
             &cookie,
@@ -1110,10 +997,8 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
                 invitation["id"].as_str().unwrap()
             ),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     cookies.push(cookie);
     for cookie in &cookies {
         let session: Value = relay
@@ -1121,16 +1006,12 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
             .client
             .get(format!("{}/api/account/session", relay.app.url))
             .header("cookie", cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         for _ in 0..8 {
             authorization(&relay, cookie, &session).await;
         }
-        let response = relay
+        relay
             .app
             .authenticated(
                 cookie,
@@ -1139,29 +1020,20 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
                 &format!("/api/installations/{id}/direct/authorize"),
             )
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+            .await;
     }
     let (foreign_cookie, foreign_session) =
         login(&relay.app, "additional-member@example.test").await;
     let invitation: Value = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/sharing/invitations"),
         )
         .json(&json!({ "email": "additional-member@example.test" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let response = relay
+        .response_json()
+        .await;
+    relay
         .app
         .authenticated(
             &foreign_cookie,
@@ -1172,10 +1044,8 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
                 invitation["id"].as_str().unwrap()
             ),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let response = relay
         .app
         .authenticated(
@@ -1185,9 +1055,8 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
             &format!("/api/installations/{id}/direct/authorize"),
         )
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(
         response.status(),
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1196,11 +1065,8 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
     for _ in 0..8 {
         authorization(&relay, &relay.cookie, &relay.session).await;
     }
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
-    let mut stream = relay.get("/chats/stream").send().await.unwrap();
+    relay.get("/chats").expect_status(StatusCode::OK).await;
+    let mut stream = relay.get("/chats/stream").response().await;
     assert_eq!(stream.status(), StatusCode::OK);
     assert!(
         tokio::time::timeout(Duration::from_secs(1), stream.chunk())
@@ -1237,24 +1103,19 @@ async fn offers_answers_and_ice_cross_both_peers_as_metadata_only() {
         json!({ "kind": "candidate", "candidate": "x".repeat(33_000) }),
     ] {
         let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &signal_route)
+            .owner_request(Method::POST, &signal_route)
             .json(&invalid)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert!(response.status().is_client_error());
         assert!(installation_events.try_recv().is_err());
     }
     let offer = DirectSignal::Offer { sdp: sdp.clone() };
-    let response = relay
-        .app
-        .authenticated(&relay.cookie, &relay.session, Method::POST, &signal_route)
+    relay
+        .owner_request(Method::POST, &signal_route)
         .json(&offer)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let event = tokio::time::timeout(Duration::from_secs(1), installation_events.recv())
         .await
         .unwrap()
@@ -1274,9 +1135,8 @@ async fn offers_answers_and_ice_cross_both_peers_as_metadata_only() {
         .client
         .get(format!("{}{prefix}/events", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(client_events.status(), StatusCode::OK);
     for signal in [
         DirectSignal::Answer {
@@ -1362,10 +1222,7 @@ async fn access_changes_advance_generation_before_a_new_grant_is_accepted() {
             .accept_peer(&grant, &grant.claims.session_id, &fingerprint())
             .is_err()
     );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -1397,11 +1254,8 @@ async fn a_lost_renewal_acknowledgement_does_not_hide_the_peer_from_logout() {
         .accept_peer(&grant, &grant.claims.session_id, &fingerprint())
         .unwrap();
     lose_ack.store(true, std::sync::atomic::Ordering::SeqCst);
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!(
                 "/api/installations/{}/direct/{}/renew",
@@ -1409,24 +1263,14 @@ async fn a_lost_renewal_acknowledgement_does_not_hide_the_peer_from_logout() {
             ),
         )
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     assert!(!lease.closed.is_cancelled());
     let mut events = relay.direct.subscribe();
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/account/logout",
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    relay
+        .owner_request(Method::POST, "/api/account/logout")
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(1), lease.closed.cancelled())
         .await
         .unwrap();
@@ -1463,9 +1307,8 @@ async fn installation_signaling_has_a_separate_bounded_budget() {
             relay.app.url, grant.claims.installation_id, grant.claims.connection_id
         ))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(events.status(), StatusCode::OK);
     for _ in 0..120 {
         relay
@@ -1485,10 +1328,7 @@ async fn installation_signaling_has_a_separate_bounded_budget() {
             .send_signal(&grant.claims.connection_id, candidate())
             .is_err()
     );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     drop(events);
     relay.close().await;
 }
@@ -1599,7 +1439,7 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
     assert!(grant.claims.expires_at > cairn_protocol::direct::unix_time());
     assert!(events.try_recv().is_err(), "key replacement is not logout");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::OK {
+        while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1613,11 +1453,8 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
         "the old pending grant must not survive key replacement"
     );
 
-    let renewed = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!(
                 "/api/installations/{}/direct/{}/renew",
@@ -1625,10 +1462,8 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
             ),
         )
         .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(renewed.status(), StatusCode::NOT_FOUND);
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
 
     let fresh = authorization(&relay, &relay.cookie, &relay.session).await;
     assert_eq!(fresh.claims.session_id, grant.claims.session_id);
@@ -1636,18 +1471,10 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
         .direct
         .accept_peer(&fresh, &fresh.claims.session_id, &fingerprint())
         .expect("a fresh grant must be verified under the new tunnel key");
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/account/logout",
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    relay
+        .owner_request(Method::POST, "/api/account/logout")
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(1), fresh_lease.closed.cancelled())
         .await
         .expect("logout after restart must still revoke the new peer immediately");
@@ -1716,12 +1543,10 @@ async fn installation_accepts_bounded_signing_clock_skew_but_rejects_long_lived_
     for skew in [1, 30, 90] {
         offset.store(skew, Ordering::SeqCst);
         let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &route)
+            .owner_request(Method::POST, &route)
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         if skew <= 30 {
             assert_eq!(response.status(), StatusCode::OK, "clock skew {skew}");
             let grant = signed.lock().unwrap().clone().unwrap();
@@ -1749,12 +1574,8 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", member_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let member = authorization(&relay, member_cookie, &member_session).await;
     let owner = authorization(&relay, &relay.cookie, &relay.session).await;
     let candidate = || DirectSignal::Candidate {
@@ -1774,9 +1595,8 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
             relay.app.url, member.claims.connection_id
         ))
         .header("cookie", member_cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     for _ in 0..120 {
         relay
             .direct
@@ -1791,19 +1611,14 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
         );
     }
     let mut installation_events = relay.direct.subscribe();
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!("{prefix}/{}/signal", owner.claims.connection_id),
         )
         .json(&candidate())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let event = tokio::time::timeout(Duration::from_secs(1), installation_events.recv())
         .await
         .unwrap()
@@ -1821,9 +1636,8 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
             &format!("{prefix}/{}/signal", member.claims.connection_id),
         )
         .json(&candidate())
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(
         response.status(),
         StatusCode::TOO_MANY_REQUESTS,
@@ -1861,7 +1675,7 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
     for _ in 0..8 {
         grants.push(authorization(&relay, &relay.cookie, &relay.session).await);
     }
-    let mut stream = relay.get("/fixture/burst/stream").send().await.unwrap();
+    let mut stream = relay.get("/fixture/burst/stream").response().await;
     assert_eq!(stream.status(), StatusCode::OK);
     assert!(stream.chunk().await.unwrap().is_some());
     pause.send_replace(true);
@@ -1879,15 +1693,12 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
     let mut signals = tokio::task::JoinSet::new();
     for index in 0..32 {
         let request = relay
-            .app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
+            .owner_request(
                 Method::POST,
                 &format!("{prefix}/{}/signal", grants[index % 8].claims.connection_id),
             )
             .json(&json!({ "kind": "offer", "sdp": sdp }));
-        signals.spawn(async move { request.send().await.unwrap() });
+        signals.spawn(async move { request.response().await });
     }
     // A fixed delay cannot establish saturation when the HTTP/database work is
     // contended. Require queue admission's refusal, not an acknowledgement timeout,
@@ -1910,15 +1721,12 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
     let mut renewals = tokio::task::JoinSet::new();
     for grant in &grants {
         let request = relay
-            .app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
+            .owner_request(
                 Method::POST,
                 &format!("{prefix}/{}/renew", grant.claims.connection_id),
             )
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }));
-        renewals.spawn(async move { request.send().await.unwrap().status() });
+        renewals.spawn(async move { request.response_status().await });
     }
     let busy = tokio::time::timeout(Duration::from_secs(2), renewals.join_next()).await;
     // Read while the signaling socket is stalled: HTTP body polling grants stream
@@ -1945,10 +1753,7 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
     })
     .await
     .expect("credited fallback stream must keep making progress");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     drop(stream);
     relay.close().await;
     proxy.abort();
@@ -1979,15 +1784,13 @@ async fn candidate_policy_drops_local_special_addresses_but_preserves_lan_and_vp
     ] {
         let candidate = format!("candidate:1 1 udp 2122260223 {address} 50000 typ host");
         let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &path)
+            .owner_request(Method::POST, &path)
             .json(&json!({
                 "kind": "candidate",
                 "candidate": candidate,
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::NO_CONTENT,
@@ -2006,17 +1809,14 @@ async fn candidate_policy_drops_local_special_addresses_but_preserves_lan_and_vp
         "192.0.2.1",
     ] {
         let candidate = format!("candidate:1 1 udp 2122260223 {address} 50000 typ host");
-        let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &path)
+        relay
+            .owner_request(Method::POST, &path)
             .json(&json!({
                 "kind": "candidate",
                 "candidate": candidate,
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         assert!(
             matches!(signals.try_recv().unwrap(), cairn_installation::direct::DirectEvent::Signal { signal: cairn_protocol::direct::DirectSignal::Candidate { candidate: received, .. }, .. } if received == candidate)
         );
@@ -2028,34 +1828,28 @@ async fn candidate_policy_drops_local_special_addresses_but_preserves_lan_and_vp
     let usable = "a=candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host\r\n";
     let special = "a=candidate:2 1 udp 2122260223 fe80::1 50001 typ host\r\n";
     let mdns = "a=candidate:3 1 udp 2122260223 hidden-host.local 50002 typ host\r\n";
-    let response = relay
-        .app
-        .authenticated(&relay.cookie, &relay.session, Method::POST, &path)
+    relay
+        .owner_request(Method::POST, &path)
         .json(&json!({
             "kind": "offer",
             "sdp": format!("{base}{usable}{special}{mdns}"),
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     assert!(
         matches!(signals.try_recv().unwrap(), cairn_installation::direct::DirectEvent::Signal {
         signal: cairn_protocol::direct::DirectSignal::Offer { sdp }, ..
     } if sdp == format!("{base}{usable}"))
     );
     for candidates in [special, mdns, "a=candidate:invalid syntax\r\n"] {
-        let response = relay
-            .app
-            .authenticated(&relay.cookie, &relay.session, Method::POST, &path)
+        relay
+            .owner_request(Method::POST, &path)
             .json(&json!({
                 "kind": "offer",
                 "sdp": format!("{base}{candidates}"),
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            .expect_status(StatusCode::BAD_REQUEST)
+            .await;
         assert!(signals.try_recv().is_err());
     }
     relay.close().await;

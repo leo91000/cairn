@@ -9,8 +9,6 @@ import org.junit.runner.RunWith
 @RobolectricTwin
 @RunWith(AndroidJUnit4::class)
 class ConversationLifecycleDeviceTest : ConversationLifecycleCases() {
-    override fun captureFreshSession(name: String) = capture("fresh-session-$name.png")
-
     override fun captureSwipe() = capture("swipe-fil.png")
 
     private fun capture(name: String) {

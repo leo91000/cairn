@@ -1,5 +1,6 @@
 import type { Locator, Page, WorkerInfo } from '@playwright/test'
 import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import {
   copyFile,
@@ -28,6 +29,7 @@ export interface Workspace {
   installationId: string
   installationSlug: string
   emailProof: () => { email: string, code: string }
+  expireEmailDeliveryCooldown: () => void
   setAccountUsage: (id: string, value: unknown) => Promise<void>
   setOpenCodeGoUsage: (id: string, apiKey: string, value: unknown) => void
   setLegacyCodexLogin: (available: boolean) => Promise<void>
@@ -276,9 +278,9 @@ async function withWorkspace(
     // Navigation's load event can precede the SPA's first session request.
     // Settle that view before adding cookies, so its installation redirect
     // cannot race the reload below.
-    const initialAccountView = page.getByLabel('Email address').or(
-      page.getByRole('button', { name: 'Sign out', exact: true, includeHidden: true }),
-    )
+    const initialAccountView = page.getByLabel('Email address')
+      .or(page.getByRole('button', { name: 'Sign out', exact: true, includeHidden: true }))
+      .or(page.getByRole('button', { name: /^Account(?::|$)/, includeHidden: true }))
     await expect(initialAccountView.first()).toBeAttached()
 
     // An authenticated root briefly renders Sign out before choosing its
@@ -334,20 +336,20 @@ async function withWorkspace(
     await api('/api/accounts')
     await syncLegacyCodexLogin()
 
-    if (workerInfo.project.name !== 'journeys') {
+    if (!workerInfo.project.metadata.emptyWorkspace) {
       const agent = service.agent({ name: 'Release engineer' })
       const project = await service.project({ name: 'Design system', path: projectPath })
       await service.skills.save('review', '---\nname: review\ndescription: Review the project carefully\n---\nInspect the project and report checks.')
       const startChat = async (text: string) => {
         const chat = service.queueChat({ agentId: agent.id, projectId: project.id }, 'Weekly dependency review', text)
-        await expect.poll(() => service.chats.detail(chat.id).runId, { timeout: 10000 }).not.toBeNull()
-        return service.chats.detail(chat.id).runId!
+        await expect.poll(() => service.chats.detail(chat.id).execution, { timeout: 10000 }).not.toBeNull()
+        return chat.id
       }
 
-      const run = await startChat('Review dependencies and report the checks you ran. fixture:activity')
-      await expect.poll(() => service.store.run(run)?.status, { timeout: 10000 }).toBe('succeeded')
+      const succeeded = await startChat('Review dependencies and report the checks you ran. fixture:activity')
+      await expect.poll(() => service.chats.detail(succeeded).execution?.status, { timeout: 10000 }).toBe('succeeded')
       const cancelled = await startChat('fixture:hang')
-      await api(`/api/runs/${cancelled}/cancel`, 'POST')
+      await api(`/api/chats/${cancelled}/stop`, 'POST')
     }
 
     await use({
@@ -357,6 +359,10 @@ async function withWorkspace(
       installationSlug,
       signIn,
       emailProof: () => ({ email: accountEmail, code: beacon.messages.at(-1)?.match(/\b\d{8}\b/)?.[0] ?? '' }),
+      expireEmailDeliveryCooldown: () => {
+        const digest = createHash('sha256').update(accountEmail).digest('hex')
+        executeBeaconSql(isolatedDatabase, `UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key = 'email:${digest}'`)
+      },
       projectPath,
       service,
       api,

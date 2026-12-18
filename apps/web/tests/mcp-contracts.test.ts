@@ -7,13 +7,12 @@ import { cancelMcpConnection } from '../../../packages/contracts/generated/cance
 import { createMcp } from '../../../packages/contracts/generated/createMcp'
 import wire from '../../../packages/contracts/generated/mcp-wire.json'
 import { mcpConnectionStatus } from '../../../packages/contracts/generated/mcpConnectionStatus'
-import schema from '../../../packages/contracts/generated/McpInput.json'
 import { updateMcp } from '../../../packages/contracts/generated/updateMcp'
-import replacementSchema from '../../../packages/contracts/generated/UpdateMcpInput.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/mcp-contracts.json'
 
 it('qualifies MCP settings defaults, secret changes and malformed commands from the shared corpus', () => {
-  const validate = new Ajv({ useDefaults: true, strict: false }).compile(schema)
+  const validate = new Ajv({ useDefaults: true, strict: false }).compile(contractSchema('McpInput'))
   for (const [index, input] of corpus.creates.entries()) {
     const value = structuredClone(input)
     expect(validate(value), JSON.stringify(validate.errors)).toBe(true)
@@ -49,7 +48,7 @@ it('generates the same revision and OAuth begin/status/cancel commands for authe
 it('rejects replacements missing any ordinary setting instead of applying creation defaults', () => {
   const ajv = new Ajv({ useDefaults: true, strict: false })
   addFormats(ajv)
-  const validate = ajv.compile(replacementSchema)
+  const validate = ajv.compile(contractSchema('UpdateMcpInput'))
   const command = { id: '00000000-0000-4000-8000-000000000001', revision: 1, connection: structuredClone(wire.creates[0]!) }
   expect(validate(command), JSON.stringify(validate.errors)).toBe(true)
   for (const field of ['name', 'transport', 'url', 'command', 'args', 'auth', 'clientId', 'scopes', 'allowPrivateNetwork', 'enabled', 'enabledTools']) {

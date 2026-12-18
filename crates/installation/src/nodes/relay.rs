@@ -1,5 +1,5 @@
 //! Node-side HTTP relay. The master can address only the private VM controller.
-use super::executor::Executor;
+use super::{executor::Executor, transport::RELAY_CONTROLLER_UNAVAILABLE};
 use crate::{
     error::{Error, Result},
     validation::text,
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_CONCURRENT_COMMANDS: usize = 64;
 const FRAME_BYTES: usize = 65536;
 const MAX_PAYLOAD_BYTES: usize = 2_000_000;
+const MAX_START_REFUSAL_BYTES: usize = 1024;
 
 /// The response head, sent before any body frame.
 #[derive(Serialize)]
@@ -208,6 +209,8 @@ fn route(method: &str, path: &str) -> Result<()> {
             ("GET", ["runs", _, "logs"]) => {
                 crate::runner::logs::offset(Some(query))?;
             }
+            ("DELETE", ["runs", _])
+                if crate::background_jobs::controller::stop_turn_query(Some(query))?.is_some() => {}
             ("POST", ["runs", _, "wait"])
                 if matches!(
                     query,
@@ -215,8 +218,6 @@ fn route(method: &str, path: &str) -> Result<()> {
                         | crate::runner::CODEX_CLOSE_WAIT_QUERY
                 ) => {}
             ("GET", ["runs", _, "turn", _]) if query == crate::runner::CODEX_RECEIPT_QUERY => {}
-            ("DELETE", ["runs", _])
-                if crate::background_jobs::controller::stop_turn_query(Some(query))?.is_some() => {}
             _ => return Err(Error::bad("Unsupported execution query.")),
         }
     }
@@ -230,20 +231,34 @@ fn route(method: &str, path: &str) -> Result<()> {
             uuid(id)
                 && matches!(
                     (method, *operation),
-                    ("GET", "logs" | "administrative-pause" | "cleanup-status")
-                        | ("POST", "wait")
-                        | ("POST", "artifact" | "environment")
+                    (
+                        "GET",
+                        "logs"
+                            | "administrative-pause"
+                            | "cleanup-status"
+                            | crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH
+                    ) | ("POST", "wait")
+                        | (
+                            "POST",
+                            "artifact"
+                                | "environment"
+                                | crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH
+                                | crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH
+                        )
                 )
         }
-        ["runs", id, "turn", turn] | ["runs", id, "turn", turn, "start"] => {
-            method == "GET" && uuid(id) && uuid(turn)
-        }
+        ["runs", id, "turn", turn]
+        | [
+            "runs",
+            id,
+            "turn",
+            turn,
+            "start" | crate::background_jobs::protocol::NATIVE_RECOVERY_REFUSAL_PATH,
+        ] => method == "GET" && uuid(id) && uuid(turn),
         ["runs", id, "projects", project] => method == "POST" && uuid(id) && uuid(project),
-        ["storage-policy"] | ["storage-policy", "probe"] => method == "POST",
+        ["storage-policy"] => method == "POST",
         ["disks", id, operation] => {
-            method == "POST"
-                && uuid(id)
-                && ["delete", "prune", "storage-status"].contains(operation)
+            method == "POST" && uuid(id) && ["delete", "storage-status"].contains(operation)
         }
         _ => false,
     };
@@ -340,6 +355,22 @@ async fn forward(
     let mut response =
         match tokio::time::timeout(controller_timeout(method, path, native), operation).await {
             Ok(Ok(response)) => response,
+            Ok(Err(error))
+                if native
+                    && matches!(
+                        error.code.as_deref(),
+                        Some(
+                            crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE
+                                | crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE
+                        )
+                    ) =>
+            {
+                let reply = End {
+                    data: Some(STANDARD.encode(json!({ "code": error.code }).to_string())),
+                    ..End::with_status(id, error.status)
+                };
+                return master.send(&reply).await;
+            }
             Ok(Err(error)) if project_import => {
                 tracing::warn!(
                     status = error.status,
@@ -351,7 +382,7 @@ async fn forward(
             Err(_) if project_import => return master.send(&End::with_status(id, 504)).await,
             _ => {
                 let unavailable = End {
-                    data: Some(STANDARD.encode(b"VM controller unavailable")),
+                    data: Some(STANDARD.encode(RELAY_CONTROLLER_UNAVAILABLE)),
                     ..End::with_status(id, 503)
                 };
                 return master.send(&unavailable).await;
@@ -371,12 +402,34 @@ async fn forward(
         content_type: &content_type,
     };
     master.send(&head).await?;
+    let waited_attempt = path
+        .strip_prefix("/runs/")
+        .and_then(|v| v.strip_suffix("/wait"));
+    let mut native_terminal =
+        (native && waited_attempt.is_some() && response.status().is_success()).then(Vec::new);
     let mut sequence = 1u64;
     while let Some(bytes) = response
         .chunk()
         .await
         .map_err(|_| Error::unavailable("VM response interrupted."))?
     {
+        if let Some(record) = &mut native_terminal {
+            // Native waits may send whitespace keepalives before the terminal JSON.
+            let body = if record.is_empty() {
+                let first = bytes
+                    .iter()
+                    .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                    .unwrap_or(bytes.len());
+                &bytes[first..]
+            } else {
+                &bytes
+            };
+            if record.len() + body.len() <= MAX_START_REFUSAL_BYTES {
+                record.extend_from_slice(body);
+            } else {
+                native_terminal = None;
+            }
+        }
         for chunk in bytes.chunks(FRAME_BYTES) {
             let frame = Chunk {
                 id,
@@ -387,12 +440,17 @@ async fn forward(
             sequence += 1;
         }
     }
-    // Observation-only waits send a terminal frame without exporting a chat result.
-    if let Some(attempt) = path
-        .strip_prefix("/runs/")
-        .and_then(|v| v.strip_suffix("/wait"))
-    {
-        Executor::result(master.client, master.url, master.token, attempt).await?;
+    if let Some(attempt) = waited_attempt {
+        let refused = native_terminal
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            .is_some_and(|receipt| {
+                crate::runner::native_start_refusal(&receipt, attempt).is_some()
+            });
+        // A refused start owns no result. Exporting could publish a previous
+        // result or fail before the receipt reaches the manager.
+        if !refused {
+            Executor::result(master.client, master.url, master.token, attempt).await?;
+        }
     }
     let end = End {
         id,
@@ -566,8 +624,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_exclusive_and_pause_inspection_reach_the_authenticated_controller() {
-        use axum::{Router, http::StatusCode, routing::get};
+    async fn remote_inspections_and_disk_receipts_reach_the_authenticated_controller() {
+        use crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH;
+        use axum::{
+            Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
         async fn inspect(
             headers: axum::http::HeaderMap,
             uri: axum::http::Uri,
@@ -584,6 +647,8 @@ mod tests {
             }
             let value = if uri.path().ends_with("/administrative-pause") {
                 json!({ "administrativePausedMs": 1234 })
+            } else if uri.path().ends_with(NATIVE_DISK_RECEIPTS_PATH) {
+                json!({"event": "activity", "requestId": "fixture", "jobs": false, "containers": false})
             } else {
                 json!({ "highestEpoch": 0, "reservation": null })
             };
@@ -591,7 +656,11 @@ mod tests {
         }
         let controller = Router::new()
             .route("/exclusive", get(inspect))
-            .route("/runs/{id}/administrative-pause", get(inspect));
+            .route("/runs/{id}/administrative-pause", get(inspect))
+            .route(
+                &format!("/runs/{{id}}/{NATIVE_DISK_RECEIPTS_PATH}"),
+                post(inspect),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
@@ -611,14 +680,25 @@ mod tests {
         };
         let executor = Executor::default();
         let pause = format!("/runs/{}/administrative-pause", crate::config::id());
-        for (path, expected) in [
+        let receipts = format!("/runs/{}/{NATIVE_DISK_RECEIPTS_PATH}", crate::config::id());
+        for (method, path, expected) in [
             (
+                "GET",
                 "/exclusive",
                 json!({ "highestEpoch": 0, "reservation": null }),
             ),
-            (pause.as_str(), json!({ "administrativePausedMs": 1234 })),
+            (
+                "GET",
+                pause.as_str(),
+                json!({ "administrativePausedMs": 1234 }),
+            ),
+            (
+                "POST",
+                receipts.as_str(),
+                json!({"event": "activity", "requestId": "fixture", "jobs": false, "containers": false}),
+            ),
         ] {
-            let command = json!({ "method": "GET", "path": path, "body": "" });
+            let command = json!({ "method": method, "path": path, "body": "" });
             let response = call_controller(&master, &url, "test-controller", &command, &executor)
                 .await
                 .unwrap();
@@ -630,83 +710,11 @@ mod tests {
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         }
         assert!(route("POST", &pause).is_err());
+        assert!(route("GET", &receipts).is_err());
         assert!(route("GET", "/runs/invalid/administrative-pause").is_err());
         assert!(route("GET", &format!("{pause}/extra")).is_err());
         stop.cancel();
         server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn remote_stop_forwards_the_exact_turn_to_the_authenticated_controller() {
-        use axum::{Json, Router, extract::Path, http::StatusCode, routing::delete};
-
-        let controller = Router::new().route(
-            "/runs/{attempt}",
-            delete(
-                |headers: axum::http::HeaderMap,
-                 uri: axum::http::Uri,
-                 Path(attempt): Path<String>| async move {
-                    if headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        != Some("Bearer test-controller")
-                    {
-                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
-                    }
-                    let turn = crate::background_jobs::controller::stop_turn_query(uri.query())
-                        .unwrap()
-                        .unwrap();
-                    (
-                        StatusCode::OK,
-                        Json(json!({ "attemptId": attempt, "turnId": turn })),
-                    )
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
-        let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "test-node",
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let executor = Executor::for_project_import(directory.path().into());
-        let (attempt, turn) = (crate::config::id(), crate::config::id());
-        let path = format!("/runs/{attempt}?turn={turn}");
-        let command = json!({ "method": "DELETE", "path": path, "body": "" });
-        let response = call_controller(&master, &url, "test-controller", &command, &executor)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.json::<Value>().await.unwrap(),
-            json!({ "attemptId": attempt, "turnId": turn }),
-        );
-        let denied = call_controller(&master, &url, "wrong-controller", &command, &executor)
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            executor
-                .before(&http, &url, "test-node", "DELETE", &path, &[])
-                .await
-                .unwrap()
-                .is_some(),
-            "The exact Stop keeps the native preparation fence",
-        );
-        for query in [
-            "turn=invalid",
-            "arbitrary=1",
-            &format!("turn={turn}&flag=1"),
-        ] {
-            assert!(route("DELETE", &format!("/runs/{attempt}?{query}")).is_err());
-        }
-        assert!(route("POST", &path).is_err());
-        server.abort();
     }
 
     #[tokio::test]
@@ -748,6 +756,67 @@ mod tests {
         assert_eq!(reply["status"], 503);
         assert_eq!(reply["id"], command["id"]);
         assert_eq!(reply["done"], true);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_wait_for_a_refused_native_start_delivers_the_receipt_and_end() {
+        use axum::{Json, Router, body::Body, extract::Path, http::StatusCode, routing::post};
+        let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/internal/nodes/reply",
+                post(move |Json(frame): Json<Value>| async move {
+                    replies.send(frame).unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            )
+            .route(
+                "/runs/{id}/wait",
+                post(move |Path(attempt): Path<String>| async move {
+                    let receipt = json!({
+                        "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                        "NativeStartupRefusal": {
+                            "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                        },
+                    })
+                    .to_string();
+                    let parts = [vec![b' '; 2048], receipt.as_bytes()[..20].to_vec(), receipt.into_bytes().split_off(20)];
+                    Body::from_stream(futures_util::stream::iter(parts.map(Ok::<_, std::io::Error>)))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let master = Master {
+            client: &http,
+            controller: &http,
+            url: &url,
+            token: "test-node",
+        };
+        let data = tempfile::tempdir().unwrap();
+        let executor = Arc::new(Executor::for_project_import(data.path().into()));
+        let attempt = crate::config::id();
+        let command = json!({
+            "id": crate::config::id(), "method": "POST",
+            "path": format!("/runs/{attempt}/wait"), "body": "",
+        });
+        // A refused start has no result to read or upload.
+        forward(&master, &url, "test-controller", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(received.try_recv().unwrap()["status"], 200);
+        let mut bytes = Vec::new();
+        loop {
+            let frame = received.try_recv().unwrap();
+            if frame["done"] == true {
+                break;
+            }
+            bytes.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+        }
+        let receipt = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert!(crate::runner::native_start_refusal(&receipt, &attempt).is_some());
         server.abort();
     }
 
@@ -957,9 +1026,61 @@ mod tests {
             Duration::from_secs(25)
         );
         assert_eq!(
-            controller_timeout("POST", &format!("/disks/{run}/prune"), true),
+            controller_timeout("POST", &format!("/disks/{run}/storage-status"), true),
             Duration::from_secs(25)
         );
+    }
+
+    #[test]
+    fn native_stop_accepts_only_an_exact_turn_query() {
+        let run = crate::config::id();
+        let turn = crate::config::id();
+        let path = format!("/runs/{run}?turn={turn}");
+        assert!(route("DELETE", &path).is_ok());
+        assert!(route("DELETE", &format!("{path}&other=1")).is_err());
+        assert!(route("DELETE", &format!("/runs/{run}?unrelated={turn}")).is_err());
+        assert!(route("POST", &path).is_err());
+        assert_eq!(
+            controller_timeout("DELETE", &path, true),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_stages_the_correct_attempt_stop_and_forwards_its_turn() {
+        use axum::{Json, Router, http::Uri, routing::delete};
+
+        let app = Router::new().route(
+            "/runs/{attempt}",
+            delete(|uri: Uri| async move { Json(json!(uri.query())) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let master = Master {
+            client: &http,
+            controller: &http,
+            url: &url,
+            token: "fixture",
+        };
+        let root = tempfile::tempdir().unwrap();
+        let executor = Executor::for_project_import(root.path().to_owned());
+        let attempt = crate::config::id();
+        let query = format!("turn={}", crate::config::id());
+        let path = format!("/runs/{attempt}?{query}");
+        let gate = executor
+            .before(&http, &url, "fixture", "DELETE", &path, &[])
+            .await
+            .unwrap();
+        assert!(gate.is_some());
+        drop(gate);
+        let command = json!({"method": "DELETE", "path": path, "body": ""});
+        let response = call_controller(&master, &url, "fixture", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(response.json::<String>().await.unwrap(), query);
+        server.abort();
     }
 
     #[test]

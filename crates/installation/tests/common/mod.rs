@@ -148,7 +148,7 @@ pub async fn reconfigure(service: &mut Arc<Service>, change: impl FnOnce(&mut Co
 pub async fn add_run(store: &Store, record: &Value) {
     let record = record.clone();
     store
-        .write(move |db| db.add_run_fixture(&record, None))
+        .write(move |db| db.add_run_fixture(&record))
         .await
         .unwrap();
 }
@@ -316,7 +316,7 @@ impl ChatRunFixture for Service {
         .await?;
         self.chat_tick(&std::collections::HashSet::new()).await?;
         let detail = self.chat_detail(&chat_id).await?;
-        let run = self.store.run(detail["runId"].as_str().unwrap()).await?;
+        let run = self.store.run(&chat_id).await?;
         Ok((detail, run))
     }
 }
@@ -911,10 +911,10 @@ pub async fn save_native_configuration(
 }
 
 /// Complete persisted metadata, with overrides for a behavior exercised by a test.
-pub fn deliverable(run: &str, id: &str, overrides: &Value) -> cairn_contracts::Deliverable {
+pub fn deliverable(chat: &str, id: &str, overrides: &Value) -> cairn_contracts::Deliverable {
     let mut value = serde_json::json!({
         "id": id,
-        "runId": run,
+        "chatId": chat,
         "messageId": null,
         "key": "report",
         "version": 1,
@@ -932,4 +932,31 @@ pub fn deliverable(run: &str, id: &str, overrides: &Value) -> cairn_contracts::D
 
     cairn_installation::store::merge(&mut value, overrides);
     serde_json::from_value(value).unwrap()
+}
+
+pub async fn provider_event(
+    store: &Store,
+    connection: &cairn_installation::plugins::connections::Connection,
+    name: &str,
+    payload: serde_json::Value,
+) {
+    use cairn_installation::{
+        config::{id, now},
+        plugins::queues::Event,
+    };
+    let event = Event {
+        id: id(),
+        instance_id: connection.id.clone(),
+        revision: connection.revision.clone(),
+        name: name.into(),
+        payload,
+        author_id: None,
+        attempts: 0,
+        created_at: now(),
+        next_attempt_at: now(),
+    };
+    store
+        .transaction(move |db| db.save_plugin_event(&event))
+        .await
+        .unwrap();
 }

@@ -6,7 +6,6 @@ function question(id: string, status: ChatSideQuestion['status']): ChatSideQuest
   return {
     id,
     chatId: 'chat-1',
-    runId: 'run-1',
     text: `Question ${id}`,
     quote: '',
     itemId: '',

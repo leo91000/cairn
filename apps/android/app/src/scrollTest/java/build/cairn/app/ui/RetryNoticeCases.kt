@@ -27,9 +27,9 @@ abstract class RetryNoticeCases {
 
     protected open fun capture(name: String) {}
 
-    private fun run(deadline: Long) =
-        Run(
-            id = "retry",
+    private fun execution(deadline: Long) =
+        ConversationExecution(
+            chatId = "retry",
             status = "queued",
             accountWaitReason = "Temporary agent error. Retrying in 30 seconds (attempt 1/3).",
             retry =
@@ -43,17 +43,16 @@ abstract class RetryNoticeCases {
                             message = "Temporary timeout",
                         ),
                 ),
-            taskId = "",
         )
 
-    /** Like CairnApp, the background surface gives the run text its theme colours. */
+    /** Like CairnApp, the background surface gives the text its theme colours. */
     @Composable
-    private fun Notices(run: Run) {
+    private fun Notices(execution: ConversationExecution) {
         CairnTheme {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.safeDrawingPadding()) {
-                    ChatRunWaitingNotice(run, {})
-                    RunWaitingReason(run)
+                    ChatRunWaitingNotice(execution, {})
+                    RunWaitingReason(execution)
                 }
             }
         }
@@ -62,8 +61,8 @@ abstract class RetryNoticeCases {
     @Test
     fun conversationAndRunCountDownWithoutNewEvents() {
         compose.setContent {
-            val run = remember { run(System.currentTimeMillis() + 4000) }
-            Notices(run)
+            val current = remember { execution(System.currentTimeMillis() + 4000) }
+            Notices(current)
         }
         compose.onAllNodesWithTag("recovery-notice").assertCountEquals(2)
         compose.onAllNodesWithText("Reprise 1/5").assertCountEquals(2)
@@ -76,7 +75,7 @@ abstract class RetryNoticeCases {
 
     @Test
     fun noticesFollowRunUpdatesAndKeepOtherWaitReasons() {
-        val current = mutableStateOf(run(System.currentTimeMillis() + 60_000))
+        val current = mutableStateOf(execution(System.currentTimeMillis() + 60_000))
         compose.setContent { Notices(current.value) }
         compose.onAllNodesWithText("Reprise 1/5", substring = true).assertCountEquals(2)
         compose.runOnIdle {
@@ -110,7 +109,7 @@ abstract class RetryNoticeCases {
         var cancelled = 0
         val busy = mutableStateOf(false)
         compose.setContent {
-            val current = remember { run(System.currentTimeMillis() + 80_000) }
+            val current = remember { execution(System.currentTimeMillis() + 80_000) }
             CairnTheme {
                 CompositionLocalProvider(
                     LocalDensity provides Density(LocalDensity.current.density, 1.5f)

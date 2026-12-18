@@ -2,55 +2,29 @@
 //! history (ADR-0075, « Règles de hook » and « Budget du moteur de règles »).
 mod common;
 
-use axum::{body::Body, http::StatusCode};
-use cairn_installation::{
-    auth::{InstallationIdentity, InstallationRole},
-    config::MAIN_AGENT_ID,
-    rules::engine,
-    validation::text,
-};
+use axum::http::StatusCode;
+use cairn_installation::{config::MAIN_AGENT_ID, rules::engine, validation::text};
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
 #[path = "fixtures/plugin_grants.rs"]
 mod fixture;
 
+#[path = "fixtures/hook_rules.rs"]
+mod hooks;
+
+use hooks::{MEMBER, OWNER, granted, queue_on};
+
 use common::agent_fixture::AgentFixture;
 use fixture::{Fixture, contribution, support};
 
-const OWNER: &str = "fixture-owner";
-const MEMBER: &str = "member-account";
-
-async fn call(
-    f: &Fixture,
-    account: &str,
-    method: &str,
-    path: &str,
-    body: Value,
-) -> (StatusCode, Value) {
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let role = if account == OWNER {
-        InstallationRole::Owner
-    } else {
-        InstallationRole::Member
-    };
-    let request = common::request(method, path)
-        .extension(InstallationIdentity::trusted(role, account))
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    (response.status(), common::read_json(response).await)
-}
-
-async fn granted() -> Fixture {
-    let f = Fixture::new().await;
-    f.set(json!([
-        contribution("hook", "message", support()),
-        contribution("tool", "grant_probe_post", support()),
-    ]))
+async fn support_message(f: &Fixture, external: &str, author: &str) {
+    emit(
+        f,
+        external,
+        json!({ "channel": "support", "author": author }),
+    )
     .await;
-    f
 }
 
 /// Queues a hook event as the plugin's transport would, including its engine wake-up.
@@ -63,39 +37,6 @@ async fn emit(f: &Fixture, external: &str, payload: Value) {
 async fn emit_on(f: &Fixture, instance_id: &str, external: &str, payload: Value) {
     queue_on(f, instance_id, external, payload).await;
     f.s.rules.notify_queued();
-}
-
-/// Queues a hook event without waking the engine, as an event left by a failed intake:
-/// only the engine's polling reads it.
-async fn queue_on(f: &Fixture, instance_id: &str, external: &str, payload: Value) {
-    let instance =
-        f.s.store
-            .plugin_instance(instance_id)
-            .await
-            .unwrap()
-            .unwrap();
-    let package = cairn_installation::plugins::registry::active(&f.s, &instance.plugin_id)
-        .await
-        .unwrap();
-    let external = external.to_owned();
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "INSERT INTO plugin_hook_events VALUES(?1,?2,?3,?4,?5,'message',?6,?7)",
-                rusqlite::params![
-                    format!("queued-{external}"),
-                    instance.id,
-                    instance.revision,
-                    package.digest,
-                    external,
-                    payload.to_string(),
-                    cairn_installation::config::now(),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
 }
 
 fn steps(actions: &Value) -> Value {
@@ -128,11 +69,7 @@ fn post(id: &str, f: &Fixture, extra: &Value) -> Value {
 }
 
 async fn rule(f: &Fixture, account: &str, steps: Value, triggerings_per_hour: u32) -> String {
-    let (status, rule) = call(
-        f,
-        account,
-        "POST",
-        "/api/hook-rules",
+    let (status, rule) = f.post(account, "/api/hook-rules",
         json!({
             "definition": {
                 "name": "Engine",
@@ -142,37 +79,122 @@ async fn rule(f: &Fixture, account: &str, steps: Value, triggerings_per_hour: u3
                 "limits": { "triggeringsPerHour": triggerings_per_hour, "conversationsPerHour": 5 },
             },
         }),
-    )
-    .await;
+    ).await;
     assert_eq!(status, StatusCode::OK, "{rule}");
     text(&rule, "id").to_owned()
 }
 
 async fn history(f: &Fixture, account: &str, rule: &str) -> Value {
-    let (status, history) = call(
-        f,
-        account,
-        "GET",
-        &format!("/api/hook-rules/{rule}/triggerings"),
-        Value::Null,
-    )
-    .await;
+    let (status, history) = f
+        .get(account, &format!("/api/hook-rules/{rule}/triggerings"))
+        .await;
     assert_eq!(status, StatusCode::OK, "{history}");
     history
 }
 
 async fn detail(f: &Fixture, account: &str, triggering: &Value) -> Value {
     let id = text(triggering, "id");
-    let (status, detail) = call(
-        f,
-        account,
-        "GET",
-        &format!("/api/hook-rule-triggerings/{id}"),
-        Value::Null,
-    )
-    .await;
+    let (status, detail) = f
+        .get(account, &format!("/api/hook-rule-triggerings/{id}"))
+        .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     detail
+}
+
+#[tokio::test]
+async fn history_reads_imported_terminal_triggerings() {
+    let f = granted().await;
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 60).await;
+    support_message(&f, "recent", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+
+    let id = rule.clone();
+    f.s.store.transaction(move |db| {
+        db.0.execute(
+            "INSERT INTO hook_rule_triggerings( \
+             id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,verify,created_at,updated_at,finished_at) \
+             VALUES(?1,?2,1,'legacy','{}','stopped','{}',0,1,0,0,1,2,2)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), id],
+        )?;
+        Ok(())
+    }).await.unwrap();
+
+    let listed = history(&f, OWNER, &rule).await;
+    let rows = listed["triggerings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["status"], "completed");
+    assert_eq!(rows[1]["status"], "stopped");
+    assert_eq!(detail(&f, OWNER, &rows[1]).await["actions"], 1);
+}
+
+#[tokio::test]
+async fn history_ignores_execution_state_and_isolates_unreadable_records() {
+    let f = granted().await;
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 60).await;
+    support_message(&f, "recent", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+
+    let id = rule.clone();
+    f.s.store.transaction(move |db| {
+        db.0.execute(
+            r#"UPDATE hook_rule_triggerings SET cursor='{"frames":false}',pending='{}' WHERE rule_id=?"#,
+            [&id],
+        )?;
+        db.0.execute(
+            "INSERT INTO hook_rule_steps(triggering_id,position,node_id,label,kind,status,attempts,started_at) \
+             SELECT id,2,'broken','Broken','wait','failed',4294967296,1 FROM hook_rule_triggerings WHERE rule_id=?",
+            [&id],
+        )?;
+
+        // A broken definition cannot authorize details. A broken ID cannot identify a
+        // triggering at all. Neither should displace readable rows from the page.
+        db.0.execute(
+            "INSERT INTO hook_rule_versions(rule_id,version,definition,saved_by,source,native_grant,saved_at) \
+             VALUES(?1,2,'{}','owner','app','{}',1)",
+            [&id],
+        )?;
+        for at in 1..=51 {
+            let triggering = if at == 3 {
+                "broken".to_owned()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            };
+            let version = if at == 51 { 2 } else { 1 };
+            db.0.execute(
+                "INSERT INTO hook_rule_triggerings( \
+                 id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,verify,error,created_at,updated_at,finished_at) \
+                 VALUES(?1,?2,?3,?1,'{}','failed','{}',0,1,0,0,'private',?4,?4,?4)",
+                rusqlite::params![triggering, id, version, at],
+            )?;
+        }
+        Ok(())
+    }).await.unwrap();
+
+    let listed = history(&f, OWNER, &rule).await;
+    let rows = listed["triggerings"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    let recent = detail(&f, OWNER, &rows[0]).await;
+    assert_eq!(recent["event"]["payload"]["author"], "alice");
+    assert_eq!(recent["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(recent["steps"][0]["nodeId"], "remember");
+    assert_eq!(rows[1]["detailsVisible"], false);
+    assert!(rows[1]["error"].is_null());
+    let locked = detail(&f, OWNER, &rows[1]).await;
+    assert!(locked["event"].is_null() && locked["steps"].is_null() && locked["error"].is_null());
+    assert_eq!(rows[2]["error"], "private");
+    assert_eq!(rows[49]["createdAt"], 2);
+
+    let cursor = text(&listed, "nextCursor");
+    let (status, page) = f
+        .get(
+            OWNER,
+            &format!("/api/hook-rules/{rule}/triggerings?cursor={cursor}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["triggerings"].as_array().unwrap().len(), 1);
+    assert_eq!(page["triggerings"][0]["createdAt"], 1);
+    assert!(page["nextCursor"].is_null());
 }
 
 #[tokio::test]
@@ -198,12 +220,7 @@ async fn an_event_calls_the_tool_remembers_a_value_and_resumes_after_a_wait() {
     )
     .await;
 
-    emit(
-        &f,
-        "event-1",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "event-1", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
     let listed = history(&f, OWNER, &rule).await;
@@ -253,12 +270,7 @@ async fn an_event_calls_the_tool_remembers_a_value_and_resumes_after_a_wait() {
     }
 
     // An event read again after a stop, before its acknowledgement, is not triggered twice.
-    emit(
-        &f,
-        "event-1",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "event-1", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 2);
 }
@@ -269,12 +281,7 @@ async fn strangers_uncovered_resources_and_blocked_rules_cause_no_effect() {
     let rule = rule(&f, OWNER, steps(&json!([post("post", &f, &json!({}))])), 60).await;
 
     // An author the tree does not accept ends without effect and is only counted.
-    emit(
-        &f,
-        "stranger",
-        json!({ "channel": "support", "author": "mallory" }),
-    )
-    .await;
+    support_message(&f, "stranger", "mallory").await;
     // A payload outside the execution agent's hook grant is never delivered.
     emit(
         &f,
@@ -289,31 +296,14 @@ async fn strangers_uncovered_resources_and_blocked_rules_cause_no_effect() {
     assert_eq!(listed["withoutEffect"], 1);
 
     let path = format!("/api/hook-rules/{rule}/enabled");
-    call(
-        &f,
-        OWNER,
-        "POST",
-        &path,
-        json!({ "ruleId": rule, "enabled": false }),
-    )
-    .await;
-    emit(
-        &f,
-        "disabled",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    f.post(OWNER, &path, json!({ "ruleId": rule, "enabled": false }))
+        .await;
+    support_message(&f, "disabled", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     // Dropped events do not wait for the rule to come back.
-    call(
-        &f,
-        OWNER,
-        "POST",
-        &path,
-        json!({ "ruleId": rule, "enabled": true }),
-    )
-    .await;
+    f.post(OWNER, &path, json!({ "ruleId": rule, "enabled": true }))
+        .await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
 }
@@ -322,29 +312,12 @@ async fn strangers_uncovered_resources_and_blocked_rules_cause_no_effect() {
 async fn the_hourly_cap_suspends_the_rule_and_tells_its_creator() {
     let f = granted().await;
     let rule = rule(&f, OWNER, steps(&json!([post("post", &f, &json!({}))])), 1).await;
-    emit(
-        &f,
-        "first",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
-    emit(
-        &f,
-        "second",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "first", "alice").await;
+    support_message(&f, "second", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
 
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert_eq!(current["blocks"][0]["kind"], "budgetExhausted", "{current}");
     let listed = history(&f, OWNER, &rule).await;
     let statuses = listed["triggerings"]
@@ -364,39 +337,21 @@ async fn the_hourly_cap_suspends_the_rule_and_tells_its_creator() {
     );
 
     // Suspended, the rule receives nothing until its creator or the owner resumes it.
-    emit(
-        &f,
-        "third",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "third", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/hook-rules/{rule}/budget"),
-        json!({ "ruleId": rule }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{rule}/budget"),
+            json!({ "ruleId": rule }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
-    emit(
-        &f,
-        "after-reset",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "after-reset", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 2);
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert!(
         current["blocks"].as_array().unwrap().is_empty(),
         "{current}"
@@ -420,12 +375,7 @@ async fn refused_actions_retry_alone_and_interrupted_ones_never_replay() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "retry",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "retry", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     assert_eq!(listed["triggerings"][0]["status"], "retrying", "{listed}");
@@ -454,12 +404,7 @@ async fn refused_actions_retry_alone_and_interrupted_ones_never_replay() {
     assert_eq!(calls, 3);
 
     // An action in flight when Cairn stopped stays ambiguous.
-    emit(
-        &f,
-        "interrupted",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "interrupted", "alice").await;
     let id = rule.clone();
     f.s.store
         .transaction(move |db| {
@@ -472,14 +417,12 @@ async fn refused_actions_retry_alone_and_interrupted_ones_never_replay() {
         .await
         .unwrap();
     engine::tick(&f.s).await.unwrap();
-    let (_, lost) = call(
-        &f,
-        OWNER,
-        "GET",
-        "/api/hook-rule-triggerings/00000000-0000-4000-8000-0000000000aa",
-        Value::Null,
-    )
-    .await;
+    let (_, lost) = f
+        .get(
+            OWNER,
+            "/api/hook-rule-triggerings/00000000-0000-4000-8000-0000000000aa",
+        )
+        .await;
     assert_eq!(lost["status"], "failed", "{lost}");
     assert!(
         lost["error"]
@@ -507,12 +450,7 @@ async fn members_triggerings_need_their_membership_and_hide_details_from_others(
         60,
     )
     .await;
-    emit(
-        &f,
-        "member",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "member", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
 
@@ -528,10 +466,8 @@ async fn members_triggerings_need_their_membership_and_hide_details_from_others(
     assert!(detail(&f, OWNER, triggering).await["steps"].is_array());
 
     // Disabling stops its waiting triggerings at once.
-    call(
-        &f,
+    f.post(
         MEMBER,
-        "POST",
         &format!("/api/hook-rules/{rule}/enabled"),
         json!({ "ruleId": rule, "enabled": false }),
     )
@@ -557,12 +493,7 @@ async fn a_service_retry_delay_longer_than_an_hour_is_respected() {
     )
     .await;
     let before = cairn_installation::config::now();
-    emit(
-        &f,
-        "long-retry",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "long-retry", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     let triggering = &listed["triggerings"][0];
@@ -588,12 +519,7 @@ async fn plugin_tools_receive_only_the_agents_public_identity() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "identity",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "identity", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     let detail = detail(&f, OWNER, &listed["triggerings"][0]).await;
@@ -625,24 +551,16 @@ async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
         json!([contribution("hook", "message", support())]),
     )
     .await;
-    let (_, source) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{quiet}"),
-        Value::Null,
-    )
-    .await;
+    let (_, source) = f.get(OWNER, &format!("/api/hook-rules/{quiet}")).await;
     let mut definition = source["definition"].clone();
     definition["executionAgentId"] = agent_id.into();
-    let (status, other) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules",
-        json!({ "definition": definition }),
-    )
-    .await;
+    let (status, other) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{other}");
 
     // Unknown resources make the restricted listener defer, while the broad grant
@@ -708,10 +626,8 @@ async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
             .await
             .unwrap();
     assert_eq!(pending, 71);
-    call(
-        &f,
+    f.post(
         OWNER,
-        "POST",
         &format!("/api/hook-rules/{restricted}/enabled"),
         json!({ "ruleId": restricted, "enabled": false }),
     )
@@ -728,10 +644,8 @@ async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
             .await
             .unwrap();
     assert_eq!(pending, 0);
-    call(
-        &f,
+    f.post(
         OWNER,
-        "POST",
         &format!("/api/hook-rules/{restricted}/enabled"),
         json!({ "ruleId": restricted, "enabled": true }),
     )
@@ -750,12 +664,7 @@ async fn slow_tools_do_not_hold_up_new_hook_intake_or_other_executor_slots() {
     let f = granted().await;
     rule(&f, OWNER, steps(&json!([post("post", &f, &json!({}))])), 60).await;
     f.pause.store(true, Ordering::SeqCst);
-    emit(
-        &f,
-        "slow",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "slow", "alice").await;
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
     tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
@@ -768,12 +677,7 @@ async fn slow_tools_do_not_hold_up_new_hook_intake_or_other_executor_slots() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "new",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "new", "alice").await;
     let progressed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while f.posts.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -829,22 +733,10 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
             .await
             .unwrap();
     assert_eq!(retained, (200, 250, 0));
-    emit(
-        &f,
-        "over-cap",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "over-cap", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert_eq!(current["blocks"][0]["kind"], "budgetExhausted");
 }
 
@@ -914,12 +806,7 @@ async fn a_member_retry_waits_for_fresh_membership_before_it_calls_the_tool() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "member-retry",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "member-retry", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(
         history(&f, OWNER, &rule).await["triggerings"][0]["status"],
@@ -987,12 +874,7 @@ async fn an_unreadable_rule_does_not_block_other_listeners() {
         })
         .await
         .unwrap();
-    emit(
-        &f,
-        "valid-listener",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "valid-listener", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1031,12 +913,7 @@ async fn absent_optional_payload_aliases_are_null_in_conditions_and_templates() 
         "then": [post("post", &f, &json!({ "author": { "type": "template", "text": "discord:{{thread}}" } }))],
         "otherwise": [],
     }]), 60).await;
-    emit(
-        &f,
-        "without-thread",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "without-thread", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     let detail = detail(&f, OWNER, &listed["triggerings"][0]).await;
@@ -1057,38 +934,20 @@ async fn absent_optional_payload_aliases_are_null_in_conditions_and_templates() 
 async fn lifting_a_non_exhausted_budget_does_not_reset_the_hourly_count() {
     let f = granted().await;
     let rule = rule(&f, OWNER, steps(&json!([post("post", &f, &json!({}))])), 1).await;
-    emit(
-        &f,
-        "first-budget",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "first-budget", "alice").await;
     engine::tick(&f.s).await.unwrap();
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/hook-rules/{rule}/budget"),
-        json!({ "ruleId": rule }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{rule}/budget"),
+            json!({ "ruleId": rule }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
-    emit(
-        &f,
-        "second-budget",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "second-budget", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert_eq!(current["blocks"][0]["kind"], "budgetExhausted");
 }
 
@@ -1113,14 +972,9 @@ async fn resuming_a_rule_does_not_revive_triggerings_stopped_during_a_tool_call(
         for state in [blocked, resumed] {
             let mut body = json!({ "ruleId": rule });
             body[field] = json!(state);
-            let (status, response) = call(
-                &f,
-                OWNER,
-                "POST",
-                &format!("/api/hook-rules/{rule}/{endpoint}"),
-                body,
-            )
-            .await;
+            let (status, response) = f
+                .post(OWNER, &format!("/api/hook-rules/{rule}/{endpoint}"), body)
+                .await;
             assert_eq!(status, StatusCode::OK, "{response}");
             assert_eq!(
                 history(&f, OWNER, &rule).await["triggerings"][0]["status"],
@@ -1134,12 +988,7 @@ async fn resuming_a_rule_does_not_revive_triggerings_stopped_during_a_tool_call(
         let stopped = detail(&f, OWNER, &listed["triggerings"][0]).await;
         assert_eq!(stopped["status"], "stopped");
         assert_eq!(stopped["steps"][0]["status"], "completed");
-        emit(
-            &f,
-            "new-after-resume",
-            json!({ "channel": "support", "author": "alice" }),
-        )
-        .await;
+        support_message(&f, "new-after-resume", "alice").await;
         engine::tick(&f.s).await.unwrap();
         assert_eq!(f.posts.load(Ordering::SeqCst), 3);
     }
@@ -1159,14 +1008,7 @@ async fn deleting_a_rule_during_a_tool_call_removes_its_history_and_prevents_the
     )
     .await;
     let worker = hold_first_tool(&f, "delete-running").await;
-    let (status, deleted) = call(
-        &f,
-        OWNER,
-        "DELETE",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (status, deleted) = f.delete(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     f.release.notify_one();
     worker.await.unwrap().unwrap();
@@ -1202,12 +1044,7 @@ async fn old_versions_stop_when_their_creators_access_is_lost_even_after_an_edit
         60,
     )
     .await;
-    emit(
-        &f,
-        "old-version",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "old-version", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let old = history(&f, OWNER, &rule).await["triggerings"][0].clone();
     assert_eq!(old["status"], "waiting");
@@ -1226,25 +1063,24 @@ async fn old_versions_stop_when_their_creators_access_is_lost_even_after_an_edit
     )
     .await;
     let path = format!("/api/hook-rules/{rule}");
-    let (_, current) = call(&f, MEMBER, "GET", &path, Value::Null).await;
+    let (_, current) = f.get(MEMBER, &path).await;
     let mut definition = current["definition"].clone();
     definition["executionAgentId"] = agent_id.into();
-    let (status, edited) = call(
-        &f,
-        MEMBER,
-        "PUT",
-        &path,
-        json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
-    )
-    .await;
+    let (status, edited) = f
+        .put(
+            MEMBER,
+            &path,
+            json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     assert_eq!(edited["version"], 2);
     let access = format!("/api/agents/{MAIN_AGENT_ID}/accounts/{MEMBER}");
-    let (status, response) = call(&f, OWNER, "DELETE", &access, Value::Null).await;
+    let (status, response) = f.delete(OWNER, &access).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     engine::tick(&f.s).await.unwrap();
     assert_eq!(detail(&f, OWNER, &old).await["status"], "stopped");
-    let (status, _) = call(&f, OWNER, "PUT", &access, json!({})).await;
+    let (status, _) = f.put(OWNER, &access, json!({})).await;
     assert_eq!(status, StatusCode::OK);
     engine::tick(&f.s).await.unwrap();
     assert_eq!(detail(&f, OWNER, &old).await["status"], "stopped");
@@ -1262,12 +1098,7 @@ async fn the_end_of_a_creators_membership_stops_waiting_work() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "membership-end",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "membership-end", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(
         history(&f, OWNER, &rule).await["triggerings"][0]["status"],
@@ -1279,14 +1110,7 @@ async fn the_end_of_a_creators_membership_stops_waiting_work() {
         history(&f, OWNER, &rule).await["triggerings"][0]["status"],
         "stopped"
     );
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert!(
         current["blocks"]
             .as_array()
@@ -1317,12 +1141,7 @@ async fn a_claim_error_does_not_abort_another_triggerings_in_flight_tool() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "wait-before-fault",
-        json!({ "channel": "support", "author": "bob" }),
-    )
-    .await;
+    support_message(&f, "wait-before-fault", "bob").await;
     engine::tick(&f.s).await.unwrap();
     let worker = hold_first_tool(&f, "slow-during-fault").await;
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
@@ -1411,7 +1230,17 @@ async fn has_seen(f: &Fixture, rule: &str) -> bool {
 
 #[tokio::test]
 async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
-    let f = Fixture::new().await;
+    use std::sync::Arc;
+
+    let mut f = Fixture::new().await;
+    // The Luau worker runs in another process with its own wall clock.
+    // Keep its deadline beyond the watchdog for this fixture alone.
+    let mut plugins = cairn_installation::plugins::Plugins::default();
+    plugins.host = plugins.host.with_deadline(Duration::from_secs(120));
+    plugins.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    plugins.route_http_to(Some(f.http_origin.clone()));
+    Arc::make_mut(&mut f.s).plugins = Arc::new(plugins);
+
     f.marker("live-parent").await;
     let other = common::save_plugin(
         &f.s,
@@ -1443,36 +1272,27 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
         json!([contribution("hook", "message", support())]),
     )
     .await;
-    let (_, source) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{fast}"),
-        Value::Null,
-    )
-    .await;
+    let (_, source) = f.get(OWNER, &format!("/api/hook-rules/{fast}")).await;
     let mut slow_definition = source["definition"].clone();
     slow_definition["executionAgentId"] = agent_id.into();
-    let (status, response) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules",
-        json!({ "definition": slow_definition }),
-    )
-    .await;
+    let (status, response) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": slow_definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let slow = text(&response, "id").to_owned();
     let mut other_definition = source["definition"].clone();
     other_definition["trigger"]["instanceId"] = other_id.into();
-    let (status, other_rule) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules",
-        json!({ "definition": other_definition }),
-    )
-    .await;
+    let (status, other_rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": other_definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{other_rule}");
     let other_rule = text(&other_rule, "id");
     f.pause.store(true, Ordering::SeqCst);
@@ -1482,25 +1302,40 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
         json!({ "channel": "support", "thread": "support-thread", "author": "alice" }),
     )
     .await;
+
+    // Keep the resolver's timeout frozen through real SQLite I/O. The blocking
+    // task prevents Tokio from auto-advancing and bounds the hold in wall time.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let mut watchdog = tokio::task::spawn_blocking(move || {
+        let _ = hold_clock.recv_timeout(Duration::from_secs(90));
+    });
+    tokio::time::pause();
+
+    let mut changes = f.s.store.subscribe();
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
-        .await
-        .unwrap();
-    emit_on(
-        &f,
-        other_id,
-        "new-instance",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
-    let progress = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+
+    let progress = async {
+        f.entered.notified().await;
+        emit_on(
+            &f,
+            other_id,
+            "new-instance",
+            json!({ "channel": "support", "author": "alice" }),
+        )
+        .await;
+
         while !has_seen(&f, &fast).await || !has_seen(&f, other_rule).await {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            changes.changed().await.unwrap();
         }
-    })
-    .await;
-    let later_events = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    };
+    tokio::select! {
+        biased;
+        _ = &mut watchdog => panic!("Timed out waiting for independent listeners during resolution."),
+        () = progress => {}
+    }
+
+    let later_events = async {
         for batch in 0..2 {
             for index in 0..30 {
                 emit(
@@ -1510,6 +1345,7 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
                 )
                 .await;
             }
+
             loop {
                 let queued =
                     f.s.store
@@ -1525,21 +1361,21 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
                 if queued == 0 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                changes.changed().await.unwrap();
             }
         }
-    })
-    .await;
+    };
+    tokio::select! {
+        biased;
+        _ = &mut watchdog => panic!("Timed out queuing and draining later events during resolution."),
+        () = later_events => {}
+    }
+
     f.release.notify_one();
+    tokio::time::resume();
+    drop(release_clock);
+    watchdog.await.unwrap();
     worker.await.unwrap().unwrap();
-    assert!(
-        later_events.is_ok(),
-        "A resolver held later same-instance events in the shared queue."
-    );
-    assert!(
-        progress.is_ok(),
-        "Resource resolution held up independent rule work."
-    );
 
     // The held resolution admitted its event with the only resolver call, after the
     // release: the resolution timeout never ended the hold while both batches drained.
@@ -1580,23 +1416,9 @@ async fn a_continuous_flow_of_completions_does_not_postpone_reading_the_queues()
         200,
     )
     .await;
-    let late = rule(
-        &f,
-        OWNER,
-        json!([{
-            "type": "if",
-            "id": "late",
-            "condition": { "type": "formula", "expression": "author == \"late\"" },
-            "then": [remember_seen()],
-            "otherwise": [],
-        }]),
-        200,
-    )
-    .await;
     // Every post waits for the test to release it, one completion at a time.
     f.hold_posts.store(true, Ordering::SeqCst);
     let flow = 20;
-    // No wakeup is left for the late event to ride on: the pass reads every queue first.
     for index in 0..flow {
         queue_on(
             &f,
@@ -1606,35 +1428,69 @@ async fn a_continuous_flow_of_completions_does_not_postpone_reading_the_queues()
         )
         .await;
     }
+    // Keep Tokio from advancing time on its own while the fixture waits for real
+    // I/O. The same blocking task puts a wall-clock bound on the paused section.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let mut watchdog = tokio::task::spawn_blocking(move || {
+        let _ = hold_clock.recv_timeout(Duration::from_secs(90));
+    });
+    tokio::time::pause();
+
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
-        .await
-        .unwrap();
-    queue_on(
-        &f,
-        &f.instance,
-        "late",
-        json!({ "channel": "support", "author": "late" }),
-    )
-    .await;
-    let mut released = 0;
-    while released < flow && !has_seen(&f, &late).await {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        f.release.notify_one();
-        released += 1;
-    }
-    let seen_during_flow = has_seen(&f, &late).await;
+    let observe_flow = async {
+        f.entered.notified().await;
+
+        // The first post proves intake already read this instance. Queue
+        // the late event without a wakeup so it depends on polling.
+        queue_on(
+            &f,
+            &f.instance,
+            "late",
+            json!({ "channel": "support", "author": "late" }),
+        )
+        .await;
+
+        for _ in 1..flow {
+            tokio::time::advance(Duration::from_millis(300)).await;
+            f.release.notify_one();
+            f.entered.notified().await;
+
+            // Intake acknowledges the transport event before per-rule
+            // resolution and execution of the earlier events can finish.
+            let queued =
+                f.s.store
+                    .read(|db| {
+                        Ok(db.0.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM plugin_hook_events WHERE id='queued-late')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                    })
+                    .await
+                    .unwrap();
+            if !queued {
+                return true;
+            }
+        }
+        false
+    };
+    let read_during_flow = tokio::select! {
+        biased;
+        _ = &mut watchdog => panic!("The completion flow timed out."),
+        read = observe_flow => read,
+    };
+
+    tokio::time::resume();
+    drop(release_clock);
+    watchdog.await.unwrap();
     f.hold_posts.store(false, Ordering::SeqCst);
-    while f.posts.load(Ordering::SeqCst) > released {
-        f.release.notify_one();
-        released += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    f.release.notify_one();
     worker.await.unwrap().unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), flow);
     assert!(
-        seen_during_flow,
-        "Completions every 300 ms postponed reading the queue past the flow."
+        read_during_flow,
+        "The late event was still queued after all but the last tool call had completed."
     );
 }
 
@@ -1643,12 +1499,7 @@ async fn transient_delivery_resolution_is_backed_off() {
     let f = granted().await;
     f.marker("resolver-unavailable").await;
     let rule = rule(&f, OWNER, json!([remember_seen()]), 60).await;
-    emit(
-        &f,
-        "unavailable",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "unavailable", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let attempts = f.posts.load(Ordering::SeqCst);
     assert!(attempts > 0);
@@ -1657,17 +1508,16 @@ async fn transient_delivery_resolution_is_backed_off() {
     let waiting = history(&f, OWNER, &rule).await;
     assert!(waiting["triggerings"].as_array().unwrap().is_empty());
     let path = format!("/api/hook-rules/{rule}");
-    let (_, current) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, current) = f.get(OWNER, &path).await;
     let mut definition = current["definition"].clone();
     definition["steps"][0]["action"]["name"] = "replacement".into();
-    let (status, edited) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &path,
-        json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
-    )
-    .await;
+    let (status, edited) = f
+        .put(
+            OWNER,
+            &path,
+            json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     // Simulate remote resolver recovery while preserving the instance revision.
     let mut connection =
@@ -1705,12 +1555,7 @@ async fn transient_delivery_resolution_is_backed_off() {
             .unwrap();
     assert_eq!(pending, 0);
     f.marker("resolver-unavailable").await;
-    emit(
-        &f,
-        "expired-admission",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "expired-admission", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let attempts = f.posts.load(Ordering::SeqCst);
     f.s.store
@@ -1812,12 +1657,7 @@ async fn reported_plugin_failures_stop_the_tree_and_only_confirmed_retries_wait(
         )
         .await;
         let at = cairn_installation::config::now();
-        emit(
-            &f,
-            "reported-failure",
-            json!({ "channel": "support", "author": "alice" }),
-        )
-        .await;
+        support_message(&f, "reported-failure", "alice").await;
         engine::tick(&f.s).await.unwrap();
         let listed = history(&f, OWNER, &rule).await;
         let result = detail(&f, OWNER, &listed["triggerings"][0]).await;
@@ -1843,12 +1683,7 @@ async fn ignored_member_events_do_not_fill_waiting_slots_during_a_membership_out
     )
     .await;
     common::relay_fixture::authority_unavailable(&f.s, true).await;
-    emit(
-        &f,
-        "ignored-during-outage",
-        json!({ "channel": "support", "author": "bob" }),
-    )
-    .await;
+    support_message(&f, "ignored-during-outage", "bob").await;
     let restarted = cairn_installation::service::Service::new(f.s.config.clone())
         .await
         .unwrap();
@@ -1881,12 +1716,7 @@ async fn a_short_wait_rechecks_membership_without_restarting_the_service() {
         60,
     )
     .await;
-    emit(
-        &f,
-        "fresh-on-resume",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "fresh-on-resume", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
     common::relay_fixture::remove_member(&f.s, MEMBER).await;
@@ -2137,10 +1967,10 @@ async fn remembered_values_are_bounded_across_rule_versions_and_can_be_reduced()
     for batch in 0..3 {
         if batch > 0 {
             let path = format!("/api/hook-rules/{rule}");
-            let (_, current) = call(&f, OWNER, "GET", &path, Value::Null).await;
+            let (_, current) = f.get(OWNER, &path).await;
             let mut definition = current["definition"].clone();
             definition["steps"] = stores(batch * 6);
-            let (status, edited) = call(&f, OWNER, "PUT", &path, json!({ "ruleId": rule, "revision": current["revision"], "definition": definition })).await;
+            let (status, edited) = f.put(OWNER, &path, json!({ "ruleId": rule, "revision": current["revision"], "definition": definition })).await;
             assert_eq!(status, StatusCode::OK, "{edited}");
         }
         emit(
@@ -2173,7 +2003,7 @@ async fn remembered_values_are_bounded_across_rule_versions_and_can_be_reduced()
             .contains("remembered values exceed")
     );
     let path = format!("/api/hook-rules/{rule}");
-    let (_, current) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, current) = f.get(OWNER, &path).await;
     let mut definition = current["definition"].clone();
     definition["steps"] = json!([{
         "type": "action", "id": "reduce",
@@ -2182,21 +2012,15 @@ async fn remembered_values_are_bounded_across_rule_versions_and_can_be_reduced()
             "value": { "type": "literal", "value": "small" },
         },
     }]);
-    let (status, edited) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &path,
-        json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
-    )
-    .await;
+    let (status, edited) = f
+        .put(
+            OWNER,
+            &path,
+            json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
-    emit(
-        &f,
-        "reduce-state",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "reduce-state", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(
         history(&f, OWNER, &rule).await["triggerings"][0]["status"],
@@ -2280,12 +2104,7 @@ async fn a_full_rule_refuses_only_its_delivery_without_calling_the_resolver() {
         }
         Ok(())
     }).await.unwrap();
-    emit(
-        &f,
-        "capacity-refusal",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "capacity-refusal", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     let result = history(&f, OWNER, &rule).await;
@@ -2355,12 +2174,7 @@ async fn failed_conditions_without_actions_are_counted_without_displacing_histor
         60,
     )
     .await;
-    emit(
-        &f,
-        "bad-condition",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "bad-condition", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     assert!(
@@ -2405,7 +2219,7 @@ async fn refused_first_value_stores_leave_the_hourly_budget_available() {
     );
     assert_eq!(listed["withoutEffect"], 2);
     let path = format!("/api/hook-rules/{rule}");
-    let (_, current) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, current) = f.get(OWNER, &path).await;
     assert!(
         current["blocks"].as_array().unwrap().is_empty(),
         "{current}"
@@ -2416,21 +2230,15 @@ async fn refused_first_value_stores_leave_the_hourly_budget_available() {
     // this hour's first action: the refused stores consumed no hourly allowance.
     let mut definition = current["definition"].clone();
     definition["steps"][0]["action"]["name"] = "slot0".into();
-    let (status, edited) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &path,
-        json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
-    )
-    .await;
+    let (status, edited) = f
+        .put(
+            OWNER,
+            &path,
+            json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
-    emit(
-        &f,
-        "reduced-values",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "reduced-values", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     assert_eq!(listed["triggerings"].as_array().unwrap().len(), 1);
@@ -2482,12 +2290,7 @@ async fn old_transport_events_get_a_fresh_admission_window_and_expiry_is_counted
     let f = granted().await;
     f.marker("resolver-unavailable").await;
     let rule = rule(&f, OWNER, json!([remember_seen()]), 60).await;
-    emit(
-        &f,
-        "old-transport",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "old-transport", "alice").await;
     f.s.store
         .transaction(|db| {
             db.0.execute(
@@ -2629,12 +2432,7 @@ async fn one_rules_slow_burst_leaves_an_executor_for_another_rule() {
         200,
     )
     .await;
-    emit(
-        &f,
-        "fast-behind-burst",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
+    support_message(&f, "fast-behind-burst", "alice").await;
     let progress = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if history(&f, OWNER, &fast).await["triggerings"]
@@ -2688,24 +2486,16 @@ async fn large_unresolved_events_obey_the_per_rule_byte_budget() {
         json!([contribution("hook", "message", support())]),
     )
     .await;
-    let (_, source) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{fast}"),
-        Value::Null,
-    )
-    .await;
+    let (_, source) = f.get(OWNER, &format!("/api/hook-rules/{fast}")).await;
     let mut definition = source["definition"].clone();
     definition["executionAgentId"] = agent_id.into();
-    let (status, slow) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules",
-        json!({ "definition": definition }),
-    )
-    .await;
+    let (status, slow) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{slow}");
     let slow = text(&slow, "id").to_owned();
     for batch in 0..4 {
@@ -2744,4 +2534,410 @@ async fn large_unresolved_events_obey_the_per_rule_byte_budget() {
             .await
             .unwrap();
     assert_eq!(queued, 0);
+}
+
+#[tokio::test]
+async fn handler_runs_on_events_and_replays_completed_calls_through_a_wait() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = r#"
+        if (payload.author !== 'alice') return
+        if (performance.timeOrigin !== now || performance.now() !== 0) throw new Error('Unstable clock')
+        if (payload.result.id !== '9007199254740993') throw new Error('Rounded event ID')
+        for (const invalid of [
+            () => cairn.storeValue('sender', 'secret', null),
+            () => cairn.storeValue('sender', 'secret', payload.key),
+            () => cairn.startAgent({prompt:'never',key:'test',ifBound:'steer',deduplicationKey:null}),
+            () => cairn.storeValue('large', 9007199254740993),
+            () => cairn.storeValue('metric', JSON.rawJSON('1e400')),
+            () => cairn.storeValue('nested', { id: JSON.rawJSON('9007199254740993') }),
+        ]) {
+            let rejected = false
+            try { await invalid() } catch { rejected = true }
+            if (!rejected) throw new Error('Unsafe call')
+        }
+        for (const bad of [NaN, Infinity, -Infinity]) {
+            let rejected = false
+            try {
+                await cairn.startAgent({prompt:'never',key:'test',ifBound:'steer',deduplicationKey:bad})
+            } catch (error) {
+                rejected = error.message.includes('finite')
+            }
+            if (!rejected) throw new Error('Invalid argument accepted')
+        }
+        const send = async author => cairn.callTool(event.instanceId, 'grant_probe_post', {channel: payload.channel, author})
+        const reply = await send(payload.author)
+        for (const name of ['last', 'lastAgain']) {
+            await cairn.storeValue(name, {status:reply.status, previous:values.last ?? null})
+        }
+        await cairn.wait(1)
+        await send('after')
+    "#;
+    let definition = json!({
+        "name": "Handler",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [{ "instanceId": f.instance, "tool": "grant_probe_post" }] },
+        "code": source,
+        "steps": [],
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let mut invalid = definition.clone();
+    invalid["handler"]["startAgentId"] = json!(uuid::Uuid::new_v4());
+    let (_, validation) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "definition": invalid }),
+        )
+        .await;
+    assert_eq!(
+        validation["problems"][0]["path"], "/handler/startAgentId",
+        "{validation}"
+    );
+    let request = json!({ "definition": definition });
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (endpoint, bearer) in [
+        ("/mcp", reader.as_str()),
+        ("/mcp-installation", f.bearer.as_str()),
+    ] {
+        let response = f
+            .mcp(endpoint, bearer, "validate_hook_rule", request.clone())
+            .await;
+        assert_eq!(
+            hooks::mcp_result(&response)["definition"]["code"],
+            source,
+            "{response}"
+        );
+    }
+    let (status, saved) = f.post(OWNER, "/api/hook-rules", request).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+    support_message(&f, "ignored", "bob").await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+    emit(
+        &f,
+        "accepted",
+        json!({
+            "channel": "support", "author": "alice", "result": { "id": 9_007_199_254_740_993_u64 },
+        }),
+    )
+    .await;
+    engine::tick(&f.s).await.unwrap();
+    let listed = history(&f, OWNER, rule).await;
+    let triggering = &listed["triggerings"][0];
+    assert_eq!(triggering["status"], "waiting", "{listed}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine::tick(&f.s).await.unwrap();
+    let detail = detail(&f, OWNER, triggering).await;
+    assert_eq!(detail["status"], "completed", "{detail}");
+    assert_eq!(detail["actions"], 5);
+    assert_eq!(
+        detail["steps"][2]["result"],
+        json!({ "status": 200, "previous": null })
+    );
+    assert_eq!(detail["steps"][4]["input"]["author"], "after");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn handler_checks_the_current_rule_value_after_a_newer_event_takes_over() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let definition = json!({
+        "name": "Latest scan",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": r#"
+            await cairn.storeValue('activeScan', event.id)
+            if (payload.author === 'bob') return
+            if (!await cairn.valueEquals('activeScan', event.id)) throw new Error('Missing write')
+            await cairn.wait(60)
+            if (values.activeScan !== undefined) throw new Error('Snapshot changed')
+            if (!await cairn.valueEquals('activeScan', event.id)) return
+            await cairn.storeValue('cursor', 'stale')
+        "#,
+        "steps": [],
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+
+    support_message(&f, "first", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    let listed = history(&f, OWNER, rule).await;
+    let first = &listed["triggerings"][0];
+    assert_eq!(first["status"], "waiting", "{listed}");
+
+    support_message(&f, "second", "bob").await;
+    engine::tick(&f.s).await.unwrap();
+    f.s.store
+        .write(|db| {
+            db.0.execute(
+                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='waiting'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    engine::tick(&f.s).await.unwrap();
+    let finished = detail(&f, OWNER, first).await;
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(finished["actions"], 2, "{finished}");
+}
+
+#[tokio::test]
+async fn handler_compares_converted_values_as_javascript_sees_them() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 30).await;
+    // Seed state separately. Lossy numeric literals in the old definition
+    // would correctly block conversion before the handler could read them.
+    let id = rule.clone();
+    f.s.store
+        .write(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_values VALUES(?1,'seen',?2,0)",
+                rusqlite::params![id, r#"{"ids":[9007199254740993,1.0]}"#],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let path = format!("/api/hook-rules/{rule}");
+    let (_, current) = f.get(OWNER, &path).await;
+    let mut definition = current["definition"].clone();
+    definition["steps"] = json!([]);
+    definition["handler"] = json!({ "tools": [] });
+    definition["code"] = json!(
+        r#"
+        if (!await cairn.valueEquals('seen', values.seen)) return
+        if (await cairn.valueEquals('seen', {ids: ['9007199254740992', 1]})) return
+        if (await cairn.valueEquals('seen', {ids: ['9007199254740993', '1']})) return
+        await cairn.storeValue('seen', true)
+    "#
+    );
+    let (status, edited) = f
+        .put(
+            OWNER,
+            &path,
+            json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    support_message(&f, "handler", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    assert!(has_seen(&f, &rule).await);
+}
+
+#[tokio::test]
+async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = r#"
+        const options = {channel: 'support', author: payload.author}
+        if (await cairn.valueEquals('started', true)) return
+        await cairn.callTool(event.instanceId, 'grant_probe_post', options)
+        if (await cairn.valueEquals('started', null)) return
+        await cairn.callTool(event.instanceId, 'grant_probe_post', {...options, retry:true, retryAfter:60})
+        const started = await cairn.startAgent({prompt:'Hello', key:'support', author:payload.author})
+        await cairn.storeValue('started', started.started)
+        if (!await cairn.valueEquals('started', true)) return
+        await cairn.callTool(event.instanceId, 'undeclared', {})
+    "#;
+    let mut definition = json!({
+        "name": "Handler",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [{ "instanceId": f.instance, "tool": "grant_probe_post" }] },
+        "code": source,
+        "steps": [],
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    support_message(&f, "retry", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    let listed = history(&f, OWNER, rule).await;
+    let triggering = &listed["triggerings"][0];
+    assert_eq!(triggering["status"], "retrying", "{listed}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 1);
+
+    // Drop the second triggering's pending digest, then resume both together.
+    support_message(&f, "incomplete", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    let records = history(&f, OWNER, rule).await;
+    let incomplete = &records["triggerings"][0];
+    assert_ne!(incomplete["id"], triggering["id"]);
+    assert_eq!(incomplete["status"], "retrying", "{records}");
+    let id = text(incomplete, "id").to_owned();
+    f.s.store
+        .write(move |db| {
+            db.0.execute(
+            "UPDATE hook_rule_triggerings SET cursor=json_remove(cursor,'$.calls[#-1]') WHERE id=?",
+            [id],
+        )?;
+            db.0.execute(
+                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='retrying'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.marker("accept").await;
+    engine::tick(&f.s).await.unwrap();
+    let failed = detail(&f, OWNER, incomplete).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        text(&failed, "error").contains("Incomplete handler journal"),
+        "{failed}"
+    );
+    let detail = detail(&f, OWNER, triggering).await;
+    assert_eq!(detail["status"], "failed", "{detail}");
+    assert_eq!(detail["steps"][1]["attempts"], 2, "{detail}");
+    assert_eq!(detail["steps"][3]["result"], true, "{detail}");
+    assert!(text(&detail, "error").contains("handler.tools"), "{detail}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 3);
+
+    definition["steps"] = json!([post("unexpected", &f, &json!({}))]);
+    assert_eq!(
+        f.post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    definition["steps"] = json!([]);
+    definition["code"] = json!("if (");
+    assert_eq!(
+        f.post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn handler_refuses_an_oversized_snapshot_without_blocking_the_next_event() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let definition = json!({
+        "name": "Snapshot budget",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": r#"
+            if (payload.author === 'deep') {
+                await cairn.storeValue('started', true)
+                await cairn.storeValue('deep', JSON.parse('['.repeat(125)+'1'+']'.repeat(125)))
+                return
+            }
+            if (payload.author === 'shrink') {
+                if (values.deep !== undefined) throw new Error('Deep value committed')
+                if (values.b3 !== undefined || values.b2.length !== 60000) throw new Error('Bad snapshot')
+                await cairn.storeValue('b2', 'small')
+                return
+            }
+            for (let i = 0; i < 5; i++)
+                await cairn.storeValue(payload.author + i, 'x'.repeat(60000))
+        "#,
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    for (author, expected, actions) in [
+        ("a", "completed", 5),
+        ("b", "failed", 3),
+        ("deep", "failed", 1),
+        ("shrink", "completed", 1),
+    ] {
+        support_message(&f, author, author).await;
+        engine::tick(&f.s).await.unwrap();
+        let listed = history(&f, OWNER, rule).await;
+        let latest = &listed["triggerings"][0];
+        assert_eq!(latest["status"], expected, "{listed}");
+        assert_eq!(latest["actions"], actions, "{listed}");
+        if expected == "failed" {
+            let failed = detail(&f, OWNER, latest).await;
+            let reason = if author == "deep" {
+                "nesting"
+            } else {
+                "replay journal"
+            };
+            assert!(text(&failed, "error").contains(reason));
+        }
+    }
+}
+
+#[tokio::test]
+async fn handler_conversion_checks_legacy_values_before_save() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 30).await;
+    let id = rule.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_values VALUES(?1,'deep',?2,0)",
+                rusqlite::params![id, format!("{}1{}", "[".repeat(100), "]".repeat(100))],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let definition = json!({
+        "name": "Convert",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": "await cairn.storeValue('ok', true)",
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (_, validation) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "ruleId": rule, "definition": definition }),
+        )
+        .await;
+    assert_eq!(
+        validation["problems"][0]["path"], "/handler",
+        "{validation}"
+    );
+    assert!(text(&validation["problems"][0], "message").contains("nesting"));
 }

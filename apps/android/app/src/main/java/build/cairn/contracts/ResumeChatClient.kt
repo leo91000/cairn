@@ -5,5 +5,5 @@ import build.cairn.app.data.CairnApi
 import build.cairn.app.data.segment
 import kotlinx.serialization.json.encodeToJsonElement
 
-suspend fun CairnApi.resumeChat(input: ResumeChatInput): Run =
+suspend fun CairnApi.resumeChat(input: ResumeChatInput): ConversationExecution =
     send("POST", "/chats/${segment(input.chatId)}/resume", contractJson.encodeToJsonElement(input))

@@ -71,7 +71,7 @@ abstract class ConnectionLostCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -84,11 +84,6 @@ abstract class ConnectionLostCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -206,7 +201,7 @@ abstract class ConnectionLostCases {
                                     """{"authenticated":true,"csrf":"fixture","account":{"id":"fixture-account","email":"owner@example.test"},"installations":$installations}"""
                                 path == "/api/installations" -> installations
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -219,11 +214,6 @@ abstract class ConnectionLostCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -287,7 +277,7 @@ abstract class ConnectionLostCases {
                                 path == "/api/account/session" -> beaconAccountFixture()
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -300,11 +290,6 @@ abstract class ConnectionLostCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -359,7 +344,7 @@ abstract class ConnectionLostCases {
                                 path == "/api/account/session" -> beaconAccountFixture()
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -372,11 +357,6 @@ abstract class ConnectionLostCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -445,7 +425,7 @@ abstract class ConnectionLostCases {
                                     beaconInstallationsFixture()
                                         .replace("\"online\":true", "\"online\":false")
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -458,11 +438,6 @@ abstract class ConnectionLostCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -517,7 +492,7 @@ abstract class ConnectionLostCases {
                                 path == "/api/account/session" -> beaconAccountFixture()
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -530,11 +505,6 @@ abstract class ConnectionLostCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true

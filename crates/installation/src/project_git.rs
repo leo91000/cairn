@@ -59,7 +59,13 @@ where
         Duration::from_secs(180),
         100000,
     )
-    .await?;
+    .await;
+    // A failed lookup or clone may have used credentials superseded while
+    // Git was running. Only a live guard can identify that race.
+    if !output.as_ref().is_ok_and(|result| result.success) {
+        authorize().await?;
+    }
+    let output = output?;
     if !output.success {
         return Err(Error::bad(
             "Could not fetch the project branch. Check its remote, its branch and the plugin \

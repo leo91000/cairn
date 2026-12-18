@@ -17,7 +17,8 @@ struct Change {
 impl Change {
     async fn new(status: RunStatus) -> Self {
         let owner = Owner::new().await;
-        let (agent, chat, run, source, destination) = (id(), id(), id(), id(), id());
+        let (agent, chat, source, destination) = (id(), id(), id(), id());
+        let run = chat.clone();
         for node in [&source, &destination] {
             owner
                 .put_node_fixture(schedulable_node(node, &limits(4, 8192, 65536)))
@@ -27,9 +28,13 @@ impl Change {
             .grant_nodes(&agent, json!([source, destination]))
             .await;
         let message = id();
+        owner
+            .save_conversation_boundary(json!({
+                "id": chat, "agentId": agent, "title": "kept",
+                "nativeProvenanceUnknown": true,
+            }))
+            .await;
         let mut record = run_record(&run, status);
-        record["taskId"] = chat.clone().into();
-        record["trigger"] = "chat".into();
         record["snapshot"] = agent_run(&run, &agent)["snapshot"].clone();
         record["nodeId"] = source.clone().into();
         record["pinnedNodeId"] = source.clone().into();
@@ -39,12 +44,6 @@ impl Change {
             "messageId": message, "text": "Keep working", "attachments": [],
         });
         owner.add_run_fixture(&record).await;
-        owner
-            .save_conversation_boundary(json!({
-                "id": chat, "runId": run, "agentId": agent, "title": "kept",
-                "nativeProvenanceUnknown": true,
-            }))
-            .await;
         owner
             .set_checkpoint(
                 &run,
@@ -193,7 +192,7 @@ impl Change {
             .read(move |db| {
                 Ok(db
                     .0
-                    .prepare("SELECT text FROM events WHERE run_id=? ORDER BY id")?
+                    .prepare("SELECT text FROM events WHERE chat_id=? ORDER BY id")?
                     .query_map([run], |row| row.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?)
             })
@@ -240,10 +239,10 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
         .service
         .store
         .transaction({
-            let (chat, run) = (change.chat.clone(), change.run.clone());
+            let chat = change.chat.clone();
             move |db| {
                 let question = json!({
-                    "id": id(), "chatId": chat, "runId": run, "source": "cairn",
+                    "id": id(), "chatId": chat, "source": "cairn",
                     "status": "pending", "blocking": true, "createdAt": now(),
                     "fields": [{ "id": "choice", "title": "Pick one" }],
                 });
@@ -269,7 +268,7 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
             .unwrap()
             .contains("discardWorkingFiles: true")
     );
-    assert!(change.owner.run(&change.run).await["environmentState"].is_null());
+    assert!(change.owner.run(&change.run).await["environmentExpired"] != true);
     assert!(change.retirements().await.is_empty());
 
     let (status, moved) = change
@@ -281,7 +280,7 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
 
     // One transaction detached the environment: no blocking cleanup state.
     let expired = change.owner.run(&change.run).await;
-    assert_eq!(expired["environmentState"], "expired");
+    assert_eq!(expired["environmentExpired"], true);
     assert_eq!(expired["environmentExpirationCause"], "node-change");
     assert!(expired["environmentExpiredAt"].is_number());
     assert!(expired["nodeId"].is_null());
@@ -308,7 +307,7 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
         .chat_detail(&change.chat)
         .await
         .unwrap();
-    assert_eq!(chat["environmentState"], "expired");
+    assert_eq!(chat["environmentExpired"], true);
     assert_eq!(chat["environmentExpirationCause"], "node-change");
     let questions = change
         .owner
@@ -541,7 +540,7 @@ async fn live_environment_detaches_immediately_and_admission_waits_until_it_stop
     assert!(token.is_cancelled(), "the current turn is interrupted");
     let pending = change.owner.run(&change.run).await;
     assert!(pending["cancelRequestedAt"].is_number());
-    assert_eq!(pending["environmentState"], "expired");
+    assert_eq!(pending["environmentExpired"], true);
     assert_eq!(pending["environmentExpirationCause"], "node-change");
     assert!(pending["nodeId"].is_null());
     assert!(pending["sessionId"].is_null());
@@ -562,10 +561,7 @@ async fn live_environment_detaches_immediately_and_admission_waits_until_it_stop
         .store
         .change_run(
             &change.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Cancelled),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Cancelled),
         )
         .await
         .unwrap();
@@ -604,7 +600,7 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
         refused.to_string().contains("discardWorkingFiles"),
         "{refused}"
     );
-    assert!(change.owner.run(&change.run).await["environmentState"].is_null());
+    assert!(change.owner.run(&change.run).await["environmentExpired"] != true);
 
     let moved = agent_move(
         &change.owner,
@@ -615,7 +611,7 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
     assert_ne!(moved["isError"], true, "{moved}");
     let continued = change.owner.run(&change.run).await;
     assert_eq!(continued["status"], RunStatus::Queued);
-    assert_eq!(continued["environmentState"], "expired", "{continued}");
+    assert_eq!(continued["environmentExpired"], true, "{continued}");
     assert!(continued["environmentExpiredAt"].is_number());
     assert_eq!(continued["environmentExpirationCause"], "node-change");
     assert_eq!(continued["targetNodeId"], change.destination);
@@ -652,8 +648,8 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
             .service
             .chat_detail(&change.chat)
             .await
-            .unwrap()["environmentState"]
-            .is_null()
+            .unwrap()["environmentExpired"]
+            != true
     );
     let (status, selected) = change.move_to(json!({ "nodeId": change.source })).await;
     assert_eq!(status, StatusCode::OK, "{selected}");
@@ -742,7 +738,7 @@ async fn revocation_requires_its_own_confirmation_and_expires_the_nodes_environm
         .await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
     let expired = change.owner.run(&change.run).await;
-    assert_eq!(expired["environmentState"], "expired");
+    assert_eq!(expired["environmentExpired"], true);
     assert_eq!(expired["environmentExpirationCause"], "node-revocation");
     assert!(expired["nodeId"].is_null());
     // Without releasePlacements the pin keeps naming the revoked node: it waits.
@@ -782,7 +778,6 @@ async fn unavailable_or_unauthorized_nodes_keep_their_environment_waiting() {
     );
     let waiting = change.owner.run(&change.run).await;
     assert_eq!(waiting["nodeState"], "waiting-for-node");
-    assert!(waiting["moveRequest"].is_null());
 
     change
         .owner
@@ -811,8 +806,7 @@ async fn unavailable_or_unauthorized_nodes_keep_their_environment_waiting() {
         .unwrap_err();
     assert!(placement::is_no_capacity(&error), "{error:?}");
     let current = change.owner.run(&change.run).await;
-    assert!(current["moveRequest"].is_null());
-    assert!(current["environmentState"].is_null());
+    assert!(current["environmentExpired"] != true);
     assert!(
         change
             .owner
@@ -887,11 +881,11 @@ async fn a_retired_disk_blocks_only_readmission_to_its_own_node_until_deleted() 
         .unwrap();
     assert_eq!(admitted["nodeId"], change.destination);
     assert_eq!(
-        change.owner.run(&change.run).await["environmentState"],
-        "expired"
+        change.owner.run(&change.run).await["environmentExpired"],
+        true
     );
     change.publish_admission(&attempt).await;
-    assert!(change.owner.run(&change.run).await["environmentState"].is_null());
+    assert!(change.owner.run(&change.run).await["environmentExpired"] != true);
     placement::release(&change.owner.service, &attempt)
         .await
         .unwrap();
@@ -920,14 +914,14 @@ async fn an_idle_conversation_keeps_its_wakeup_when_changing_node() {
         .await;
     assert_eq!(status, StatusCode::OK, "{moved}");
     let waiting = change.detail().await;
-    assert_eq!(waiting["run"]["status"], RunStatus::Succeeded);
+    assert_eq!(waiting["execution"]["status"], RunStatus::Succeeded);
     assert_eq!(waiting["wakeup"], wakeup);
-    assert_eq!(waiting["run"]["targetNodeId"], change.destination);
+    assert_eq!(waiting["execution"]["targetNodeId"], change.destination);
     assert_eq!(waiting["environmentExpirationCause"], "node-change");
 
     change.tick().await;
     let resumed = change.detail().await;
-    let run = &resumed["run"];
+    let run = &resumed["execution"];
     assert_eq!(run["status"], RunStatus::Queued);
     assert_eq!(run["targetNodeId"], change.destination);
     assert!(run["sessionId"].is_null());
@@ -988,7 +982,7 @@ async fn explicit_stop_wins_over_a_pending_move() {
             .unwrap();
         let stopped = change.owner.run(&change.run).await;
         assert_eq!(stopped["status"], RunStatus::Cancelled);
-        assert_eq!(stopped["environmentState"], "expired");
+        assert_eq!(stopped["environmentExpired"], true);
         assert_eq!(stopped["targetNodeId"], change.destination);
         assert!(stopped["cancelRequestedAt"].is_number());
     }
@@ -1021,10 +1015,7 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             .store
             .change_run(
                 &change.run,
-                cairn_installation::runs::RunChanges {
-                    status: Some(RunStatus::Cancelled),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(RunStatus::Cancelled),
             )
             .await
             .unwrap();
@@ -1043,14 +1034,29 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             .await
             .unwrap();
         let detached = change.detail().await;
-        assert_eq!(detached["environmentState"], "expired");
+        assert_eq!(detached["environmentExpired"], true);
+        assert_eq!(detached["execution"]["status"], RunStatus::Cancelled);
         if stopped {
-            assert_eq!(detached["run"]["status"], RunStatus::Cancelled);
             assert!(detached["wakeup"].is_null());
             continue;
         }
-        assert_eq!(detached["run"]["status"], RunStatus::Succeeded);
         assert_eq!(detached["wakeup"], wakeup);
+        assert_eq!(detached["waitResume"]["state"], "environment_lost");
+        change.tick().await;
+        let held = change.detail().await;
+        assert_eq!(held["execution"]["status"], RunStatus::Cancelled);
+        assert_eq!(held["wakeup"], wakeup);
+
+        let message = id();
+        let (status, sent) = change
+            .owner
+            .send(
+                "POST",
+                &format!("/api/chats/{}/messages", change.chat),
+                json!({ "id": message, "text": "Continue from the retained history" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
         change.tick().await;
         let queued = change.owner.run(&change.run).await;
         assert_eq!(
@@ -1060,9 +1066,9 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             queued["error"],
             queued["summary"]
         );
-        assert_eq!(queued["environmentState"], "expired");
-        assert_eq!(queued["chatExecution"]["messageId"], wakeup["id"]);
-        assert!(text(&queued["chatExecution"], "text").contains("Continue the original work"));
+        assert_eq!(queued["environmentExpired"], true);
+        assert_eq!(queued["chatExecution"]["messageId"], message);
+        assert!(change.detail().await["wakeup"].is_null());
         let (status, selected) = change
             .move_to(json!({ "nodeId": change.destination }))
             .await;
@@ -1080,11 +1086,11 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             .await
             .unwrap();
         assert_eq!(
-            change.owner.run(&change.run).await["environmentState"],
-            "expired"
+            change.owner.run(&change.run).await["environmentExpired"],
+            true
         );
         change.publish_admission(&attempt).await;
-        assert!(change.owner.run(&change.run).await["environmentState"].is_null());
+        assert!(change.owner.run(&change.run).await["environmentExpired"] != true);
         placement::release(&change.owner.service, &attempt)
             .await
             .unwrap();
@@ -1138,7 +1144,7 @@ async fn queued_messages_and_self_moves_can_reselect_before_first_admission_with
             queued["error"],
             queued["summary"]
         );
-        assert_eq!(queued["environmentState"], "expired");
+        assert_eq!(queued["environmentExpired"], true);
         let (status, selected) = change.move_to(json!({ "nodeId": change.source })).await;
         assert_eq!(status, StatusCode::OK, "{selected}");
         let selected = change.owner.run(&change.run).await;
@@ -1166,7 +1172,7 @@ async fn revocation_sees_a_fresh_admission_before_its_checkpoint_is_persisted() 
         .unwrap();
     let admitted = change.owner.run(&change.run).await;
     assert!(admitted["nodeId"].is_null());
-    assert_eq!(admitted["environmentState"], "expired");
+    assert_eq!(admitted["environmentExpired"], true);
     assert_eq!(admitted["targetNodeId"], change.destination);
     let checkpoint = change
         .owner
@@ -1200,7 +1206,7 @@ async fn revocation_sees_a_fresh_admission_before_its_checkpoint_is_persisted() 
     assert_eq!(status, StatusCode::OK, "{revoked}");
     assert!(token.is_cancelled());
     let expired = change.owner.run(&change.run).await;
-    assert_eq!(expired["environmentState"], "expired");
+    assert_eq!(expired["environmentExpired"], true);
     assert_eq!(expired["environmentExpirationCause"], "node-revocation");
     assert!(expired["nodeId"].is_null());
     change
@@ -1249,9 +1255,9 @@ async fn a_pending_expiration_holds_a_due_conversation_wakeup_until_detachment()
     // The scheduler sees the due wakeup before the retirement task detaches the run.
     change.tick().await;
     let held = change.detail().await;
-    assert_eq!(held["run"]["status"], RunStatus::Succeeded);
+    assert_eq!(held["execution"]["status"], RunStatus::Succeeded);
     assert_eq!(
-        held["run"]["chatExecution"]["messageId"],
+        held["execution"]["chatExecution"]["messageId"],
         wakeup["messageId"]
     );
     assert_eq!(held["wakeup"], wakeup);
@@ -1264,12 +1270,15 @@ async fn a_pending_expiration_holds_a_due_conversation_wakeup_until_detachment()
     let detached = change.detail().await;
     assert_eq!(
         detached["wakeup"]["messageId"],
-        detached["run"]["chatExecution"]["messageId"]
+        detached["execution"]["chatExecution"]["messageId"]
     );
     change.tick().await;
     let continued = change.detail().await;
-    assert_eq!(continued["run"]["status"], RunStatus::Queued);
-    assert_eq!(continued["run"]["chatExecution"]["messageId"], wakeup["id"]);
+    assert_eq!(continued["execution"]["status"], RunStatus::Queued);
+    assert_eq!(
+        continued["execution"]["chatExecution"]["messageId"],
+        wakeup["id"]
+    );
     assert!(continued["wakeup"].is_null());
 }
 
@@ -1319,7 +1328,7 @@ async fn a_stop_accepted_before_expiration_is_preserved_for_moves_and_revocation
             .unwrap();
         let current = change.owner.run(&change.run).await;
         assert_eq!(current["status"], RunStatus::Cancelled);
-        assert_eq!(current["environmentState"], "expired");
+        assert_eq!(current["environmentExpired"], true);
         assert_eq!(current["cancelRequestedAt"], stopped_at);
     }
 }
@@ -1368,7 +1377,6 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
         &change.owner.service,
         &change.run,
         &change.source,
-        true,
     )
     .await
     .unwrap_err();
@@ -1386,7 +1394,6 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
             &change.owner.service,
             &change.run,
             &change.source,
-            true,
         )
         .await
         .is_err()
@@ -1444,7 +1451,7 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         .owner
         .service
         .store
-        .update_run_boundary(&change.run, json!({ "storage":{ "dirtyBytes":4096 } }))
+        .update_run_boundary(&change.run, json!({ "storage":{ "localBytes":4096 } }))
         .await
         .unwrap();
     change.owner.service.retire_environments().await.unwrap();
@@ -1476,13 +1483,6 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         home: manager.join("codex"),
         model: "fixture".into(),
     };
-    let point =
-        json!({ "id":id(), "runId":change.run, "destination":"s3", "bucket":"new-environment" });
-    let grant = json!({ "id":id(), "runId":change.run, "nodeId":change.destination });
-    let (new_point, new_grant) = (
-        point["id"].as_str().unwrap().to_owned(),
-        grant["id"].as_str().unwrap().to_owned(),
-    );
     let retired = failed[0]["id"].as_str().unwrap().to_owned();
     let source = change.source.clone();
     change
@@ -1492,8 +1492,6 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         .transaction(move |db| {
             db.save_coding_account(&account)?;
             db.reserve_account_lease(&lease)?;
-            db.put("node-backups", &point)?;
-            db.put("node-disk-grants", &grant)?;
             let mut record = db.get("environment-retirements", &retired)?.unwrap();
             record["workspaces"] = json!([]);
             record["retryAfter"] = Value::Null;
@@ -1511,26 +1509,6 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         tokio::fs::read(manager.join("new.txt")).await.unwrap(),
         b"new environment"
     );
-    assert!(
-        change
-            .owner
-            .service
-            .store
-            .get("node-backups", &new_point)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        change
-            .owner
-            .service
-            .store
-            .get("node-disk-grants", &new_grant)
-            .await
-            .unwrap()
-            .is_some()
-    );
     assert_eq!(
         change
             .owner
@@ -1547,7 +1525,7 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
 }
 
 #[tokio::test]
-async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
+async fn revocation_expires_a_deleted_conversation_without_resuming_it() {
     let change = Change::new(RunStatus::Succeeded).await;
     let chat = change.chat.clone();
     change
@@ -1556,11 +1534,8 @@ async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
         .store
         .transaction(move |db| {
             let mut chat = db.conversation(&chat)?.unwrap();
-            chat.lifecycle = cairn_contracts::ConversationLifecycle::Trash;
-            chat.previous_lifecycle = Some(cairn_contracts::ConversationLifecycle::Active);
+            chat.lifecycle = cairn_contracts::ConversationLifecycle::Deleted;
             chat.paused = true;
-            chat.trashed_at = Some(now() - 86_400_000);
-            chat.purge_at = Some(now() + 29 * 86_400_000);
             db.save_conversation(&chat)?;
             Ok(())
         })
@@ -1583,9 +1558,9 @@ async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(retained["lifecycle"], "trash");
+    assert_eq!(retained["lifecycle"], "deleted");
     assert_eq!(retained["paused"], true);
-    assert_eq!(retained["environmentState"], "expired");
+    assert_eq!(retained["environmentExpired"], true);
     assert_eq!(
         change.owner.run(&change.run).await["environmentExpirationCause"],
         "node-revocation"
@@ -1613,29 +1588,6 @@ async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
             .is_null()
     );
     assert!(change.owner.run(&change.run).await["sessionId"].is_null());
-    let (status, restored) = change
-        .owner
-        .send(
-            "POST",
-            &format!("/api/chats/{}/restore", change.chat),
-            json!({}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{restored}");
-    assert_eq!(restored["environmentState"], "expired");
-    let (status, selected) = change.move_to(json!({ "nodeId":change.destination })).await;
-    assert_eq!(status, StatusCode::OK, "{selected}");
-    let run = change.owner.run(&change.run).await;
-    let attempt = id();
-    assert_eq!(
-        placement::reserve(&change.owner.service, &run, &attempt)
-            .await
-            .unwrap()["nodeId"],
-        change.destination
-    );
-    placement::release(&change.owner.service, &attempt)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

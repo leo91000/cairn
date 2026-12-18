@@ -16,11 +16,29 @@ use tokio::{io::AsyncReadExt, sync::OnceCell};
 
 static BINARY: OnceCell<(String, u64)> = OnceCell::const_new();
 static TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
-/// The second tool bundle (Antigravity's `agy`), outside the first bundle's budget
-/// that installed supervisors enforce. Images without it serve no extra tools.
-static EXTRA_TOOLS: OnceCell<Option<(String, u64)>> = OnceCell::const_new();
-const EXTRA_TOOLS_FILE: &str = "/opt/cairn-native-extra-tools.zip";
-const EXTRA_TOOLS_PATH: &str = "/internal/nodes/native-extra-tools";
+/// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
+const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
+/// The release contract between this manager and the native host supervisor
+/// (deploy/nodes/native-host.py), which outlives the runtimes it installs.
+/// Version 3 ships every coding engine in one tool bundle.
+const NATIVE_HOST_PROTOCOL: u64 = 3;
+// Nodes can still have this update error saved when the manager upgrades.
+const PREVIOUS_SUPERVISOR_MESSAGE: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
+
+pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.";
+
+pub(crate) fn supervisor_outdated(error: Option<&str>) -> bool {
+    matches!(
+        error,
+        Some(OUTDATED_SUPERVISOR | PREVIOUS_SUPERVISOR_MESSAGE)
+    )
+}
+
+/// Reserve 422 on release and heartbeat for this refusal. Older connectors
+/// only log the numeric status and cannot print the structured error.
+pub(crate) fn supervisor_refusal() -> Error {
+    Error::coded(422, "native_supervisor_incompatible", OUTDATED_SUPERVISOR)
+}
 
 async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
     let mut file = tokio::fs::File::open(path).await?;
@@ -47,32 +65,15 @@ pub async fn metadata() -> Result<Value> {
         .get_or_try_init(|| artifact_digest("/proc/self/exe", 256 * 1024 * 1024))
         .await?;
     let tools = TOOLS
-        .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", 512 * 1024 * 1024))
+        .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", TOOLS_SIZE))
         .await?;
-    let extra = EXTRA_TOOLS
-        .get_or_try_init(|| async {
-            if !tokio::fs::try_exists(EXTRA_TOOLS_FILE).await? {
-                return Ok::<_, Error>(None);
-            }
-            artifact_digest(EXTRA_TOOLS_FILE, 256 * 1024 * 1024)
-                .await
-                .map(Some)
-        })
-        .await?;
-    let mut release = json!({
+    Ok(json!({
         "sha256": digest, "size": size, "version": env!("CARGO_PKG_VERSION"),
-        "os": "linux", "arch": "x86_64", "nativeHostProtocol": 2, "executionProtocol": 2,
+        "os": "linux", "arch": "x86_64", "nativeHostProtocol": NATIVE_HOST_PROTOCOL,
         "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
         "binaryPath": "/internal/nodes/native-binary",
-        "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1
-    });
-    // Older supervisors ignore these fields and install no Antigravity CLI.
-    if let Some((digest, size)) = extra {
-        release["extraToolsPath"] = EXTRA_TOOLS_PATH.into();
-        release["extraToolsSha256"] = digest.as_str().into();
-        release["extraToolsSize"] = (*size).into();
-    }
-    Ok(release)
+        "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1,
+    }))
 }
 
 pub async fn download(State(app): State<App>, request: Request) -> Result<Response> {
@@ -82,6 +83,10 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
     }
     let input = Input::read(request).await?;
     let s = &app.service;
+    let release_request = path.ends_with("native-release");
+    let protocol = input.body["nativeHostProtocol"].as_u64();
+    let compatible = protocol == Some(NATIVE_HOST_PROTOCOL);
+
     if let Some(code) = input.body["code"].as_str() {
         let invitation = s
             .store
@@ -98,17 +103,19 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
                 "This node is not enrolled for native execution.",
             ));
         }
+        if release_request {
+            record_supervisor(s, &node, protocol).await?;
+        }
     }
+    if release_request && !compatible {
+        return Err(supervisor_refusal());
+    }
+
     let release = metadata().await?;
-    if path.ends_with("native-release") {
+    if release_request {
         return Ok(Json(release).into_response());
     }
-    let artifact = if path == EXTRA_TOOLS_PATH {
-        if release["extraToolsSha256"].is_null() {
-            return Err(Error::not_found("This release has no extra native tools."));
-        }
-        Some(("extraToolsSize", "extraToolsSha256", EXTRA_TOOLS_FILE))
-    } else if path.ends_with("native-tools") {
+    let artifact = if path.ends_with("native-tools") {
         Some(("toolsSize", "toolsSha256", "/opt/cairn-native-tools.zip"))
     } else if path.ends_with("native-binary") {
         Some(("size", "sha256", "/proc/self/exe"))
@@ -130,4 +137,32 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
             .into_response());
     }
     Err(Error::not_found("Unknown native release operation."))
+}
+
+/// An older supervisor refuses this release without telling the manager, and
+/// the node then keeps running its previous runtime. Tell the owner why.
+async fn record_supervisor(
+    s: &crate::service::Service,
+    node: &str,
+    protocol: Option<u64>,
+) -> Result<()> {
+    let current = protocol == Some(NATIVE_HOST_PROTOCOL);
+    let node = node.to_owned();
+    s.store
+        .transaction(move |db| {
+            let Some(mut record) = db.node(&node)? else {
+                return Ok(());
+            };
+            let error = record.update_error.as_deref();
+            if current && supervisor_outdated(error) {
+                record.update_error = None;
+                db.save_node(&record)?;
+            } else if !current && error != Some(OUTDATED_SUPERVISOR) {
+                record.update_error = Some(OUTDATED_SUPERVISOR.to_owned());
+                db.save_node(&record)?;
+                tracing::warn!(%node, ?protocol, required = NATIVE_HOST_PROTOCOL, "{OUTDATED_SUPERVISOR}");
+            }
+            Ok(())
+        })
+        .await
 }

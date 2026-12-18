@@ -2,7 +2,7 @@
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import type { ChatWakeup } from '../../../../packages/contracts/chats'
-import type { RunEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
+import type { ChatEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../../packages/contracts/live'
 import type { ActivityEntry } from '../activity'
 import type { SendingMessage } from '../chat-delivery'
@@ -13,7 +13,6 @@ import { twMerge } from 'tailwind-merge'
 import {
   computed,
   nextTick,
-  onBeforeMount,
   onBeforeUnmount,
   onBeforeUpdate,
   onMounted,
@@ -21,10 +20,12 @@ import {
   shallowRef,
   watch,
 } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
+import { RISE_MS, riseOf } from '../first-send'
 import {
   ArrowDown,
   Hammer,
@@ -33,7 +34,7 @@ import {
   Minimize2,
   NotebookPen,
 } from '../icons'
-import { MessageTimes } from '../message-times'
+import { messageTimeContext } from '../message-times'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
 import { backgroundWait, waitingStep, workingStep } from '../signal'
@@ -41,6 +42,7 @@ import { mentionSegments } from '../skill-mentions'
 import { currentSubagents, subagentTeams, waitingForSubagents } from '../subagents'
 import { iconButton } from '../ui'
 import ActivityContent from './ActivityContent.vue'
+import ActivityRows from './ActivityRows.vue'
 import AgentActions from './AgentActions.vue'
 import ArtifactRail from './ArtifactRail.vue'
 import ArtifactViewer from './ArtifactViewer.vue'
@@ -50,6 +52,7 @@ import ChatQuotaRecovery from './ChatQuotaRecovery.vue'
 import ChatWaitCard from './ChatWaitCard.vue'
 import ContextCompaction from './ContextCompaction.vue'
 import Icon from './Icon.vue'
+import MessageActions from './MessageActions.vue'
 import MessageAttachments from './MessageAttachments.vue'
 import PlanCard from './PlanCard.vue'
 import PlanUpdate from './PlanUpdate.vue'
@@ -58,7 +61,7 @@ import UiButton from './UiButton.vue'
 import WorkingIndicator from './WorkingIndicator.vue'
 
 const props = defineProps<{
-  events: RunEvent[]
+  events: ChatEvent[]
   /** Timeline cards the server interpreted: messages, the run cycle, errors and retries. */
   timeline: TimelineEntry[]
   active: boolean
@@ -85,6 +88,7 @@ const props = defineProps<{
   wakeup?: LiveWait
   quota?: ChatQuota | null
   chatId?: string
+  forkSources?: Map<string, number>
   codingAgentSwitch?: { provider: Provider, error: string | null } | null
   canManageAccounts?: boolean
   busy?: boolean
@@ -96,11 +100,20 @@ const props = defineProps<{
   sideQuestions?: Record<string, number>
   /** The composer can send an implementation request now. */
   canImplement?: boolean
+  /** A message is on its way to an agent that will answer it: the agent is already thinking. */
+  awaiting?: boolean
+  /** The turn still waits for a free slot to start. */
+  queued?: boolean
+  /** The working row carries an action, such as asking a side question. */
+  workingAction?: boolean
 }>()
 const emit = defineEmits<{
   load: []
+  fork: [source: number]
   position: [value: ReadingPosition, key?: string]
   pauseWait: []
+  /** Stop the turn blocking a ready wait and continue with its result. */
+  resumeWait: [wakeupId: string]
   resumeQuota: []
   implement: [sourceId: string]
   codingAgentSwitched: [provider: Provider]
@@ -109,12 +122,15 @@ const emit = defineEmits<{
   /** Show the side questions asked about a reply. */
   sideQuestions: [reply: { itemId: string, replyEventId: number | null, replyEventIds: number[] }]
 }>()
+
+// Only messages with an embed need to re-render when the live file list changes.
+function resolveArtifact(id: string) {
+  return props.deliverables?.find(item => item.chatId === props.chatId && item.id === id)
+}
+
 const skillNames = computed(() => new Set(props.skills ?? []))
-const messageTimes = new MessageTimes()
-onBeforeMount(() => messageTimes.beginRender())
-onBeforeUpdate(() => messageTimes.beginRender())
 const activityGroups = shallowRef(new ActivityGroups())
-watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.runId], () => {
+watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.chatId], () => {
   activityGroups.value = new ActivityGroups()
 }, { flush: 'sync' })
 // Keeps its identity while the wakeup does, so a new conversation snapshot does not rebuild the feed.
@@ -122,16 +138,23 @@ const pendingWakeup = computed<ChatWakeup | null>((previous) => {
   const next = props.wakeup?.wakeup ?? null
   return previous && next?.id === previous.id && JSON.stringify(next.observation) === JSON.stringify(previous.observation) ? previous : next
 })
+// Pending sends and file updates leave the interpreted timeline intact.
+const historyEntries = computed(() => activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline))
 const entries = computed(() => {
-  const entries = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline)
+  if (!props.sending?.length && !props.deliverables?.length)
+    return historyEntries.value
+  if (!props.sending?.length)
+    return deliveryEntries(historyEntries.value, props.deliverables ?? [])
 
+  const entries = historyEntries.value.slice()
   const acknowledged = new Set(entries.flatMap(entry => entry.kind === 'message' && entry.messageId ? [entry.messageId] : []))
-  for (const { message, label } of props.sending ?? []) {
+  for (const { message, label } of props.sending) {
     if (!acknowledged.has(message.id)) {
       entries.push({
         kind: 'message',
         role: 'user',
         id: `sending:${message.id}`,
+        messageId: message.id,
         time: message.createdAt,
         text: questionAnswerText(message.text, message.questionId),
         attachments: message.attachments,
@@ -153,11 +176,70 @@ const working = computed(() => {
   const wait = backgroundWait(props.timeline)
   if (wait)
     return { ...waitingStep(wait), subagents: waitingForSubagents(wait.taskIds, subagents.value) }
-  return workingStep(activity.value, props.agent, props.events[0]?.createdAt ?? null)
+  return workingStep(activity.value, props.agent, props.events[0]?.createdAt ?? null, props.queued)
 })
-const showsWorkingIndicator = computed(() =>
-  props.active && !props.suspended && !props.sending?.length && props.events.length > 0 && !(props.subagentBar && working.value.subagents),
+// The reply being written is the agent's sign of life: the indicator steps aside meanwhile.
+const streaming = computed(() => {
+  const last = activity.value.at(-1)
+  return last?.kind === 'message' && last.role !== 'user' && !!last.streaming
+})
+// A row carrying an action stays while the reply streams, with only its action shown, so the
+// action never moves elsewhere and back.
+const wantsWorkingIndicator = computed(() =>
+  (props.active || !!props.awaiting) && !props.suspended && (!streaming.value || !!props.workingAction) && !(props.subagentBar && working.value.subagents),
 )
+const quietWorking = ref(false)
+let unquiet: ReturnType<typeof setTimeout> | undefined
+watch(streaming, (value) => {
+  clearTimeout(unquiet)
+  if (value)
+    quietWorking.value = true
+  else
+    unquiet = setTimeout(() => quietWorking.value = false, 1000)
+})
+// After a reply streamed, the indicator returns only once the agent stays quiet for a moment,
+// so the end of a reply or a pause between two sentences never makes it blink.
+const showsWorkingIndicator = ref(wantsWorkingIndicator.value)
+let streamedLately = false
+let revealIndicator: ReturnType<typeof setTimeout> | undefined
+watch(streaming, (value) => {
+  if (value)
+    streamedLately = true
+})
+watch(wantsWorkingIndicator, (wanted) => {
+  clearTimeout(revealIndicator)
+  if (!wanted) {
+    showsWorkingIndicator.value = false
+    if (!props.active && !props.awaiting)
+      streamedLately = false
+    return
+  }
+
+  if (!streamedLately) {
+    showsWorkingIndicator.value = true
+    return
+  }
+
+  revealIndicator = setTimeout(() => {
+    streamedLately = false
+    showsWorkingIndicator.value = true
+  }, 1000)
+})
+onBeforeUnmount(() => {
+  clearTimeout(revealIndicator)
+  clearTimeout(unquiet)
+})
+
+// A message keeps its row from the moment it is sent to its delivered copy.
+function entryKey(entry: {
+  id: string
+  kind: string
+  role?: string
+  messageId?: string
+}) {
+  return entry.kind === 'message' && entry.role === 'user' && entry.messageId ? `user:${entry.messageId}` : entry.id
+}
+
 // Only the latest proposal, before any later request, offers to implement it.
 const implementable = computed(() => {
   const sourceId = proposedPlanApproval(props.events, props.timeline)
@@ -182,8 +264,51 @@ const fullscreenHost = ref<HTMLElement>()
 const fullscreenButton = ref<HTMLButtonElement>()
 const scroller = ref<HTMLElement>()
 const conversation = ref<HTMLElement>()
+const scrollExtent = ref<HTMLElement>()
+// The first message of a new conversation rises from the composer to the top of the conversation.
+const latestRequest = computed(() => {
+  const request = activity.value.findLast(entry => entry.kind === 'message' && entry.role === 'user')
+  return request?.kind === 'message' ? request.messageId : undefined
+})
+watch(latestRequest, async (id) => {
+  if (!id || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    return
+  await nextTick()
+  const rise = riseOf(id)
+  const message = conversation.value?.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+  if (!rise || !message)
+    return
+  const distance = rise.top - message.getBoundingClientRect().top
+  if (distance <= 0)
+    return
+  // The conversation rises as one, the agent thinking under the message. While it moves it must
+  // not extend the scrollable area, which following would chase.
+  const container = conversation.value!
+  const area = scroller.value
+  if (area)
+    area.style.overflow = 'clip'
+  const animation = container.animate(
+    [{ transform: `translateY(${distance}px)`, opacity: 0.5 }, { transform: 'none', opacity: 1 }],
+    { duration: RISE_MS, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
+  )
+  animation.currentTime = rise.elapsed
+  animation.finished.catch(() => {}).finally(() => {
+    if (area)
+      area.style.overflow = ''
+  })
+}, { immediate: true, flush: 'post' })
+
 const atStart = ref(true)
 const scrolling = ref(false)
+const timeContext = ref(messageTimeContext())
+
+function refreshTimeContext() {
+  timeContext.value = messageTimeContext()
+}
+
+onBeforeUpdate(refreshTimeContext)
+
+const pausePending = ref(false)
 const atEnd = ref(true)
 // The way back stays mounted while paused, so a scroll (including an older page
 // anchoring the reader) only fades it out and never takes its keyboard focus.
@@ -198,15 +323,34 @@ watch(showLatest, (shown) => {
   latestFocused.value = false
   scroller.value?.focus({ preventScroll: true })
 })
+let inputDirection: 'up' | 'down' | undefined
+let inputExpiry: ReturnType<typeof setTimeout> | undefined
+let touchY: number | undefined
 let scrollEnd: ReturnType<typeof setTimeout> | undefined
 let pagingFrame: number | undefined
 let prependPending = false
 let resizeObserver: ResizeObserver | undefined
+let arrivals: MutationObserver | undefined
 // The browser keeps the text under the reader in place while content changes above or
 // below it (scroll anchoring); following pins the end after every change of size.
 // The position the feed set itself, whose scroll event is not the reader's.
 let assigned: number | undefined
 let lastTop = 0
+const followThreshold = 60
+let pausedEnd: {
+  width: number
+  top: number
+  height: number
+  end: number
+  firstBottom: number
+  visible: Map<HTMLElement, number>
+  anchors: {
+    element: HTMLElement
+    offset: number
+    bottom: boolean
+    height: number
+  }[]
+} | undefined
 // Opening shows the conversation first, filling only the view and one screen above it.
 // Once the browser is idle, older pages keep Android's three-screen buffer ahead of the
 // reader; anchoring keeps them out of sight.
@@ -218,15 +362,34 @@ const cancelIdle = window.cancelIdleCallback ?? clearTimeout
 const settling = idle(() => settled.value = true, { timeout: 1000 })
 
 function setScroll(el: HTMLElement, top: number) {
-  el.scrollTop = top
+  // The pause timer can fire between frames or as the next scroll starts.
+  // Even writing the current position cancels a keyboard scroll in WebKit.
+  if (top !== el.scrollTop)
+    el.scrollTop = top
+
   assigned = el.scrollTop
   lastTop = assigned
+}
+
+// Keep the previous scroll range available until layout settles. A plan
+// folding, a streamed block being replaced or a shrinking composer can
+// otherwise clamp scrollTop before a return to the bottom is delivered.
+function measureScrollExtent(el: HTMLElement) {
+  if (!scrollExtent.value || !conversation.value)
+    return
+
+  const end = Math.max(0, conversation.value.offsetHeight - el.clientHeight)
+  scrollExtent.value.style.height = `calc(100% + ${end}px)`
 }
 
 // Runs after layout and before paint, so following never shows an intermediate frame.
 function stick() {
   const el = scroller.value
-  if (el && follow.value)
+  if (!el)
+    return
+
+  measureScrollExtent(el)
+  if (follow.value)
     setScroll(el, el.scrollHeight)
 }
 
@@ -235,13 +398,17 @@ watch([scroller, conversation], ([element, content]) => {
   if (!element)
     return
   follow.value = props.position?.follow ?? true
-  if (follow.value)
-    stick()
-  else if (props.position)
+  stick()
+  if (!follow.value && props.position)
     setScroll(element, props.position.top)
+
   // A reader who left older messages open keeps reading there.
   reading.value = !follow.value
   resizeObserver = new ResizeObserver(() => {
+    // Layout can change after the reader moves but before the scroll event.
+    // Check both a move away from the end and a return to the previous end
+    // before recording the new scroll range.
+    updateFollowing(element)
     stick()
     measureEnd()
     schedulePaging()
@@ -250,30 +417,197 @@ watch([scroller, conversation], ([element, content]) => {
   if (content)
     resizeObserver.observe(content)
   schedulePaging()
+  arrivals?.disconnect()
+  if (content)
+    observeArrivals(content)
 })
+
+// What the feed opens with appears at once; what arrives at its end afterwards eases in. Older
+// pages and replaced rows never move, and reduced motion keeps every row still.
+let arrivalsFrom = 0
+watch(() => props.cacheKey, () => arrivalsFrom = Date.now() + 700, { immediate: true })
+
+function observeArrivals(content: HTMLElement) {
+  arrivals = new MutationObserver((records) => {
+    if (Date.now() < arrivalsFrom || props.loading || prependPending || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      return
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (!(node instanceof HTMLElement) || node.classList.contains('working-slot'))
+          continue
+        // Only the end of the conversation grows live.
+        let next = node.nextElementSibling
+        while (next && (next.classList.contains('working-slot') || next.classList.contains('activity-working') || next.matches('[role="status"]')))
+          next = next.nextElementSibling
+        if (next)
+          continue
+        node.animate(
+          [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
+          { duration: 240, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)' },
+        )
+      }
+    }
+  })
+  arrivals.observe(content, { childList: true })
+}
+
 onBeforeUnmount(() => {
+  void finishPause()
   savePosition()
   resizeObserver?.disconnect()
+  arrivals?.disconnect()
   cancelIdle(settling)
   clearTimeout(scrollEnd)
+  clearTimeout(inputExpiry)
   if (pagingFrame !== undefined)
     cancelAnimationFrame(pagingFrame)
 })
 
+// Feed rows and Markdown blocks are in document order. Avoid measuring
+// every loaded row when looking for the first one intersecting the view.
+function firstVisibleChild(parent: Element | null | undefined, viewportTop: number) {
+  if (!parent)
+    return
+  const children = parent.children
+  let start = 0
+  let end = children.length
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2)
+    if (children[middle]!.getBoundingClientRect().bottom <= viewportTop)
+      start = middle + 1
+    else
+      end = middle
+  }
+
+  return children[start]
+}
+
+// Use layout coordinates so an arrival animation cannot look like scrolling.
+function anchorOffset(anchor: HTMLElement, top: number, bottom: boolean) {
+  // Chromium reports zero offsetTop for a line break. If only wrapped
+  // text follows the last inline element, its bottom marks the start of
+  // that text even as an earlier image loads.
+  if (anchor instanceof HTMLBRElement)
+    return anchor.getBoundingClientRect().top
+  if (anchor instanceof HTMLParagraphElement && anchor.lastElementChild)
+    return anchor.lastElementChild.getBoundingClientRect().bottom
+
+  let offset = anchor.offsetTop - top
+  if (bottom)
+    offset += anchor.offsetHeight
+  for (let parent = anchor.offsetParent; parent instanceof HTMLElement; parent = parent.offsetParent)
+    offset += parent.offsetTop
+  return offset
+}
+
+function canAnchorTo(block: HTMLElement, scroller: HTMLElement) {
+  for (let ancestor: HTMLElement | null = block; ancestor; ancestor = ancestor.parentElement) {
+    if (getComputedStyle(ancestor).overflowAnchor !== 'auto')
+      return false
+    if (ancestor === scroller)
+      return true
+  }
+
+  return false
+}
+
 // As Android's canScrollForward: a resize can leave nothing below without a scroll event.
 function measureEnd() {
   const el = scroller.value
-  if (el)
-    atEnd.value = el.scrollHeight - el.scrollTop - el.clientHeight < 2
+  if (!el)
+    return
+  const top = el.scrollTop
+  const height = el.scrollHeight
+  const end = height - el.clientHeight
+  atEnd.value = end - top < 2
+  if (follow.value) {
+    pausedEnd = undefined
+    return
+  }
+
+  const viewport = el.getBoundingClientRect()
+  const viewportTop = viewport.top
+  const row = firstVisibleChild(conversation.value, viewportTop)
+  // A reply may contain several Markdown and JSON sections. Walk the
+  // visible section down to the paragraph, table row or list item.
+  let first = row
+  while (first?.matches('article, section, div, table, thead, tbody, tfoot, ul, ol, li, blockquote, p')) {
+    const child = firstVisibleChild(first, viewportTop)
+    if (!child)
+      break
+    first = child
+  }
+
+  // If a preview between the old and new viewport tops changes height,
+  // the browser anchors to the text after it. Remember the blocks we can
+  // scroll into, stopping at the bottom of the visible area.
+  const visible = new Map<HTMLElement, number>()
+  for (let block = first; block && block !== conversation.value; block = block.parentElement ?? undefined) {
+    for (let next = block.nextElementSibling; next; next = next.nextElementSibling) {
+      if (next.getBoundingClientRect().top >= viewport.bottom)
+        break
+      if (next instanceof HTMLElement)
+        visible.set(next, anchorOffset(next, top, false))
+    }
+  }
+
+  // Markdown replaces changed blocks, including the whole table when a
+  // row arrives. A later paragraph can move into the space left by a
+  // removed block, so keep references above it and on the message itself.
+  const previous = first?.closest('.markdown > *')?.previousElementSibling
+  const anchors = []
+  for (const element of [first, previous, row]) {
+    if (!(element instanceof HTMLElement) || !row?.contains(element))
+      continue
+    const bottom = element === previous
+    anchors.push({
+      element,
+      offset: anchorOffset(element, top, bottom),
+      bottom,
+      height: element.offsetHeight,
+    })
+  }
+
+  // A scrollend can advance lastTop before the corresponding scroll event.
+  // Keep the starting position and the anchors from the same layout together.
+  pausedEnd = {
+    width: el.clientWidth,
+    top,
+    height,
+    end,
+    firstBottom: (anchors[0]?.element.getBoundingClientRect().bottom ?? viewportTop) - viewportTop,
+    visible,
+    anchors,
+  }
 }
+
+// A plan folding or an outcome appearing can move text without a gesture.
+// Read pending movement in the old DOM. After Vue patches the feed, only
+// compare subsequent scrolls with the new layout.
+watch([entries, visibleOutcome], async () => {
+  const el = scroller.value
+  if (!el || follow.value)
+    return
+
+  updateFollowing(el)
+  pausedEnd = undefined
+  await nextTick()
+  if (el === scroller.value && !follow.value) {
+    lastTop = el.scrollTop
+    measureEnd()
+  }
+})
 
 function savePosition() {
   if (scroller.value)
     emit('position', { top: scroller.value.scrollTop, follow: follow.value }, props.cacheKey)
 }
 
-function followLatest() {
+async function followLatest() {
+  pausePending.value = false
   follow.value = true
+  // Pin against the deferred row heights that the next scroll will see.
+  await nextTick()
   stick()
   savePosition()
 }
@@ -285,13 +619,19 @@ function loadOlder() {
   emit('load')
 }
 
-watch([() => props.events, () => props.loadingOlder], async () => {
-  if (props.loadingOlder || !prependPending)
-    return
-  // A large prepend can suppress native scroll anchoring. Retain a visible row's
-  // actual offset, correcting only the movement the browser did not absorb.
+watch([() => props.events, () => props.loadingOlder], () => {
+  if (!props.loadingOlder && prependPending)
+    return retainReadingPosition('prepend')
+})
+
+async function retainReadingPosition(change: 'pause' | 'prepend') {
+  // Pausing replaces estimated row heights above the reader. A large prepend can
+  // also suppress native anchoring. Correct only the movement the browser missed.
   // Measure just before rendering: the reader may have scrolled during the request.
   const el = scroller.value
+  if (change === 'prepend' && el)
+    updateFollowing(el)
+
   let anchor: {
     height: number
     top: number
@@ -299,20 +639,7 @@ watch([() => props.events, () => props.loadingOlder], async () => {
     offset: number
   } | undefined
   if (el && !follow.value) {
-    const children = conversation.value?.children
-    const viewportTop = el.getBoundingClientRect().top
-    let start = 0
-    let end = children?.length ?? 0
-    // Rows are in document order; avoid measuring every loaded history row.
-    while (start < end) {
-      const middle = Math.floor((start + end) / 2)
-      if (children![middle]!.getBoundingClientRect().bottom <= viewportTop)
-        start = middle + 1
-      else
-        end = middle
-    }
-
-    const element = children?.[start]
+    const element = firstVisibleChild(conversation.value, el.getBoundingClientRect().top)
     anchor = {
       height: el.scrollHeight,
       top: el.scrollTop,
@@ -321,18 +648,28 @@ watch([() => props.events, () => props.loadingOlder], async () => {
     }
   }
 
-  await nextTick()
-  if (el && anchor && !props.olderError) {
+  // A tab switch can unmount the feed in this tick. Measure its rows while
+  // they are still connected. A prepend needs Vue to render the new rows first.
+  if (change === 'pause')
+    conversation.value?.classList.remove('defer-layout')
+  else
+    await nextTick()
+  if (el && anchor && (change === 'pause' || !props.olderError)) {
+    // Deferred rows can be enabled and measured again between observer
+    // callbacks. Release the temporary range before restoring the anchor.
+    measureScrollExtent(el)
     const top = anchor.element?.isConnected
       ? el.scrollTop + anchor.element.getBoundingClientRect().top - anchor.offset
       : anchor.top + el.scrollHeight - anchor.height
     setScroll(el, top)
+    measureEnd()
   }
 
-  prependPending = false
+  if (change === 'prepend')
+    prependPending = false
   savePosition()
   schedulePaging()
-})
+}
 
 function schedulePaging() {
   if (pagingFrame !== undefined)
@@ -345,7 +682,7 @@ function schedulePaging() {
     atStart.value = el.scrollTop < 1
     // Pages can fold into only a few rows. Following new output is independent from history.
     const buffer = settled.value || reading.value ? 3 * el.clientHeight : el.clientHeight
-    if (el.scrollTop < buffer && !props.olderError)
+    if (!pausePending.value && el.scrollTop < buffer && !props.olderError)
       loadOlder()
   })
 }
@@ -418,33 +755,268 @@ onBeforeUnmount(() => {
 })
 watch(() => props.canAsk, () => selectionChanged())
 
+function finishPause() {
+  // A new gesture may already have moved the viewport when the preceding
+  // scrollend arrives, or when navigation saves the feed before its next frame.
+  const wasFollowing = follow.value
+  if (scroller.value)
+    updateFollowing(scroller.value)
+  if (!wasFollowing && follow.value)
+    savePosition()
+
+  if (!pausePending.value)
+    return
+  pausePending.value = false
+  if (!follow.value)
+    return retainReadingPosition('pause')
+}
+
+// A route change saves the reading offset synchronously. Finish measuring before
+// switching away even if the reader scrolled just before selecting another chat.
+onBeforeRouteUpdate(finishPause)
+onBeforeRouteLeave(finishPause)
+
+// Capture before the live history listeners persist the position on page hide.
+function finishHiddenPause() {
+  if (document.hidden)
+    void finishPause()
+}
+
+onMounted(() => {
+  window.addEventListener('pagehide', finishPause, true)
+  document.addEventListener('visibilitychange', finishHiddenPause, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', finishPause, true)
+  document.removeEventListener('visibilitychange', finishHiddenPause, true)
+})
+
+// The reader can reach the old end before or after a composer resize,
+// then receive more output before the browser delivers the scroll event.
+function reachedPausedEnd(el: HTMLElement, top: number, height: number, tolerance: number) {
+  if (!pausedEnd)
+    return false
+
+  const end = pausedEnd.end
+
+  // Rewrapping can move both the text and the scroll offset without a
+  // gesture. Only the current end is meaningful after a width change.
+  if (pausedEnd.width !== el.clientWidth)
+    return false
+
+  // The composer can resize before or after a preview above the reader.
+  // Native anchoring can then put a completed return on either side of
+  // the old limit. Check the text below unless we hit that limit exactly.
+  const resized = pausedEnd.height - end !== el.clientHeight
+  const atPreviousEnd = top > pausedEnd.top && Math.abs(top - end) <= 1
+  if (resized && top <= pausedEnd.top && inputDirection !== 'down')
+    return false
+  if (resized && atPreviousEnd) {
+    if (inputDirection === 'down')
+      return true
+    // A preview can push the browser to the old limit before delivering
+    // metadata. If the text stayed put, keep the reader paused.
+    const anchor = pausedEnd.anchors.find(({ element }) => element.isConnected)
+    return !anchor || Math.abs(anchor.offset - anchorOffset(anchor.element, top, anchor.bottom)) > 1
+  }
+
+  // Prefer the visible text. After replacement an unchanged edge just
+  // above it still identifies native anchoring. If the browser moved past
+  // the old end, the edge measures how far the reader actually scrolled.
+  const first = pausedEnd.anchors[0]
+  if (first?.element.isConnected && top !== pausedEnd.top) {
+    const viewport = el.getBoundingClientRect()
+    const firstShrank = first.height > first.element.offsetHeight
+    for (const [element, offset] of pausedEnd.visible) {
+      if (!element.isConnected)
+        continue
+      const bounds = element.getBoundingClientRect()
+      if (bounds.bottom <= viewport.top)
+        continue
+      if (bounds.top > viewport.top) {
+        // A return can land in a margin after a shrinking preview.
+        // Use the text below it when anchoring is enabled, the viewport
+        // size is stable, and the movement clears the old preview.
+        const pastPreview = top - pausedEnd.top > pausedEnd.firstBottom
+        if (resized || !firstShrank || !pastPreview || bounds.top >= viewport.bottom)
+          break
+        const previous = element.previousElementSibling
+        if (!previous || previous.getBoundingClientRect().bottom > viewport.top || !canAnchorTo(element, el))
+          break
+      }
+
+      const progress = offset - anchorOffset(element, top, false)
+      // When the preview straddling the top shrinks, the next paragraph
+      // can move much farther than the reader. A short step can look like
+      // a near return. Require an exact match or check the leading edge.
+      if (firstShrank) {
+        if (atPreviousEnd)
+          break
+        return progress > 1 && Math.abs(end - pausedEnd.top - progress) <= 1
+      }
+
+      return progress > 1 && end - pausedEnd.top - progress <= tolerance
+    }
+  }
+
+  for (const anchor of pausedEnd.anchors) {
+    const { element, offset, bottom } = anchor
+    if (!element.isConnected)
+      continue
+    const progress = offset - anchorOffset(element, top, bottom)
+    if (bottom && Math.abs(progress) <= 1)
+      return false
+    if (anchor !== first && !(bottom && top > end + 1))
+      return atPreviousEnd
+
+    // A reflow can redistribute a table's height across its rows. If the
+    // reference itself resized, its shift no longer measures the gesture.
+    if (anchor.height !== element.offsetHeight && atPreviousEnd)
+      return Math.abs(progress) > 1
+
+    const remaining = end - pausedEnd.top - progress
+    return progress > 1 && remaining <= tolerance
+  }
+
+  // Streaming can replace the whole message. Matching height and offset
+  // changes remain consistent with native anchoring.
+  const movement = top - pausedEnd.top
+  const growth = height - pausedEnd.height
+  return movement > 0 && top >= end - 1 && Math.abs(movement - growth) > 1
+}
+
+// A native adjustment and a deliberate return can both land exactly at
+// the previous end. Keep input direction through the current gesture.
+function noteDirection(direction?: 'up' | 'down') {
+  clearTimeout(inputExpiry)
+  inputDirection = follow.value ? undefined : direction
+  // Input consumed by a nested control may never start a feed scroll.
+  if (inputDirection)
+    inputExpiry = setTimeout(() => inputDirection = undefined, 150)
+}
+
+function scrollWheel(event: WheelEvent) {
+  if (!event.ctrlKey && event.deltaY)
+    noteDirection(event.deltaY < 0 ? 'up' : 'down')
+}
+
+function scrollKey(event: KeyboardEvent) {
+  if (event.defaultPrevented)
+    return
+  if (['ArrowUp', 'PageUp', 'Home'].includes(event.key))
+    noteDirection('up')
+  else if (['ArrowDown', 'PageDown', 'End'].includes(event.key))
+    noteDirection('down')
+  else if (event.key === ' ')
+    noteDirection(event.shiftKey ? 'up' : 'down')
+}
+
+function touchScroll(event: TouchEvent) {
+  const y = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
+  if (event.type === 'touchmove' && y !== undefined && touchY !== undefined && y !== touchY)
+    noteDirection(y > touchY ? 'up' : 'down')
+  touchY = y
+}
+
+function scrollFinished() {
+  void finishPause()
+  noteDirection()
+}
+
+// A growing preview can move scrollTop down without moving the text.
+// If the queue clears in the same frame the reader can be near the new
+// end, even while scrolling away from it.
+function movedTowardEnd(top: number) {
+  if (top <= lastTop)
+    return false
+  if (inputDirection === 'down' || !pausedEnd)
+    return true
+
+  const anchor = pausedEnd.anchors.find(({ element }) => element.isConnected)
+  return !anchor || anchorOffset(anchor.element, top, anchor.bottom) < anchor.offset
+}
+
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
+function updateFollowing(el: HTMLElement) {
+  const top = el.scrollTop
+  const height = el.scrollHeight
+  const own = assigned !== undefined && Math.abs(top - assigned) < 1
+  assigned = undefined
+  if (!own) {
+    const bottom = top + el.clientHeight
+    // The spacer holds the old range through layout. A growing viewport
+    // can already show the last reply before that range is released.
+    const contentHeight = conversation.value?.offsetHeight ?? height
+    const gap = contentHeight - bottom
+    const nearEnd = gap <= followThreshold
+
+    // The previous range is still scrollable, even if the composer grew
+    // and the reply shrank together. A height comparison could hide an upward scroll.
+    const movedUp = top < lastTop - 1
+
+    // A smooth jump to an older reply starts near the end and moves away from it.
+    const returned = !follow.value && reachedPausedEnd(el, top, height, nearEnd ? 1 : followThreshold)
+    if (inputDirection !== 'up' && ((nearEnd && movedTowardEnd(top)) || returned)) {
+      pausePending.value = false
+      follow.value = true
+
+      // Equal changes above and below can leave the total height unchanged.
+      // No resize will pin this return. Leave an ordinary near-end keyboard
+      // scroll alone so the browser can finish the gesture.
+      if (returned && gap >= 2) {
+        stick()
+        return
+      }
+    }
+    else if (!nearEnd && movedUp) {
+      if (follow.value) {
+        follow.value = false
+        pausePending.value = true
+      }
+
+      reading.value = true
+    }
+  }
+
+  lastTop = top
+}
+
+// A preview can resize and the composer can move before either scroll
+// or resize is delivered. Read the gesture before a failed preview is
+// removed, and checkpoint native anchoring when a preview loads.
+function mediaChanged(event: Event) {
+  const el = scroller.value
+  if (!el || follow.value || !(event.target instanceof HTMLImageElement || event.target instanceof HTMLVideoElement))
+    return
+
+  updateFollowing(el)
+  measureEnd()
+  if (follow.value)
+    savePosition()
+}
+
 function scrolled() {
   const el = scroller.value
   if (!el)
     return
   if (selection.value)
     selectionChanged()
-  const top = el.scrollTop
-  const own = assigned !== undefined && Math.abs(top - assigned) < 1
-  assigned = undefined
-  if (!own) {
-    const distance = el.scrollHeight - top - el.clientHeight
-    if (distance <= 60) {
-      follow.value = true
-    }
-    else if (top < lastTop - 1) {
-      follow.value = false
-      reading.value = true
-    }
-  }
-
-  lastTop = top
+  updateFollowing(el)
   measureEnd()
+  // Another gesture while already paused can update only the overlay.
+  if (!scrolling.value)
+    refreshTimeContext()
   scrolling.value = true
+  clearTimeout(inputExpiry)
   clearTimeout(scrollEnd)
-  scrollEnd = setTimeout(() => scrolling.value = false, 150)
+  scrollEnd = setTimeout(() => {
+    scrolling.value = false
+    // A gap between frames can outlast this timer. Correcting the anchor then
+    // cancels Home in WebKit. Only infer completion without native scrollend.
+    if (!('onscrollend' in el))
+      scrollFinished()
+  }, 150)
   schedulePaging()
   savePosition()
 }
@@ -484,9 +1056,17 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   if (!reply)
     return false
   follow.value = false
+  pausePending.value = false
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
+    // Laying out older replies can move the browser's anchor. Start the smooth
+    // jump from that measured position so its first scroll never resumes following.
+    if (scroller.value) {
+      assigned = scroller.value.scrollTop
+      lastTop = assigned
+    }
+
     reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
   })
   reply.classList.add('side-question-target')
@@ -535,7 +1115,7 @@ defineExpose({
       </dialog>
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
-      <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Run conversation">
+      <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Conversation">
         <slot name="announcements" />
         <header v-if="!compactToolbar || fullscreen" :class="chat ? ['py-0! phone:py-0!', { 'phone:hidden!': !fullscreen }] : ''" class="activity-toolbar flex justify-between items-center gap-4.5 bg-transparent shrink-0 phone:gap-2.5 phone:flex-wrap px-6 py-[17px] phone:px-[15px] phone:py-[13px]">
           <div v-if="!chat" class="activity-toolbar-title flex items-center gap-[11px] font-semibold text-sm min-w-0 phone:[flex:1_1_160px]">
@@ -566,123 +1146,158 @@ defineExpose({
             </template>
             <span v-else>Loading history…</span>
           </div>
+          <!-- While following, the feed pins the end. Native anchoring could also move
+               scrollTop upward as an older row shrinks and a new reply arrives. -->
           <div
             ref="scroller"
-            class="activity-scroll flex flex-col flex-1 min-h-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
+            :class="{ '[overflow-anchor:none]': follow }"
+            class="activity-scroll relative flex flex-col flex-1 min-h-0 overflow-auto overscroll-contain will-change-scroll [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
             tabindex="0"
             role="region"
             aria-label="Activity output"
+            @error.capture="mediaChanged"
+            @load.capture="mediaChanged"
+            @loadedmetadata.capture="mediaChanged"
+            @wheel.passive="scrollWheel"
+            @keydown="scrollKey"
+            @touchstart.passive="touchScroll"
+            @touchmove.passive="touchScroll"
+            @pointerdown="noteDirection()"
             @scroll="scrolled"
+            @scrollend="scrollFinished"
           >
-            <!-- As on Android, a short conversation sits at the bottom, next to the composer or the latest activity. -->
-            <div ref="conversation" class="activity-conversation mt-auto w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
+            <div
+              ref="scrollExtent"
+              aria-hidden="true"
+              class="pointer-events-none absolute top-0 left-0 w-px [overflow-anchor:none]"
+            />
+            <!-- As on Android, a short conversation starts at the top, where its reply is written; a
+                 run's short activity sits at the bottom, next to the latest step. -->
+            <div ref="conversation" :class="{ 'mt-auto': !chat, 'defer-layout': follow || pausePending }" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
-              <template v-for="entry in entries" :key="entry.id">
-                <div v-if="entry.kind === 'deliverables'" class="my-3">
-                  <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
-                </div>
-                <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
-                <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
-                <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5">
-                  <span class="sr-only">You</span>
-                  <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
-                  <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
-                    <p class="whitespace-pre-wrap text-lg leading-normal">
-                      <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
-                        <span
-                          v-if="segment.skill"
-                          class="rounded bg-accent/12 px-0.5 font-medium text-accent"
-                          :title="`Skill ${segment.skill}`"
-                          v-text="segment.text"
-                        /><span v-else v-text="segment.text" />
-                      </template>
-                    </p>
-                    <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
+              <ActivityRows v-slot="{ messageTimes }" :time-context="timeContext">
+                <template v-for="entry in entries" :key="entryKey(entry)">
+                  <div v-if="entry.kind === 'deliverables'" class="my-3">
+                    <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
+                  </div>
+                  <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
+                  <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
+                  <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5" :data-message-id="entry.messageId">
+                    <span class="sr-only">You</span>
+                    <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
+                    <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
+                      <p class="whitespace-pre-wrap text-lg leading-normal">
+                        <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
+                          <span
+                            v-if="segment.skill"
+                            class="rounded bg-accent/12 px-0.5 font-medium text-accent"
+                            :title="`Skill ${segment.skill}`"
+                            v-text="segment.text"
+                          /><span v-else v-text="segment.text" />
+                        </template>
+                      </p>
+                      <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
+                        <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
+                        <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
+                        <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
+                        <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                      </p>
+                    </div>
+                    <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
                       <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                       <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
+                      <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                     </p>
-                  </div>
-                  <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
-                    <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
-                    <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
-                    <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                  </p>
-                </article>
-                <article
-                  v-else-if="entry.kind === 'message'"
-                  class="activity-message chat-message my-3 py-2 rounded-lg transition-colors duration-500"
-                  :class="visibleOutcome && entry.id === outcomeEntryId ? 'mb-1!' : ''"
-                  :tabindex="chat && entry.itemId ? -1 : undefined"
-                  :data-item-id="chat ? entry.itemId : undefined"
-                  :data-reply-event-id="entry.replyEventIds?.[0]"
-                  :data-reply-events="entry.replyEventIds?.join(' ')"
-                >
-                  <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
-                  <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
-                    <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
-                    <!-- On phones, the count's 44 px touch target stays clear of the time. -->
-                    <span class="flex shrink-0 items-center gap-1 phone:gap-6">
-                      <button
-                        v-if="chat && entry.itemId && replyCount(entry)"
-                        type="button"
-                        class="side-question-count relative -my-1 inline-flex h-5 items-center gap-1 rounded-full bg-accent/10 px-2 text-[11px] leading-none font-medium text-accent after:absolute after:-inset-2 after:content-[''] hover:bg-accent/16 phone:after:-inset-y-3"
-                        :aria-label="`Show ${replyCount(entry)} side ${replyCount(entry) === 1 ? 'question' : 'questions'} about this reply`"
-                        @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
-                      >
-                        <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
-                      </button>
+                    <MessageActions
+                      v-if="chat && !entry.delivery"
+                      :text="entry.text"
+                      :source="forkSources?.get(entry.id)"
+                      @fork="emit('fork', $event)"
+                    />
+                  </article>
+                  <article
+                    v-else-if="entry.kind === 'message'"
+                    class="activity-message chat-message my-3 py-2 rounded-lg transition-colors duration-500"
+                    :class="visibleOutcome && entry.id === outcomeEntryId ? 'mb-1!' : ''"
+                    :tabindex="chat && entry.itemId ? -1 : undefined"
+                    :data-item-id="chat ? entry.itemId : undefined"
+                    :data-reply-event-id="entry.replyEventIds?.[0]"
+                    :data-reply-events="entry.replyEventIds?.join(' ')"
+                  >
+                    <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
+                    <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
+                      <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
+                      <!-- On phones, the count's 44 px touch target stays clear of the time. -->
+                      <span class="flex shrink-0 items-center gap-1 phone:gap-6">
+                        <button
+                          v-if="chat && entry.itemId && replyCount(entry)"
+                          type="button"
+                          class="side-question-count relative -my-1 inline-flex h-5 items-center gap-1 rounded-full bg-accent/10 px-2 text-[11px] leading-none font-medium text-accent after:absolute after:-inset-2 after:content-[''] hover:bg-accent/16 phone:after:-inset-y-3"
+                          :aria-label="`Show ${replyCount(entry)} side ${replyCount(entry) === 1 ? 'question' : 'questions'} about this reply`"
+                          @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
+                        >
+                          <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
+                        </button>
+                        <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                      </span>
+                    </p>
+                    <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
+                    <MessageActions
+                      v-if="chat && !entry.delivery"
+                      :text="entry.text"
+                      :source="forkSources?.get(entry.id)"
+                      @fork="emit('fork', $event)"
+                    />
+                  </article>
+                  <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
+                    <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
+                      <span class="inline-flex items-center gap-1.5 font-semibold text-accent"><Icon :name="NotebookPen" :size="14" />Proposed plan</span>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                    </span>
-                  </p>
-                  <ActivityContent :content="entry.text" />
-                </article>
-                <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
-                  <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
-                    <span class="inline-flex items-center gap-1.5 font-semibold text-accent"><Icon :name="NotebookPen" :size="14" />Proposed plan</span>
-                    <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                  </p>
-                  <ActivityContent :content="entry.text" />
-                  <div v-if="entry.id === implementable" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <span class="text-2xs text-muted">Nothing was changed. Implementing starts a turn with the agent’s usual permissions.</span>
-                    <UiButton
-                      class="text-sm"
-                      :disabled="!canImplement"
-                      title="Queue an implementation request in this conversation"
-                      @click="entry.sourceId && emit('implement', entry.sourceId)"
-                    >
-                      <Icon :name="Hammer" :size="14" />Implement
-                    </UiButton>
-                  </div>
-                </article>
-                <ChatNotice v-else-if="entry.kind === 'notice'" :notice="entry.artifact" />
-                <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
-                <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
-                <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
-                <ContextCompaction v-else-if="entry.kind === 'compaction'" :entry="entry" />
-                <ChatWaitCard
-                  v-else-if="entry.kind === 'wait'"
-                  :wait="entry.wait"
-                  :live="wakeup"
-                  @pause="emit('pauseWait')"
-                />
-                <AgentActions
-                  v-else
-                  :artifacts="entry.artifacts"
-                  :active="active"
-                  :suspended="active && suspended"
-                />
-                <ChatOutcome
-                  v-if="visibleOutcome && entry.id === outcomeEntryId"
-                  :key="`${visibleOutcome.messageId}:${visibleOutcome.reportedAt}`"
-                  :outcome="visibleOutcome"
-                  :agent="agent"
-                >
-                  <slot name="outcome" />
-                </ChatOutcome>
-              </template>
+                    </p>
+                    <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
+                    <div v-if="entry.id === implementable" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                      <span class="text-2xs text-muted">Nothing was changed. Implementing starts a turn with the agent’s usual permissions.</span>
+                      <UiButton
+                        class="text-sm"
+                        :disabled="!canImplement"
+                        title="Queue an implementation request in this conversation"
+                        @click="entry.sourceId && emit('implement', entry.sourceId)"
+                      >
+                        <Icon :name="Hammer" :size="14" />Implement
+                      </UiButton>
+                    </div>
+                  </article>
+                  <ChatNotice v-else-if="entry.kind === 'notice'" :notice="entry.artifact" />
+                  <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
+                  <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
+                  <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
+                  <ContextCompaction v-else-if="entry.kind === 'compaction'" :entry="entry" />
+                  <ChatWaitCard
+                    v-else-if="entry.kind === 'wait'"
+                    :wait="entry.wait"
+                    :live="wakeup"
+                    :read-only="readOnly"
+                    @pause="emit('pauseWait')"
+                    @resume="emit('resumeWait', $event)"
+                  />
+                  <AgentActions
+                    v-else
+                    :artifacts="entry.artifacts"
+                    :active="active"
+                    :suspended="active && suspended"
+                  />
+                  <ChatOutcome
+                    v-if="visibleOutcome && entry.id === outcomeEntryId"
+                    :key="`${visibleOutcome.messageId}:${visibleOutcome.reportedAt}`"
+                    :outcome="visibleOutcome"
+                    :agent="agent"
+                    :time-context="timeContext"
+                  />
+                </template>
+              </ActivityRows>
 
               <ChatQuotaRecovery
                 v-if="chat && chatId"
@@ -701,24 +1316,27 @@ defineExpose({
                 :key="`${visibleOutcome.messageId}:${visibleOutcome.reportedAt}`"
                 :outcome="visibleOutcome"
                 :agent="agent"
-              >
-                <slot name="outcome" />
-              </ChatOutcome>
+                :time-context="timeContext"
+              />
 
               <p v-if="active && suspended" role="status" class="mt-4 mb-0.5 text-xs text-muted">
                 {{ exclusiveSuspensionLabel }}. Work resumes automatically when the reservation and other pauses are cleared.
               </p>
-              <div v-else-if="showsWorkingIndicator" class="activity-working mt-4 mb-0.5">
-                <WorkingIndicator :step="working">
-                  <template v-if="$slots['working-action']" #action>
-                    <slot name="working-action" />
-                  </template>
-                </WorkingIndicator>
-              </div>
-              <div v-else-if="active && !sending?.length && !events.length" class="activity-working flex items-center justify-center gap-3 text-muted text-3xs mt-7.5 mb-0.5 mx-0">
-                <span class="activity-presence w-[7px] h-[7px] rounded-full bg-[light-dark(#8e8baa,_var(--dark-accent-surface))] shrink-0 live" />Waiting for the worker…
-              </div>
-              <div v-else-if="!chat && !events.length" class="activity-end flex items-center justify-center gap-3 text-muted text-3xs mt-7.5 mb-0.5 mx-0">
+              <!-- The indicator opens and closes its own height, so the conversation glides instead of jumping. -->
+              <Transition name="working-slot">
+                <div v-if="showsWorkingIndicator && !(active && suspended)" class="working-slot">
+                  <div class="min-h-0">
+                    <div class="activity-working pt-4 pb-0.5">
+                      <WorkingIndicator :step="working" :quiet="quietWorking">
+                        <template v-if="$slots['working-action']" #action>
+                          <slot name="working-action" />
+                        </template>
+                      </WorkingIndicator>
+                    </div>
+                  </div>
+                </div>
+              </Transition>
+              <div v-if="!chat && !events.length && !active" class="activity-end flex items-center justify-center gap-3 text-muted text-3xs mt-7.5 mb-0.5 mx-0">
                 <span />No activity recorded yet<span />
               </div>
             </div>
@@ -761,6 +1379,7 @@ defineExpose({
     v-if="artifactViewer !== null"
     :items="deliverables ?? []"
     :initial="artifactViewer"
+    conversation-gallery
     @close="artifactViewer = null"
   />
 </template>

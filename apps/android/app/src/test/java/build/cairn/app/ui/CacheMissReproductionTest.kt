@@ -58,19 +58,19 @@ class CacheMissReproductionTest {
                 val releaseOlder = CountDownLatch(1)
                 val output = "x".repeat(if (large) 2200 * 1024 else 100)
                 fun message(n: Int) =
-                    RunEvent(
+                    ChatEvent(
                         id = n.toLong(),
                         createdAt = n.toLong(),
                         type = "chat.user",
                         text = if (n == 40) "Message témoin" else "Message %03d".format(n),
-                        runId = "fixture",
+                        chatId = "fixture",
                     )
                 val accepted = if (paged) 40 else 2
                 val events =
                     if (paged) (21..40).map(::message)
                     else
                         listOf(
-                            RunEvent(
+                            ChatEvent(
                                 id = 1,
                                 createdAt = 1,
                                 type = "item.completed",
@@ -89,14 +89,14 @@ class CacheMissReproductionTest {
                                                 }
                                         )
                                     ),
-                                runId = "fixture",
+                                chatId = "fixture",
                             ),
-                            RunEvent(
+                            ChatEvent(
                                 id = 2,
                                 createdAt = 2,
                                 type = "chat.user",
                                 text = "Message témoin",
-                                runId = "fixture",
+                                chatId = "fixture",
                             ),
                         )
                 val batch =
@@ -198,7 +198,6 @@ class CacheMissReproductionTest {
                             }
                             val body =
                                 when (request.path?.substringBefore('?')) {
-                                    "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                                     "/api/installations" -> beaconInstallationsFixture()
                                     "/api/account/session" -> beaconAccountFixture("fixture")
                                     "/api/installations/fixture/api/projects" ->
@@ -230,7 +229,6 @@ class CacheMissReproductionTest {
                                     workspace,
                                     "aa61a476-87e5-5034-b813-8a63564107d7",
                                     openChat = {},
-                                    openRun = {},
                                 )
                             }
                         }
@@ -267,7 +265,7 @@ class CacheMissReproductionTest {
                     }
                     compose.waitForIdle()
                     assertEquals(
-                        "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=$accepted&history=v2%3Afixture%3A1&window=1&recent=1&compact=1",
+                        "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=$accepted&history=v2%3Afixture%3A1&window=1&recent=1",
                         requests[1],
                     )
                     compose.onNodeWithText("Diagnostic cache").assertIsDisplayed()

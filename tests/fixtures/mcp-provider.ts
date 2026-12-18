@@ -34,7 +34,8 @@ export async function mcpProvider(options: {
     | 'unadvertised-path-slash'
     | 'unadvertised-path-alias'
     | 'double-path-slash'
-    | 'wrong-resource'
+    | 'enclosing-resource'
+    | 'sibling-resource'
     | 'different-spelling'
     | 'different-authority'
 } = {}) {
@@ -71,9 +72,11 @@ export async function mcpProvider(options: {
     mcpPath = '/mcp/'
   if (doublePathSlash)
     mcpPath = '/mcp//'
-  let resourcePath = (usesRootMetadata && !rootSlash) || rootFallback || options.resourceMetadata === 'wrong-resource'
+  let resourcePath = (usesRootMetadata && !rootSlash) || rootFallback || options.resourceMetadata === 'enclosing-resource'
     ? ''
-    : options.resourceMetadata === 'different-spelling' ? '/tenant/../mcp' : mcpPath
+    : options.resourceMetadata === 'different-spelling'
+      ? '/tenant/../mcp'
+      : options.resourceMetadata === 'sibling-resource' ? '/mcp-other' : mcpPath
   if (fallbackWithSlash)
     resourcePath = '/'
   if (pathAlias)

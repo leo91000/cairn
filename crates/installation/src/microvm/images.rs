@@ -55,7 +55,7 @@ fn collect_locked(state: &Path, current: &Path) -> Result<usize> {
     }
 
     // All disk references live at the physical directory root; logical aliases
-    // are also scanned. Do not traverse guest journals or follow symlinks.
+    // are also scanned. Do not traverse guest filesystems or follow symlinks.
     for root in ["disks", "environments"] {
         for entry in entries(&state.join(root))? {
             let kind = entry.file_type()?;

@@ -2,15 +2,24 @@
 import type { AgentId } from './AgentId'
 import type { AgentProvider } from './AgentProvider'
 import type { DelegationProject } from './DelegationProject'
+import type { DelegationWorkspace } from './DelegationWorkspace'
 
 export interface DelegateTaskInput {
   task: string
+  /**
+   * Only the root conversation can choose this shared limit, on its first delegation.
+   */
+  maxConcurrentTasks?: number
   title?: string
   agentId?: AgentId
   /**
    * Omission inherits the requester project. An explicit choice can clear it.
    */
   project?: DelegationProject
+  /**
+   * Seed the selected project from the caller's open checkout. Omit for a fresh checkout.
+   */
+  workspace?: DelegationWorkspace
   provider?: AgentProvider
   model?: string
   reasoning?: string

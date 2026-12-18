@@ -1,4 +1,4 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import {
   exclusiveSuspensionLabel,
@@ -7,10 +7,10 @@ import {
   runDisplayStatus,
 } from '../src/run-status'
 
-const reservation: NonNullable<Run['suspendedByExclusive']> = {
+const reservation: NonNullable<ConversationExecution['suspendedByExclusive']> = {
   id: 'reservation',
   nodeId: 'node',
-  ownerRunId: 'owner',
+  ownerChatId: 'owner',
   reason: 'Build the emulator image',
   state: 'acquired',
   renewalPending: false,
@@ -18,7 +18,7 @@ const reservation: NonNullable<Run['suspendedByExclusive']> = {
   createdAt: 1,
   expiresAt: 1000,
   waitUntil: 1000,
-  pausedRunIds: ['peer'],
+  pausedChatIds: ['peer'],
   minimumAvailableMemoryMiB: 0,
 }
 
@@ -42,11 +42,11 @@ describe('exclusive suspension presentation', () => {
 })
 
 describe('conversation header status', () => {
-  it.each(['Working', 'Ready'])('stays quiet while %s', (status) => {
+  it.each(['Working', 'Ready', 'Queued'])('stays quiet while %s', (status) => {
     expect(headerStatus(status)).toBeNull()
   })
 
-  it.each(['Background task', 'Background tasks', 'Queued', 'Paused', 'Waiting for quota', exclusiveSuspensionLabel, 'Resumes in 7 min'])('names %s', (status) => {
+  it.each(['Background task', 'Background tasks', 'Paused', 'Waiting for quota', exclusiveSuspensionLabel, 'Resumes in 7 min'])('names %s', (status) => {
     expect(headerStatus(status)).toEqual({ label: status, failed: false })
   })
 

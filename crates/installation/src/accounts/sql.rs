@@ -60,15 +60,15 @@ CREATE TABLE account_exhaustion(
  at INTEGER NOT NULL CHECK(at BETWEEN 0 AND 9007199254740991),
  model TEXT NOT NULL
 ) WITHOUT ROWID;
--- Background title/avatar work also leases accounts and has no runs row.
+-- Background title/avatar work also leases accounts and has no execution row.
 -- Process-local credentials are invalidated on restart, before admission resumes.
 CREATE TABLE account_leases(
- run_id TEXT PRIMARY KEY NOT NULL,
+ chat_id TEXT PRIMARY KEY NOT NULL,
  account_id TEXT NOT NULL REFERENCES coding_agent_accounts(id) ON DELETE RESTRICT,
  provider TEXT NOT NULL CHECK(provider IN ('codex','claude','opencode','antigravity')),
  model TEXT NOT NULL, home TEXT NOT NULL
 );
-CREATE INDEX account_leases_account ON account_leases(account_id,run_id);
+CREATE INDEX account_leases_account ON account_leases(account_id,chat_id);
 ";
 
 const COLUMNS: &str = "id,provider,name,enabled,email,plan,identity,created_at,checked_at,state,error,last_used_at,max_concurrent_runs,reset_error,priority,model_provider,model_provider_name,revision";
@@ -128,47 +128,31 @@ fn lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
 
 impl Db<'_> {
     pub fn coding_account(&self, id: &str) -> Result<Option<Account>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).coding_account(id)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut account = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM coding_agent_accounts WHERE id=?"
-            ))?
-            .query_row([id], account_row)
-            .optional()?;
-        if let Some(account) = &mut account {
-            self.hydrate_accounts(std::slice::from_mut(account), Some(id))?;
-        }
-        Ok(account)
+        self.read_consistent(|db| {
+            let mut account =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM coding_agent_accounts WHERE id=?"
+                ))?
+                .query_row([id], account_row)
+                .optional()?;
+            if let Some(account) = &mut account {
+                db.hydrate_accounts(std::slice::from_mut(account), Some(id))?;
+            }
+            Ok(account)
+        })
     }
 
     pub fn coding_accounts(&self) -> Result<Vec<Account>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).coding_accounts()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut accounts = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM coding_agent_accounts ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], account_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_accounts(&mut accounts, None)?;
-        Ok(accounts)
+        self.read_consistent(|db| {
+            let mut accounts =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM coding_agent_accounts ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], account_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_accounts(&mut accounts, None)?;
+            Ok(accounts)
+        })
     }
 
     fn hydrate_accounts(&self, accounts: &mut [Account], id: Option<&str>) -> Result<()> {
@@ -263,11 +247,11 @@ impl Db<'_> {
     }
 
     pub fn save_coding_account(&self, a: &Account) -> Result<()> {
-        // A managed Antigravity turn can record exhaustion while a refresh
+        // A managed turn can record exhaustion while a refresh
         // holds an account snapshot across provider I/O. The refresh still
         // saves current usage, but can only replace the exhaustion it observed.
         let mut write_exhaustion = true;
-        if a.provider == Provider::Antigravity
+        if matches!(a.provider, Provider::Antigravity | Provider::Codex)
             && let Some(observed) = a.loaded_exhaustion_at
         {
             let stored = self
@@ -346,34 +330,35 @@ impl Db<'_> {
         Ok(self
             .0
             .prepare_cached(
-                "SELECT run_id,account_id,provider,model,home FROM account_leases ORDER BY run_id",
+                "SELECT chat_id,account_id,provider,model,home FROM account_leases ORDER BY chat_id",
             )?
             .query_map([], lease_row)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record the quota refusal against its Antigravity lease in the
+    /// Record the quota refusal against the matching account lease in the
     /// transaction publishing the adapter's authenticated output.
-    pub(crate) fn record_antigravity_exhaustion(&self, run_id: &str) -> Result<()> {
+    pub(crate) fn record_lease_exhaustion(&self, run_id: &str, provider: Provider) -> Result<bool> {
         let lease = self
             .0
             .prepare_cached(
-                "SELECT account_id,model FROM account_leases WHERE run_id=? AND provider='antigravity'",
+                "SELECT account_id,model FROM account_leases WHERE chat_id=? AND provider=?",
             )?
-            .query_row([run_id], |row| {
+            .query_row([run_id, provider.as_str()], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .optional()?;
         if let Some((account_id, model)) = lease {
             self.exhaust_coding_account(&account_id, &model)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn exhaust_coding_account(&self, id: &str, model: &str) -> Result<()> {
         let mut account = crate::error::required(self.coding_account(id)?, "Account not found.")?;
         let mut at = now();
-        if account.provider == Provider::Antigravity
+        if matches!(account.provider, Provider::Antigravity | Provider::Codex)
             && let Some(prior) = &account.exhausted
         {
             // Concurrent snapshots must distinguish even same-millisecond refusals.
@@ -408,7 +393,7 @@ impl Db<'_> {
             ));
         }
         self.0.execute(
-            "INSERT INTO account_leases(run_id,account_id,provider,model,home) VALUES (?,?,?,?,?)",
+            "INSERT INTO account_leases(chat_id,account_id,provider,model,home) VALUES (?,?,?,?,?)",
             params![
                 lease.run_id,
                 lease.account_id,
@@ -422,7 +407,7 @@ impl Db<'_> {
 
     pub fn relocate_account_lease(&self, lease: &Lease) -> Result<()> {
         let changed = self.0.execute(
-            "UPDATE account_leases SET home=? WHERE run_id=? AND account_id=? AND provider=?",
+            "UPDATE account_leases SET home=? WHERE chat_id=? AND account_id=? AND provider=?",
             params![
                 lease.home.to_string_lossy(),
                 lease.run_id,
@@ -440,7 +425,7 @@ impl Db<'_> {
 
     pub fn remove_account_lease(&self, run: &str) -> Result<()> {
         self.0
-            .execute("DELETE FROM account_leases WHERE run_id=?", [run])?;
+            .execute("DELETE FROM account_leases WHERE chat_id=?", [run])?;
         Ok(())
     }
 }

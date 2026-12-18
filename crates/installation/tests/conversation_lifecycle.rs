@@ -94,25 +94,24 @@ impl App {
         self.service.chat_tick(&HashSet::new()).await.unwrap();
     }
 
-    /// Inserts a finished run, with its events, directly in the database.
-    async fn add_finished_run(&self, run: &str, status: RunStatus, extra: Value, context: &str) {
-        self.add_finished_run_with_request(run, status, extra, context, None)
+    /// Inserts a finished execution, with its events, directly in the database.
+    async fn add_finished_run(&self, chat: &str, status: RunStatus, extra: Value, context: &str) {
+        self.add_finished_run_with_request(chat, status, extra, context, None)
             .await;
     }
 
     async fn add_finished_run_with_request(
         &self,
-        run: &str,
+        chat: &str,
         status: RunStatus,
         extra: Value,
         context: &str,
         request_id: Option<&str>,
     ) {
-        let (run, context) = (run.to_owned(), context.to_owned());
+        let (chat, context) = (chat.to_owned(), context.to_owned());
         let payload = request_id.map(|request_id| json!({ "messageId": request_id }));
         let mut record = json!({
-            "id": run,
-            "taskId": run,
+            "chatId": chat,
             "createdAt": 0,
             "status": status,
             "nativeProvenanceUnknown": true,
@@ -125,8 +124,8 @@ impl App {
         self.service
             .store
             .transaction(move |db| {
-                db.add_run_fixture(&record, None)?;
-                db.event(&run, &EventKind::ChatUser, &context, payload.as_ref())?;
+                db.add_run_fixture(&record)?;
+                db.event(&chat, &EventKind::ChatUser, &context, payload.as_ref())?;
                 Ok(())
             })
             .await
@@ -143,22 +142,21 @@ async fn deleting_a_conversation_has_no_recovery_window() {
     let app = App::new().await;
     let (status, chat) = app.request("POST", CHATS, json!({})).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        app.get(&format!("{CHATS}?view=trash")).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let path = chat_path(&chat);
     let (status, deleted) = app.request("DELETE", &path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["lifecycle"], "trash");
-    assert_eq!(
-        deleted["purgeAt"].as_i64().unwrap() - deleted["trashedAt"].as_i64().unwrap(),
-        0
-    );
+    assert_eq!(deleted["lifecycle"], "deleted");
     let (_, active) = app.get(CHATS).await;
     assert!(active.as_array().unwrap().is_empty());
-    let (_, trash) = app.get(&format!("{CHATS}?view=trash")).await;
-    assert_eq!(trash[0]["id"], chat["id"]);
-    let (status, restored) = app
+    assert_eq!(app.get(&path).await.1["lifecycle"], "deleted");
+    let (status, _) = app
         .request("POST", &format!("{path}/restore"), json!({}))
         .await;
-    assert_eq!(status, StatusCode::GONE, "{restored}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "no restore route remains");
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&path).await.0, StatusCode::NOT_FOUND);
 }
@@ -203,60 +201,53 @@ async fn deletion_requires_confirmation_for_pending_work_and_never_replays_cance
     );
     let (_, hidden) = app.get(&path).await;
     assert!(hidden["messages"].as_array().unwrap().is_empty());
-    assert_eq!(
-        status_of("POST", &format!("{path}/restore"), json!({})).await,
-        StatusCode::GONE
-    );
     app.tick().await;
     let (_, after) = app.get(&path).await;
-    assert!(after["run"].is_null());
+    assert!(after["execution"].is_null());
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&path).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn trash_denies_direct_run_history_and_artifact_access() {
+async fn deletion_denies_direct_run_history_and_artifact_access() {
     let app = App::new().await;
-    let mut chat = app.create_chat().await;
-    let run = id();
+    let chat = app.create_chat().await;
+    let run = text(&chat, "id").to_owned();
     app.add_finished_run(&run, RunStatus::Succeeded, json!({}), "Private transcript")
         .await;
-    chat["runId"] = run.clone().into();
-    app.service
-        .store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
     let path = chat_path(&chat);
     assert_eq!(
         app.request("DELETE", &path, json!({})).await.0,
         StatusCode::OK
     );
-    for suffix in ["", "/events", "/history", "/artifacts"] {
-        let (status, _) = app.get(&format!("/api/runs/{run}{suffix}")).await;
+    for (method, route) in [
+        (
+            "GET",
+            format!("/api/chats/{run}/history?history=v2:{run}:1"),
+        ),
+        ("GET", format!("/api/chats/{run}/artifacts")),
+        ("POST", format!("/api/chats/{run}/resume")),
+    ] {
+        let (status, _) = app.request(method, &route, json!({})).await;
         assert_eq!(
             status,
             StatusCode::CONFLICT,
-            "run{suffix} must be inaccessible in trash"
+            "{method} {route} must be inaccessible after deletion"
         );
     }
+    let (_, hidden) = app.get(&path).await;
+    assert!(hidden["execution"].is_null());
+    assert!(hidden["messages"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
     let app = Arc::new(App::new().await);
-    let mut chat = app.create_chat().await;
-    let run = id();
+    let chat = app.create_chat().await;
+    let run = text(&chat, "id").to_owned();
     app.add_finished_run(&run, RunStatus::Succeeded, json!({}), "Finished work")
         .await;
-    chat["runId"] = run.into();
-    app.service
-        .store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
     let path = chat_path(&chat);
-    let active = app.service.worker.active.lock().await;
     let deleting = app.clone();
     let deleting_path = path.clone();
     let response = tokio::spawn(async move {
@@ -273,7 +264,7 @@ async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
                 .await
                 .unwrap()
                 .unwrap();
-            if current["lifecycle"] == "trash" {
+            if current["lifecycle"] == "deleted" {
                 break;
             }
             tokio::task::yield_now().await;
@@ -281,10 +272,11 @@ async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
     })
     .await
     .unwrap();
+    // Deletion now holds the worker lock through commit and cancellation. Race
+    // cleanup at the first visible deletion without blocking the commit itself.
     let cleaning = app.clone();
     let cleanup =
         tokio::spawn(async move { cleaning.service.cleanup_conversations().await.unwrap() });
-    drop(active);
     let (status, deleted) = response.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{deleted}");
     cleanup.await.unwrap();
@@ -294,16 +286,10 @@ async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
 #[tokio::test]
 async fn deletion_waits_for_running_agents_before_removing_their_files() {
     let app = App::new().await;
-    let mut chat = app.create_chat().await;
-    let run = id();
+    let chat = app.create_chat().await;
+    let run = text(&chat, "id").to_owned();
     app.add_finished_run(&run, RunStatus::Running, json!({}), "Work in progress")
         .await;
-    chat["runId"] = run.clone().into();
-    app.service
-        .store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
     let cancellation = tokio_util::sync::CancellationToken::new();
     app.service
         .worker
@@ -320,23 +306,14 @@ async fn deletion_waits_for_running_agents_before_removing_their_files() {
     );
     assert!(cancellation.is_cancelled());
     app.service.cleanup_conversations().await.unwrap();
-    assert_eq!(app.get(&path).await.0, StatusCode::OK);
-    let (_, retained) = app.get(&format!("{CHATS}?view=trash")).await;
-    assert_eq!(retained[0]["id"], chat["id"]);
-    assert_eq!(
-        app.request("POST", &format!("{path}/restore"), json!({}))
-            .await
-            .0,
-        StatusCode::GONE
-    );
+    let (status, retained) = app.get(&path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retained["lifecycle"], "deleted");
     app.service
         .store
         .change_run(
             &run,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -346,168 +323,9 @@ async fn deletion_waits_for_running_agents_before_removing_their_files() {
         StatusCode::OK,
         "Worker finalization must finish before cleanup"
     );
-    app.service
-        .worker
-        .active
-        .lock()
-        .await
-        .remove(chat["runId"].as_str().unwrap());
+    app.service.worker.active.lock().await.remove(&run);
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&path).await.0, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn incompatible_restored_session_requires_consent_and_never_restarts_on_its_own() {
-    let app = App::new().await;
-    let mut chat = app.create_chat().await;
-    let run = id();
-    chat["runId"] = run.clone().into();
-    chat["paused"] = true.into();
-    app.add_finished_run(
-        &run,
-        RunStatus::Failed,
-        json!({ "sessionId": "old-native", "restoredAt": 10 }),
-        "Context to preserve",
-    )
-    .await;
-    app.service
-        .store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
-    common::set_checkpoint(
-        &app.service.store,
-        &run,
-        json!({ "prepared": { "workspace": "preserved" }, "launched": true }),
-    )
-    .await;
-    let path = format!("{}/new-session", chat_path(&chat));
-    assert_eq!(
-        app.request("POST", &path, json!({})).await.0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        app.request("POST", &path, json!({ "confirm": true }))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let pause = format!("{}/pause", chat_path(&chat));
-    assert_eq!(
-        app.request("POST", &pause, json!({ "paused": false }))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    app.tick().await;
-    let (_, run) = app.get(&format!("/api/runs/{run}")).await;
-    assert_ne!(run["status"], RunStatus::Queued);
-    assert_ne!(run["status"], RunStatus::Running);
-    assert!(run["sessionId"].is_null());
-}
-
-#[tokio::test]
-async fn fresh_session_availability_uses_restored_runs_and_keeps_its_lifetime() {
-    for historical_chat in [false, true] {
-        let app = App::new().await;
-        let mut chat = app.create_chat().await;
-        let run = id();
-        chat["runId"] = run.clone().into();
-        app.add_finished_run(&run, RunStatus::Failed, json!({}), "History")
-            .await;
-        app.service
-            .store
-            .save_conversation_boundary(chat.clone())
-            .await
-            .unwrap();
-        if historical_chat {
-            app.service
-                .store
-                .update_run_boundary_fixture(&run, json!({ "restoredAt": 10 }))
-                .await
-                .unwrap();
-        }
-        let path = chat_path(&chat);
-        assert_eq!(
-            app.get(&path).await.1["canRequestNewSession"],
-            historical_chat
-        );
-        if !historical_chat {
-            assert_eq!(
-                app.request(
-                    "POST",
-                    &format!("{path}/new-session"),
-                    json!({ "confirm": true })
-                )
-                .await
-                .0,
-                StatusCode::CONFLICT
-            );
-            app.service
-                .store
-                .update_run_boundary_fixture(&run, json!({ "restoredAt": 10 }))
-                .await
-                .unwrap();
-        }
-        for (status, available) in [
-            ("failed", true),
-            ("succeeded", false),
-            ("running", false),
-            ("interrupted", true),
-            ("failed", true),
-        ] {
-            app.service
-                .store
-                .change_run(
-                    &run,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(RunStatus::parse(status).unwrap()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(app.get(&path).await.1["canRequestNewSession"], available);
-            assert_eq!(app.get(CHATS).await.1[0]["canRequestNewSession"], available);
-        }
-        // No checkpoint access is needed to record the durable request.
-        assert_eq!(
-            app.request(
-                "POST",
-                &format!("{path}/new-session"),
-                json!({ "confirm": true })
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        assert_eq!(app.get(&path).await.1["canRequestNewSession"], false);
-        // A lost HTTP response can cause the same confirmation to be retried.
-        let (status, pending) = app
-            .request(
-                "POST",
-                &format!("{path}/new-session"),
-                json!({ "confirm": true }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(pending["sessionRestartRequested"], true);
-        assert_eq!(pending["paused"], true);
-        let mut chat = app
-            .service
-            .store
-            .conversation_boundary(text(&chat, "id"))
-            .await
-            .unwrap()
-            .unwrap();
-        chat["lifecycle"] = "trash".into();
-        app.service
-            .store
-            .save_conversation_boundary(chat)
-            .await
-            .unwrap();
-        assert_eq!(app.get(&path).await.1["canRequestNewSession"], false);
-    }
 }
 
 #[tokio::test]
@@ -543,10 +361,6 @@ async fn inactivity_never_archives_even_with_an_old_enabled_policy() {
             StatusCode::NOT_FOUND
         );
     }
-    assert_eq!(
-        app.get(&format!("{CHATS}?view=archives")).await.0,
-        StatusCode::BAD_REQUEST
-    );
 }
 
 #[tokio::test]
@@ -572,12 +386,6 @@ async fn immediate_deletion_removes_files_and_records_without_archival() {
     std::fs::write(directory.join("private.txt"), "private content").unwrap();
     let path = chat_path(&chat);
     app.request("DELETE", &path, json!({})).await;
-    assert_eq!(
-        app.request("POST", &format!("{path}/restore"), json!({}))
-            .await
-            .0,
-        StatusCode::GONE
-    );
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&path).await.0, StatusCode::NOT_FOUND);
     assert!(!directory.exists());
@@ -607,10 +415,9 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         });
         let server = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
         let app = App::with_public_url(Some(public_url)).await;
-        let mut chat = app.create_chat().await;
-        let run = id();
+        let chat = app.create_chat().await;
+        let run = text(&chat, "id").to_owned();
         let node = id();
-        let grant = id();
         app.add_finished_run(
             &run,
             RunStatus::Succeeded,
@@ -618,12 +425,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
             "retired work",
         )
         .await;
-        chat["runId"] = run.clone().into();
-        app.service
-            .store
-            .save_conversation_boundary(chat.clone())
-            .await
-            .unwrap();
         if let Some(revoked) = revoked {
             app.service
                 .store
@@ -634,14 +435,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         app.service
             .store
             .save_checkpoint_boundary(&run, json!({ "nodeId": node }))
-            .await
-            .unwrap();
-        app.service
-            .store
-            .put(
-                "node-disk-grants",
-                json!({ "id": grant, "runId": run, "nodeId": node }),
-            )
             .await
             .unwrap();
         if recorded_volume {
@@ -674,14 +467,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
             assert!(
                 app.service
                     .store
-                    .get("node-disk-grants", &grant)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                app.service
-                    .store
                     .get("node-volumes", &format!("{run}:{node}"))
                     .await
                     .unwrap()
@@ -691,14 +476,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         } else {
             assert_eq!(app.get(&path).await.0, StatusCode::OK);
             assert!(directory.join("private.txt").exists());
-            assert!(
-                app.service
-                    .store
-                    .get("node-disk-grants", &grant)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
             assert!(
                 app.service
                     .store
@@ -756,36 +533,9 @@ async fn readable_slugs_resolve_live_requests_and_keep_uuid_links_and_lifecycle(
         app.request("DELETE", &path, json!({ "confirm": true }))
             .await
             .1["lifecycle"],
-        "trash"
-    );
-    assert_eq!(
-        app.request("POST", &format!("{path}/restore"), json!({}))
-            .await
-            .0,
-        StatusCode::GONE
+        "deleted"
     );
     assert_eq!(app.get(&path).await.1["slug"], slug);
-}
-
-#[tokio::test]
-async fn previously_trashed_conversations_keep_their_recovery_deadline() {
-    let app = App::new().await;
-    let mut chat = app.create_chat().await;
-    let path = chat_path(&chat);
-    chat["lifecycle"] = "trash".into();
-    chat["trashedAt"] = cairn_installation::config::now().into();
-    chat["purgeAt"] = (cairn_installation::config::now() + 30 * 86_400_000).into();
-    app.service
-        .store
-        .save_conversation_boundary(chat)
-        .await
-        .unwrap();
-    app.service.cleanup_conversations().await.unwrap();
-    let (status, restored) = app
-        .request("POST", &format!("{path}/restore"), json!({}))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{restored}");
-    assert_eq!(restored["lifecycle"], "active");
 }
 
 #[tokio::test]
@@ -845,15 +595,18 @@ async fn empty_conversations_start_their_inactivity_clock_at_creation() {
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&chat)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&chat)).await.1["environmentExpired"],
+        true
     );
 }
 
 #[tokio::test]
-async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings() {
+async fn retention_defaults_to_seven_days_and_two_starts_and_persists_owner_settings() {
     let app = App::new().await;
-    assert_eq!(app.get(RETENTION).await.1, json!({ "inactivityDays": 7 }));
+    assert_eq!(
+        app.get(RETENTION).await.1,
+        json!({ "inactivityDays": 7, "nativeStartReserve": 2 })
+    );
     for invalid in [
         json!({}),
         json!({ "inactivityDays": -1 }),
@@ -867,7 +620,7 @@ async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings
             StatusCode::BAD_REQUEST
         );
     }
-    let policy = json!({ "inactivityDays": 14 });
+    let policy = json!({ "inactivityDays": 14, "nativeStartReserve": 0 });
     assert_eq!(
         app.request("PUT", RETENTION, policy.clone()).await.1,
         policy
@@ -902,7 +655,7 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
     .await;
     app.tick().await;
     let detail = app.get(&path).await.1;
-    let run = text(&detail["run"], "id").to_owned();
+    let run = text(&detail["execution"], "chatId").to_owned();
     assert!(!run.is_empty(), "{detail}");
     assert!(
         app.service.config.runner_url.is_empty(),
@@ -962,7 +715,7 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
         .await
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
-    assert_eq!(app.get(&path).await.1["environmentState"], "expired");
+    assert_eq!(app.get(&path).await.1["environmentExpired"], true);
     assert_eq!(
         app.request(
             "POST",
@@ -975,16 +728,18 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
     );
     app.tick().await;
     let detail = app.get(&path).await.1;
-    assert!(detail["environmentState"].is_null(), "{detail}");
-    assert_eq!(detail["run"]["id"], run);
-    assert_eq!(detail["run"]["status"], "queued");
-    assert_eq!(detail["run"]["isolated"], false);
-    cairn_installation::recovery::fence(&app.service, &detail["run"])
+    assert!(detail["environmentExpired"] != true, "{detail}");
+    assert_eq!(detail["execution"]["chatId"], run);
+    assert_eq!(detail["execution"]["status"], "queued");
+    assert_eq!(detail["execution"]["isolated"], false);
+    cairn_installation::recovery::fence(&app.service, &detail["execution"])
         .await
         .unwrap();
-    assert!(detail["run"]["sessionId"].is_null());
-    assert!(text(&detail["run"]["chatExecution"], "context").contains("Preserve this decision"));
-    assert!(detail["run"]["environmentExpiredAt"].is_number());
+    assert!(detail["execution"]["sessionId"].is_null());
+    assert!(
+        text(&detail["execution"]["chatExecution"], "context").contains("Preserve this decision")
+    );
+    assert!(detail["execution"]["environmentExpiredAt"].is_number());
     let checkpoint = app
         .service
         .store
@@ -1003,8 +758,8 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
 async fn interrupted_environment_retirement_accepts_messages_and_retries_after_policy_is_disabled()
 {
     let app = App::new().await;
-    let mut chat = old_chat(&app, 8).await;
-    let run = id();
+    let chat = old_chat(&app, 8).await;
+    let run = text(&chat, "id").to_owned();
     app.add_finished_run(
         &run,
         RunStatus::Succeeded,
@@ -1014,41 +769,12 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         "Kept history",
     )
     .await;
-    chat["runId"] = run.clone().into();
-    app.service
-        .store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
-    let retiring_run = run.clone();
-    app.service
-        .store
-        .transaction(move |db| {
-            for kind in ["node-backups", "node-disk-grants"] {
-                db.put(
-                    kind,
-                    &json!({ "id": format!("{kind}-old"), "runId": retiring_run }),
-                )?;
-                db.put(
-                    kind,
-                    &json!({ "id": format!("{kind}-kept"), "runId": "different-run" }),
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
-    assert_eq!(detail["environmentState"], "expired");
+    assert_eq!(detail["environmentExpired"], true);
     assert_eq!(detail["environmentExpirationCause"], "inactivity");
     assert!(detail["environmentError"].is_null());
     app.service.retire_environments().await.unwrap();
-    for kind in ["node-backups", "node-disk-grants"] {
-        let records = app.service.store.list(kind).await.unwrap();
-        assert_eq!(records.len(), 1, "{kind}");
-        assert_eq!(records[0]["id"], format!("{kind}-kept"));
-    }
     let detail = app.get(&chat_path(&chat)).await.1;
     assert!(detail["environmentError"].is_string());
     assert_eq!(
@@ -1078,7 +804,7 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .unwrap();
     app.service.retire_environments().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
-    assert_eq!(detail["environmentState"], "expired");
+    assert_eq!(detail["environmentExpired"], true);
     assert!(detail["environmentError"].is_null());
     assert!(
         app.service
@@ -1093,9 +819,9 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
 #[tokio::test]
 async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_access() {
     let app = App::new().await;
-    let mut expired = old_chat(&app, 8).await;
+    let expired = old_chat(&app, 8).await;
     let recent = old_chat(&app, 6).await;
-    let run = id();
+    let run = text(&expired, "id").to_owned();
     app.add_finished_run(
         &run,
         RunStatus::Succeeded,
@@ -1103,12 +829,6 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
         "Old history",
     )
     .await;
-    expired["runId"] = run.clone().into();
-    app.service
-        .store
-        .save_conversation_boundary(expired.clone())
-        .await
-        .unwrap();
     let attachments = app
         .service
         .config
@@ -1144,8 +864,8 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert_eq!(app.get(&chat_path(&expired)).await.0, StatusCode::OK);
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&expired)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&expired)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
     assert!(workspace.exists(), "physical cleanup is deferred");
@@ -1210,7 +930,7 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert!(retained["sessionId"].is_null());
     assert_eq!(retained["resumeAvailable"], false);
     assert_eq!(
-        app.request("POST", &format!("/api/runs/{run}/resume"), json!({}))
+        app.request("POST", &format!("/api/chats/{run}/resume"), json!({}))
             .await
             .0,
         StatusCode::CONFLICT
@@ -1224,6 +944,47 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert!(!artifact_path.exists());
     assert!(!attachments.exists());
     assert_eq!(app.get(&chat_path(&expired)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_delay() {
+    let app = App::new().await;
+    for (input, expected) in [
+        (
+            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+        ),
+        (
+            json!({ "inactivityDays": 0 }),
+            json!({ "inactivityDays": 0, "nativeStartReserve": 3 }),
+        ),
+        (
+            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+        ),
+        (
+            json!({ "inactivityDays": 8 }),
+            json!({ "inactivityDays": 8, "nativeStartReserve": 0 }),
+        ),
+    ] {
+        let (status, policy) = app.request("PUT", RETENTION, input).await;
+        assert_eq!(status, StatusCode::OK, "{policy}");
+        assert_eq!(policy, expected);
+        assert_eq!(app.get(RETENTION).await.1, expected);
+    }
+
+    let (status, _) = app
+        .request(
+            "PUT",
+            RETENTION,
+            json!({ "inactivityDays": 1, "nativeStartReserve": 5 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        app.get(RETENTION).await.1,
+        json!({ "inactivityDays": 8, "nativeStartReserve": 0 })
+    );
 }
 
 #[tokio::test]
@@ -1246,8 +1007,8 @@ async fn disabling_and_extending_retention_preserves_old_chats_but_manual_deleti
         .await;
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&chat)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&chat)).await.1["environmentExpired"],
+        true
     );
 }
 
@@ -1264,7 +1025,7 @@ async fn retention_protects_pending_work_recent_completion_and_worker_finalizati
         "finalizing",
     ] {
         let mut chat = old_chat(&app, 8).await;
-        let run = id();
+        let run = text(&chat, "id").to_owned();
         let status = match protection {
             "queued" => RunStatus::Queued,
             "running" => RunStatus::Running,
@@ -1282,7 +1043,6 @@ async fn retention_protects_pending_work_recent_completion_and_worker_finalizati
             "Protected work",
         )
         .await;
-        chat["runId"] = run.clone().into();
         if protection == "wakeup" {
             chat["wakeup"] =
                 serde_json::to_value(common::run_fixture::complete_wakeup_fixture(&json!({
@@ -1321,7 +1081,7 @@ async fn retention_protects_pending_work_recent_completion_and_worker_finalizati
         }
         if protection == "question" {
             let question = serde_json::from_value(json!({
-                "id": "question", "chatId": chat_id, "runId": run,
+                "id": "question", "chatId": chat_id,
                 "source": "cairn", "blocking": false, "status": "pending",
                 "fields": [{"id":"scope","title":"Pending question"}],
             }))
@@ -1344,7 +1104,7 @@ async fn retention_protects_pending_work_recent_completion_and_worker_finalizati
             "{protection}"
         );
         assert!(
-            app.get(&chat_path(&chat)).await.1["environmentState"].is_null(),
+            app.get(&chat_path(&chat)).await.1["environmentExpired"] != true,
             "{protection}"
         );
     }
@@ -1370,18 +1130,18 @@ async fn expiration_uses_recorded_activity_and_bounds_each_pass() {
             .await
             .unwrap()
             .iter()
-            .filter(|c| c["environmentState"] == "expired")
+            .filter(|c| c["environmentExpired"] == true)
             .count(),
         1
     );
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&expired)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&expired)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(
-        app.get(&chat_path(&second)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&second)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
 }
@@ -1572,11 +1332,11 @@ async fn http_edits_change_plan_explicitly_and_preserve_it_when_omitted() {
         app.tick().await;
         let (_, detail) = app.get(&path).await;
         assert_eq!(
-            detail["run"]["chatExecution"]["messageId"],
+            detail["execution"]["chatExecution"]["messageId"],
             message.as_str()
         );
         assert_eq!(
-            detail["run"]["chatExecution"]["plan"] == true,
+            detail["execution"]["chatExecution"]["plan"] == true,
             expected,
             "{detail}"
         );
@@ -1597,7 +1357,7 @@ async fn a_plan_request_admitted_while_idle_never_joins_a_turn_that_can_change_f
             .config
             .data_dir
             .join("runs")
-            .join(run["id"].as_str().unwrap())
+            .join(run["chatId"].as_str().unwrap())
             .join("chat-input/messages.json");
         serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap()
     };
@@ -1625,11 +1385,11 @@ async fn a_plan_request_admitted_while_idle_never_joins_a_turn_that_can_change_f
         .service
         .chat_detail(chat["id"].as_str().unwrap())
         .await
-        .unwrap()["run"]
+        .unwrap()["execution"]
         .clone();
     assert_eq!(run["chatExecution"]["messageId"], ordinary.as_str());
     assert_ne!(run["chatExecution"]["plan"], true);
-    let run_id = run["id"].as_str().unwrap().to_owned();
+    let run_id = run["chatId"].as_str().unwrap().to_owned();
     app.service
         .store
         .change_run_fixture(&run_id, json!({ "status": "running" }))
@@ -1672,14 +1432,14 @@ async fn a_plan_request_admitted_while_idle_never_joins_a_turn_that_can_change_f
         .service
         .chat_detail(chat["id"].as_str().unwrap())
         .await
-        .unwrap()["run"]
+        .unwrap()["execution"]
         .clone();
     assert_eq!(next["chatExecution"]["messageId"], plan.as_str());
     assert_eq!(next["chatExecution"]["plan"], true);
 }
 
 /// Admission can reach quota before there is a checkpoint or an engine session.
-async fn quota_switch_fixture(app: &App) -> (String, Value) {
+async fn quota_switch_fixture(app: &App) -> (String, String, Value) {
     std::fs::create_dir_all(&app.service.config.home).unwrap();
     common::relay_fixture::claimed(&app.service).await.unwrap();
     let chat = app.create_chat().await;
@@ -1693,12 +1453,13 @@ async fn quota_switch_fixture(app: &App) -> (String, Value) {
     );
     app.tick().await;
     let detail = app.get(&path).await.1;
-    let run = detail["run"].clone();
-    assert!(run["id"].is_string(), "{detail}");
+    let run = detail["execution"].clone();
+    assert!(run["chatId"].is_string(), "{detail}");
+    let chat_id = text(&run, "chatId").to_owned();
     app.service
         .store
         .change_run(
-            text(&run, "id"),
+            &chat_id,
             cairn_installation::runs::RunChanges {
                 account_wait_reason: Some(Some(
                     "Waiting for a Codex account with available usage.".into(),
@@ -1726,15 +1487,15 @@ async fn quota_switch_fixture(app: &App) -> (String, Value) {
         .save_account_fixture(account)
         .await
         .unwrap();
-    let input = json!({"requestId":uuid::Uuid::new_v4(),"runId":run["id"],"turnId":run["chatExecution"]["messageId"],"provider":"claude"});
-    (path, input)
+    let input = json!({"requestId":uuid::Uuid::new_v4(),"turnId":run["chatExecution"]["messageId"],"provider":"claude"});
+    (path, chat_id, input)
 }
 
 #[tokio::test]
 async fn quota_switch_uses_the_configured_opencode_model_before_catalog_fallback() {
     for customize_agent in [false, true] {
         let app = App::new().await;
-        let (path, mut input) = quota_switch_fixture(&app).await;
+        let (path, run_id, mut input) = quota_switch_fixture(&app).await;
         app.service
             .accounts
             .connect_api_key(
@@ -1772,12 +1533,12 @@ async fn quota_switch_uses_the_configured_opencode_model_before_catalog_fallback
             std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(20),
             async || {
-                let run = app.service.store.run(text(&input, "runId")).await.unwrap();
+                let run = app.service.store.run(&run_id).await.unwrap();
                 (run["snapshot"]["agent"]["provider"] == "opencode").then_some(())
             },
         )
         .await;
-        let run = app.service.store.run(text(&input, "runId")).await.unwrap();
+        let run = app.service.store.run(&run_id).await.unwrap();
         assert_eq!(run["snapshot"]["agent"]["model"], "opencode/cat-jam-free");
         assert!(
             run["snapshot"]["nativeConfiguration"]["document"]
@@ -1792,12 +1553,12 @@ async fn quota_switch_uses_the_configured_opencode_model_before_catalog_fallback
 async fn quota_switch_is_revision_checked_idempotent_and_cancellable() {
     for failed in [false, true] {
         let app = App::new().await;
-        let (path, input) = quota_switch_fixture(&app).await;
+        let (path, run_id, input) = quota_switch_fixture(&app).await;
         if failed {
             app.service
                 .store
                 .change_run(
-                    text(&input, "runId"),
+                    &run_id,
                     cairn_installation::runs::RunChanges {
                         status: Some(RunStatus::Failed),
                         error: Some(Some("Claude AI usage limit reached".into())),
@@ -1834,7 +1595,7 @@ async fn quota_switch_is_revision_checked_idempotent_and_cancellable() {
         assert!(
             app.service
                 .store
-                .run_state(text(&input, "runId"))
+                .run_state(&run_id)
                 .await
                 .unwrap()
                 .cancel_requested_at
@@ -1868,10 +1629,13 @@ async fn quota_switch_is_revision_checked_idempotent_and_cancellable() {
         app.service.worker.tick(&app.service).await.unwrap();
         let stopped = app.get(&path).await.1;
         assert!(stopped["codingAgentSwitch"].is_null());
-        assert_eq!(stopped["run"]["snapshot"]["agent"]["provider"], "codex");
+        assert_eq!(
+            stopped["execution"]["snapshot"]["agent"]["provider"],
+            "codex"
+        );
         assert_eq!(stopped["paused"], true);
         assert_eq!(
-            stopped["run"]["status"],
+            stopped["execution"]["status"],
             if failed { "failed" } else { "cancelled" }
         );
     }
@@ -1881,7 +1645,7 @@ async fn quota_switch_is_revision_checked_idempotent_and_cancellable() {
 async fn accepted_quota_switch_recovers_after_restart_without_releasing_paused_followups() {
     for pause_before_acceptance in [true, false] {
         let app = App::new().await;
-        let (path, input) = quota_switch_fixture(&app).await;
+        let (path, run_id, input) = quota_switch_fixture(&app).await;
         let endpoint = format!("{path}/coding-agent");
         if pause_before_acceptance {
             assert_eq!(
@@ -1930,19 +1694,19 @@ async fn accepted_quota_switch_recovers_after_restart_without_releasing_paused_f
             std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(20),
             async || {
-                let run = restarted.store.run(text(&input, "runId")).await.unwrap();
+                let run = restarted.store.run(&run_id).await.unwrap();
                 (run["snapshot"]["agent"]["provider"] == "claude").then_some(())
             },
         )
         .await;
         let resumed = app.get(&path).await.1;
-        assert_eq!(resumed["run"]["id"], input["runId"]);
+        assert_eq!(resumed["execution"]["chatId"], run_id);
         assert_eq!(
-            resumed["run"]["chatExecution"]["messageId"],
+            resumed["execution"]["chatExecution"]["messageId"],
             input["turnId"]
         );
-        assert_eq!(resumed["run"]["status"], "queued");
-        assert!(resumed["run"]["cancelRequestedAt"].is_null());
+        assert_eq!(resumed["execution"]["status"], "queued");
+        assert!(resumed["execution"]["cancelRequestedAt"].is_null());
         assert!(resumed["codingAgentSwitch"].is_null());
         assert_eq!(resumed["paused"], true);
         assert_eq!(resumed["messages"].as_array().unwrap().len(), 2);
@@ -1961,7 +1725,7 @@ async fn accepted_quota_switch_recovers_after_restart_without_releasing_paused_f
 #[tokio::test]
 async fn completed_quota_switch_replay_does_not_cancel_the_replacement_or_a_later_turn() {
     let app = App::new().await;
-    let (path, input) = quota_switch_fixture(&app).await;
+    let (path, run_id, input) = quota_switch_fixture(&app).await;
     let endpoint = format!("{path}/coding-agent");
     assert_eq!(
         app.request("POST", &endpoint, input.clone()).await.0,
@@ -1991,11 +1755,8 @@ async fn completed_quota_switch_replay_does_not_cancel_the_replacement_or_a_late
         app.service
             .store
             .change_run(
-                text(&input, "runId"),
-                cairn_installation::runs::RunChanges {
-                    cancel_requested_at: Some(None),
-                    ..Default::default()
-                },
+                &run_id,
+                cairn_installation::runs::RunChanges::cancel_requested_at(None),
             )
             .await
             .unwrap();
@@ -2005,7 +1766,7 @@ async fn completed_quota_switch_replay_does_not_cancel_the_replacement_or_a_late
             .active
             .lock()
             .await
-            .insert(text(&input, "runId").to_owned(), token.clone());
+            .insert(run_id.clone(), token.clone());
         assert_eq!(
             app.request("POST", &endpoint, input.clone()).await.0,
             StatusCode::OK
@@ -2029,17 +1790,16 @@ async fn completed_quota_switch_replay_does_not_cancel_the_replacement_or_a_late
 #[tokio::test]
 async fn quota_switch_does_not_offer_or_accept_an_engine_that_cannot_preserve_the_sandbox() {
     let app = App::new().await;
-    let (path, mut input) = quota_switch_fixture(&app).await;
-    let mut run = app.service.store.run(text(&input, "runId")).await.unwrap();
+    let (path, run_id, mut input) = quota_switch_fixture(&app).await;
+    let mut run = app.service.store.run(&run_id).await.unwrap();
     run["snapshot"]["agent"]["access"]["sandbox"] = "workspace-write".into();
     app.service
         .store
         .change_run(
-            text(&input, "runId"),
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(run["snapshot"].clone()).unwrap()),
-                ..Default::default()
-            },
+            &run_id,
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(run["snapshot"].clone()).unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -2080,7 +1840,7 @@ async fn quota_switch_does_not_offer_or_accept_an_engine_that_cannot_preserve_th
     assert!(
         app.service
             .store
-            .run_state(text(&input, "runId"))
+            .run_state(&run_id)
             .await
             .unwrap()
             .cancel_requested_at
@@ -2095,13 +1855,12 @@ async fn quota_switch_recognizes_current_structured_limits_without_reusing_recov
         ("codexErrorInfo", "usageLimitExceeded"),
     ] {
         let app = App::new().await;
-        let (path, input) = quota_switch_fixture(&app).await;
-        let run_id = text(&input, "runId");
+        let (path, run_id, input) = quota_switch_fixture(&app).await;
         let message = "Account usage is exhausted.";
         app.service
             .store
             .change_run(
-                run_id,
+                &run_id,
                 cairn_installation::runs::RunChanges {
                     status: Some(RunStatus::Failed),
                     error: Some(Some(message.into())),
@@ -2116,7 +1875,7 @@ async fn quota_switch_recognizes_current_structured_limits_without_reusing_recov
         app.service
             .store
             .event(
-                run_id,
+                &run_id,
                 &EventKind::TurnFailed,
                 message,
                 Some(payload.clone()),
@@ -2126,7 +1885,7 @@ async fn quota_switch_recognizes_current_structured_limits_without_reusing_recov
         // A recovered failure in an earlier attempt is insufficient for switching this one.
         app.service
             .store
-            .event(run_id, &EventKind::TurnStarted, "", None)
+            .event(&run_id, &EventKind::TurnStarted, "", None)
             .await
             .unwrap();
         let endpoint = format!("{path}/coding-agent");
@@ -2137,7 +1896,7 @@ async fn quota_switch_recognizes_current_structured_limits_without_reusing_recov
         );
         app.service
             .store
-            .event(run_id, &EventKind::TurnFailed, message, Some(payload))
+            .event(&run_id, &EventKind::TurnFailed, message, Some(payload))
             .await
             .unwrap();
         assert_eq!(
@@ -2154,8 +1913,7 @@ async fn quota_switch_recognizes_current_structured_limits_without_reusing_recov
 #[tokio::test]
 async fn quota_switch_keeps_a_plan_turn_on_an_engine_that_enforces_it() {
     let app = App::new().await;
-    let (path, mut input) = quota_switch_fixture(&app).await;
-    let run_id = text(&input, "runId").to_owned();
+    let (path, run_id, mut input) = quota_switch_fixture(&app).await;
     let mut account = serde_json::to_value(
         app.service
             .accounts
@@ -2229,12 +1987,10 @@ async fn quota_switch_keeps_a_plan_turn_on_an_engine_that_enforces_it() {
     restarted.worker.close().await;
 }
 
-#[tokio::test]
-async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries() {
+async fn proposal_ready_to_approve() -> (App, String, Value) {
     let app = App::new().await;
     let chat = app.create_chat().await;
-    let chat_id = text(&chat, "id").to_owned();
-    let run = id();
+    let run = text(&chat, "id").to_owned();
     app.add_finished_run_with_request(
         &run,
         RunStatus::Succeeded,
@@ -2243,14 +1999,10 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
         Some("request-a"),
     )
     .await;
-    let c = chat_id.clone();
     let r = run.clone();
     app.service
         .store
         .transaction(move |db| {
-            let mut chat = db.conversation_boundary(&c)?.unwrap();
-            chat["runId"] = r.clone().into();
-            db.save_conversation_boundary(&chat)?;
             db.event(
                 &r,
                 &EventKind::ItemCompleted,
@@ -2276,7 +2028,7 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
         .read(move |db| {
             Ok(db
                 .0
-                .query_row("SELECT MAX(id) FROM events WHERE run_id=?", [r], |row| {
+                .query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| {
                     row.get::<_, i64>(0)
                 })?)
         })
@@ -2285,6 +2037,94 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
     let approval = json!({
         "sourceId": format!("{run}:{event_id}"), "revision": snapshot["revision"],
     });
+    (app, path, approval)
+}
+
+#[tokio::test]
+async fn editing_an_ordinary_message_to_the_implement_label_keeps_it_resendable() {
+    let app = App::new().await;
+    let path = chat_path(&app.create_chat().await);
+    let (status, body) = app
+        .request("POST", &format!("{path}/pause"), json!({ "paused": true }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let message = id();
+    let messages = format!("{path}/messages");
+    let (status, body) = app
+        .request("POST", &messages, json!({ "id": message, "text": "Draft" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = "Implement the plan you proposed.";
+    let (status, mut edited) = app
+        .request(
+            "PUT",
+            &format!("{messages}/{message}"),
+            json!({ "text": text }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+
+    edited["status"] = "cancelled".into();
+    app.service
+        .store
+        .transaction(move |db| db.put_message(&edited))
+        .await
+        .unwrap();
+    let (status, body) = app
+        .request(
+            "POST",
+            &format!("{messages}/{message}/resolve"),
+            json!({ "resend": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"][0]["text"], text);
+    assert_eq!(detail["messages"][0]["status"], "queued");
+}
+
+#[tokio::test]
+async fn unconfirmed_implementation_cannot_be_resent_without_reviewing_the_plan() {
+    let (app, path, approval) = proposal_ready_to_approve().await;
+    let messages = format!("{path}/messages");
+    let message = id();
+    // MCP callers can approve with their own text. The guard follows the
+    // approval, independently of the prompt used by either app.
+    let (status, mut sent) = app
+        .request(
+            "POST",
+            &messages,
+            json!({
+                "id": message, "text": "Proceed with the reviewed change", "planApproval": approval,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    sent["status"] = "cancelled".into();
+    app.service
+        .store
+        .transaction(move |db| db.put_message(&sent))
+        .await
+        .unwrap();
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"][0]["requiresPlanApproval"], true);
+    let resolve = format!("{messages}/{message}/resolve");
+    let (status, body) = app
+        .request("POST", &resolve, json!({ "resend": true }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = app
+        .request("POST", &resolve, json!({ "resend": false }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"], json!([]));
+}
+
+#[tokio::test]
+async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries() {
+    let (app, path, approval) = proposal_ready_to_approve().await;
     let messages = format!("{path}/messages");
     let first_request = json!({
         "id": id(), "text": "Implement the plan you proposed.", "planApproval": approval,
@@ -2319,8 +2159,7 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
     )
     .await;
     let (_, snapshot) = app.get(&path).await;
-    let stale =
-        json!({ "sourceId": format!("{run}:{event_id}"), "revision": snapshot["revision"] });
+    let stale = json!({ "sourceId": approval["sourceId"], "revision": snapshot["revision"] });
     // B is accepted after A captured the card, before A's request reaches the manager.
     app.enable_plan().await;
     let revision = json!({ "id": id(), "text": "Revise the approach", "plan": true });
@@ -2362,8 +2201,7 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
     let app = App::new().await;
     for request in [json!("request-a"), Value::Null] {
         let chat = app.create_chat().await;
-        let chat_id = text(&chat, "id").to_owned();
-        let run = id();
+        let run = text(&chat, "id").to_owned();
         app.add_finished_run(
             &run,
             RunStatus::Succeeded,
@@ -2371,18 +2209,15 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
             "Plan request",
         )
         .await;
-        let (c, r) = (chat_id.clone(), run.clone());
+        let r = run.clone();
         let replayed = app.service.store.transaction(move |db| {
-            let mut chat = db.conversation_boundary(&c)?.unwrap();
-            chat["runId"] = r.clone().into();
-            db.save_conversation_boundary(&chat)?;
             db.event(&r, &EventKind::ChatUser, "Initial request", Some(&json!({ "messageId": "request-a" })))?;
             let proposal = json!({ "item": { "id": "proposal", "type": "proposed_plan", "text": "Original approach", "request_id": request } });
             db.event(&r, &EventKind::ItemCompleted, "Original approach", Some(&proposal))?;
             db.event(&r, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
             // Recovery restores the same artifact, not a new approach to the clarification.
             db.event(&r, &EventKind::ItemCompleted, "Original approach", Some(&proposal))?;
-            Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [r], |row| row.get::<_, i64>(0))?)
+            Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| row.get::<_, i64>(0))?)
         }).await.unwrap();
         let path = chat_path(&chat);
         let (_, current) = app.get(&path).await;
@@ -2402,7 +2237,7 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
             db.event(&r, &EventKind::ItemCompleted, "Clarified approach", Some(&json!({
                 "item": { "id": "revised", "type": "proposed_plan", "text": "Clarified approach", "request_id": "request-b" }
             })))?;
-            Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [r], |row| row.get::<_, i64>(0))?)
+            Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| row.get::<_, i64>(0))?)
         }).await.unwrap();
         let (_, current) = app.get(&path).await;
         let request = json!({ "id": id(), "text": "Implement the plan you proposed.",
@@ -2423,8 +2258,7 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
 async fn legacy_proposal_without_request_id_requires_a_fresh_proposal() {
     let app = App::new().await;
     let chat = app.create_chat().await;
-    let chat_id = text(&chat, "id").to_owned();
-    let run = id();
+    let run = text(&chat, "id").to_owned();
     app.add_finished_run_with_request(
         &run,
         RunStatus::Succeeded,
@@ -2433,14 +2267,11 @@ async fn legacy_proposal_without_request_id_requires_a_fresh_proposal() {
         Some("request-a"),
     )
     .await;
-    let (c, r) = (chat_id, run.clone());
+    let r = run.clone();
     let proposal_id = app
         .service
         .store
         .transaction(move |db| {
-            let mut chat = db.conversation_boundary(&c)?.unwrap();
-            chat["runId"] = r.clone().into();
-            db.save_conversation_boundary(&chat)?;
             db.event(
                 &r,
                 &EventKind::ItemCompleted,
@@ -2455,7 +2286,7 @@ async fn legacy_proposal_without_request_id_requires_a_fresh_proposal() {
             )?;
             Ok(db
                 .0
-                .query_row("SELECT MAX(id) FROM events WHERE run_id=?", [r], |row| {
+                .query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| {
                     row.get::<_, i64>(0)
                 })?)
         })
@@ -2498,8 +2329,7 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                 EventKind::ItemCompleted,
             ] {
                 let chat = app.create_chat().await;
-                let chat_id = text(&chat, "id").to_owned();
-                let run = id();
+                let run = text(&chat, "id").to_owned();
                 app.add_finished_run_with_request(
                     &run,
                     status,
@@ -2510,18 +2340,15 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                     Some("request-a"),
                 )
                 .await;
-                let (c, r) = (chat_id.clone(), run.clone());
+                let r = run.clone();
                 let old_event = app.service.store.transaction(move |db| {
-                    let mut chat = db.conversation_boundary(&c)?.unwrap();
-                    chat["runId"] = r.clone().into();
-                    db.save_conversation_boundary(&chat)?;
                     db.event(&r, &EventKind::ItemCompleted, "Reviewed plan", Some(&json!({
                         "item": {
                             "id": "proposal", "type": "proposed_plan",
                             "text": "Reviewed plan", "request_id": "request-a",
                         }
                     })))?;
-                    let old: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [&r], |row| row.get(0))?;
+                    let old: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [&r], |row| row.get(0))?;
                     db.event(&r, &phase, "", Some(&json!({
                         "item": { "id": proposal, "type": "proposed_plan", "text": "", "request_id": "request-a" }
                     })))?;
@@ -2555,7 +2382,7 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                     .store
                     .read(move |db| {
                         Ok(db.0.query_row(
-                            "SELECT MAX(id) FROM events WHERE run_id=?",
+                            "SELECT MAX(id) FROM events WHERE chat_id=?",
                             [r],
                             |row| row.get::<_, i64>(0),
                         )?)
@@ -2598,7 +2425,7 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                             })),
                         )?;
                         Ok(db.0.query_row(
-                            "SELECT MAX(id) FROM events WHERE run_id=?",
+                            "SELECT MAX(id) FROM events WHERE chat_id=?",
                             [r],
                             |row| row.get::<_, i64>(0),
                         )?)
@@ -2734,7 +2561,7 @@ async fn early_codex_plan_is_approved_only_after_its_start_is_accepted() {
             // Store the actual adapter emission order, then exercise the public
             // HTTP/common send acceptance contract against that durable history.
             let chat = app.create_chat().await;
-            let (chat_id, run) = (text(&chat, "id").to_owned(), id());
+            let run = text(&chat, "id").to_owned();
             app.add_finished_run(
                 &run,
                 RunStatus::Succeeded,
@@ -2747,9 +2574,6 @@ async fn early_codex_plan_is_approved_only_after_its_start_is_accepted() {
                 .service
                 .store
                 .transaction(move |db| {
-                    let mut chat = db.conversation_boundary(&chat_id)?.unwrap();
-                    chat["runId"] = r.clone().into();
-                    db.save_conversation_boundary(&chat)?;
                     let mut source = 0_i64;
                     for event in events {
                         if event["type"] == "chat.delivered" {
@@ -2767,7 +2591,7 @@ async fn early_codex_plan_is_approved_only_after_its_start_is_accepted() {
                             db.event(&r, &kind, text(&event["item"], "text"), Some(&event))?;
                             if event["type"] == "item.completed" && event["item"]["type"] == "proposed_plan" {
                                 source = db.0.query_row(
-                                    "SELECT MAX(id) FROM events WHERE run_id=?",
+                                    "SELECT MAX(id) FROM events WHERE chat_id=?",
                                     [&r],
                                     |row| row.get(0),
                                 )?;
@@ -2859,6 +2683,9 @@ async fn plan_opt_in_gates_new_requests_without_rewriting_accepted_plans() {
         .await;
     app.tick().await;
     let (_, detail) = app.get(&path).await;
-    assert_eq!(detail["run"]["chatExecution"]["plan"], true);
-    assert_eq!(detail["run"]["chatExecution"]["messageId"], planned["id"]);
+    assert_eq!(detail["execution"]["chatExecution"]["plan"], true);
+    assert_eq!(
+        detail["execution"]["chatExecution"]["messageId"],
+        planned["id"]
+    );
 }

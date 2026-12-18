@@ -117,7 +117,7 @@ class AttachmentViewsTest {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -130,11 +130,6 @@ class AttachmentViewsTest {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -327,7 +322,8 @@ class AttachmentViewsTest {
                                             beaconAccountFixture("fixture")
                                         path == "/api/installations" -> beaconInstallationsFixture()
                                         path.endsWith("/overview") -> installationOverviewFixture()
-                                        path.endsWith("/models") -> """{"models":[]}"""
+                                        path.endsWith("/models") ->
+                                            """{"connected":true,"models":[]}"""
                                         else ->
                                             if (
                                                 request.requestUrl
@@ -341,12 +337,6 @@ class AttachmentViewsTest {
                                                     ?.endsWith("/api/agents") == true
                                             )
                                                 """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/tasks") == true
-                                            )
-                                                """{"tasks":[]}"""
                                             else if (
                                                 request.requestUrl
                                                     ?.encodedPath

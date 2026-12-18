@@ -13,8 +13,10 @@ import { teamEntries } from '../activity'
 import {
   ChevronDown,
   GitFork,
+  LoaderCircle,
   Maximize2,
 } from '../icons'
+import { useSubagentSteps } from '../subagent-steps'
 import {
   delegatedChatsKey,
   openSubagentKey,
@@ -26,13 +28,14 @@ import {
   subagentSummary,
 } from '../subagents'
 import { chatPath } from '../workspace-links'
-import ActivityContent from './ActivityContent.vue'
 import AgentActions from './AgentActions.vue'
 import Icon from './Icon.vue'
 import SubagentMark from './SubagentMark.vue'
+import SubagentReport from './SubagentReport.vue'
 
 // The subagents the agent started together: who works, on what, and for how long. A row expands
-// into the subagent's own steps and its report. The card folds once every subagent has finished.
+// into the subagent's own steps, read when it opens, and its report. The card folds once every
+// subagent has finished.
 const props = defineProps<{ agents: ActivityArtifact[], active: boolean }>()
 const openSubagent = inject(openSubagentKey, null)
 const delegated = inject(delegatedChatsKey, null)
@@ -49,14 +52,14 @@ const elapsed = (agent: ActivityArtifact) => subagentElapsed(agent, props.active
 const states = computed(() => props.agents.map(state))
 const running = computed(() => states.value.filter(value => value === 'running').length)
 const failed = computed(() => states.value.filter(value => value === 'failed').length)
-const open = computed(() => toggled.value ?? (running.value > 0 || failed.value > 0))
+const open = computed(() => toggled.value ?? (running.value > 0 || failed.value > 0 || states.value.includes('loading')))
 // Delegated tasks are conversations of their own; native subagents work inside this one.
 const heading = computed(() => {
   const delegated = props.agents.filter(agent => agent.subagent?.delegation).length
   const noun = delegated === props.agents.length ? 'delegated task' : 'subagent'
   return props.agents.length === 1 ? `1 ${noun}` : `${props.agents.length} ${noun}s`
 })
-const counts = computed(() => (['running', 'done', 'failed', 'stopped'] as const)
+const counts = computed(() => (['loading', 'running', 'done', 'failed', 'stopped'] as const)
   .map(value => ({ state: value, count: states.value.filter(item => item === value).length }))
   .filter(item => item.count))
 
@@ -66,6 +69,9 @@ watchEffect(() => {
   timer = running.value ? setInterval(() => now.value = Date.now(), 1000) : undefined
 })
 onBeforeUnmount(() => clearInterval(timer))
+
+const reader = useSubagentSteps(() => props.agents.filter(agent => expanded.value.has(agent.id)), agent => state(agent) === 'running')
+const steps = (agent: ActivityArtifact) => reader.of(agent)?.steps ?? []
 
 function toggle(id: string) {
   const next = new Set(expanded.value)
@@ -140,19 +146,28 @@ function toggle(id: string) {
           <p v-if="agent.subagent!.prompt" class="m-0! line-clamp-4 whitespace-pre-wrap text-xs text-muted">
             <span class="font-semibold text-ink">Prompt · </span>{{ agent.subagent!.prompt }}
           </p>
-          <template v-for="entry in teamEntries([{ kind: 'group', id: agent.id, artifacts: agent.subagent!.steps }])" :key="entry.id">
+          <template v-for="entry in teamEntries([{ kind: 'group', id: agent.id, artifacts: steps(agent) }])" :key="entry.id">
             <AgentActions v-if="entry.kind === 'group'" :artifacts="entry.artifacts" :active="state(agent) === 'running'" />
             <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
           </template>
-          <p v-if="!agent.subagent!.steps.length && state(agent) === 'running'" class="m-0! text-xs text-muted">
+          <p v-if="reader.of(agent)?.error" class="m-0! flex flex-wrap items-center gap-2 text-xs" role="alert">
+            <span class="text-coral">{{ reader.of(agent)!.error }}</span>
+            <button class="font-semibold text-accent" @click="reader.retry(agent)">
+              Retry
+            </button>
+          </p>
+          <p
+            v-else-if="reader.of(agent) && !reader.of(agent)!.loaded"
+            class="m-0! flex items-center gap-2 text-xs text-muted"
+            role="status"
+            data-testid="subagent-steps-loading"
+          >
+            <Icon :name="LoaderCircle" class="[animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]" :size="13" />Loading steps…
+          </p>
+          <p v-else-if="!steps(agent).length && state(agent) === 'running'" class="m-0! text-xs text-muted">
             No steps yet.
           </p>
-          <div v-if="agent.subagent!.result || agent.subagent!.message" class="rounded-xl border border-line bg-surface px-3 py-2">
-            <p class="m-0! text-2xs font-semibold text-muted">
-              {{ agent.subagent!.result ? 'Report' : 'Latest message' }}
-            </p>
-            <ActivityContent :content="agent.subagent!.result || agent.subagent!.message" />
-          </div>
+          <SubagentReport :agent="agent" />
           <div v-if="openSubagent || subagentDetails(agent.subagent!)" class="flex flex-wrap items-center justify-between gap-2">
             <p class="m-0! text-2xs text-muted">
               {{ subagentDetails(agent.subagent!) }}

@@ -1,14 +1,14 @@
 //! Current durable continuation SQL. Plugin input and typed result snapshots are the JSON boundaries.
+use crate::store::columns;
 use crate::{
-    error::{Error, Result, required},
+    error::{Error, Result},
     store::Db,
 };
 use cairn_contracts::{
-    ChatWakeup, PluginWaitData, TimeCondition, WaitCondition, WaitMemberProgress, WaitObservation,
+    ChatWakeup, PluginWaitData, TimeCondition, WaitCondition, WaitMemberProgress,
 };
 use rusqlite::{OptionalExtension, Row, params};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE durable_wakeups(
@@ -34,8 +34,7 @@ CREATE UNIQUE INDEX durable_wakeups_chat ON durable_wakeups(chat_id);
 CREATE TABLE wait_conditions(
     wakeup_key INTEGER NOT NULL REFERENCES durable_wakeups(key) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
-    kind TEXT NOT NULL CHECK(kind IN ('run_finished','legacy_run_finished','task_finished','job_finished','delay','at','plugin')),
-    target_run_id TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('task_finished','job_finished','delay','at','plugin')),
     target_chat_id TEXT,
     plugin_id TEXT,
     condition_type TEXT,
@@ -45,16 +44,15 @@ CREATE TABLE wait_conditions(
     display TEXT CHECK(display IS NULL OR json_valid(display)),
     next_check_at INTEGER CHECK(next_check_at BETWEEN 0 AND 9007199254740991),
     last_error TEXT,
-    CHECK((kind IN ('run_finished','legacy_run_finished') AND target_run_id IS NOT NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
-       OR (kind='task_finished' AND target_chat_id IS NOT NULL AND target_run_id IS NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
-       OR (kind IN ('job_finished','delay','at') AND target_run_id IS NULL AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NOT NULL AND project_id IS NULL AND plugin_input IS NULL)
-       OR (kind='plugin' AND target_run_id IS NULL AND target_chat_id IS NULL AND plugin_id IS NOT NULL AND condition_type IS NOT NULL AND plugin_input IS NOT NULL)),
+    CHECK((kind='task_finished' AND target_chat_id IS NOT NULL AND plugin_id IS NULL AND condition_type IS NULL AND project_id IS NULL AND plugin_input IS NULL)
+       OR (kind IN ('job_finished','delay','at') AND target_chat_id IS NULL AND plugin_id IS NULL AND condition_type IS NOT NULL AND project_id IS NULL AND plugin_input IS NULL)
+       OR (kind='plugin' AND target_chat_id IS NULL AND plugin_id IS NOT NULL AND condition_type IS NOT NULL AND plugin_input IS NOT NULL)),
     PRIMARY KEY(wakeup_key,position)
 ) WITHOUT ROWID;
+CREATE INDEX wait_conditions_target_chat ON wait_conditions(target_chat_id) WHERE target_chat_id IS NOT NULL AND observation IS NULL;
 CREATE TABLE conversation_lineage(
     chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     requester_chat_id TEXT NOT NULL,
-    requester_run_id TEXT NOT NULL,
     request_id TEXT
 ) WITHOUT ROWID;
 -- One index serves requester lists and idempotent request lookup. SQLite keeps
@@ -62,34 +60,17 @@ CREATE TABLE conversation_lineage(
 CREATE UNIQUE INDEX conversation_lineage_request ON conversation_lineage(requester_chat_id,request_id);
 ";
 
-fn decode<T: serde::de::DeserializeOwned>(
-    row: &Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    row.get::<_, Option<String>>(index)?
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()
-}
-
 fn progress(row: &Row<'_>, start: usize) -> rusqlite::Result<WaitMemberProgress> {
     Ok(WaitMemberProgress {
-        observation: decode(row, start)?,
-        display: decode(row, start + 1)?,
+        observation: columns::optional_json(row, start)?,
+        display: columns::optional_json(row, start + 1)?,
         next_check_at: row.get(start + 2)?,
         last_error: row.get(start + 3)?,
     })
 }
 
 const WAKEUP_COLUMNS: &str = "w.id,w.message_id,w.reason,w.seconds,w.created_at,w.wake_at,w.group_mode,w.time_kind,w.time_seconds,w.time_date,w.observation,w.display,w.next_check_at,w.last_error";
-const CONDITION_COLUMNS: &str = "c.kind,c.target_run_id,c.target_chat_id,c.plugin_id,c.condition_type,c.project_id,c.plugin_input,c.observation,c.display,c.next_check_at,c.last_error";
+const CONDITION_COLUMNS: &str = "c.kind,c.target_chat_id,c.plugin_id,c.condition_type,c.project_id,c.plugin_input,c.observation,c.display,c.next_check_at,c.last_error";
 
 fn wakeup_row(row: &Row<'_>) -> rusqlite::Result<(String, Option<String>, ChatWakeup)> {
     let time_kind: Option<String> = row.get(8)?;
@@ -124,21 +105,18 @@ fn condition_row(
 ) -> rusqlite::Result<(WaitCondition, WaitMemberProgress)> {
     let kind: String = row.get(start)?;
     let condition = match kind.as_str() {
-        "run_finished" | "legacy_run_finished" => WaitCondition::RunFinished {
-            run_id: row.get(start + 1)?,
-        },
         "task_finished" => WaitCondition::TaskFinished {
-            chat_id: row.get(start + 2)?,
+            chat_id: row.get(start + 1)?,
         },
         "job_finished" => WaitCondition::JobFinished {
-            job_id: row.get(start + 4)?,
+            job_id: row.get(start + 3)?,
         },
         "delay" => {
-            let seconds: String = row.get(start + 4)?;
+            let seconds: String = row.get(start + 3)?;
             WaitCondition::Delay {
                 seconds: seconds.parse().map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(
-                        start + 4,
+                        start + 3,
                         rusqlite::types::Type::Text,
                         Box::new(error),
                     )
@@ -146,36 +124,16 @@ fn condition_row(
             }
         }
         "at" => WaitCondition::At {
-            date: row.get(start + 4)?,
+            date: row.get(start + 3)?,
         },
         _ => WaitCondition::Plugin {
-            plugin_id: row.get(start + 3)?,
-            condition_type: row.get(start + 4)?,
-            project_id: row.get(start + 5)?,
-            input: decode::<PluginWaitData>(row, start + 6)?.unwrap(),
+            plugin_id: row.get(start + 2)?,
+            condition_type: row.get(start + 3)?,
+            project_id: row.get(start + 4)?,
+            input: columns::optional_json::<PluginWaitData>(row, start + 5)?.unwrap(),
         },
     };
-    Ok((condition, progress(row, start + 7)?))
-}
-
-fn normalize_observation(condition: &WaitCondition, observation: &mut WaitObservation) {
-    match condition {
-        WaitCondition::RunFinished { .. } | WaitCondition::TaskFinished { .. } => {
-            if observation.outcome_status.as_deref() == Some("needs_input") {
-                observation.outcome_status = Some("blocked".into());
-            }
-        }
-        WaitCondition::Group { conditions, .. } => {
-            if let Some(members) = &mut observation.members {
-                for (condition, member) in conditions.iter().zip(members) {
-                    if let Some(result) = &mut member.result {
-                        normalize_observation(condition, result);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    Ok((condition, progress(row, start + 6)?))
 }
 
 fn attach_conditions(
@@ -184,38 +142,20 @@ fn attach_conditions(
     slots: Vec<(WaitCondition, WaitMemberProgress)>,
 ) {
     if let Some(mode) = mode {
-        let (conditions, progress) = slots
-            .into_iter()
-            .map(|(condition, mut progress)| {
-                if let Some(observation) = &mut progress.observation {
-                    normalize_observation(&condition, observation);
-                }
-                (condition, progress)
-            })
-            .unzip();
+        let (conditions, progress) = slots.into_iter().unzip();
         wakeup.condition = Some(WaitCondition::Group { mode, conditions });
         wakeup.members = Some(progress);
     } else {
         wakeup.condition = slots.into_iter().next().map(|(condition, _)| condition);
     }
-    if let (Some(condition), Some(observation)) =
-        (&wakeup.condition, &mut wakeup.progress.observation)
-    {
-        normalize_observation(condition, observation);
-    }
 }
 
 impl Db<'_> {
-    pub fn wakeup(&self, chat: bool, id: &str) -> Result<Option<ChatWakeup>> {
-        let chat_id = if chat {
-            "?"
-        } else {
-            "(SELECT id FROM conversations WHERE run_id=?)"
-        };
+    pub fn wakeup(&self, id: &str) -> Result<Option<ChatWakeup>> {
         // One statement gives point readers an atomic header/member snapshot.
         // Integer child keys avoid repeating external UUIDs in every condition.
         let query = format!(
-            "SELECT w.chat_id,{WAKEUP_COLUMNS},{CONDITION_COLUMNS} FROM durable_wakeups w LEFT JOIN wait_conditions c ON c.wakeup_key=w.key WHERE w.chat_id={chat_id} ORDER BY c.position"
+            "SELECT w.chat_id,{WAKEUP_COLUMNS},{CONDITION_COLUMNS} FROM durable_wakeups w LEFT JOIN wait_conditions c ON c.wakeup_key=w.key WHERE w.chat_id=? ORDER BY c.position"
         );
         let mut statement = self.0.prepare_cached(&query)?;
         let mut rows = statement.query([id])?;
@@ -238,138 +178,59 @@ impl Db<'_> {
         Ok(loaded)
     }
 
-    pub fn wakeups(&self, chat: bool, id: Option<&str>) -> Result<HashMap<String, ChatWakeup>> {
+    pub fn wakeups(&self, id: Option<&str>) -> Result<HashMap<String, ChatWakeup>> {
         if let Some(id) = id {
             return Ok(self
-                .wakeup(chat, id)?
+                .wakeup(id)?
                 .into_iter()
                 .map(|w| (id.to_owned(), w))
                 .collect());
         }
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).wakeups(chat, None)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let (owner, join, filter) = if chat {
-            ("w.chat_id", "", "")
-        } else {
-            (
-                "conversation.run_id",
-                "JOIN conversations conversation ON conversation.id=w.chat_id",
-                "WHERE conversation.run_id IS NOT NULL",
-            )
-        };
-        let query =
-            format!("SELECT {owner},{WAKEUP_COLUMNS} FROM durable_wakeups w {join} {filter}");
-        let mut rows = self
-            .0
-            .prepare_cached(&query)?
-            .query_map([], wakeup_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut conditions = HashMap::<String, Vec<(WaitCondition, WaitMemberProgress)>>::new();
-        let query = format!(
-            "SELECT {owner},{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key {join} {filter} ORDER BY {owner},c.position"
-        );
-        let mut statement = self.0.prepare_cached(&query)?;
-        for value in statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
-        })? {
-            let (id, slot) = value?;
-            conditions.entry(id).or_default().push(slot);
-        }
-        for (id, mode, wakeup) in &mut rows {
-            attach_conditions(
-                wakeup,
-                mode.take(),
-                conditions.remove(id).unwrap_or_default(),
+        self.read_consistent(|db| {
+            let query = format!("SELECT w.chat_id,{WAKEUP_COLUMNS} FROM durable_wakeups w");
+            let mut rows = db
+                .0
+                .prepare_cached(&query)?
+                .query_map([], wakeup_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let mut conditions = HashMap::<String, Vec<(WaitCondition, WaitMemberProgress)>>::new();
+            let query = format!(
+                "SELECT w.chat_id,{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key ORDER BY w.chat_id,c.position"
             );
-        }
-        Ok(rows
-            .into_iter()
-            .map(|(id, _, wakeup)| (id, wakeup))
-            .collect())
+            let mut statement = db.0.prepare_cached(&query)?;
+            for value in statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
+            })? {
+                let (id, slot) = value?;
+                conditions.entry(id).or_default().push(slot);
+            }
+            for (id, mode, wakeup) in &mut rows {
+                attach_conditions(
+                    wakeup,
+                    mode.take(),
+                    conditions.remove(id).unwrap_or_default(),
+                );
+            }
+            Ok(rows
+                .into_iter()
+                .map(|(id, _, wakeup)| (id, wakeup))
+                .collect())
+        })
     }
 
     pub fn save_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_wakeup(chat_id, wakeup)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0.execute_batch("SAVEPOINT durable_wait_write")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = self.write_wakeup(chat_id, wakeup);
-        match result {
-            Ok(()) => {
-                self.0.execute_batch("RELEASE durable_wait_write")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO durable_wait_write; RELEASE durable_wait_write")?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                Err(error)
-            }
-        }
-    }
-
-    // Migration marks only waits that already targeted a finite mission run.
-    // The wire condition stays run_finished, including when the caller reads it back.
-    pub(crate) fn legacy_wait_occurrence(
-        &self,
-        chat_id: &str,
-        wakeup_id: &str,
-        target_run_id: &str,
-    ) -> Result<Option<Value>> {
-        let occurrence: Option<Option<String>> = self
-            .0
-            .prepare_cached(
-                "SELECT json_extract(h.origin,'$.legacyRun')
-             FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key
-             LEFT JOIN runs r ON r.id=c.target_run_id
-             LEFT JOIN hook_rule_conversations h ON h.chat_id=r.task_id AND h.run_id=r.id
-             WHERE w.chat_id=?1 AND w.id=?2 AND c.kind='legacy_run_finished' AND c.target_run_id=?3
-             LIMIT 1",
-            )?
-            .query_row(params![chat_id, wakeup_id, target_run_id], |row| row.get(0))
-            .optional()?;
-        occurrence
-            .map(|data| {
-                let data = required(data, "The original run no longer exists.")?;
-                Ok(serde_json::from_str(&data)?)
+        self.write_atomic(|db| {
+            db.savepoint(|| {
+                db.write_wakeup(chat_id, wakeup)
+                    .and_then(|()| crate::chats::wait_activity::bind(db, chat_id, wakeup))
             })
-            .transpose()
-    }
-
-    fn retained_legacy_targets(&self, chat_id: &str, wakeup_id: &str) -> Result<HashSet<String>> {
-        let mut statement = self.0.prepare_cached(
-            "SELECT c.target_run_id FROM durable_wakeups w
-             JOIN wait_conditions c ON c.wakeup_key=w.key
-             WHERE w.chat_id=?1 AND w.id=?2 AND c.kind='legacy_run_finished'",
-        )?;
-        Ok(statement
-            .query_map(params![chat_id, wakeup_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     fn write_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
-        let legacy_targets = wakeup
-            .map(|wakeup| self.retained_legacy_targets(chat_id, &wakeup.id))
-            .transpose()?
-            .unwrap_or_default();
         self.0
             .execute("DELETE FROM durable_wakeups WHERE chat_id=?", [chat_id])?;
         let Some(w) = wakeup else {
@@ -432,64 +293,45 @@ impl Db<'_> {
                 WaitCondition::At { date } => Some(date.clone()),
                 _ => None,
             };
-            let (condition_kind, run, task, plugin, condition_type, project, input) =
-                match condition {
-                    WaitCondition::RunFinished { run_id } => {
-                        let kind = if legacy_targets.contains(run_id) {
-                            "legacy_run_finished"
-                        } else {
-                            "run_finished"
-                        };
-                        (kind, Some(run_id), None, None, None, None, None)
-                    }
-                    WaitCondition::TaskFinished { chat_id } => {
-                        ("task_finished", None, Some(chat_id), None, None, None, None)
-                    }
-                    WaitCondition::JobFinished { job_id } => {
-                        ("job_finished", None, None, None, Some(job_id), None, None)
-                    }
-                    WaitCondition::Delay { .. } => (
-                        "delay",
-                        None,
-                        None,
-                        None,
-                        temporal_value.as_ref(),
-                        None,
-                        None,
-                    ),
-                    WaitCondition::At { .. } => {
-                        ("at", None, None, None, temporal_value.as_ref(), None, None)
-                    }
-                    WaitCondition::Plugin {
-                        plugin_id,
-                        condition_type,
-                        project_id,
-                        input,
-                    } => (
-                        "plugin",
-                        None,
-                        None,
-                        Some(plugin_id),
-                        Some(condition_type),
-                        project_id.as_ref(),
-                        Some(serde_json::to_string(input)?),
-                    ),
-                    WaitCondition::Group { .. } => {
-                        return Err(Error::bad("Nested wait groups are unsupported."));
-                    }
-                };
+            let (condition_kind, task, plugin, condition_type, project, input) = match condition {
+                WaitCondition::TaskFinished { chat_id } => {
+                    ("task_finished", Some(chat_id), None, None, None, None)
+                }
+                WaitCondition::JobFinished { job_id } => {
+                    ("job_finished", None, None, Some(job_id), None, None)
+                }
+                WaitCondition::Delay { .. } => {
+                    ("delay", None, None, temporal_value.as_ref(), None, None)
+                }
+                WaitCondition::At { .. } => ("at", None, None, temporal_value.as_ref(), None, None),
+                WaitCondition::Plugin {
+                    plugin_id,
+                    condition_type,
+                    project_id,
+                    input,
+                } => (
+                    "plugin",
+                    None,
+                    Some(plugin_id),
+                    Some(condition_type),
+                    project_id.as_ref(),
+                    Some(serde_json::to_string(input)?),
+                ),
+                WaitCondition::Group { .. } => {
+                    return Err(Error::bad("Nested wait groups are unsupported."));
+                }
+            };
             let progress = w
                 .members
                 .as_ref()
                 .and_then(|m| m.get(position))
                 .unwrap_or(&empty_progress);
             self.0
-                .prepare_cached("INSERT INTO wait_conditions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+                .prepare_cached("INSERT INTO wait_conditions VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?
                 .execute(params![
                     wakeup_key,
                     position as i64,
                     condition_kind,
-                    run,
                     task,
                     plugin,
                     condition_type,
@@ -515,13 +357,36 @@ impl Db<'_> {
 
 impl Db<'_> {
     pub fn lineage(&self, id: &str) -> Result<Option<cairn_contracts::ConversationRequester>> {
-        Ok(self.0.prepare_cached("SELECT requester_chat_id,requester_run_id,request_id FROM conversation_lineage WHERE chat_id=?")?
-            .query_row([id],|row|Ok(cairn_contracts::ConversationRequester {chat_id:row.get(0)?,run_id:row.get(1)?,request_id:row.get(2)?})).optional()?)
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT requester_chat_id,request_id FROM conversation_lineage WHERE chat_id=?",
+            )?
+            .query_row([id], |row| {
+                Ok(cairn_contracts::ConversationRequester {
+                    chat_id: row.get(0)?,
+                    request_id: row.get(1)?,
+                })
+            })
+            .optional()?)
     }
 
     pub fn lineages(&self) -> Result<HashMap<String, cairn_contracts::ConversationRequester>> {
-        Ok(self.0.prepare_cached("SELECT chat_id,requester_chat_id,requester_run_id,request_id FROM conversation_lineage")?
-            .query_map([],|row|Ok((row.get(0)?,cairn_contracts::ConversationRequester {chat_id:row.get(1)?,run_id:row.get(2)?,request_id:row.get(3)?})))?.collect::<rusqlite::Result<_>>()?)
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT chat_id,requester_chat_id,request_id FROM conversation_lineage",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    cairn_contracts::ConversationRequester {
+                        chat_id: row.get(1)?,
+                        request_id: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_lineage(
@@ -530,8 +395,8 @@ impl Db<'_> {
         requester: Option<&cairn_contracts::ConversationRequester>,
     ) -> Result<()> {
         if let Some(requester) = requester {
-            self.0.prepare_cached("INSERT INTO conversation_lineage VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET requester_chat_id=excluded.requester_chat_id,requester_run_id=excluded.requester_run_id,request_id=excluded.request_id")?
-                .execute(params![id,requester.chat_id,requester.run_id,requester.request_id])?;
+            self.0.prepare_cached("INSERT INTO conversation_lineage VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET requester_chat_id=excluded.requester_chat_id,request_id=excluded.request_id")?
+                .execute(params![id,requester.chat_id,requester.request_id])?;
         } else {
             self.0
                 .execute("DELETE FROM conversation_lineage WHERE chat_id=?", [id])?;

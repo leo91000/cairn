@@ -273,7 +273,7 @@ async fn measure_project_archive_transfer() {
         extract(file.reopen().unwrap(), &output, LOGICAL_BYTES)
             .await
             .unwrap();
-        crate::native::block::sync(&output).await.unwrap();
+        crate::native::directory::sync(&output).await.unwrap();
         let new = before.elapsed();
         let new_cpu = cpu_seconds() - new_cpu;
         println!(

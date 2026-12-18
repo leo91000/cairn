@@ -85,9 +85,8 @@ Pagination is explicit: follow `nextPageToken` with the same account and query.
 History IDs stay strings, including values beyond JavaScript's safe integer range.
 An expired `startHistoryId` requires a full resync. `watch` requires an existing
 owner-configured Pub/Sub topic, matching Google Cloud project and Google publisher
-permissions; renew before the returned expiry. Cairn does not implement a Pub/Sub
-receiver or silently subscribe a mailbox. `history.list` is suitable for missions
-that poll for replies.
+permissions. For rules, Cairn uses authenticated push through Beacon and renews
+the watch automatically after the owner configures the mailbox.
 
 ## Mail composition and files
 
@@ -164,19 +163,23 @@ Sources: [Gmail REST reference](https://developers.google.com/workspace/gmail/ap
 
 ## Hooks for rules
 
-With “Mail for rules” (off by default, setup step **Rules**), the worker reads the
-mailbox history (`users.history.list`) every minute and emits
-[hooks](../../docs/HOOK-RULES.md) for rules of agents granted the mailbox. Gmail
-pushes changes only to an owner's Pub/Sub topic, which Cairn does not receive. The
-first read only records the mailbox's `historyId`; a position Gmail no longer keeps
-(404) starts again from the current one. Up to three pages of 100 records are read per
-minute, the rest a second later. When Cairn cannot take a change (a full hook queue, a
-store error), reading stops at the last record fully delivered and resumes from it 15 seconds later; the changes already
-delivered are deduplicated by their IDs. The setting is read as off unless it was
-saved on, which includes mailboxes added before it existed. Turned off, a mailbox
-forgets its position: turned on again, it starts from then rather than replaying the
-mail received meanwhile. A read stops after 80 of the 99 host calls a handler may make
-(requests, emits, storage) and resumes a second later from the last record delivered.
+For “Mail for rules”, create a Pub/Sub topic in the Google Cloud project of the
+mailbox's OAuth client. Give `gmail-api-push@system.gserviceaccount.com` publisher
+access. Create a distinct authenticated **wrapped push** subscription for each
+mailbox endpoint. Mailboxes in the same project can share a topic. Copy the webhook
+URL from Cairn's mailbox dashboard. Use it as both the push endpoint and the OIDC
+audience. Enter the topic, subscription and push service account email in the
+mailbox's Rules settings. Turn on “Mail for rules” and refresh the dashboard to
+see verification after the first notification.
+
+Cairn renews `users.watch` daily. It reconciles `users.history.list` daily, on
+reconnect and on receipt of a notification, including when watch renewal fails. It keeps the saved cursor across a watch
+renewal and uses string history IDs. On the first watch it starts from the returned
+cursor. If Gmail expires the cursor, Cairn records the gap in the dashboard and
+starts from the current mailbox position. Turning off rules forgets the position and removes Beacon’s source. A watch already
+registered at Google expires on its own.
+If the hook queue fills, Cairn retries the history from the last fully delivered
+record. Previously emitted changes are deduplicated.
 
 | Hook | History record | Payload |
 | --- | --- | --- |
@@ -188,7 +191,7 @@ mail received meanwhile. A read stops after 80 of the 99 host calls a handler ma
 Headers come from a metadata read of at most 15 new messages per read (a backlog is read
 in several reads a second apart, each with its own 15); beyond that, a
 hook carries only identifiers and labels. Reading the history needs only the read-only
-scope. The worker keeps polling while the setting is on, whether or not a rule
+scope. The worker renews the watch while the setting is on, whether or not a rule
 listens; the host records only the hooks a rule listens to.
 
 `from` and `fromEmail` repeat the message's From header, which any sender can forge:

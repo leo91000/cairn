@@ -1,22 +1,19 @@
 import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
-import chatSchema from '../../../packages/contracts/generated/Chat.json'
-import messageSchema from '../../../packages/contracts/generated/ChatMessageInput.json'
 import { deleteChat } from '../../../packages/contracts/generated/deleteChat'
 import { editChatMessage } from '../../../packages/contracts/generated/editChatMessage'
-import editSchema from '../../../packages/contracts/generated/EditChatMessageInput.json'
 import { renameChat } from '../../../packages/contracts/generated/renameChat'
 import { sendChatMessage } from '../../../packages/contracts/generated/sendChatMessage'
-import uploadSchema from '../../../packages/contracts/generated/UploadChatAttachmentInput.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/conversation-contracts.json'
 
 it('qualifies conversation lifecycle, message selection, attachments and wire dates', () => {
   const ajv = new Ajv({ strict: false, useDefaults: true })
   addFormats(ajv)
-  const message = ajv.compile(messageSchema)
-  const chat = ajv.compile(chatSchema)
-  const upload = ajv.compile(uploadSchema)
+  const message = ajv.compile(contractSchema('ChatMessageInput'))
+  const chat = ajv.compile(contractSchema('Chat'))
+  const upload = ajv.compile(contractSchema('UploadChatAttachmentInput'))
   for (const value of corpus.uploads)
     expect(upload(structuredClone(value)), JSON.stringify(upload.errors)).toBe(true)
   for (const value of corpus.invalidUploads)
@@ -67,7 +64,7 @@ it('keeps path identity, flat message bodies, revision-checked renames and expli
 it('distinguishes an omitted edit speed from an explicit null', () => {
   const ajv = new Ajv({ strict: false, useDefaults: true })
   addFormats(ajv)
-  const validate = ajv.compile(editSchema)
+  const validate = ajv.compile(contractSchema('EditChatMessageInput'))
   const wrap = (message: unknown) => ({ chatId: '00000000-0000-4000-8000-000000000001', messageId: '00000000-0000-4000-8000-000000000002', message })
   for (const message of corpus.edits)
     expect(validate(wrap(structuredClone(message))), JSON.stringify(validate.errors)).toBe(true)

@@ -24,7 +24,7 @@ pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 // Job drain, guest sync, VMM shutdown and host image sync all precede the exit.
 pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
-const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
+pub(super) const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
 const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
 
 /// Executes a run, records how it ended and releases what it held once its
@@ -35,7 +35,7 @@ pub(super) async fn execute(
     mut admission: Admission,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let admission_revision = run["environmentAdmissionRevision"].clone();
     let saved = RunCheckpoint::load(&s.store, &run_id).await?;
     let existing = saved.is_some();
@@ -54,7 +54,7 @@ pub(super) async fn execute(
         .job_redactions
         .lock()
         .await
-        .insert(text(&run, "id").to_owned(), sensitive.clone());
+        .insert(text(&run, "chatId").to_owned(), sensitive.clone());
     let result = launch::execute(
         s,
         &mut run,
@@ -98,6 +98,10 @@ pub(super) async fn execute(
         }
     }
     let fenced = fence(s, &checkpoint).await?;
+    if fenced {
+        let saved = checkpoint.snapshot().await;
+        settle_native_recovery_refusal(s, &checkpoint, &saved).await?;
+    }
     stop_heartbeat.cancel();
     let _ = heartbeat.await;
     #[cfg(feature = "worker-fixture-hooks")]
@@ -186,6 +190,20 @@ async fn heartbeat(s: Arc<Service>, checkpoint: Arc<Checkpoint>, stop: Cancellat
     let _ = renewal.await;
 }
 
+async fn settle_native_recovery_refusal(
+    s: &Service,
+    checkpoint: &Checkpoint,
+    saved: &RunCheckpoint,
+) -> Result<bool> {
+    let Some(refusal) = super::held::read_native_recovery_refusal(s, saved).await else {
+        return Ok(false);
+    };
+    let id = checkpoint.id.clone();
+    checkpoint
+        .decide(move |current, db| current.settle_native_recovery_refusal_in(db, &id, &refusal))
+        .await
+}
+
 /// Last read of the same attempt before spending a replay or settling a failure.
 /// The active heartbeat retains existing leases; cancellation and time limits
 /// interrupt this read without opening or transferring disk ownership.
@@ -195,7 +213,14 @@ pub(super) async fn reconcile(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let saved = checkpoint.snapshot().await;
+    // First-message recovery needs the final fence, including its flush verdict.
+    if saved.native_resume_uncertain()
+        && settle_native_recovery_refusal(s, checkpoint, &saved).await?
+    {
+        return Ok(());
+    }
     if !saved.managed()
+        || saved.native_turn_paused()
         || saved.terminal_code.is_some()
         || saved.start_rejected == Some(true)
         || checkpoint.expired()
@@ -466,6 +491,9 @@ async fn record_failure_for_revision(
     let run_id = checkpoint.id.as_str();
     reconcile(s, checkpoint, cancel).await?;
     let saved = checkpoint.snapshot().await;
+    let startup_wait = saved
+        .native_workspace_rejected()
+        .then(super::held::native_workspace_wait_error);
     let provider_error = saved.provider_failed().then(|| {
         Error::conflict(if saved.last_error().is_empty() {
             "Agent turn failed."
@@ -473,7 +501,10 @@ async fn record_failure_for_revision(
             saved.last_error()
         })
     });
-    let error = provider_error.as_ref().unwrap_or(error);
+    let error = provider_error
+        .as_ref()
+        .or(startup_wait.as_ref())
+        .unwrap_or(error);
     let observation_deferred = s.shutdown.is_cancelled() && saved.terminal_observation_pending();
     if !cancel.is_cancelled()
         && !observation_deferred
@@ -491,6 +522,8 @@ async fn record_failure_for_revision(
                     // This decision will write `current` again. Keep the Stop
                     // fence written by recovery even when it refused another launch.
                     current.antigravity_fresh_input_for = published.antigravity_fresh_input_for;
+                    current.antigravity_unobserved_stop_for =
+                        published.antigravity_unobserved_stop_for;
                     if may_resume {
                         current.controller_recoveries = published.controller_recoveries;
                         current.controller_recovery_reservation =
@@ -519,7 +552,11 @@ async fn record_failure_for_revision(
     };
     let cancel = cancel.clone();
     let shutdown = s.shutdown.clone();
+    let paused_before_dispatch = error.code.as_deref() == Some(super::held::PAUSE_DURING_ADMISSION);
     let capacity_detail = error.message.clone();
+    // A recovered attempt can fail during staging while the checkpoint
+    // still records a previous launch. Its selected node is already known.
+    let staging_refused = error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL);
     let capacity_wait = checkpoint
         .decide(move |saved, db| {
             let run = db
@@ -529,35 +566,10 @@ async fn record_failure_for_revision(
             let restart_cleanup = shutdown.is_cancelled() && saved.cleanup_observation_pending();
             let expired = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))) && !restart_cleanup;
             let selection_replaced = admission_revision.as_ref().is_some_and(|revision| run.boundary["environmentAdmissionRevision"] != *revision)
-                && run.boundary["environmentState"] == "expired"
+                && run.boundary["environmentExpired"] == true
                 && !crate::environment_expiration::pending(db, &id)?;
             if (capacity || selection_replaced) && !cancelled && !expired && !shutdown.is_cancelled() {
-                saved.restore_rejected_manual_antigravity_resume();
-                let mut restored_retry = None;
-                if saved.start_rejected == Some(true)
-                    && let Some(mut paid) = saved.pending_paid_admission.take()
-                    && saved.runner_id() == Some(paid.attempt.as_str())
-                {
-                    if paid.controller && saved.controller_recoveries() > 0 {
-                        saved.controller_recovery_reservation = Some(paid.attempt.clone());
-                        paid.capacity_refused = true;
-                    }
-                    if let Some(cause) = paid.provider_cause.as_ref()
-                        && let Some(mut retry) = run.state.retry.clone()
-                        && &retry.cause == cause
-                    {
-                        if retry.next_attempt_at.is_none() {
-                            retry.next_attempt_at = Some(now());
-                        }
-                        restored_retry = Some(retry);
-                        saved.retry_cause = Some(Some(cause.clone()));
-                        saved.provider_retry_reservation = Some(paid.attempt.clone());
-                        paid.capacity_refused = true;
-                    }
-                    if paid.capacity_refused {
-                        saved.pending_paid_admission = Some(paid);
-                    }
-                }
+                let restored_retry = saved.restore_capacity_rejection(&run.state);
                 saved.capacity_retry_at = Some(now() + capacity_retry_ms);
                 // Capacity can fail before the first reservation. An
                 // isolated plan alone owns no runner to fence.
@@ -572,8 +584,34 @@ async fn record_failure_for_revision(
                         ..Default::default()
                     },
                 )?;
-                let detail = if selection_replaced { "The destination or backend changed during preparation. Retrying its first admission.".to_owned() } else { capacity_detail };
+                let detail = if selection_replaced {
+                    "The destination or backend changed during preparation. Retrying its first admission.".to_owned()
+                } else if staging_refused || saved.start_rejected == Some(true) {
+                    super::schedule::controller_wait_detail(db, saved, &capacity_detail)?
+                } else {
+                    capacity_detail
+                };
                 return Ok(Some(detail));
+            }
+            let switch_account = !cancelled
+                && !expired
+                && run.state.status.is_active()
+                && run.state.session_id.is_some()
+                && saved.confirmed_codex_quota()
+                && !saved.wait_launch_claimed(&run.boundary);
+            if switch_account {
+                saved.recovery_deadline_ms = saved.recovery_deadline_at(now());
+                let reason = "Usage exhausted. Waiting for an available Codex account to resume.";
+                db.change_run(&id, crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    recovery_pending: Some(true),
+                    account_wait_reason: Some(Some(reason.into())),
+                    finished_at: Some(None),
+                    error: Some(None),
+                    ..Default::default()
+                })?;
+                db.event(&id, &EventKind::Status, reason, None)?;
+                return Ok(None);
             }
             let recover_controller = can_recover_controller(
                 saved,
@@ -585,11 +623,15 @@ async fn record_failure_for_revision(
                 saved.controller_recoveries = Some(saved.controller_recoveries() + 1);
                 saved.controller_recovery_reservation = saved.runner_id().map(str::to_owned);
             }
+            let paused = saved.native_turn_paused() || (paused_before_dispatch
+                && saved.turn_pending == Some(true)
+                && (matches!(saved.native_resume, Some(super::checkpoint::NativeResume::Preparing { .. }))
+                    || saved.native_admission_deferred()));
             let status = if cancelled {
                 RunStatus::Cancelled
             } else if expired {
                 RunStatus::Failed
-            } else if shutdown.is_cancelled() || recover_controller {
+            } else if shutdown.is_cancelled() || paused || recover_controller {
                 RunStatus::Queued
             } else {
                 RunStatus::Failed
@@ -598,13 +640,20 @@ async fn record_failure_for_revision(
             if cancelled {
                 saved.fence_unobserved_antigravity_stop(turn);
             }
-            let replay_refused = saved.antigravity_replay_refused(turn);
+            let native_uncertain = saved.native_resume_uncertain();
+            let replay_refused = saved.antigravity_replay_refused(turn)
+                || saved.native_replay_refused()
+                || saved.wait_launch_claimed(&run.boundary);
             let message = if cancelled && replay_refused {
                 "Run stopped. Send a new message to continue."
             } else if cancelled {
                 "Run stopped. You can resume this conversation."
-            } else if expired {
+            } else if expired && !saved.confirmed_disk_failure_before_expiry() {
                 "Run exceeded its time limit."
+            } else if paused {
+                "Native turn paused. The saved conversation will resume automatically."
+            } else if native_uncertain {
+                super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else {
                 &summary
             };
@@ -613,16 +662,42 @@ async fn record_failure_for_revision(
                 saved.settled = Some(Some(Settled::failure(status, message)));
             }
             let mut patch = failure_changes(status, needs_fence, message);
+            if status == RunStatus::Queued && saved.native_admission_deferred() {
+                // A planned stop before dispatch cannot spend a paid retry.
+                patch.retry = saved.restore_capacity_rejection(&run.state).map(Some);
+            }
             if replay_refused {
                 patch.resume_available = Some(false);
             }
-            let kind = if shutdown.is_cancelled() {
+            // A retry already reserved by this transaction is progress. Keep
+            // the diagnostic in the run log without ending the conversation
+            // with a failure card. A refusal or spent budget remains an error.
+            let retrying = recover_controller && status == RunStatus::Queued && !replay_refused;
+            if retrying {
+                let reason = if needs_fence {
+                    super::schedule::RETRY_AFTER_STOP
+                } else {
+                    "Execution interrupted. Cairn will retry automatically."
+                };
+                patch.account_wait_reason = Some(Some(reason.into()));
+            }
+            let kind = if shutdown.is_cancelled() || paused || retrying {
                 EventKind::Status
             } else {
                 EventKind::Error
             };
             db.change_run(&id, patch)?;
-            db.event(&id, &kind, message, None)?;
+            if unavailable && !paused && !cancelled && !expired && !shutdown.is_cancelled() && saved.native_start_outcome_unknown() {
+                saved.pending_native_start_error = Some(message.to_owned());
+            } else {
+                db.event(&id, &kind, message, None)?;
+            }
+            // Managed executions publish this boundary when their fence settles.
+            if cancelled && !needs_fence {
+                let run = crate::error::required(db.run(&id)?, "Run not found")?;
+                let payload = crate::chats::continuation::stop_event_payload(db, &run)?;
+                db.event(&id, &EventKind::Status, RunStatus::Cancelled.as_str(), payload.as_ref())?;
+            }
             Ok(None)
         })
         .await?;
@@ -645,7 +720,12 @@ fn can_recover_controller(
         || saved.controller_recoveries() < MAX_CONTROLLER_RECOVERIES
         || saved.has_controller_recovery_reservation();
     unavailable
+        && !saved.native_turn_paused()
         && saved.managed()
+        && saved
+            .native_resume
+            .and_then(super::checkpoint::NativeResume::failure)
+            .is_none()
         && !saved.completed()
         && !saved.provider_failed()
         && may_retry
@@ -702,18 +782,16 @@ fn failure_changes(status: RunStatus, needs_fence: bool, summary: &str) -> crate
 
 /// Returns whether the execution is confirmed stopped. Otherwise recovery
 /// still owes the fence, with the outcome saved in the checkpoint.
-pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
+async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     let run_id = checkpoint.id.as_str();
     let has_runner = checkpoint
         .read(|c| c.isolated() && c.runner_id().is_some())
         .await;
-    if !has_runner {
-        return Ok(true);
-    }
-    if checkpoint
-        .fence(s, &s.store.run(run_id).await?)
-        .await
-        .is_ok()
+    if !has_runner
+        || checkpoint
+            .fence(s, &s.store.run(run_id).await?)
+            .await
+            .is_ok()
     {
         return Ok(true);
     }
@@ -730,17 +808,10 @@ pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> 
         recovery_pending: Some(true),
         finished_at: (!preserves_success).then_some(None),
         account_wait_reason: Some(Some(
-            (if current
+            current
                 .account_wait_reason
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with(super::schedule::CAPACITY_WAIT_REASON)
-            {
-                current.account_wait_reason.as_deref().unwrap_or_default()
-            } else {
-                VM_STOP_WAIT_REASON
-            })
-            .to_owned(),
+                .filter(|reason| super::schedule::preserve_recovery_notice(reason))
+                .unwrap_or_else(|| VM_STOP_WAIT_REASON.to_owned()),
         )),
         ..Default::default()
     };
@@ -770,7 +841,10 @@ async fn release(
             .accept_handoff(run_id, &pending.attempt);
     } else if fenced
         && !restart_cleanup
-        && (saved.settled().is_some() || saved.finalization_failure_attempt.is_some())
+        && (saved.settled().is_some()
+            || saved.finalization_failure_attempt.is_some()
+            || saved.native_recovery_capacity_refused()
+            || saved.native_workspace_rejected())
     {
         let id = run_id.to_owned();
         let mut expected = saved.clone();

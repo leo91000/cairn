@@ -7,7 +7,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class HistoryPage(
     val entries: List<TimelineEntry> = listOf(),
-    val events: List<RunEvent>,
+    val events: List<ChatEvent>,
     val hasOlder: Boolean,
     val history: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)

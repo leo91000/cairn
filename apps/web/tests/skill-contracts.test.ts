@@ -3,17 +3,15 @@ import { expect, it } from 'vitest'
 import { editSkillFiles } from '../../../packages/contracts/generated/editSkillFiles'
 import { exportSkillArchive } from '../../../packages/contracts/generated/exportSkillArchive'
 import { importSkill } from '../../../packages/contracts/generated/importSkill'
-import importSchema from '../../../packages/contracts/generated/ImportSkillInput.json'
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listSourceProjects } from '../../../packages/contracts/generated/listSourceProjects'
-import bundleSchema from '../../../packages/contracts/generated/SkillBundle.json'
-import changeSchema from '../../../packages/contracts/generated/SkillChange.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/skill-contracts.json'
 
 it('qualifies the shared skill variants, nullable selections and file envelope', () => {
   const ajv = new Ajv({ strict: false })
-  const imports = ajv.compile(importSchema)
-  const changes = ajv.compile(changeSchema)
+  const imports = ajv.compile(contractSchema('ImportSkillInput'))
+  const changes = ajv.compile(contractSchema('SkillChange'))
   for (const input of corpus.imports)
     expect(imports(input), JSON.stringify(imports.errors)).toBe(true)
   for (const input of corpus.invalidImports)
@@ -22,7 +20,7 @@ it('qualifies the shared skill variants, nullable selections and file envelope',
     expect(changes(input), JSON.stringify(changes.errors)).toBe(true)
   for (const input of corpus.invalidChanges)
     expect(changes(input)).toBe(false)
-  expect(ajv.compile(bundleSchema)(corpus.bundle)).toBe(true)
+  expect(ajv.compile(contractSchema('SkillBundle'))(corpus.bundle)).toBe(true)
 })
 
 it('uses the generated resource transports with revisions, encoded scopes and paging', async () => {

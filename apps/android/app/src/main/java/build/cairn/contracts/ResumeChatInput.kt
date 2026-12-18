@@ -8,14 +8,11 @@ import kotlinx.serialization.Serializable
 data class ResumeChatInput(
     val chatId: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val runId: String? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val selection: ResumeExecutionSelection? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val turnId: String? = null,
 ) {
     init {
         java.util.UUID.fromString(chatId)
-        runId?.let { java.util.UUID.fromString(it) }
     }
 }

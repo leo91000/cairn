@@ -107,7 +107,7 @@ export function newAgentDraft(): AgentDraft {
 
 /** The editable part of a saved agent. */
 export function draftOf(agent: Agent): AgentDraft {
-  const access = (agent.access ?? {}) as Partial<AgentAccess>
+  const { access } = agent
   return {
     name: agent.name,
     description: agent.description ?? '',
@@ -118,8 +118,8 @@ export function draftOf(agent: Agent): AgentDraft {
     speed: agent.speed,
     timeoutMinutes: agent.timeoutMinutes ?? 0,
     access: {
-      backend: access.backend ?? 'firecracker',
-      nodes: access.nodes === undefined ? [LOCAL_NODE_ID] : access.nodes === null ? null : [...access.nodes],
+      backend: access.backend,
+      nodes: access.nodes === null ? null : [...access.nodes],
       projects: access.projects ? [...access.projects] : null,
       skills: access.skills ? [...access.skills] : null,
       mcps: access.mcps ? [...access.mcps] : null,
@@ -273,9 +273,9 @@ export const backendOptions = [
 
 export const nativeHelp = 'Uses the host GPU and OS tools with weaker isolation. Each native node must enable execution and authorize the people directing this agent.'
 
-/** The agent's execution backend; records from before native execution run in Firecracker VMs. */
+/** The execution backend for the selected agent, or the default before selection. */
 export function backendOf(access: Pick<AgentAccess, 'backend'> | undefined): Backend {
-  return access?.backend ?? 'firecracker'
+  return access ? access.backend : 'firecracker'
 }
 
 export function nodeBackend(node: Pick<ExecutionNode, 'capabilities'>): Exclude<Backend, 'auto'> {
@@ -298,7 +298,6 @@ function currentRunner(): ExecutionNode {
     nativeModeObserved: null,
     nativeModeProposal: null,
     nativeModeStatus: null,
-    exclusiveReservations: false,
     exclusiveReservation: null,
     exclusiveAgents: [],
     usage: null,
@@ -312,7 +311,6 @@ function currentRunner(): ExecutionNode {
     imageDigest: null,
     updateError: null,
     retainedRuns: null,
-    diskGrowthProtocol: null,
     diskCapacity: null,
     occupiedSlots: 0,
     availableSlots: 4,
@@ -320,7 +318,6 @@ function currentRunner(): ExecutionNode {
     staleDisks: { count: 0, diskMiB: 0 },
     diskAccounting: null,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -334,9 +331,6 @@ function currentRunner(): ExecutionNode {
     tags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
-
-      nativeModeProtocol: 0,
       diskTotalMiB: 0,
       cpu: 0,
       memoryMiB: 0,
@@ -418,16 +412,11 @@ export function runsOn(access: AgentAccess, node: string) {
   return access.nodes === null || access.nodes.includes(node)
 }
 
-/** The runtime can suspend other conversations for an exclusive reservation. */
-export function supportsExclusive(node: ExecutionNode) {
-  return node.exclusiveReservations === true
-}
-
-/** Exclusive grants that take effect: the node exists, the agent may run there and its runtime supports it. */
+/** Exclusive grants that take effect: the node exists and the agent may run there. */
 export function effectiveExclusive(draft: Pick<AgentDraft, 'access' | 'exclusiveNodes'>, nodes: ExecutionNode[]) {
   return (draft.exclusiveNodes ?? []).filter((id) => {
     const node = nodes.find(item => item.id === id)
-    return node !== undefined && !node.revoked && runsOn(draft.access, id) && supportsExclusive(node)
+    return node !== undefined && !node.revoked && runsOn(draft.access, id)
   })
 }
 
@@ -710,15 +699,13 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
 
   for (const id of context.nodesUnavailable ? [] : draft.exclusiveNodes ?? []) {
     const node = context.nodes.find(item => item.id === id)
-    // The current runner exists even when the node list omits it; its support is then unknown.
+    // The current runner exists even when the node list omits it.
     if (!node && id === LOCAL_NODE_ID)
       continue
     if (!node || node.revoked)
       found.push({ section: 'nodes', text: 'An exclusive reservation targets a node that no longer exists.' })
     else if (!runsOn(access, id))
       found.push({ section: 'nodes', text: `The exclusive reservation on ${nodeName(node, id)} is inactive: this agent cannot run there.` })
-    else if (!supportsExclusive(node))
-      found.push({ section: 'nodes', text: `The exclusive reservation on ${nodeName(node, id)} is inactive: its runtime must be updated for exclusive reservations.` })
   }
 
   if (context.pluginsUnavailable)
@@ -744,15 +731,14 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
 
 /** "3 projects · 2 nodes · 1Password" for the agents list. */
 export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 'connections'> & { nodes?: ExecutionNode[] }) {
-  const access = agent.access ?? {} as AgentAccess
+  const { access } = agent
   const plugins = agent.plugins ?? []
   const count = (value: string[] | null | undefined, noun: string, all: string) => value === null || value === undefined
     ? all
     : `${value.length || 'No'} ${noun}${value.length === 1 ? '' : 's'}`
-  const nodes = access.nodes === undefined ? [LOCAL_NODE_ID] : access.nodes
   const parts = [
     agent.id === MAIN_AGENT_ID ? 'All projects' : count(access.projects, 'project', 'All projects'),
-    count(nodes, 'node', 'All nodes'),
+    count(access.nodes, 'node', 'All nodes'),
     ...(backendOf(access) === 'native' ? ['Native process'] : []),
   ]
   // Named by package when the catalogue says which; members, who do not see plugins, get a count.

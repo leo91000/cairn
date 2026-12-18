@@ -716,7 +716,7 @@ async fn discord_script_runs_a_conversation_in_a_thread_end_to_end() {
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    let run_id = text(&s.conversation_boundary(&chat).await.unwrap(), "runId").to_owned();
+    let run_id = text(&s.conversation_boundary(&chat).await.unwrap(), "id").to_owned();
     s.store
         .event(
             &run_id,
@@ -947,7 +947,7 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
         .conversation_boundary(text(delivery, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId").to_owned();
+    let run_id = text(&chat, "id").to_owned();
     s.store
         .event(
             &run_id,
@@ -1459,30 +1459,589 @@ async fn rate_limits_and_changed_agent_access_stop_admission() {
     }
 }
 
-#[tokio::test]
-async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediately() {
-    let (_root, s, connection) = fixture().await;
-    let event = json!({
+fn plugin_message(connection: &Connection, external_id: &str) -> Value {
+    json!({
         "name": "message",
         "revision": connection.revision,
         "authorId": "300",
-        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-    });
+        "payload": { "id": external_id, "author": { "id": "300", "name": "Sarah" } },
+    })
+}
+
+async fn stop_plugin_turn_for_wait(
+    s: &Arc<Service>,
+    connection: &Connection,
+) -> (String, String, String) {
+    let event = plugin_message(connection, "500");
     let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
-        &json!({ "text": "hello" }),
+        s,
+        &context(connection, &event),
+        &json!({ "text": "Check the job" }),
     )
     .await
     .unwrap();
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    let chat = s
-        .conversation_boundary(text(&receipt, "chatId"))
+    let chat_id = text(&receipt, "chatId");
+    let run_id = text(&s.conversation_boundary(chat_id).await.unwrap(), "id").to_owned();
+    let turn = text(&receipt, "messageId");
+    s.chat_acknowledge(&run_id, turn).await.unwrap();
+    s.store
+        .change_run(
+            &run_id,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
         .await
         .unwrap();
-    let run_id = text(&chat, "runId");
+    let idle = now() - 11 * 60_000;
+    // The earlier attempt failed before an account switch, without an
+    // explicit retry event. It does not answer the original delivery.
+    s.store
+        .event(&run_id, &EventKind::TurnFailed, "Previous account", None)
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnStarted, "", None)
+        .await
+        .unwrap();
+    let silent_run = run_id.clone();
+    s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE events SET created_at=? WHERE chat_id=?",
+                rusqlite::params![idle, silent_run],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let wakeup = cairn_installation::config::id();
+    let mut chat = s.conversation_boundary(chat_id).await.unwrap();
+    chat["wakeup"] = json!({
+        "id": wakeup, "messageId": turn, "reason": "Wait for the job", "seconds": 60,
+        "createdAt": idle, "wakeAt": idle + 60_000,
+    });
+    s.store.save_conversation_boundary(chat).await.unwrap();
+
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let request = common::request("POST", &format!("/api/chats/{chat_id}/wait/resume"))
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "wakeupId": wakeup }).to_string()))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        common::read_json(response).await
+    );
+    (chat_id.to_owned(), run_id, wakeup)
+}
+
+#[tokio::test]
+async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
+    let (_root, s, connection) = fixture().await;
+    let (_, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    // The provider flushed its reply after the durable stop was accepted.
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "The stopped turn's reply",
+            Some(
+                json!({ "item": { "type": "agent_message", "text": "The stopped turn's reply" } }),
+            ),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    assert!(
+        common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let continued = s.store.run(&run_id).await.unwrap();
+    assert_eq!(continued["chatExecution"]["messageId"], wakeup);
+    assert!(
+        common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let question = "d".repeat(64);
+    s.question_receive(
+        &run_id,
+        json!({
+            "id": question,
+            "blocking": true,
+            "fields": [{
+                "id": "result", "title": "Use the result?", "secret": false,
+                "options": [
+                    { "id": "yes", "label": "Yes", "description": "" },
+                    { "id": "no", "label": "No", "description": "" },
+                ],
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let pending = common::plugin_questions(&s, &connection, &delivery)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], question);
+    s.question_complete(&run_id).await.unwrap();
+
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "The job passed",
+            Some(json!({ "item": { "type": "agent_message", "text": "The job passed" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.text.as_str(), reply.status),
+        ("The job passed", "completed")
+    );
+}
+
+#[tokio::test]
+async fn plugin_stop_discards_an_accepted_wait_after_the_previous_turn_stops() {
+    let (_root, s, connection) = fixture().await;
+    let (chat, run, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    s.chat_pause(&chat, true).await.unwrap();
+    let stopping = s.chat_detail(&chat).await.unwrap();
+    assert_eq!(stopping["execution"]["status"], "cancelled");
+    assert_eq!(stopping["waitResume"]["state"], "stopping");
+    assert_eq!(stopping["wakeup"]["id"], wakeup);
+
+    let event = plugin_message(&connection, "501");
+    let stopped = work::cancel(
+        &s,
+        &context(&connection, &event),
+        &json!({ "conversation": chat }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["stopped"], true);
+    let detail = s.chat_detail(&chat).await.unwrap();
+    assert_eq!(detail["paused"], true);
+    assert!(detail["wakeup"].is_null(), "{detail}");
+
+    s.chat_pause(&chat, false).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let run = s.store.run(&run).await.unwrap();
+    assert_ne!(run["chatExecution"]["messageId"], wakeup);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_delivery() {
+    let (_root, s, connection) = fixture().await;
+    let (chat_id, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.store.run(&run_id).await.unwrap()["chatExecution"]["messageId"],
+        wakeup
+    );
+
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let stop = common::request("POST", &format!("/api/chats/{chat_id}/stop"))
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = common::send(&app, stop).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        common::read_json(response).await
+    );
+    s.worker.tick(&s).await.unwrap();
+    assert_eq!(s.store.run(&run_id).await.unwrap()["status"], "cancelled");
+
+    let later = cairn_installation::config::id();
+    s.chat_send(
+        &chat_id,
+        json!({ "id": later, "text": "A separate request", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    s.chat_pause(&chat_id, false).await.unwrap();
+    // The tick first settles any unsent input and then dispatches the next turn.
+    for _ in 0..2 {
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        s.store.run(&run_id).await.unwrap()["chatExecution"]["messageId"],
+        later
+    );
+    s.chat_acknowledge(&run_id, &later).await.unwrap();
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "Private later reply",
+            Some(json!({ "item": { "type": "agent_message", "text": "Private later reply" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(
+            &run_id,
+            &EventKind::Artifact,
+            "Private later file",
+            Some(json!({ "id": "later-file", "name": "private.txt" })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, "cancelled");
+    assert!(!reply.text.contains("Private later reply"), "{reply:?}");
+    assert!(reply.files.is_empty(), "{reply:?}");
+
+    // The following turn still bounds the reply search if the stop event is absent.
+    let stopped_run = run_id.clone();
+    let stopped_wakeup = wakeup.clone();
+    s.store.transaction(move |db| {
+        let changed = db.0.execute(
+            "UPDATE events SET text='Unrecorded stop' WHERE chat_id=? AND type='status' AND text='cancelled'
+             AND id IN (SELECT event_id FROM stopped_turn_events WHERE turn_id=?)",
+            rusqlite::params![stopped_run, stopped_wakeup],
+        )?;
+        assert_eq!(changed, 1);
+        Ok(())
+    }).await.unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, "cancelled");
+    assert!(!reply.text.contains("Private later reply"), "{reply:?}");
+    assert!(reply.files.is_empty(), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
+    let (_root, s, connection) = fixture().await;
+    let (chat_id, run_id, _) = stop_plugin_turn_for_wait(&s, &connection).await;
+    let event = plugin_message(&connection, "501");
+    let receipt = work::submit(
+        &s,
+        &context(&connection, &event),
+        &json!({ "text": "Also check the logs" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["chatId"], chat_id);
+    let message = text(&receipt, "messageId");
+    let delivery = common::plugin_deliveries(&s.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery["id"] == message)
+        .unwrap();
+    let detail = s.chat_detail(&chat_id).await.unwrap();
+    assert!(detail["wakeup"].is_null());
+    assert_eq!(detail["execution"]["status"], "cancelled");
+    let stopped_message = text(&detail["execution"]["chatExecution"], "messageId");
+    let stopped_delivery = common::plugin_deliveries(&s.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery["id"] == stopped_message)
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let stopped_reply = common::plugin_reply(&s, &connection, &stopped_delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped_reply.status, "cancelled");
+    assert!(
+        common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let next = s.store.run(&run_id).await.unwrap();
+    assert_eq!(next["chatExecution"]["messageId"], message);
+    s.chat_acknowledge(&run_id, message).await.unwrap();
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "The logs are clean",
+            Some(json!({ "item": { "type": "agent_message", "text": "The logs are clean" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.text.as_str(), reply.status),
+        ("The logs are clean", "completed")
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_dispatched_wait_keeps_a_queued_plugins_reply_open() {
+    let (_root, s, connection) = fixture().await;
+    let (chat, run, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.store.run(&run).await.unwrap()["chatExecution"]["messageId"],
+        wakeup
+    );
+    s.store
+        .save_checkpoint_boundary(
+            &run,
+            json!({ "launched": true, "launchedTurn": wakeup, "completed": false }),
+        )
+        .await
+        .unwrap();
+    s.store
+        .change_run(
+            &run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                recovery_pending: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let event = plugin_message(&connection, "501");
+    let receipt = work::submit(
+        &s,
+        &context(&connection, &event),
+        &json!({ "text": "Also check the logs" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["chatId"], chat);
+    let message = text(&receipt, "messageId");
+    let delivery = common::plugin_deliveries(&s.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery["id"] == message)
+        .unwrap();
+
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let stop = common::request("POST", &format!("/api/chats/{chat}/stop"))
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(common::send(&app, stop).await.status(), StatusCode::OK);
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(s.store.run(&run).await.unwrap()["status"], "cancelled");
+    assert!(
+        s.chat_detail(&chat).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["id"] == message && entry["status"] == "queued" })
+    );
+    let pending = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap();
+    assert!(pending.is_none(), "{pending:?}");
+
+    s.chat_pause(&chat, false).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.store.run(&run).await.unwrap()["chatExecution"]["messageId"],
+        message
+    );
+    s.chat_acknowledge(&run, message).await.unwrap();
+    s.store
+        .event(
+            &run,
+            &EventKind::ItemCompleted,
+            "The logs are clean",
+            Some(json!({ "item": { "type": "agent_message", "text": "The logs are clean" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.text.as_str(), reply.status),
+        ("The logs are clean", "completed")
+    );
+}
+
+struct ReplyTurn<'a> {
+    service: &'a Service,
+    receipt: Value,
+    run_id: String,
+}
+
+impl<'a> ReplyTurn<'a> {
+    async fn start(service: &'a Arc<Service>, connection: &Connection) -> Self {
+        let event = plugin_message(connection, "500");
+        let receipt = work::submit(
+            service,
+            &context(connection, &event),
+            &json!({ "text": "hello" }),
+        )
+        .await
+        .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let chat = service
+            .conversation_boundary(text(&receipt, "chatId"))
+            .await
+            .unwrap();
+        Self {
+            service,
+            receipt,
+            run_id: text(&chat, "id").to_owned(),
+        }
+    }
+
+    async fn event(&self, kind: &str, text: &str, payload: Option<Value>) {
+        self.service
+            .store
+            .event(&self.run_id, &EventKind::from_adapter(kind), text, payload)
+            .await
+            .unwrap();
+    }
+
+    async fn user_message(&self) {
+        self.event(
+            "chat.user",
+            "hello",
+            Some(json!({ "messageId": self.receipt["messageId"] })),
+        )
+        .await;
+    }
+
+    async fn answer_next_message(&self) {
+        self.event(
+            "chat.user",
+            "something else",
+            Some(json!({ "messageId": "next" })),
+        )
+        .await;
+        self.event("turn.started", "", None).await;
+        let answer = json!({ "item": { "type": "agent_message", "text": "the other answer" } });
+        self.event("item.completed", "the other answer", Some(answer))
+            .await;
+        self.event("turn.completed", "", None).await;
+        self.service
+            .store
+            .change_run(
+                &self.run_id,
+                cairn_installation::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Succeeded),
+                    boundary: Some(serde_json::json!({"chatExecution": { "messageId": "next" }})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn retry_after_overload(&self) {
+        // Claude Code says an API error as a reply before the turn fails.
+        let echo = json!({ "item": { "type": "agent_message", "text": OVERLOADED } });
+        self.event("item.completed", OVERLOADED, Some(echo)).await;
+        self.event(
+            "turn.failed",
+            OVERLOADED,
+            Some(json!({ "error": { "message": OVERLOADED } })),
+        )
+        .await;
+        let retry = json!({ "retry": { "attempt": 1, "limit": 3 } });
+        self.event("retry.scheduled", "Temporary agent error.", Some(retry))
+            .await;
+        self.event("turn.started", "", None).await;
+    }
+}
+
+const OVERLOADED: &str = "API Error: 529 Overloaded";
+
+#[tokio::test]
+async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediately() {
+    let (_root, s, connection) = fixture().await;
+    let turn = ReplyTurn::start(&s, &connection).await;
+    let run_id = turn.run_id.as_str();
+
     let agent = |text: &str| Some(json!({ "item": { "type": "agent_message", "text": text } }));
     s.store
         .event(
@@ -1509,7 +2068,7 @@ async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediatel
             run_id,
             &EventKind::ChatUser,
             "hello",
-            Some(json!({ "messageId": receipt["messageId"] })),
+            Some(json!({ "messageId": turn.receipt["messageId"] })),
         )
         .await
         .unwrap();
@@ -1565,7 +2124,7 @@ async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediatel
             .is_empty()
     );
     assert!(
-        s.conversation_boundary(text(&receipt, "chatId"))
+        s.conversation_boundary(text(&turn.receipt, "chatId"))
             .await
             .is_ok()
     );
@@ -1574,7 +2133,7 @@ async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediatel
 /// Dates the run's last event back, as if it was recorded `ms` ago.
 async fn age_last_event(s: &Service, run_id: &str, ms: i64) {
     let statement = format!(
-        "UPDATE events SET created_at=created_at-{ms} WHERE id=(SELECT MAX(id) FROM events WHERE run_id='{run_id}')"
+        "UPDATE events SET created_at=created_at-{ms} WHERE id=(SELECT MAX(id) FROM events WHERE chat_id='{run_id}')"
     );
     s.store
         .transaction(move |db| Ok(db.0.execute_batch(&statement)?))
@@ -1585,134 +2144,39 @@ async fn age_last_event(s: &Service, run_id: &str, ms: i64) {
 #[tokio::test]
 async fn replies_answer_a_retried_turn_with_its_last_attempt() {
     let (_root, s, connection) = fixture().await;
-    let event = json!({
-        "name": "message",
-        "revision": connection.revision,
-        "authorId": "300",
-        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-    });
-    let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
-        &json!({ "text": "hello" }),
-    )
-    .await
-    .unwrap();
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&receipt, "chatId"))
-        .await
-        .unwrap();
-    let run_id = text(&chat, "runId");
-    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
-    let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
-        let store = s.store.clone();
-        let run_id = run_id.to_owned();
-        async move {
-            store
-                .event(&run_id, &EventKind::from_adapter(kind), text, payload)
-                .await
-                .unwrap();
-        }
-    };
+    let turn = ReplyTurn::start(&s, &connection).await;
 
-    event(
-        "chat.user",
-        "hello",
-        Some(json!({ "messageId": receipt["messageId"] })),
-    )
-    .await;
-    // Claude Code says an API error as a reply before the turn fails.
-    let overloaded = "API Error: 529 Overloaded";
-    let echo = json!({ "item": { "type": "agent_message", "text": overloaded } });
-    event("item.completed", overloaded, Some(echo)).await;
-    event(
-        "turn.failed",
-        overloaded,
-        Some(json!({ "error": { "message": overloaded } })),
-    )
-    .await;
-    let retry = json!({ "retry": { "attempt": 1, "limit": 3 } });
-    event("retry.scheduled", "Temporary agent error.", Some(retry)).await;
-    event("turn.started", "", None).await;
-    event("turn.completed", "", None).await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    turn.user_message().await;
+    turn.retry_after_overload().await;
+    turn.event("turn.completed", "", None).await;
 
     let reply = common::plugin_reply(&s, &connection, &delivery)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(reply.status, "completed");
-    assert!(!reply.text.contains(overloaded), "{}", reply.text);
+    assert!(!reply.text.contains(OVERLOADED), "{}", reply.text);
 }
 
 #[tokio::test]
 async fn replies_answer_a_retried_turn_stopped_by_cairn_with_its_last_attempt() {
     let (_root, s, connection) = fixture().await;
-    let event = json!({
-        "name": "message",
-        "revision": connection.revision,
-        "authorId": "300",
-        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-    });
-    let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
-        &json!({ "text": "hello" }),
-    )
-    .await
-    .unwrap();
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&receipt, "chatId"))
-        .await
-        .unwrap();
-    let run_id = text(&chat, "runId");
-    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
-    let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
-        let store = s.store.clone();
-        let run_id = run_id.to_owned();
-        async move {
-            store
-                .event(&run_id, &EventKind::from_adapter(kind), text, payload)
-                .await
-                .unwrap();
-        }
-    };
+    let turn = ReplyTurn::start(&s, &connection).await;
+    let run_id = turn.run_id.as_str();
 
-    event(
-        "chat.user",
-        "hello",
-        Some(json!({ "messageId": receipt["messageId"] })),
-    )
-    .await;
-    // Claude Code says an API error as a reply before the turn fails.
-    let overloaded = "API Error: 529 Overloaded";
-    let echo = json!({ "item": { "type": "agent_message", "text": overloaded } });
-    event("item.completed", overloaded, Some(echo)).await;
-    event(
-        "turn.failed",
-        overloaded,
-        Some(json!({ "error": { "message": overloaded } })),
-    )
-    .await;
-    let retry = json!({ "retry": { "attempt": 1, "limit": 3 } });
-    event("retry.scheduled", "Temporary agent error.", Some(retry)).await;
-    event("turn.started", "", None).await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    turn.user_message().await;
+    turn.retry_after_overload().await;
     let partial = json!({ "item": { "type": "agent_message", "text": "partial retry" } });
-    event("item.completed", "partial retry", Some(partial)).await;
+    turn.event("item.completed", "partial retry", Some(partial))
+        .await;
     // Cairn stops the retried attempt at its time limit: no turn end, only the status.
-    event("status", "failed", None).await;
+    turn.event("status", "failed", None).await;
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Failed),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
         )
         .await
         .unwrap();
@@ -1730,29 +2194,11 @@ async fn replies_answer_a_retried_turn_stopped_by_cairn_with_its_last_attempt() 
 #[tokio::test]
 async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
     let (_root, s, connection) = fixture().await;
-    let event = json!({
-        "name": "message",
-        "revision": connection.revision,
-        "authorId": "300",
-        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-    });
-    let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
-        &json!({ "text": "hello" }),
-    )
-    .await
-    .unwrap();
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&receipt, "chatId"))
-        .await
-        .unwrap();
-    let run_id = text(&chat, "runId");
+    let turn = ReplyTurn::start(&s, &connection).await;
+    let run_id = turn.run_id.as_str();
+
     let run = s.store.run(run_id).await.unwrap();
-    assert_eq!(run["chatExecution"]["messageId"], receipt["messageId"]);
+    assert_eq!(run["chatExecution"]["messageId"], turn.receipt["messageId"]);
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     let reply = async || {
         common::plugin_reply(&s, &connection, &delivery)
@@ -1765,7 +2211,7 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
             run_id,
             &EventKind::ChatUser,
             "hello",
-            Some(json!({ "messageId": receipt["messageId"] })),
+            Some(json!({ "messageId": turn.receipt["messageId"] })),
         )
         .await
         .unwrap();
@@ -1840,10 +2286,7 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Failed),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
         )
         .await
         .unwrap();
@@ -1854,10 +2297,7 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Queued),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Queued),
         )
         .await
         .unwrap();
@@ -1948,73 +2388,19 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
 #[tokio::test]
 async fn replies_do_not_follow_a_retry_stopped_before_it_ran() {
     let (_root, s, connection) = fixture().await;
-    let event = json!({
-        "name": "message",
-        "revision": connection.revision,
-        "authorId": "300",
-        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-    });
-    let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
-        &json!({ "text": "hello" }),
-    )
-    .await
-    .unwrap();
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&receipt, "chatId"))
-        .await
-        .unwrap();
-    let run_id = text(&chat, "runId");
-    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
-    let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
-        let store = s.store.clone();
-        let run_id = run_id.to_owned();
-        async move {
-            store
-                .event(&run_id, &EventKind::from_adapter(kind), text, payload)
-                .await
-                .unwrap();
-        }
-    };
+    let turn = ReplyTurn::start(&s, &connection).await;
 
-    event(
-        "chat.user",
-        "hello",
-        Some(json!({ "messageId": receipt["messageId"] })),
-    )
-    .await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    turn.user_message().await;
     let capacity = "Selected model is at capacity. Please try a different model.";
     let failure = json!({ "error": { "message": capacity, "codexErrorInfo": "serverOverloaded" } });
-    event("turn.failed", capacity, Some(failure)).await;
+    turn.event("turn.failed", capacity, Some(failure)).await;
     let retry = json!({ "retry": { "attempt": 1, "limit": 3 } });
-    event("retry.scheduled", "Temporary agent error.", Some(retry)).await;
+    turn.event("retry.scheduled", "Temporary agent error.", Some(retry))
+        .await;
     // The owner stops the run during the wait, then the conversation answers another message.
-    event("status", "cancelled", None).await;
-    event(
-        "chat.user",
-        "something else",
-        Some(json!({ "messageId": "next" })),
-    )
-    .await;
-    event("turn.started", "", None).await;
-    let answer = json!({ "item": { "type": "agent_message", "text": "the other answer" } });
-    event("item.completed", "the other answer", Some(answer)).await;
-    event("turn.completed", "", None).await;
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                boundary: Some(serde_json::json!({"chatExecution": { "messageId": "next" }})),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    turn.event("status", "cancelled", None).await;
+    turn.answer_next_message().await;
 
     let reply = common::plugin_reply(&s, &connection, &delivery)
         .await
@@ -2028,72 +2414,18 @@ async fn replies_do_not_follow_a_retry_stopped_before_it_ran() {
 async fn replies_to_a_stopped_turn_do_not_carry_the_next_answer() {
     for (status, reply_status) in [("cancelled", "cancelled"), ("failed", "failed")] {
         let (_root, s, connection) = fixture().await;
-        let event = json!({
-            "name": "message",
-            "revision": connection.revision,
-            "authorId": "300",
-            "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-        });
-        let receipt = work::submit(
-            &s,
-            &context(&connection, &event),
-            &json!({ "text": "hello" }),
-        )
-        .await
-        .unwrap();
-        s.chat_tick(&std::collections::HashSet::new())
-            .await
-            .unwrap();
-        let chat = s
-            .conversation_boundary(text(&receipt, "chatId"))
-            .await
-            .unwrap();
-        let run_id = text(&chat, "runId");
-        let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
-        let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
-            let store = s.store.clone();
-            let run_id = run_id.to_owned();
-            async move {
-                store
-                    .event(&run_id, &EventKind::from_adapter(kind), text, payload)
-                    .await
-                    .unwrap();
-            }
-        };
+        let turn = ReplyTurn::start(&s, &connection).await;
 
-        event(
-            "chat.user",
-            "hello",
-            Some(json!({ "messageId": receipt["messageId"] })),
-        )
-        .await;
-        event("turn.started", "", None).await;
+        let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+        turn.user_message().await;
+        turn.event("turn.started", "", None).await;
         let partial = json!({ "item": { "type": "agent_message", "text": "partial answer" } });
-        event("item.completed", "partial answer", Some(partial)).await;
+        turn.event("item.completed", "partial answer", Some(partial))
+            .await;
         // Cairn stops the turn (Stop or the time limit), then the conversation answers another
         // message.
-        event("status", status, None).await;
-        event(
-            "chat.user",
-            "something else",
-            Some(json!({ "messageId": "next" })),
-        )
-        .await;
-        event("turn.started", "", None).await;
-        let answer = json!({ "item": { "type": "agent_message", "text": "the other answer" } });
-        event("item.completed", "the other answer", Some(answer)).await;
-        event("turn.completed", "", None).await;
-        s.store
-            .change_run(
-                run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Succeeded),
-                    boundary: Some(serde_json::json!({"chatExecution": { "messageId": "next" }})),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        turn.event("status", status, None).await;
+        turn.answer_next_message().await;
 
         let reply = common::plugin_reply(&s, &connection, &delivery)
             .await
@@ -2196,7 +2528,7 @@ async fn public_question_partial_answers_require_the_starters_authority() {
         .conversation_boundary(text(&delivery, "chatId"))
         .await
         .unwrap();
-    let run = text(&chat, "runId");
+    let run = text(&chat, "id");
     s.store
         .event(
             run,
@@ -2272,6 +2604,137 @@ async fn public_question_partial_answers_require_the_starters_authority() {
 }
 
 #[tokio::test]
+async fn plugin_followup_resumes_the_queue_after_a_native_first_message_refusal() {
+    for settled in [false, true] {
+        let (_root, s, mut connection) = fixture().await;
+        connection.user_ids.push("301".into());
+        connection.native_authority = Some(connections::NativeAuthority {
+            native_principals: vec!["owner-account".into()],
+            native_authority_nodes: Vec::new(),
+            native_provenance_unknown: false,
+            native_parent_chat_id: None,
+            native_parent_access: None,
+            native_plugin_grants: None,
+            plugin_owner_account_id: "owner-account".into(),
+        });
+        let saved = connection.clone();
+        s.store
+            .transaction(move |db| db.save_plugin_instance(&saved))
+            .await
+            .unwrap();
+        let event = plugin_message(&connection, "530");
+        let args = json!({ "text": "first", "thread": "530", "shared": true });
+        let receipt = work::submit(&s, &context(&connection, &event), &args)
+            .await
+            .unwrap();
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let chat_id = text(&receipt, "chatId");
+        let chat = s.conversation_boundary(chat_id).await.unwrap();
+        let run = text(&chat, "id");
+        s.store
+            .save_checkpoint_boundary(
+                run,
+                json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "launched": false,
+                    "startRejected": true,
+                    "nativeCodexTurn": "legacy-turn",
+                }),
+            )
+            .await
+            .unwrap();
+        s.store
+            .change_run(
+                run,
+                cairn_installation::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Failed),
+                    recovery_pending: Some(false),
+                    finished_at: Some(Some(now())),
+                    boundary: Some(json!({ "chatMessageDigest": null })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if settled {
+            s.chat_tick(&std::collections::HashSet::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                s.conversation_boundary(chat_id).await.unwrap()["paused"],
+                true
+            );
+        }
+
+        // A second author in this shared thread must not gain a durable
+        // place in the grant if the follow-up transaction fails.
+        let before = s.conversation_boundary(chat_id).await.unwrap();
+        let original = s.store.run(run).await.unwrap();
+        assert_eq!(original["nativePluginGrants"].as_array().unwrap().len(), 1);
+        s.store
+            .transaction(|db| {
+                db.0.execute_batch(
+                    "CREATE TRIGGER refuse_followup BEFORE INSERT ON chat_messages
+                 BEGIN SELECT RAISE(ABORT, 'fixture follow-up refused'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut follow = plugin_message(&connection, "531");
+        follow["authorId"] = "301".into();
+        follow["payload"]["author"]["id"] = "301".into();
+        let follow_args = json!({ "text": "second", "thread": "530", "shared": true });
+        assert!(
+            work::submit(&s, &context(&connection, &follow), &follow_args)
+                .await
+                .is_err()
+        );
+        let after = s.conversation_boundary(chat_id).await.unwrap();
+        assert_eq!(after["paused"], before["paused"]);
+        assert_eq!(after["nativePluginGrants"], before["nativePluginGrants"]);
+        assert_eq!(
+            s.store.run(run).await.unwrap()["nativePluginGrants"],
+            original["nativePluginGrants"]
+        );
+        s.store
+            .transaction(|db| {
+                db.0.execute_batch("DROP TRIGGER refuse_followup")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let next = work::submit(&s, &context(&connection, &follow), &follow_args)
+            .await
+            .unwrap();
+        assert_eq!(next["chatId"], chat_id);
+        assert_eq!(
+            s.store.run(run).await.unwrap()["nativePluginGrants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.store.checkpoint_boundary(run).await.unwrap().unwrap()["turnPending"],
+            true
+        );
+        let resumed = s.store.run(run).await.unwrap();
+        assert_eq!(resumed["status"], "queued");
+        assert_eq!(resumed["chatExecution"]["messageId"], receipt["messageId"]);
+        assert_eq!(
+            s.conversation_boundary(chat_id).await.unwrap()["paused"],
+            false
+        );
+    }
+}
+
+#[tokio::test]
 async fn failures_before_acknowledgement_finish_and_followups_resume_stopped_runs() {
     for status in ["cancelled", "failed", "interrupted"] {
         let (_root, s, connection) = fixture().await;
@@ -2287,7 +2750,7 @@ async fn failures_before_acknowledgement_finish_and_followups_resume_stopped_run
             .conversation_boundary(text(&receipt, "chatId"))
             .await
             .unwrap();
-        let run = text(&chat, "runId");
+        let run = text(&chat, "id");
         s.store
             .change_run(
                 run,
@@ -2356,7 +2819,7 @@ async fn channel_fallback_questions_retry_and_controls_route_to_the_right_conver
         .conversation_boundary(text(&delivery, "chatId"))
         .await
         .unwrap();
-    let run = text(&chat, "runId");
+    let run = text(&chat, "id");
     s.store
         .event(
             run,
@@ -2498,7 +2961,7 @@ async fn optional_questions_are_not_republished_on_later_turns() {
         .conversation_boundary(text(&first, "chatId"))
         .await
         .unwrap();
-    let run = text(&chat, "runId");
+    let run = text(&chat, "id");
     s.store
         .event(
             run,
@@ -2603,7 +3066,7 @@ async fn reviewed_reduced_agent_grants_start_a_fresh_conversation() {
         .conversation_boundary(text(&second, "chatId"))
         .await
         .unwrap();
-    let run = s.store.run(text(&chat, "runId")).await.unwrap();
+    let run = s.store.run(text(&chat, "id")).await.unwrap();
     assert_eq!(run["snapshot"]["agent"]["access"]["sandbox"], "read-only");
 }
 
@@ -2888,7 +3351,7 @@ async fn plugin_management_is_owner_only_and_mcp_never_returns_secret_reads() {
         .unwrap();
     s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 boundary: Some(serde_json::json!({"isolated": true})),
@@ -2897,7 +3360,7 @@ async fn plugin_management_is_owner_only_and_mcp_never_returns_secret_reads() {
         )
         .await
         .unwrap();
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let config = s.mcps.run_configuration(&s, &run).await.unwrap();
     let token = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
     let response = common::send(

@@ -20,7 +20,6 @@ function open() {
   revision.value = props.node.revision
   const saved = props.node.storage
   policy.value = {
-    memoryCacheMiB: saved?.memoryCacheMiB ?? 256,
     reserveMiB: saved?.reserveMiB ?? 10240,
     reservePercent: saved?.reservePercent ?? 5,
   }
@@ -54,14 +53,7 @@ async function save() {
     <form class="storage-form" @submit.prevent="save">
       <p>Working files remain local to this node.</p>
       <fieldset>
-        <legend>Local disk</legend><label>Shared memory cache (MiB)<input
-          v-model.number="policy.memoryCacheMiB"
-          type="number"
-          min="4"
-          max="4096"
-          required
-        ></label>
-        <label>Minimum free disk (MiB)<input
+        <legend>Local disk</legend><label>Minimum free disk (MiB)<input
           v-model.number="policy.reserveMiB"
           type="number"
           min="64"
@@ -75,7 +67,7 @@ async function save() {
           max="50"
           required
         ></label>
-        <p>The larger reserve applies to controller staging and nodes without negotiated native disk growth. A negotiated native work volume reserves space for active executions and can reclaim inactive environments when it needs room.</p>
+        <p>The larger reserve applies to controller staging and virtual machine nodes. A native work volume reserves space for active executions and can reclaim inactive environments when it needs room.</p>
       </fieldset><p v-if="error" role="alert" class="text-coral">
         {{ error }}
       </p>

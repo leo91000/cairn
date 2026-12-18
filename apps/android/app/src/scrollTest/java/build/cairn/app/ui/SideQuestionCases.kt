@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.contracts.SideQuestionUnavailable
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -45,7 +46,6 @@ abstract class SideQuestionCases {
         ChatSideQuestion(
             id = "a1b2c3d4-0000-4000-8000-000000000001",
             chatId = CHAT_ID,
-            runId = "run",
             text = "Pourquoi cet ordre ?",
             itemId = "reply-1",
             provider = "claude",
@@ -58,7 +58,6 @@ abstract class SideQuestionCases {
         ChatSideQuestion(
             id = "a1b2c3d4-0000-4000-8000-000000000002",
             chatId = CHAT_ID,
-            runId = "run",
             text = "Et les tests ?",
             itemId = "reply-2",
             provider = "claude",
@@ -67,7 +66,11 @@ abstract class SideQuestionCases {
             settledAt = null,
         )
 
-    private fun chat(canAsk: Boolean, provider: String = "claude", unavailable: String? = null) =
+    private fun chat(
+        canAsk: Boolean,
+        provider: String = "claude",
+        unavailable: SideQuestionUnavailable? = null,
+    ) =
         Chat(
             id = CHAT_ID,
             provider = provider,
@@ -98,10 +101,10 @@ abstract class SideQuestionCases {
                             when {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
-                                path.endsWith("/overview") || path.endsWith("/models") -> "{}"
+                                path.endsWith("/overview") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/api/projects") -> """{"projects":[]}"""
                                 path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }
@@ -273,7 +276,8 @@ abstract class SideQuestionCases {
             val models = ViewModelStore().apply { put("fixture", vm) }
             val side = SideQuestionState().apply { show("reply-2") }
             var provider by mutableStateOf("codex")
-            var unavailable by mutableStateOf<String?>("codex")
+            var unavailable by
+                mutableStateOf<SideQuestionUnavailable?>(SideQuestionUnavailable.CODEX_RELEASE)
             compose.setContent {
                 val state by vm.state.collectAsState()
                 LaunchedEffect(Unit) {
@@ -303,11 +307,6 @@ abstract class SideQuestionCases {
                 }
                 compose
                     .onNodeWithText(
-                        "Codex ne peut pas répondre aux questions à côté dans Cairn : ses conversations à côté peuvent encore utiliser des outils. Posez-la dans la conversation."
-                    )
-                    .assertExists()
-                compose
-                    .onNodeWithText(
                         "Codex répond en un seul message. S’il tente d’exécuter un outil, comme une commande, l’outil ne s’exécute pas et la question échoue. Une recherche web activée pour l’agent peut quand même s’exécuter sur les serveurs d’OpenAI pendant ce message ; elle est en lecture seule."
                     )
                     .assertExists()
@@ -318,7 +317,7 @@ abstract class SideQuestionCases {
                 compose.onNodeWithText("Tout afficher").performClick()
                 compose.onNodeWithText("Pourquoi cet ordre ?").assertExists()
                 // A Codex release too old for side questions says so.
-                unavailable = "codex-release"
+                unavailable = SideQuestionUnavailable.CODEX_RELEASE
                 compose
                     .onNodeWithText(
                         "Cette version de Codex ne peut pas répondre aux questions à côté dans Cairn : il faut une version stable, 0.172.0 ou plus récente. Posez-la dans la conversation."
@@ -326,21 +325,21 @@ abstract class SideQuestionCases {
                     .assertExists()
                 // So does a Claude Code release.
                 provider = "claude"
-                unavailable = "claude-release"
+                unavailable = SideQuestionUnavailable.CLAUDE_RELEASE
                 compose
                     .onNodeWithText(
                         "Cette version de Claude Code ne peut pas répondre aux questions à côté dans Cairn : il faut une version stable, 2.1.308 ou plus récente. Posez-la dans la conversation."
                     )
                     .assertExists()
                 // A reply that has not offered them yet says so too.
-                unavailable = "not-offered"
+                unavailable = SideQuestionUnavailable.NOT_OFFERED
                 compose
                     .onNodeWithText(
                         "Claude Code n’a pas encore proposé de questions à côté pour cette réponse. Réessayez dans un instant ; s’il ne le fait jamais, son runtime doit peut-être être mis à jour."
                     )
                     .assertExists()
-                // A reason this version does not know shows the server's own words.
-                unavailable = "future-reason"
+                // An omitted reason uses the generic message.
+                unavailable = null
                 compose
                     .onNodeWithText(
                         "Les questions à côté ne sont pas disponibles pour cette réponse."
@@ -462,7 +461,7 @@ abstract class SideQuestionCases {
         compose.setContent {
             CairnTheme {
                 WorkingIndicator(
-                    WorkingStep("Omni travaille", "Dernière étape : Exécuter une commande", 1000L),
+                    WorkingStep("Omni travaille", "", 1000L),
                     modifier = Modifier.testTag("working-row"),
                     action = if (showAction) action else null,
                 )
@@ -583,7 +582,7 @@ abstract class SideQuestionCases {
         val card =
             TimelineCard(
                 id = "reply:first",
-                runId = "run",
+                chatId = CHAT_ID,
                 position = 100,
                 source = 110,
                 revision = 110,
@@ -626,7 +625,7 @@ abstract class SideQuestionCases {
         val card =
             TimelineCard(
                 id = "reply:first",
-                runId = "run",
+                chatId = CHAT_ID,
                 position = 11,
                 revision = 15,
                 source = 15,

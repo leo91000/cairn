@@ -89,18 +89,18 @@ it('names a plugin condition with its latest words, and falls back without them'
 })
 
 it('lists the conditions of a group with their results as they arrive', async () => {
-  const runId = '11111111-2222-4333-8444-555555555555'
+  const chatId = '11111111-2222-4333-8444-555555555555'
   const group: ChatWakeup = {
     ...wakeup,
     wakeAt: Date.now() + 600_000,
-    condition: { type: 'group', mode: 'all', conditions: [{ type: 'run_finished', runId }, wakeup.condition as never] },
+    condition: { type: 'group', mode: 'all', conditions: [{ type: 'task_finished', chatId }, wakeup.condition as never] },
     display: undefined,
     members: [
       {
         observation: {
           state: 'completed',
-          type: 'run_finished',
-          runId,
+          type: 'task_finished',
+          chatId,
           status: 'failed',
         },
       },
@@ -111,17 +111,17 @@ it('lists the conditions of a group with their results as they arrive', async ()
   expect(live).toContain('Waiting for 2 results')
   expect(live).toContain('>All<')
   expect(live).toContain('1/2')
-  expect(live).toContain('The run failed')
+  expect(live).toContain('The task failed')
   expect(live).toContain('PR #1 checks')
   expect(live).toContain('Next check in 20 s')
-  expect(live).toContain(`/runs/${runId}`)
+  expect(live).toContain(`/chats/${chatId}`)
 
   const first = {
     state: 'completed',
     type: 'group',
     mode: 'any',
     members: [
-      { condition: { type: 'run_finished', runId }, result: null },
+      { condition: { type: 'task_finished', chatId }, result: null },
       { condition: wakeup.condition, result: observation },
     ],
   }
@@ -165,7 +165,7 @@ it('identifies delegated tasks, links their conversations and shows task failure
 })
 
 it('large groups render a bounded list and retain the full result count', async () => {
-  const conditions = Array.from({ length: 100 }, (_, index) => ({ type: 'run_finished' as const, runId: `run-${index}` }))
+  const conditions = Array.from({ length: 100 }, (_, index) => ({ type: 'task_finished' as const, chatId: `chat-${index}` }))
   const group: ChatWakeup = {
     ...wakeup,
     condition: { type: 'group', mode: 'all', conditions },
@@ -178,5 +178,5 @@ it('large groups render a bounded list and retain the full result count', async 
   expect(html).toContain('1–10 of 100')
   expect(html).toContain('Next conditions')
   expect(html).toContain('aria-setsize="100"')
-  expect(html).not.toContain('/runs/run-99')
+  expect(html).not.toContain('/chats/chat-99')
 })

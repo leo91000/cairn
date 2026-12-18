@@ -559,12 +559,36 @@ impl Reservations for Broker {
                 return Ok(());
             }
             let bytes = required.saturating_sub(available).saturating_mul(1_048_576);
+            let (paging, control, stop) = self
+                .active
+                .lock()
+                .await
+                .get(attempt)
+                .map(|active| {
+                    (
+                        active.paging.clone(),
+                        active.control.clone(),
+                        active.stop.clone(),
+                    )
+                })
+                .ok_or_else(|| Error::unavailable("Paused VM execution is unavailable."))?;
+            let (paging, control) = tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(Error::conflict("VM execution stopped before paging.")),
+                guards = async {
+                    let paging = paging.lock_owned().await;
+                    let control = control.lock_owned().await;
+                    (paging, control)
+                } => guards,
+            };
             crate::microvm::hibernation::reclaim_attempt(
                 &self.state,
                 attempt,
                 &reason,
                 bytes,
-                &self.stop,
+                paging,
+                control,
+                &stop,
             )
             .await?;
             available = self.exclusive_memory_headroom().await?;
@@ -838,6 +862,7 @@ mod tests {
                 plan: Plan::new(json!({ "runId": crate::config::id() })),
                 imports: Arc::default(),
                 control: Arc::default(),
+                paging: Arc::default(),
                 environment: crate::background_jobs::controller::Control::default(),
             },
         );

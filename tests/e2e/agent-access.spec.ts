@@ -9,22 +9,268 @@ import {
   expect,
   expectSingleScroll,
   expectUncovered,
+  isolatedWorkspaceTest,
   openAgentSection,
   saveAgent,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 import { withSettledRoutes } from './route-lifecycle'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
+isolatedWorkspaceTest('agents distinguish a lost connection and a failed load from an empty list', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Existing agent' })
+  await useRelayForHttpMocks(page)
+  let offline = true
+  let failing = true
+  let firstList = true
+  await page.route('**/api/agents', (route) => {
+    if (offline)
+      return route.fulfill({ status: 503, json: { error: 'Installation unavailable' } })
+    if (failing)
+      return route.fulfill({ status: 500, json: { error: 'Agents unavailable' } })
+    if (firstList)
+      return route.fulfill({ json: { agents: [] } })
+    return route.continue()
+  })
+
+  await page.goto(workspacePath('/agents'))
+  await authenticateWorkspace(page)
+  await expect(page.getByText('Connection lost · reconnecting…')).toBeVisible()
+  const empty = page.getByText('Meet your first agent')
+  await expect(empty).toHaveCount(0)
+  await expect(page.getByText('Loading agents…')).toBeVisible()
+
+  offline = false
+  const failure = page.getByRole('alert').filter({ hasText: 'Agents unavailable' })
+  await expect(failure).toBeVisible()
+  await expect(empty).toHaveCount(0)
+  failing = false
+  await failure.getByRole('button', { name: 'Try again' }).click()
+  await expect(failure).toHaveCount(0)
+  await expect(empty).toBeVisible()
+
+  // The installation poll can miss an entire outage in a background tab.
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+  firstList = false
+  await expect(empty).toHaveCount(0)
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByRole('link', { name: agent.name, exact: true })).toBeVisible()
+})
+
+isolatedWorkspaceTest('a schedule offers no projects until the selected agent’s access is known', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Restricted scheduler', access: { projects: [], skills: null, mcps: null } })
+  const project = workspace.service.store.projects()[0]!
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/agents', route => route.fulfill({ status: 500, json: { error: 'Agents unavailable' } }))
+
+  await page.goto(workspacePath(`/rules?schedule=1&agent=${agent.id}`))
+  const projects = page.waitForResponse('**/api/projects')
+  await authenticateWorkspace(page)
+  await (await projects).finished()
+  const dialog = page.getByRole('dialog', { name: 'Schedule an agent' })
+  await expect(dialog.getByRole('combobox', { name: 'Agent', exact: true })).toHaveValue(agent.name)
+  await dialog.getByRole('combobox', { name: 'Project', exact: true }).click()
+  await expect(page.getByRole('option', { name: 'Agent workspace', exact: true })).toBeVisible()
+  await expect(page.getByRole('option', { name: project.name, exact: true })).toHaveCount(0)
+})
+
+isolatedWorkspaceTest('New conversation returns focus to an unsaved Agent field or opens the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/agents/new?section=identity'))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved agent name')
+  await expectNewConversationFocusHandoff(page, name)
+})
+
+isolatedWorkspaceTest('keyboard palette navigation restores or hands off focus after an Agent discard prompt', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/agents/new'))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved agent name')
+
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+
+  async function goToRules() {
+    await page.keyboard.press('Control+k')
+    const palette = page.getByRole('dialog', { name: 'Search and commands' })
+    await palette.getByRole('combobox').fill('rules')
+    await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+    await page.keyboard.press('Enter')
+    await expect(discard).toBeVisible()
+  }
+
+  await goToRules()
+  await page.keyboard.press('Escape')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(workspacePath('/agents/new?section=identity'))
+  await expect(name).toHaveValue('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await goToRules()
+  await discard.getByRole('button', { name: 'Keep editing', exact: true }).press('Enter')
+  await expect(name).toHaveValue('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await goToRules()
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/rules'))
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
+isolatedWorkspaceTest('browser history between Agent profiles asks before discarding the draft', async ({ page, workspace }) => {
+  const first = workspace.service.agent({ name: 'First history agent' })
+  const second = workspace.service.agent({ name: 'Second history agent' })
+  await page.goto(workspacePath(`/agents/${first.id}`))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeVisible()
+  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await page.getByRole('link', { name: second.name, exact: true }).click()
+  await openAgentSection(page, 'Identity & instructions')
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved history draft')
+  const secondUrl = page.url()
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+
+  // Jump straight past the list and the second Agent's overview.
+  await page.evaluate(() => history.go(-3))
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: 'Keep editing' }).press('Enter')
+  await expect(page).toHaveURL(secondUrl)
+  await expect(name).toHaveValue('Unsaved history draft')
+  await expect(name).toBeFocused()
+
+  await page.evaluate(() => history.go(-3))
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: 'Discard changes' }).press('Enter')
+  await expect(page).toHaveURL(workspacePath(`/agents/${first.id}`))
+  await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeFocused()
+})
+
+isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent section control', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 768, height: 440 })
+  const agent = workspace.service.agent({ name: 'Keyboard focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Nodes/ })
+  await control.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
+  await page.getByRole('link', { name: 'All settings', exact: true }).press('Enter')
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
+
+isolatedWorkspaceTest('browser Back from compact Agent identity restores its control and keeps the draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const agent = workspace.service.agent({ name: 'Browser Back agent' })
+  const overview = workspacePath(`/agents/${agent.id}`)
+  await page.goto(overview)
+  await authenticateWorkspace(page)
+
+  const identity = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Identity & instructions/ })
+  await identity.press('Enter')
+  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeVisible()
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await page.goBack()
+  await expect(page).toHaveURL(overview)
+  await expect(identity).toBeFocused()
+  await expect(identity).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeVisible()
+  await identity.press('Enter')
+  await expect(name).toHaveValue('Unsaved agent name')
+})
+
+isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short window heights', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Short window agent' })
+  for (const { width, height, field } of [
+    { width: 1024, height: 520, field: 'Description' },
+    { width: 720, height: 320, field: 'Additional instructions' },
+    { width: 390, height: 420, field: 'Additional instructions' },
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
+    await authenticateWorkspace(page)
+    const name = page.getByLabel('Name', { exact: true })
+    await name.focus()
+    await page.keyboard.type('X')
+    const saveBar = page.getByRole('region', { name: 'Unsaved changes' })
+    await expect(saveBar).toBeVisible()
+
+    await page.keyboard.press('Tab')
+    if (field === 'Additional instructions')
+      await page.keyboard.press('Tab')
+    const focused = page.getByLabel(field, { exact: true })
+    await expect(focused).toBeFocused()
+    await expectUncovered(focused)
+    await expect.poll(async () => {
+      const bounds = await focused.boundingBox()
+      const bar = await saveBar.boundingBox()
+      return bounds && bar ? bounds.y + bounds.height - bar.y : Infinity
+    }).toBeLessThanOrEqual(1)
+  }
+})
+
+isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const agent = workspace.service.agent({ name: 'Resize focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const sections = page.getByRole('navigation', { name: 'Agent sections' })
+  const activeSection = sections.getByRole('link', { name: /^Identity & instructions/ })
+  const overview = sections.getByRole('link', { name: 'Overview', exact: true })
+  await overview.focus()
+  await expect(overview).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(overview).toBeHidden()
+  await expect(page.getByRole('heading', { name: agent.name, level: 1, exact: true })).toBeFocused()
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await activeSection.click()
+  await overview.focus()
+  await page.keyboard.press('Tab')
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(activeSection).toBeFocused()
+})
+
+isolatedWorkspaceTest('Agent Overview card focus moves to its section when the editor becomes compact', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const agent = workspace.service.agent({ name: 'Overview card focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+
+  const card = page.getByRole('button', { name: /^Projects\b/ })
+  const section = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Projects\b/ })
+  await card.focus()
+  await expect(card).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(card).toBeHidden()
+  await expect(section).toBeFocused()
+  await expect(section).toBeInViewport({ ratio: 1 })
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(card).toBeVisible()
+  await expect(section).toBeFocused()
+})
+
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   await signIn(page)
-  const first = await enroll(page, workspace, 'Priority machine one', false)
-  const second = await enroll(page, workspace, 'Priority machine two', false)
-  const third = await enroll(page, workspace, 'Priority machine three', false)
+  const first = await enroll(page, workspace, 'Priority machine one')
+  const second = await enroll(page, workspace, 'Priority machine two')
+  const third = await enroll(page, workspace, 'Priority machine three')
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Automatic placement')
   const id = await createAgent(page)
@@ -38,13 +284,26 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   await page.getByRole('button', { name: 'Prioritize Priority machine three', exact: true }).click()
   const priorities = page.getByRole('list', { name: 'Node priorities', exact: true })
   const handle = (name: string) => priorities.getByRole('button', { name: `Drag Priority machine ${name} to reorder`, exact: true })
+  const dragPoints = async (from: string, to: string) => {
+    // Both endpoints must remain reachable after scrolling, including on phones.
+    await priorities.evaluate(list => list.scrollIntoView({ block: 'center' }))
+    const source = handle(from)
+    const target = handle(to)
+    await expectUncovered(source)
+    await expectUncovered(target)
+    const start = (await source.boundingBox())!
+    const end = (await target.boundingBox())!
+    return {
+      start: { x: start.x + start.width / 2, y: start.y + start.height / 2 },
+      end: { x: end.x + end.width / 2, y: end.y + end.height / 2 },
+    }
+  }
+
   const drag = async (from: string, to: string, cancel = false) => {
-    await handle(from).scrollIntoViewIfNeeded()
-    const start = (await handle(from).boundingBox())!
-    const end = (await handle(to).boundingBox())!
-    await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+    const { start, end } = await dragPoints(from, to)
+    await page.mouse.move(start.x, start.y)
     await page.mouse.down()
-    await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2, { steps: 12 })
+    await page.mouse.move(end.x, end.y, { steps: 12 })
     if (cancel)
       await page.keyboard.press('Escape')
     await page.mouse.up()
@@ -71,15 +330,14 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
     const session = await page.context().newCDPSession(page)
     await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
     const touchDrag = async (from: string, to: string, cancel = false) => {
-      const start = (await handle(from).boundingBox())!
-      const end = (await handle(to).boundingBox())!
-      const x = start.x + start.width / 2
-      const y = start.y + start.height / 2
-      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      const { start, end } = await dragPoints(from, to)
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] })
       for (let step = 1; step <= 10; step++) {
+        const x = start.x + (end.x - start.x) * step / 10
+        const y = start.y + (end.y - start.y) * step / 10
         await session.send('Input.dispatchTouchEvent', {
           type: 'touchMove',
-          touchPoints: [{ x, y: y + (end.y + end.height / 2 - y) * step / 10 }],
+          touchPoints: [{ x, y }],
         })
       }
 
@@ -115,22 +373,23 @@ async function signIn(page: Page) {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30000 })
 }
 
-// Enrolls a machine through the node protocol; `exclusive` says whether its runtime can suspend others.
-async function enroll(page: Page, workspace: Workspace, name: string, exclusive: boolean) {
+// Enrolls a machine through the node protocol.
+async function enroll(page: Page, workspace: Workspace, name: string) {
   const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name })
   const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: invitation.code,
       name,
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -138,7 +397,7 @@ async function enroll(page: Page, workspace: Workspace, name: string, exclusive:
   const node = await response.json()
   const heartbeat = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
     headers: { authorization: `Bearer ${node.token}` },
-    data: { exclusiveReservations: exclusive, runtimeId: 'development', nodeProtocol: 2 },
+    data: { runtimeId: 'development' },
   })
   expect(heartbeat.ok()).toBe(true)
   return node.nodeId as string
@@ -460,8 +719,7 @@ test('exclusive reservation is granted per node from the agent page once the age
   test.setTimeout(90000)
   // The shared application retains data; this multi-viewport journey needs its own request budget.
   await workspace.restart()
-  const gpu = await enroll(page, workspace, 'gpu-box', true)
-  await enroll(page, workspace, 'old-box', false)
+  const gpu = await enroll(page, workspace, 'gpu-box')
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Release engineer', description: 'Publishes web and Android releases' })
   await signIn(page)
   await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
@@ -473,9 +731,6 @@ test('exclusive reservation is granted per node from the agent page once the age
   await run.check()
   await expect(exclusive).toBeEnabled()
   await exclusive.check()
-  await page.getByRole('switch', { name: 'Can run its conversations on old-box' }).check()
-  await expect(page.getByRole('switch', { name: 'Can reserve old-box exclusively' })).toBeDisabled()
-  await expect(page.getByRole('listitem', { name: 'old-box' })).toContainText('Unavailable on this runtime')
   // Turning execution off also removes the reservation.
   await run.uncheck()
   await expect(exclusive).not.toBeChecked()
@@ -818,7 +1073,7 @@ test('when plugins cannot be loaded, plugin access is read-only and no grant loo
 test('when nodes cannot be loaded, the page stays usable and node access is read-only', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Node reader', access: { nodes: null } })
-  const gpu = await enroll(page, workspace, 'held-gpu', true)
+  const gpu = await enroll(page, workspace, 'held-gpu')
   await workspace.api(`/api/agents/${agent.id}`, 'PUT', { name: 'Node reader', exclusiveNodes: [gpu] })
   let nodesFail = true
   await page.route('**/api/nodes', route => nodesFail
@@ -854,13 +1109,12 @@ test('when nodes cannot be loaded, the page stays usable and node access is read
 
 test('the execution backend chooses which nodes an agent can be granted', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const vm = await enroll(page, workspace, 'vm-box', true)
+  const vm = await enroll(page, workspace, 'vm-box')
   const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'native-box', backend: 'native' })
   const enrolled = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: invitation.code,
       name: 'native-box',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         backend: 'native',
@@ -869,6 +1123,7 @@ test('the execution backend chooses which nodes an agent can be granted', async 
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
         kvm: false,
       },
     },
@@ -878,7 +1133,7 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   const native = nativeRegistration.nodeId as string
   const heartbeat = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
     headers: { authorization: `Bearer ${nativeRegistration.token}` },
-    data: { exclusiveReservations: true, runtimeId: 'development', nodeProtocol: 2 },
+    data: { runtimeId: 'development' },
   })
   expect(heartbeat.ok()).toBe(true)
   const agent = await workspace.api('/api/agents', 'POST', { name: 'GPU renderer', access: { nodes: [vm] } })
@@ -955,9 +1210,9 @@ test('reloading after a conflict keeps a node granted elsewhere and the owner\'s
   // Reloading re-reads the workspace: start with a fresh request budget, keeping the data.
   await workspace.restart()
   await useRelayForHttpMocks(page)
-  const first = await enroll(page, workspace, 'merge-a', true)
-  const mine = await enroll(page, workspace, 'merge-b', true)
-  const theirs = await enroll(page, workspace, 'merge-c', true)
+  const first = await enroll(page, workspace, 'merge-a')
+  const mine = await enroll(page, workspace, 'merge-b')
+  const theirs = await enroll(page, workspace, 'merge-c')
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Merge runner', access: { nodes: [first] } })
   await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
   await authenticateWorkspace(page)

@@ -145,7 +145,7 @@ async function main() {
     await sleep(100)
   }
 
-  fs.rmSync(ack, { recursive: true })
+  // Each boot has a unique acknowledgement mount. The runner removes it with the disposable VM.
   process.stdout.write(run('cairn-android', ['emulator', 'stop']))
   process.stdout.write('probe.done\n')
 }

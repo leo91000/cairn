@@ -92,10 +92,10 @@ abstract class AgentPageCases {
         )
 
     private val nodes =
-        """[{"id":"$LOCAL_NODE_ID","name":"local","local":true,"status":"online","accepting":true,"executionReady":true,"exclusiveReservations":true},""" +
-            """{"id":"475328ca-1491-5a74-abfb-fb52c2e04160","name":"gpu-box","status":"online","accepting":true,"executionReady":true,"exclusiveReservations":true,"tags":["475328ca-1491-5a74-abfb-fb52c2e04160","linux"]},""" +
+        """[{"id":"$LOCAL_NODE_ID","name":"local","local":true,"status":"online","accepting":true,"executionReady":true},""" +
+            """{"id":"475328ca-1491-5a74-abfb-fb52c2e04160","name":"gpu-box","status":"online","accepting":true,"executionReady":true,"tags":["475328ca-1491-5a74-abfb-fb52c2e04160","linux"]},""" +
             """{"id":"17ce976c-733b-5e32-9840-7888af8907c0","name":"mac-mini","status":"offline","accepting":true,"tags":["macos"]},""" +
-            """{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"desk-native","status":"online","accepting":true,"executionReady":true,"exclusiveReservations":true,"capabilities":{"backend":"native"}}]"""
+            """{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"desk-native","status":"online","accepting":true,"executionReady":true,"capabilities":{"backend":"native"}}]"""
 
     private val catalog =
         PluginCatalog(
@@ -314,7 +314,6 @@ abstract class AgentPageCases {
         /** The Beacon cannot list the installation's members. */
         val failMembers: AtomicBoolean = AtomicBoolean(false),
         /** An installation older than account access: it has no `/agents/{id}/accounts`. */
-        val accountsMissing: AtomicBoolean = AtomicBoolean(false),
         /** Holds access changes until released, as a slow installation would. */
         val heldAccess: AtomicReference<java.util.concurrent.CountDownLatch?> =
             AtomicReference(null),
@@ -355,7 +354,6 @@ abstract class AgentPageCases {
         val allowed = AtomicReference<List<String>>(emptyList())
         val accessChanges = CopyOnWriteArrayList<String>()
         val failMembers = AtomicBoolean(false)
-        val accountsMissing = AtomicBoolean(false)
         val heldAccess = AtomicReference<java.util.concurrent.CountDownLatch?>(null)
         val server = MockWebServer()
         server.dispatcher =
@@ -370,10 +368,6 @@ abstract class AgentPageCases {
                     // Like the installation: members allowed to use one agent, changed one by one.
                     Regex("^/agents/([^/]+)/accounts(?:/([^/]+))?$").find(path)?.let { match ->
                         val (agent, account) = match.destructured
-                        if (accountsMissing.get())
-                            return response
-                                .setResponseCode(404)
-                                .setBody("""{"error":"Not found"}""")
                         if (request.method != "GET")
                             heldAccess.get()?.await(15, java.util.concurrent.TimeUnit.SECONDS)
                         when (request.method) {
@@ -705,9 +699,8 @@ abstract class AgentPageCases {
                             path == "/api/account/session" -> beaconAccountFixture("fixture")
                             path.endsWith("/models") || path.endsWith("/model-availability") -> {
                                 val provider = path.substringBeforeLast('/').substringAfterLast('/')
-                                val connected = modelConnections[provider]
-                                if (connected == null) """{"models":[]}"""
-                                else """{"models":[],"connected":$connected}"""
+                                val connected = modelConnections[provider] ?: true
+                                """{"models":[],"connected":$connected}"""
                             }
                             path.endsWith("/overview") -> installationOverviewFixture()
                             else ->
@@ -720,10 +713,6 @@ abstract class AgentPageCases {
                                     request.requestUrl?.encodedPath?.endsWith("/api/agents") == true
                                 )
                                     """{"agents":[]}"""
-                                else if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/tasks") == true
-                                )
-                                    """{"tasks":[]}"""
                                 else if (
                                     request.requestUrl?.encodedPath?.endsWith("/api/mcps") == true
                                 )
@@ -749,7 +738,6 @@ abstract class AgentPageCases {
             allowed,
             accessChanges,
             failMembers,
-            accountsMissing,
             heldAccess,
             grantSaves,
             failGrantReads,
@@ -1033,17 +1021,6 @@ abstract class AgentPageCases {
     }
 
     @Test
-    fun anOlderInstallationSaysEveryMemberCanUseTheAgent() {
-        journey(release.id, prepare = { fixture -> fixture.accountsMissing.set(true) }) {
-            waitForText("Tous les membres")
-            open(AgentSection.People)
-            compose.onNodeWithTag("agent-people-outdated").assertExists()
-            compose.onNodeWithText("Réessayer").assertDoesNotExist()
-            capture("agent-people-outdated")
-        }
-    }
-
-    @Test
     fun mainAgentShowsFixedAccessAndKeepsItsEditableGrants() {
         journey(MAIN_AGENT_ID) { fixture ->
             compose
@@ -1105,17 +1082,27 @@ abstract class AgentPageCases {
                 .assertIsEnabled()
                 .performClick()
                 .assertIsOn()
-            // A machine whose runtime cannot reserve stays unavailable even when it runs here.
+            // Every authorized node supports reservations. Removing execution also removes its
+            // grant.
             compose
                 .onNodeWithContentDescription("Exécuter ses conversations sur mac-mini")
                 .performScrollTo()
                 .performClick()
             compose
                 .onNodeWithContentDescription("Réserver mac-mini en exclusivité")
-                .assertIsNotEnabled()
+                .performScrollTo()
+                .assertIsEnabled()
+                .performClick()
+                .assertIsOn()
             compose
                 .onNodeWithContentDescription("Exécuter ses conversations sur mac-mini")
+                .performScrollTo()
                 .performClick()
+            compose
+                .onNodeWithContentDescription("Réserver mac-mini en exclusivité")
+                .performScrollTo()
+                .assertIsNotEnabled()
+                .assertIsOff()
             compose
                 .onNodeWithContentDescription("Réserver gpu-box en exclusivité")
                 .performScrollTo()
@@ -1823,7 +1810,7 @@ abstract class AgentPageCases {
             "d3153f9f-724b-59c3-9614-ab78f231c4d3",
             prepare = { fixture ->
                 fixture.mcps.set(
-                    """[{"id":"linear","name":"Linear","url":"https://mcp.linear.invalid","tools":[{"name":"read"},{"name":"write"}]}]"""
+                    """[{"id":"linear","name":"Linear","url":"https://mcp.linear.invalid","signedIn":false,"tools":[{"name":"read"},{"name":"write"}]}]"""
                 )
                 fixture.agents.set(
                     fixture.agents.get().map {

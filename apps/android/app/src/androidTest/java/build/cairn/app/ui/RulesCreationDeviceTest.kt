@@ -89,9 +89,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                             }
                             path.endsWith("/hook-rule-triggerings/$id") -> reply(triggering(id))
                             path.endsWith("/hook-rules/$id/versions") ->
-                                reply(
-                                    """{"versions":[{"version":1,"source":"migration","savedAt":1}]}"""
-                                )
+                                reply("""{"versions":[{"version":1,"source":"app","savedAt":1}]}""")
                             path.endsWith("/hook-rules/$id") && requestBody.get() != null ->
                                 reply(saved(requestBody.get()))
                             path.endsWith("/hook-rules") && request.method == "POST" -> {
@@ -136,10 +134,11 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 }
                 compose.waitUntil(15000) {
                     compose
-                        .onAllNodes(hasText("Programmer un agent") and isEnabled())
+                        .onAllNodes(hasText("Créer") and isEnabled())
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                compose.onNodeWithText("Créer").performClick()
                 compose.onNodeWithText("Programmer un agent").performClick()
                 val name = "Revue du matin".padEnd(99, 'a') + "📚"
                 compose.onNodeWithText("Nom").performTextInput(name)
@@ -185,14 +184,14 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Terminé · 1 actions").performClick()
+                compose.onNodeWithText("Terminé · 1 actions").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
                         .onAllNodesWithText("Ouvrir la conversation")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Ouvrir la conversation").performClick()
+                compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
                 assertEquals(chatId, opened.get())
                 compose.onNodeWithText("Lancer maintenant").performScrollTo().performClick()
                 compose.waitUntil(10000) {
@@ -205,7 +204,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 compose.onNodeWithText("Versions").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithText("Enregistrée depuis une mission migrée")
+                        .onAllNodesWithText("Enregistrée depuis les applications")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }

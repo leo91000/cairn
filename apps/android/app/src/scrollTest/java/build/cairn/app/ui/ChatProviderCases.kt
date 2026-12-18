@@ -38,15 +38,15 @@ abstract class ChatProviderCases {
                     name = "Agent principal",
                     provider = "claude",
                 )
-            val run =
-                Run(
-                    id = "run",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "queued",
                     snapshot =
                         Snapshot(
                             agent = agent,
                             task =
-                                build.cairn.contracts.RunTaskSnapshot(
+                                build.cairn.contracts.ConversationTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
                                     name = "Fixture",
@@ -57,14 +57,12 @@ abstract class ChatProviderCases {
                         "Reconnect your Claude Code account in Connections to continue.",
                     accountRequired = "claude",
                     chatExecution = ChatExecution(messageId = "message"),
-                    taskId = "",
                 )
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Conversation en attente",
-                    runId = "run",
-                    run = run,
+                    execution = execution,
                     messages =
                         listOf(
                             ChatMessage(
@@ -80,15 +78,14 @@ abstract class ChatProviderCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/model-availability"))
                             return MockResponse()
-                                .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
-                                .setBody("""{"error":"Not found"}""")
+                                .setBody("""{"connected":true}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, run = run), true, false))}\n\n"
+                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame + ": keepalive\n\n".repeat(10000))
@@ -107,7 +104,7 @@ abstract class ChatProviderCases {
                                         build.cairn.contracts.ListAgentsOutput(listOf(agent))
                                     )
                                 "/api/installations/fixture/api/claude/models" ->
-                                    """{"models":[]}"""
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->
@@ -122,11 +119,6 @@ abstract class ChatProviderCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -159,7 +151,6 @@ abstract class ChatProviderCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                             openConnections = { openedConnections = true },
                         )
                 }
@@ -204,30 +195,28 @@ abstract class ChatProviderCases {
                     model = "fixture-deep",
                     reasoning = "ultra",
                 )
-            val run =
-                Run(
-                    id = "run",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "succeeded",
                     snapshot =
                         Snapshot(
                             agent = agent,
                             task =
-                                build.cairn.contracts.RunTaskSnapshot(
+                                build.cairn.contracts.ConversationTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
                                     name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    taskId = "",
                 )
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Contexte conservé",
-                    runId = "run",
                     agentName = agent.name,
-                    run = run,
+                    execution = execution,
                 )
             server.dispatcher =
                 object : Dispatcher() {
@@ -235,15 +224,14 @@ abstract class ChatProviderCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/model-availability"))
                             return MockResponse()
-                                .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
-                                .setBody("""{"error":"Not found"}""")
+                                .setBody("""{"connected":true}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, run = run), true, false))}\n\n"
+                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame + ": keepalive\n\n".repeat(10000))
@@ -273,9 +261,9 @@ abstract class ChatProviderCases {
                                     )
                                 }
                                 "/api/installations/fixture/api/codex/models" ->
-                                    """{"models":[{"model":"fixture-deep","displayName":"Deep thinker","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]}]}"""
+                                    """{"connected":true,"models":[{"model":"fixture-deep","displayName":"Deep thinker","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]}]}"""
                                 "/api/installations/fixture/api/claude/models" ->
-                                    """{"models":[{"model":"opus[1m]","displayName":"Opus 1M","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
+                                    """{"connected":true,"models":[{"model":"opus[1m]","displayName":"Opus 1M","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->
@@ -290,11 +278,6 @@ abstract class ChatProviderCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -327,7 +310,6 @@ abstract class ChatProviderCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                         )
                 }
             }
@@ -513,9 +495,9 @@ abstract class ChatProviderCases {
                     model = "fixture-deep",
                     reasoning = "ultra",
                 )
-            val run =
-                Run(
-                    id = "run",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = if (error == null) "succeeded" else "failed",
                     error = error,
                     snapshot =
@@ -527,21 +509,19 @@ abstract class ChatProviderCases {
                                     reasoning = "high",
                                 ),
                             task =
-                                build.cairn.contracts.RunTaskSnapshot(
+                                build.cairn.contracts.ConversationTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
                                     name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    taskId = "",
                 )
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Contexte conservé",
-                    runId = run.id,
-                    run = run,
+                    execution = execution,
                     paused = error != null,
                 )
             server.dispatcher =
@@ -550,15 +530,14 @@ abstract class ChatProviderCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/model-availability"))
                             return MockResponse()
-                                .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
-                                .setBody("""{"error":"Not found"}""")
+                                .setBody("""{"connected":true}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, run = run), true, false))}\n\n"
+                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame + ": keepalive\n\n".repeat(10000))
@@ -577,7 +556,7 @@ abstract class ChatProviderCases {
                                         build.cairn.contracts.ListAgentsOutput(listOf(agent))
                                     )
                                 "/api/installations/fixture/api/opencode/models" ->
-                                    """{"models":[{"model":"auto/gpt-5-6-luna","displayName":"GPT 5.6 Luna","isDefault":true},{"model":"auto/deepseek-v4-1-flash","displayName":"DeepSeek","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
+                                    """{"connected":true,"models":[{"model":"auto/gpt-5-6-luna","displayName":"GPT 5.6 Luna","isDefault":true},{"model":"auto/deepseek-v4-1-flash","displayName":"DeepSeek","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/messages" -> {
                                     sent +=
                                         wireJson
@@ -611,11 +590,6 @@ abstract class ChatProviderCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -648,7 +622,6 @@ abstract class ChatProviderCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                             create = { created.value = true },
                         )
                 }

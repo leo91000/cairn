@@ -13,7 +13,6 @@ macro_rules! condition {
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
         #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
         pub enum $name {
-            RunFinished {run_id:String},
             TaskFinished {chat_id:String},
             JobFinished {job_id:String},
             Delay {seconds:i64},
@@ -84,9 +83,6 @@ macro_rules! observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub chat_id: Option<String>,

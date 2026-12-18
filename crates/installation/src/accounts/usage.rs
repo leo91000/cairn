@@ -64,6 +64,9 @@ mod tests {
         reached["windows"][2]["reached"] = true.into();
         assert!(blocked(&reached, "gpt-spark"));
         assert!(!blocked(&reached, ""));
+        assert!(recovered(&reached, &usage(20., 40.), "gpt-spark"));
+        assert!(!recovered(&reached, &usage(20., 40.), ""));
+        assert!(!recovered(&reached, &usage(100., 40.), "gpt-spark"));
         assert!(blocked(&json!({ "allowed": false, "windows": [] }), ""));
         assert!(recovered(&usage(100., 0.), &usage(40., 0.), ""));
         assert!(!recovered(&usage(40., 0.), &usage(40., 0.), ""));

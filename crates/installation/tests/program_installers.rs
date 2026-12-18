@@ -1343,15 +1343,12 @@ async fn revoked_agent_first_use_cannot_download_or_publish_a_program() {
             .chat_run_fixture(MAIN_AGENT_ID, None, "Probe")
             .await
             .unwrap();
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         f.service
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();

@@ -25,12 +25,12 @@ class HistoryCacheWriterTest {
             history,
             LiveState(),
             listOf(
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1,
                     type = "chat.user",
                     text = "Revision $cursor",
-                    runId = "fixture",
+                    chatId = "fixture",
                 )
             ),
         )
@@ -54,7 +54,7 @@ class HistoryCacheWriterTest {
         val cache = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
         val events =
             (1L..4L).map {
-                RunEvent(
+                ChatEvent(
                     id = it,
                     createdAt = it,
                     type = "output",
@@ -106,7 +106,7 @@ class HistoryCacheWriterTest {
         val cache = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
         val events =
             (1L..10L).map {
-                RunEvent(
+                ChatEvent(
                     id = it,
                     createdAt = it,
                     type = "chat.user",

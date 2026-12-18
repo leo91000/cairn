@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -61,10 +62,18 @@ fun date(value: Long?): String =
                 .format(Instant.ofEpochMilli(it))
         } ?: "—"
 
-fun duration(run: Run): String =
-    run.startedAt?.let {
-        val seconds = ((run.finishedAt ?: System.currentTimeMillis()) - it).coerceAtLeast(0) / 1000
-        "${seconds / 60} min ${seconds % 60} s"
+fun duration(execution: ConversationExecution): String =
+    execution.startedAt?.let {
+        val totalSeconds =
+            ((execution.finishedAt ?: System.currentTimeMillis()) - it).coerceAtLeast(0) / 1000
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        when {
+            hours > 0 -> "${hours}h ${minutes}m ${seconds}s"
+            minutes > 0 -> "${minutes}m ${seconds}s"
+            else -> "${seconds}s"
+        }
     } ?: "—"
 
 @Composable
@@ -211,9 +220,10 @@ internal fun statusLabel(value: String): String =
         else -> value
     }
 
-internal fun runPresentationStatus(run: Run): String =
-    if (run.status == "running" && run.suspendedByExclusive != null) "suspended-exclusive"
-    else run.status
+internal fun runPresentationStatus(execution: ConversationExecution): String =
+    if (execution.status == "running" && execution.suspendedByExclusive != null)
+        "suspended-exclusive"
+    else execution.status
 
 @Composable
 fun Status(value: String) {
@@ -332,18 +342,21 @@ fun Editor(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scroll = rememberScrollState()
-    var revealFeedback by remember { mutableStateOf(false) }
-    // Save feedback sits above the form: bring it back into view after a failed save.
-    LaunchedEffect(busy, error) {
-        if (!revealFeedback || busy) return@LaunchedEffect
-        revealFeedback = false
-        if (error != null) scroll.animateScrollTo(0)
+    var saveAttempt by remember { mutableIntStateOf(0) }
+    var handledSaveAttempt by remember { mutableIntStateOf(0) }
+
+    // A retry can finish with the same error before a busy frame is drawn.
+    LaunchedEffect(saveAttempt, busy, error) {
+        if (saveAttempt == handledSaveAttempt || busy) return@LaunchedEffect
+        if (error != null) scroll.scrollTo(0)
+        handledSaveAttempt = saveAttempt
     }
     Dialog(
         onDismissRequest = { if (!busy) close() },
         properties =
             DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        val focusManager = LocalFocusManager.current
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding(),
             topBar = {
@@ -358,7 +371,10 @@ fun Editor(
                         actions = {
                             TextButton(
                                 onClick = {
-                                    revealFeedback = true
+                                    // A focused field can scroll itself back into view as the IME
+                                    // resizes.
+                                    focusManager.clearFocus()
+                                    saveAttempt++
                                     save()
                                 },
                                 enabled = valid && !busy,
@@ -435,11 +451,13 @@ fun Markdown(content: String) {
     val context = LocalContext.current
     val color = MaterialTheme.colorScheme.onSurface.toArgb()
     val linkColor = MaterialTheme.colorScheme.primary.toArgb()
+    val api = LocalMessageFiles.current?.vm?.api
     val markwon =
-        remember(context) {
+        remember(context, api) {
             Markwon.builder(context)
                 .usePlugin(TablePlugin.create(context))
                 .usePlugin(StrikethroughPlugin.create())
+                .usePlugin(MarkdownImages(api?.origin, api?.installationId))
                 .usePlugin(
                     object : io.noties.markwon.AbstractMarkwonPlugin() {
                         override fun configureConfiguration(
@@ -500,7 +518,9 @@ fun Markdown(content: String) {
         blocks.forEachIndexed { index, block ->
             key(index) {
                 val diagram = block.diagram
-                if (diagram != null) {
+                if (block.artifact != null) {
+                    InlineArtifact(block.artifact, block.text.toString())
+                } else if (diagram != null) {
                     DiagramFigure(
                         diagram,
                         showSource = sourceViews[diagram.source] == true,
@@ -620,20 +640,26 @@ fun ExternalButton(label: String, url: String) {
 @Composable
 fun CopyButton(label: String, value: String, sensitive: Boolean = false) {
     val context = LocalContext.current
-    var copied by remember(value) { mutableStateOf(false) }
+    var text by remember(value, label) { mutableStateOf(label) }
     TextButton(
         onClick = {
-            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-            val clip = android.content.ClipData.newPlainText(label, value)
-            if (sensitive)
-                clip.description.extras =
-                    android.os.PersistableBundle().apply {
-                        putBoolean("android.content.extra.IS_SENSITIVE", true)
-                    }
-            clipboard.setPrimaryClip(clip)
-            copied = true
+            text =
+                try {
+                    val clipboard =
+                        context.getSystemService(android.content.ClipboardManager::class.java)
+                    val clip = android.content.ClipData.newPlainText(label, value)
+                    if (sensitive)
+                        clip.description.extras =
+                            android.os.PersistableBundle().apply {
+                                putBoolean("android.content.extra.IS_SENSITIVE", true)
+                            }
+                    clipboard.setPrimaryClip(clip)
+                    "Copié"
+                } catch (_: Exception) {
+                    "Échec de la copie · Réessayer"
+                }
         }
     ) {
-        Text(if (copied) "Copié" else label)
+        Text(text)
     }
 }

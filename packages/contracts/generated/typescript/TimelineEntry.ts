@@ -7,7 +7,7 @@ import type { TimelineContent } from './TimelineContent'
  */
 export interface TimelineEntry {
   id: string
-  runId: string
+  chatId: string
   /**
    * Event sequence where the card first appeared. Pages are ordered by position.
    */
@@ -18,7 +18,7 @@ export interface TimelineEntry {
    */
   revision: number
   /**
-   * The event holding the card's current content; read it whole with read_run_content.
+   * The event holding the card's current content; read it whole with read_chat_content.
    */
   source: number
   /**

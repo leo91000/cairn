@@ -23,7 +23,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** Journeys through the redesigned home, search, new conversation, missions and Atelier. */
+/** Journeys through the redesigned home, search, new conversation, rules and settings. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -72,23 +72,6 @@ class SignalJourneyTest {
         )
     private val manager = Project("bac8fd52-058a-52cd-8904-a2d40746b051", "Cairn")
     private val site = Project("e11e98cf-45bf-5364-83b7-7606435a2154", "Site vitrine")
-    private val daily =
-        build.cairn.contracts.RunTaskSnapshot(
-            id = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-            name = "Revue quotidienne",
-            prompt = "Relire les changements du jour.",
-            agentId = MAIN_AGENT_ID,
-        )
-    private val failed =
-        Run(
-            id = "failed-run",
-            taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-            status = "failed",
-            trigger = "chat",
-            startedAt = now - 7_200_000,
-            finishedAt = now - 7_000_000,
-            snapshot = Snapshot(task = daily, agent = main),
-        )
     private val chats =
         listOf(
             Chat(
@@ -105,13 +88,11 @@ class SignalJourneyTest {
                 agentName = "Agent principal",
                 projectName = "Cairn",
                 status = "running",
-                runId = "live-run",
-                run =
-                    Run(
-                        id = "live-run",
+                execution =
+                    ConversationExecution(
+                        chatId = "451f26a2-b83b-5559-b07e-9a031e6de7cb",
                         status = "running",
                         startedAt = now - 14 * 60_000,
-                        taskId = "",
                     ),
                 updatedAt = now - 120_000,
             ),
@@ -138,7 +119,7 @@ class SignalJourneyTest {
     @org.junit.After
     fun finish() = androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
 
-    private fun stream(state: LiveState, events: List<RunEvent> = emptyList()): MockResponse {
+    private fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
         val frame =
             "event: batch\nid: 1\ndata: ${wireJson.encodeToString(timelineBatch(events, state, true, false))}\n\n"
         return MockResponse()
@@ -152,7 +133,7 @@ class SignalJourneyTest {
 
     private fun journey(
         claudeConnected: Boolean = true,
-        liveEvents: List<RunEvent> = emptyList(),
+        liveEvents: List<ChatEvent> = emptyList(),
         feedChats: List<Chat> = chats,
         body: (CairnViewModel) -> Unit,
     ) {
@@ -178,15 +159,6 @@ class SignalJourneyTest {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListProjectsOutput(
                                             listOf(manager, site)
-                                        )
-                                    )
-                                )
-                            path == "/api/installations/fixture/api/runs" ->
-                                json(
-                                    wireJson.encodeToString(
-                                        listOf(
-                                            failed,
-                                            failed.copy(id = "older", status = "succeeded"),
                                         )
                                     )
                                 )
@@ -238,29 +210,6 @@ class SignalJourneyTest {
                                 json(
                                     wireJson.encodeToString(
                                         ChatMessage(id = "00000000-0000-4000-8000-000000000089")
-                                    )
-                                )
-                            path.startsWith("/api/installations/fixture/api/runs/") &&
-                                path.endsWith("/stream") ->
-                                stream(
-                                    LiveState(
-                                        run =
-                                            Run(
-                                                id =
-                                                    path
-                                                        .removePrefix(
-                                                            "/api/installations/fixture/api/runs/"
-                                                        )
-                                                        .removeSuffix("/stream"),
-                                                taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-                                                status = "running",
-                                                trigger = "chat",
-                                                snapshot =
-                                                    Snapshot(
-                                                        task = daily,
-                                                        agent = main,
-                                                    ),
-                                            )
                                     )
                                 )
                             path == "/api/installations/fixture/api/accounts" ->
@@ -323,8 +272,6 @@ class SignalJourneyTest {
                 compose.waitUntil(30000) {
                     vm.state.value.installation != null && !vm.state.value.busy
                 }
-                waitText("Tout")
-                compose.onNodeWithText("Tout").performClick()
                 body(vm)
             } finally {
                 runCatching { vm.api }.getOrNull()?.closeStreams()
@@ -375,6 +322,8 @@ class SignalJourneyTest {
     @Test
     fun `finished rows retain their completion status for accessibility`() =
         journey(feedChats = listOf(chats.last().copy(status = "succeeded"))) {
+            waitText("Récent")
+            compose.onNodeWithTag("fil-section-recent").performClick()
             waitText("Relecture de la PR")
             compose
                 .onNodeWithText("Relecture de la PR")
@@ -398,10 +347,9 @@ class SignalJourneyTest {
                 )
         ) {
             waitText("Attendre le quota")
-            compose.onNodeWithText("Tout").assertIsSelected()
+            compose.onNodeWithTag("fil-section-waiting").assertTextContains("En attente")
             compose.onNodeWithText("En attente de quota").assertExists()
-            compose.onNodeWithText("En attente de quota").assertExists()
-            compose.onNodeWithText("EN COURS").assertDoesNotExist()
+            compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
             compose
                 .onAllNodesWithTag("chat-working-avatar", useUnmergedTree = true)
                 .assertCountEquals(0)
@@ -413,13 +361,13 @@ class SignalJourneyTest {
             feedChats =
                 listOf(
                     chats.first().copy(projectName = "Atlas"),
-                    chats.last().copy(status = "failed", projectName = "Atlas"),
+                    chats.last().copy(status = "succeeded", projectName = "Atlas"),
                     chats[1],
                 )
         ) {
             waitText("Choisir la pagination")
-            waitText("Relecture de la PR")
-            // The header's search is the Fil's only search: no filter of its own.
+            compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
+            // Search can also find a conversation hidden by a collapsed section.
             compose.onNodeWithContentDescription("Filtrer le fil").assertDoesNotExist()
             compose.onNode(hasSetTextAction()).assertDoesNotExist()
             compose.onNodeWithContentDescription("Rechercher").performClick()
@@ -460,9 +408,13 @@ class SignalJourneyTest {
     @Test
     fun `fil groups what needs the user, live work and recent conversations`() = journey {
         waitText("Choisir la pagination")
-        compose.onNodeWithText("Tout").assertIsSelected()
+        compose.onNodeWithTag("fil-section-needs_you").assertTextContains("Besoin de vous")
         compose.onNodeWithText("Répondre").assertExists()
-        compose.onNodeWithText("En cours", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
+        compose
+            .onNodeWithTag("fil-section-recent")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Repliée"))
+        compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
         capture("fil-light")
         // A running conversation shows the live working indicator.
         waitText("Refonte de l’application")
@@ -472,7 +424,7 @@ class SignalJourneyTest {
         }
         compose
             .onNodeWithTag("agent-working")
-            .assert(hasContentDescription("Agent principal travaille"))
+            .assert(hasContentDescription("Agent principal réfléchit"))
         compose.onNodeWithContentDescription("Retour").performClick()
         // Answering a question opens its conversation.
         waitText("Répondre")
@@ -490,7 +442,7 @@ class SignalJourneyTest {
         journey(
             liveEvents =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = now - 20 * 60_000,
                         type = "chat.user",
@@ -500,7 +452,7 @@ class SignalJourneyTest {
                                 mapOf("text" to JsonPrimitive("Surveille la CI de la PR 77"))
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 2,
                         createdAt = now - 13 * 60_000,
                         type = "turn.waiting",
@@ -603,27 +555,37 @@ class SignalJourneyTest {
     }
 
     @Test
-    fun `atelier leads with connection health and opens each resource`() =
+    fun `settings groups owner resources and opens the existing destinations`() =
         journey(claudeConnected = false) {
-            waitDescription("Atelier")
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            waitDescription("Réglages")
+            compose.onNodeWithContentDescription("Réglages").performClick()
             waitText("Compte Claude Code requis")
-            waitText("1/1 prêt · 64 % restant")
-            // Claude Code, OpenCode and Antigravity; 1Password is listed with the plugins, which
-            // load after.
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithText("Aucun compte", useUnmergedTree = true)
-                    .fetchSemanticsNodes()
-                    .size == 3 &&
-                    compose
-                        .onAllNodesWithText("À configurer", useUnmergedTree = true)
-                        .fetchSemanticsNodes()
-                        .size == 1
+            waitText("64 %", substring = true)
+            waitText("1Password · À configurer")
+            compose.onNodeWithText("Espace de travail").assertExists()
+            compose.onNodeWithText("Intégrations et infrastructure").assertExists()
+            compose.onNodeWithText("Installation").performScrollTo().assertExists()
+            compose.onNodeWithText("Cet appareil").performScrollTo().assertExists()
+            capture("settings-light")
+            compose.onNodeWithText("Notifications").performScrollTo().performClick()
+            waitText("Notifications push")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitText("Compte Claude Code requis")
+            waitText("1Password · À configurer")
+            compose.onNodeWithText("Compte Cairn").performScrollTo().performClick()
+            waitText("Recevoir un code de confirmation")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitText("Compte Claude Code requis")
+            waitText("1Password · À configurer")
+            compose.onNodeWithText("Apparence").performScrollTo().performClick()
+            waitText("Choisissez le thème de Cairn sur cet appareil.")
+            compose.onNodeWithTag("theme-option-light").performClick()
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithTag("appearance-sheet").fetchSemanticsNodes().isEmpty()
             }
-            capture("atelier-light")
-            compose.onNodeWithText("Journal des exécutions").performScrollTo().performClick()
-            waitText("Journal")
-            waitCall("GET", "/api/installations/fixture/api/runs?limit=30")
+            compose.onNodeWithText("Accès et assistants").performScrollTo().performClick()
+            waitText("Autoriser un assistant")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Journal des exécutions").assertDoesNotExist()
         }
 }

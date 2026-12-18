@@ -559,9 +559,6 @@ onBeforeUnmount(() => {
 <template>
   <div class="mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
     <nav class="flex items-center gap-1.5 text-xs font-medium text-muted" aria-label="Breadcrumb">
-      <RouterLink to="/atelier" class="hover:text-ink phone:hidden">
-        Atelier
-      </RouterLink><Icon :name="ChevronRight" :size="12" class="phone:hidden" />
       <RouterLink to="/plugins" class="hover:text-ink">
         Plugins
       </RouterLink><Icon :name="ChevronRight" :size="12" /><span class="text-ink">{{ manifest?.name ?? id }}</span>

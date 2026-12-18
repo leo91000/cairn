@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from '@playwright/test'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 test('Beacon startup preserves a caller deadline while Postgres is unresponsive', async () => {
@@ -176,7 +177,7 @@ test('claims an installation and sends after relay restarts and beacon session r
         automaticPresenceSimulation: true,
       },
     })
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
@@ -200,42 +201,41 @@ test('claims an installation and sends after relay restarts and beacon session r
     await page.getByRole('button', { name: '+ 1 other message', exact: true }).click()
     await expect(page.getByText('After session renewal', { exact: true })).toBeVisible()
 
-    // Seed a finished run using the same fixture module as the native browser
+    // Seed a finished execution using the same fixture module as the native browser
     // journeys. Its detail is then read through the real beacon HTTP relay.
     const chat = seed.store.list('chats')[0]!
-    const run = seed.chatRun(chat.id, 'Finished conversation')
-    seed.store.updateRun(run.id, { status: 'succeeded', summary: 'The **relayed agent reply** remains readable.', finishedAt: Date.now() })
-    seed.store.event(run.id, 'item.completed', 'The **relayed agent reply** remains readable.', { item: { id: 'relayed-reply', type: 'agent_message', text: 'The **relayed agent reply** remains readable.' } })
-    seed.store.put('chats', { ...chat, runId: run.id })
-    // The conversation opens from its stream alone, without separate event reads.
-    const eventReads: string[] = []
-    const collectEventReads = (request: import('@playwright/test').Request) => {
-      if (request.url().includes(`/runs/${run.id}/events?`))
-        eventReads.push(request.url())
+    seed.chatRun(chat.id, 'Finished conversation')
+    seed.store.updateRun(chat.id, { status: 'succeeded', summary: 'The **relayed agent reply** remains readable.', finishedAt: Date.now() })
+    seed.store.event(chat.id, 'item.completed', 'The **relayed agent reply** remains readable.', { item: { id: 'relayed-reply', type: 'agent_message', text: 'The **relayed agent reply** remains readable.' } })
+    // The conversation opens from its stream alone, without separate history reads.
+    const historyReads: string[] = []
+    const collectHistoryReads = (request: import('@playwright/test').Request) => {
+      if (request.url().includes(`/chats/${chat.id}/history?`))
+        historyReads.push(request.url())
     }
 
-    page.on('request', collectEventReads)
+    page.on('request', collectHistoryReads)
     await page.reload()
     await expect(page.locator('.activity-message').filter({ hasText: 'The relayed agent reply remains readable.' })).toBeVisible()
-    page.off('request', collectEventReads)
-    expect(eventReads).toEqual([])
+    page.off('request', collectHistoryReads)
+    expect(historyReads).toEqual([])
     // An external installation commit reaches the open browser stream without
     // navigation or the old three-second snapshot polling.
     const liveRequests: string[] = []
     const collectReads = (request: import('@playwright/test').Request) => {
-      if (request.method() === 'GET' && /\/api\/installations\/.*\/(?:events|artifacts)(?:\?|$)/.test(request.url()))
+      if (request.method() === 'GET' && /\/api\/installations\/.*\/(?:history|artifacts)(?:\?|$)/.test(request.url()))
         liveRequests.push(request.url())
     }
 
     page.on('request', collectReads)
-    seed.store.event(run.id, 'item.completed', 'A live update through the relay', {
+    seed.store.event(chat.id, 'item.completed', 'A live update through the relay', {
       item: { id: 'relayed-live-update', type: 'agent_message', text: 'A live update through the relay' },
     })
     await expect(page.locator('.activity-message').filter({ hasText: 'A live update through the relay' })).toBeVisible({ timeout: 20000 })
     expect(liveRequests).toEqual([])
     page.off('request', collectReads)
 
-    await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('button', { name: 'Sign out', exact: true }).click()
+    await signOutFromMenu(page)
     await expect(page).toHaveURL(`${url}/`)
     await expect(page.getByLabel('Email address')).toBeVisible()
     await page.goto(conversationUrl)

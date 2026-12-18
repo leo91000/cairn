@@ -152,6 +152,7 @@ test('the privacy policy is public and linked from sign-in', async ({ page, requ
     await expect(page.getByRole('heading', { level: 1, name: 'Privacy Policy' })).toBeVisible()
     await expect(page.getByRole('link', { name: 'privacy@cairn.build' }).first()).toHaveAttribute('href', 'mailto:privacy@cairn.build')
     await expect(page.getByText('Last updated')).toBeVisible()
+    await expect(page.getByText('Names stay reserved permanently.', { exact: false })).toBeVisible()
     expect(page.url()).toBe(`${url}/privacy`)
     expect(apiRequests).toEqual([])
 

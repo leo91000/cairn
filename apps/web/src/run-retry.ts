@@ -1,4 +1,4 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import {
   computed,
   onScopeDispose,
@@ -6,9 +6,9 @@ import {
   watch,
 } from 'vue'
 
-export function retryState(run: Run | null | undefined, at = Date.now()) {
+export function retryState(run: ConversationExecution | null | undefined, at = Date.now()) {
   const retry = run?.retry
-  if (run?.status !== 'queued' || !retry?.nextAttemptAt || run.accountRequired)
+  if (run?.status !== 'queued' || run.cancelRequestedAt != null || !retry?.nextAttemptAt || run.accountRequired)
     return null
   const reason = run.accountWaitReason?.trim()
   if (reason && !reason.startsWith('Temporary agent error.'))
@@ -27,12 +27,12 @@ export function retryState(run: Run | null | undefined, at = Date.now()) {
 
 export type RetryState = NonNullable<ReturnType<typeof retryState>>
 
-export function retryNotice(run: Run | null | undefined, at = Date.now()) {
+export function retryNotice(run: ConversationExecution | null | undefined, at = Date.now()) {
   return retryState(run, at)?.message ?? null
 }
 
 /** The countdown is local; no polling or live API requests are needed. */
-export function useRetryState(run: () => Run | null | undefined) {
+export function useRetryState(run: () => ConversationExecution | null | undefined) {
   const at = ref(Date.now())
   let timer: ReturnType<typeof setInterval> | undefined
   const stop = () => {

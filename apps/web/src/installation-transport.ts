@@ -102,7 +102,7 @@ export class InstallationTransport {
   private effectiveType?: string
   private online?: boolean
 
-  constructor(private readonly context: Context) {}
+  constructor(private readonly context: Context, private readonly sessionEnded: () => void) {}
 
   private get base() {
     return `/api/installations/${encodeURIComponent(this.context.installationId)}/direct`
@@ -127,7 +127,7 @@ export class InstallationTransport {
     })
     signal.throwIfAborted()
     if (response.status === 401)
-      this.context.authenticated = false
+      this.sessionEnded()
     if (!response.ok) {
       if ([422, 426].includes(response.status)) {
         const body = await response.json().catch(() => undefined)

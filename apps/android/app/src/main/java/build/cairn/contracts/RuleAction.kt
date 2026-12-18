@@ -45,6 +45,10 @@ sealed interface RuleAction {
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val author: RuleValue? = null,
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val deduplicationKey: RuleValue? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val ifBound: String? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val key: RuleValue? = null,
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val projectId: String? = null,
@@ -52,6 +56,7 @@ sealed interface RuleAction {
     ) : RuleAction {
         init {
             java.util.UUID.fromString(agentId)
+            ifBound?.let { require(Regex("^(fail|steer)\$").containsMatchIn(it)) }
             projectId?.let { java.util.UUID.fromString(it) }
         }
     }

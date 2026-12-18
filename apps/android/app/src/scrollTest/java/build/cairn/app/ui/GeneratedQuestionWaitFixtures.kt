@@ -35,7 +35,6 @@ fun answerFixture(selected: List<String> = emptyList(), comment: String = "") =
 fun questionFixture(
     id: String,
     chatId: String,
-    runId: String = "",
     blocking: Boolean = false,
     fields: List<QuestionField> = emptyList(),
     status: String = "pending",
@@ -44,7 +43,6 @@ fun questionFixture(
     ChatQuestion(
         id = id,
         chatId = chatId,
-        runId = runId,
         blocking = blocking,
         fields = fields,
         status = status,

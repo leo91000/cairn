@@ -78,16 +78,24 @@ it('bundles only the engine versions resolved for this image', () => {
   expect(() => pinnedVersion('claude', 'unknown\n', '2.1.308')).toThrow('Cannot identify pinned CLI version: claude')
 })
 
-it('refuses the released payload that existing native supervisors cannot extract', () => {
-  expect(() => bundler.validateNativeToolBundleBudget({
-    extractedBytes: 1075902086,
-    manifestBytes: 750,
-    compressedBytes: 422145445,
-  })).toThrow('Native tools exceed extracted size budget.')
+it('holds the Claude Code 2.1.323 payload together with Antigravity', () => {
+  // The released payload with Claude Code 2.1.323, which exceeded the former
+  // 1 GiB budget, and Antigravity 1.5.14's linux-x64 executable, zipped apart.
+  const engines = { extractedBytes: 1075902086, manifestBytes: 750, compressedBytes: 422145445 }
+  const agy = { extractedBytes: 273240776, compressedBytes: 101197286 }
+  const merged = {
+    extractedBytes: engines.extractedBytes + agy.extractedBytes + 100,
+    manifestBytes: engines.manifestBytes + 100,
+    compressedBytes: engines.compressedBytes + agy.compressedBytes,
+  }
+  expect(() => bundler.validateNativeToolBundleBudget(merged)).not.toThrow()
+  // About 249 MiB remain for later releases within the extraction budget.
+  expect(() => bundler.validateNativeToolBundleBudget({ ...merged, extractedBytes: merged.extractedBytes + 240 * 1024 ** 2 })).not.toThrow()
+  expect(() => bundler.validateNativeToolBundleBudget({ ...merged, extractedBytes: merged.extractedBytes + 250 * 1024 ** 2 })).toThrow('Native tools exceed extracted size budget.')
 })
 
-it('keeps the existing supervisor limits inclusive and rejects each next byte', () => {
-  const limits = { extractedBytes: 1024 ** 3, manifestBytes: 65536, compressedBytes: 512 * 1024 ** 2 }
+it('keeps the supervisor limits inclusive and rejects each next byte', () => {
+  const limits = { extractedBytes: 1536 * 1024 ** 2, manifestBytes: 65536, compressedBytes: 768 * 1024 ** 2 }
   expect(() => bundler.validateNativeToolBundleBudget(limits)).not.toThrow()
   expect(() => bundler.validateNativeToolBundleBudget({ ...limits, extractedBytes: limits.extractedBytes + 1 })).toThrow('Native tools exceed extracted size budget.')
   expect(() => bundler.validateNativeToolBundleBudget({ ...limits, manifestBytes: limits.manifestBytes + 1 })).toThrow('Native tool manifest exceeds limit.')
@@ -105,7 +113,7 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEG
   }
 })
 
-it('stops the publisher before writing a manifest for the incompatible v0.76 payload', async () => {
+it('stops the publisher before writing a manifest for a payload over the budget', async () => {
   const root = await temporaryRoot()
   const files = [
     ['gh', 41070752],
@@ -114,6 +122,7 @@ it('stops the publisher before writing a manifest for the incompatible v0.76 pay
     ['claude', 293776752],
     ['codex', 320575976],
     ['node', 126881248],
+    ['agy', 540000000],
   ].map(([name, size]) => ({ path: `bin/${name}`, size, sha256: 'a'.repeat(64) }))
   await expect(bundler.createNativeToolsArchive(root, files)).rejects.toThrow('Native tools exceed extracted size budget.')
   await expect(stat(path.join(root, 'manifest.json'))).rejects.toMatchObject({ code: 'ENOENT' })
@@ -126,7 +135,7 @@ async function archivedFixture(extraFile = false) {
   const target = path.join(root, 'bundle')
   await mkdir(target)
   const files = []
-  for (const name of ['codex', 'codex-code-mode-host', 'opencode', 'claude', 'node', 'gh']) {
+  for (const name of ['codex', 'codex-code-mode-host', 'opencode', 'claude', 'node', 'gh', 'agy']) {
     const source = await executable(target, `bin/${name}`)
     const bytes = await readFile(source)
     files.push({ path: `bin/${name}`, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })
@@ -155,54 +164,7 @@ host['unpack_tools'](pathlib.Path(sys.argv[2]),pathlib.Path(sys.argv[3]))
   await expect(bundler.createNativeToolsArchive(target, files)).rejects.toThrow('Native tool archive already exists.')
 })
 
-it('ships Antigravity in a separate bundle because the first one cannot hold it', async () => {
-  // Antigravity 1.5.14's single linux-x64 executable: 273240776 bytes, 101197286 zipped.
-  const agy = { extractedBytes: 273240776 + 200, manifestBytes: 200, compressedBytes: 101197286 }
-  expect(() => bundler.validateNativeToolBundleBudget({ ...agy, extractedBytes: agy.extractedBytes + 1006 * 1024 ** 2 })).toThrow('Native tools exceed extracted size budget.')
-  expect(() => bundler.validateNativeToolBundleBudget(agy, bundler.extraToolBundle)).not.toThrow()
-})
-
-it('keeps the extra bundle limits inclusive and rejects each next byte', () => {
-  const limits = { extractedBytes: 512 * 1024 ** 2, manifestBytes: 65536, compressedBytes: 256 * 1024 ** 2 }
-  const validate = sizes => bundler.validateNativeToolBundleBudget(sizes, bundler.extraToolBundle)
-  expect(() => validate(limits)).not.toThrow()
-  expect(() => validate({ ...limits, extractedBytes: limits.extractedBytes + 1 })).toThrow('Extra native tools exceed extracted size budget.')
-  expect(() => validate({ ...limits, manifestBytes: limits.manifestBytes + 1 })).toThrow('Extra native tool manifest exceeds limit.')
-  expect(() => validate({ ...limits, compressedBytes: limits.compressedBytes + 1 })).toThrow('Extra native tools exceed download size budget.')
-})
-
-it('publishes an extra ZIP the native supervisor installs beside the first bundle', async () => {
-  const { root, target, files } = await archivedFixture()
-  const archive = await bundler.createNativeToolsArchive(target, files)
-  const extra = path.join(root, 'extra')
-  await mkdir(extra)
-  const agy = await executable(extra, 'bin/agy')
-  const bytes = await readFile(agy)
-  const entry = { path: 'bin/agy', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
-  const extraArchive = await bundler.createNativeToolsArchive(extra, [entry], bundler.extraToolBundle)
-  expect(JSON.parse(await readFile(path.join(extra, 'manifest.json'), 'utf8'))).toEqual({
-    version: 1,
-    os: 'linux',
-    arch: 'x86_64',
-    bundle: 'extra',
-    files: [entry],
-  })
-  const consumer = fileURLToPath(new URL('../../deploy/nodes/native-host.py', import.meta.url))
-  const installed = path.join(root, 'installed')
-  await mkdir(installed)
-  execFileSync('python3', ['-c', `
-import pathlib,runpy,sys
-host=runpy.run_path(sys.argv[1],run_name='bundle_contract_test')
-host['unpack_tools'](pathlib.Path(sys.argv[2]),pathlib.Path(sys.argv[4]))
-host['unpack_extra_tools'](pathlib.Path(sys.argv[3]),pathlib.Path(sys.argv[4]))
-`, consumer, archive, extraArchive, installed])
-  for (const file of [...files, entry]) {
-    const installedBytes = await readFile(path.join(installed, 'tools', file.path))
-    expect(createHash('sha256').update(installedBytes).digest('hex')).toBe(file.sha256)
-  }
-})
-
-it('ships only x86-64 executables in the extra bundle', () => {
+it('ships Antigravity only as an x86-64 executable', () => {
   const elf = machine => Buffer.concat([Buffer.from([0x7F, 0x45, 0x4C, 0x46]), Buffer.alloc(14), Buffer.from([machine, 0]), Buffer.alloc(44)])
   expect(() => bundler.assertNativeExecutable('agy', elf(62))).not.toThrow()
   expect(() => bundler.assertNativeExecutable('agy', elf(183))).toThrow('Not an x86-64 native executable: agy')

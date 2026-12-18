@@ -68,6 +68,8 @@ abstract class NodePlacementCases {
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        backend = "firecracker",
+                        diskTotalMiB = 128,
                     ),
                 limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
                 storage = NodeStoragePolicy(),
@@ -82,13 +84,13 @@ abstract class NodePlacementCases {
                 capabilities =
                     NodeCapabilities(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         os = "",
                         arch = "",
                         cpu = 1,
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        diskTotalMiB = 128,
                     ),
                 createdAt = 0,
                 revision = "fixture",
@@ -121,6 +123,48 @@ abstract class NodePlacementCases {
         compose.runOnIdle {
             assertTrue(kept)
             assertTrue(revoked)
+        }
+    }
+
+    @Test
+    fun nativeSupervisorRecoveryIsVisibleWithoutOpeningDetails() {
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val body =
+                            when (request.path!!.substringBefore('?')) {
+                                "/api/account/session" -> beaconAccountFixture("fixture")
+                                "/api/installations" -> beaconInstallationsFixture()
+                                "/api/installations/fixture/api/overview" ->
+                                    installationOverviewFixture()
+                                "/api/installations/fixture/api/nodes" ->
+                                    """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+                                "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
+                                "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
+                                "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
+                                else -> "[]"
+                            }
+                        return MockResponse().setBody(nodeWireFixture(request.path, body))
+                    }
+                }
+            server.start()
+            val vm = connectedViewModel()
+            compose.setContent {
+                val state by vm.state.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(server.url("/").toString())
+                }
+                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
+            }
+            val recovery =
+                hasText("superviseur natif", substring = true) and
+                    hasText("redémarrez cairn-native-node", substring = true)
+            compose.waitUntil(20000) {
+                compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(recovery).performScrollTo().assertIsDisplayed()
         }
     }
 
@@ -163,7 +207,7 @@ abstract class NodePlacementCases {
                                         if (failed.get())
                                             """{"id":"00000000-0000-4000-8000-000000000001","name":"Autre machine","status":"online","accepting":true,"executionReady":true,"slots":4,"availableSlots":0,"occupiedSlots":1,"capabilities":{"kvm":true},"agents":[{"id":"builder","name":"Builder"}]},{"id":"00000000-0000-4000-8000-000000000002","name":"Machine surchargée","status":"online","accepting":true,"executionReady":true,"slots":2,"availableSlots":0,"occupiedSlots":4,"capabilities":{"kvm":true},"agents":[{"id":"builder","name":"Builder"}]},"""
                                         else ""
-                                    """[$prefix{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Machine jetable","status":"online","accepting":true,"slots":2,"capabilities":{"backend":"native","nativeModeProtocol":1},"nativeModeObserved":{"mode":"protected","status":"$status"}$requested}]"""
+                                    """[$prefix{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Machine jetable","status":"online","accepting":true,"slots":2,"capabilities":{"backend":"native"},"nativeModeObserved":{"mode":"protected","status":"$status"}$requested}]"""
                                 }
                                 else ->
                                     if (
@@ -177,11 +221,6 @@ abstract class NodePlacementCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -298,6 +337,7 @@ abstract class NodePlacementCases {
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        diskTotalMiB = 128,
                     ),
                 createdAt = 0,
                 revision = "fixture",
@@ -359,7 +399,6 @@ abstract class NodePlacementCases {
                 .onNodeWithText("Tous les slots partagent ces budgets.", substring = true)
                 .assertExists()
             compose.onNodeWithText("Réservation exclusive").assertDoesNotExist()
-            compose.onNodeWithText("Mettez à jour le runtime", substring = true).assertExists()
             compose.onNodeWithText("Personnes de confiance").performScrollTo().assertExists()
             val nativeToggle =
                 compose
@@ -464,11 +503,6 @@ abstract class NodePlacementCases {
                                         """[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Desk","status":"online","accepting":true,"slots":1,"capabilities":{"backend":"native"},"agents":[]}]"""
                                     else if (enrolled.get())
                                         """[{"id":"9c2392e5-c83b-5811-b075-031baebd40b3","name":"Desk","status":"online","accepting":true,"slots":1,"capabilities":{"backend":"native"},"agents":[]},{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Desk","status":"online","accepting":true,"slots":1,"capabilities":{"backend":"native"},"agents":[]}]"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else "[]"
                                 "/api/installations/fixture/api/agents" ->
                                     """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"65a2e5b3-c5e4-5bb1-a839-36064775dd2a","instructions":"","model":"","name":"Agent VM","plugins":[],"provider":"codex","reasoning":"high","revision":"r1","timeoutMinutes":0},{"access":{"backend":"native","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":[],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"38235acc-317f-50db-b506-53809ad1c8a0","instructions":"","model":"","name":"Agent natif","plugins":[],"provider":"codex","reasoning":"high","revision":"r1","timeoutMinutes":0}]}"""
@@ -479,11 +513,6 @@ abstract class NodePlacementCases {
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
                                 else ->
                                     if (request.method == "PUT") "{}"
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -614,17 +643,10 @@ abstract class NodePlacementCases {
                 grant["agentIds"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
             assertEquals(JsonPrimitive(true), grant["add"])
-            // The ublk storage policy applies to native disks; technical details name ublk.
+            // The storage policy applies to native directories.
             compose.onNodeWithText("Voir les détails de Desk").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").performScrollTo().assertExists()
             compose.onNodeWithText("Détails techniques").performScrollTo().performClick()
-            compose.onNodeWithText("disque · ublk indisponible", substring = true).assertExists()
-            compose
-                .onNodeWithText(
-                    "ublk indisponible : cette node a besoin d’un runtime natif à jour",
-                    substring = true,
-                )
-                .assertExists()
             compose.onNodeWithText("Révoquer").performScrollTo().performClick()
             compose.onNodeWithText("grep ^/var/lib/cairn-native/", substring = true).assertExists()
             compose.onNodeWithText("Copier la commande").performScrollTo().assertIsDisplayed()
@@ -641,227 +663,22 @@ abstract class NodePlacementCases {
         }
     }
 
-    @Test fun suspendedChatTimelineShowsAStaticNoticeInsteadOfWorking() = suspendedTimeline(true)
-
-    @Test fun suspendedRunTimelineAndResultDescribeThePause() = suspendedTimeline(false)
-
     @Test
-    fun aDelegatedRunCanBeReadThroughItsRequesterButItsWorktreeCannotBeCleanedWithoutAgentAccess() =
-        delegatedRunWorktreeCleanup(hasAgentAccess = false)
-
-    @Test
-    fun aMemberWithAgentAccessCanCleanManagedWorktreesInAMultiProjectRun() =
-        delegatedRunWorktreeCleanup(hasAgentAccess = true)
-
-    @Test
-    fun pendingConversationInputKeepsManagedWorktrees() =
-        delegatedRunWorktreeCleanup(hasAgentAccess = true, pendingInput = true)
-
-    @Test
-    fun scheduledContinuationKeepsManagedWorktrees() =
-        delegatedRunWorktreeCleanup(
-            hasAgentAccess = true,
-            wakeup =
-                ChatWakeup(
-                    id = "wait",
-                    messageId = "turn",
-                    reason = "Reprendre après la vérification",
-                    createdAt = 2,
-                    seconds = 3600,
-                    wakeAt = 3_600_002,
-                ),
-        )
-
-    private fun delegatedRunWorktreeCleanup(
-        hasAgentAccess: Boolean,
-        wakeup: ChatWakeup? = null,
-        pendingInput: Boolean = false,
-    ) {
-        val requesterAgentId = MAIN_AGENT_ID
-        val privateAgentId = "00000000-0000-4000-8000-000000000096"
-        val requestingChat =
-            Chat(
-                id = "00000000-0000-4000-8000-000000000097",
-                title = "Conversation demandeuse",
-                agentId = requesterAgentId,
-            )
-        val delegatedChatId = "00000000-0000-4000-8000-000000000098"
-        val delegatedChat =
-            Chat(
-                id = delegatedChatId,
-                title = "Conversation déléguée",
-                agentId = privateAgentId,
-                requester = ChatRequester(requestingChat.id),
-            )
-        assertTrue(
-            canDirectChat(
-                listOf(requesterAgentId),
-                delegatedChat,
-                listOf(requestingChat, delegatedChat),
-            )
-        )
-        val privateAgent =
-            Agent(
-                access =
-                    AccessPolicy(
-                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                        projects = null,
-                        skills = null,
-                        mcps = null,
-                    ),
-                createdAt = 0,
-                exclusiveNodes = emptyList(),
-                id = privateAgentId,
-                name = "Agent privé",
-                plugins = emptyList(),
-                revision = "fixture",
-            )
-        val run =
-            Run(
-                id = "00000000-0000-4000-8000-000000000099",
-                taskId = delegatedChatId,
-                status = if (wakeup == null) "failed" else "succeeded",
-                trigger = "chat",
-                createdAt = 1,
-                startedAt = 1,
-                finishedAt = 2,
-                workspace = "/workspace/private",
-                wakeup = wakeup,
-                workspaces =
-                    listOf(
-                        RunWorkspace("worktree", "/workspace/private/first", "first-project"),
-                        RunWorkspace("worktree", "/workspace/private/second", "second-project"),
-                    ),
-                snapshot =
-                    Snapshot(
-                        task =
-                            build.cairn.contracts.RunTaskSnapshot(
-                                id = delegatedChatId,
-                                name = "Travail délégué privé",
-                                prompt = "Inspecter l’espace de travail privé.",
-                                agentId = privateAgentId,
-                                worktree = true,
-                            ),
-                        agent = privateAgent,
-                    ),
-            )
-        MockWebServer().use { server ->
-            server.dispatcher =
-                object : Dispatcher() {
-                    override fun dispatch(request: RecordedRequest): MockResponse {
-                        val path = request.path!!.substringBefore('?')
-                        val live =
-                            if (path == "/api/installations/fixture/api/runs/${run.id}/stream")
-                                LiveState(
-                                    run = run,
-                                    runConversationPaused = wakeup != null,
-                                    workspaceCleanupBlockedByInput = pendingInput,
-                                )
-                            else null
-                        if (live != null) {
-                            val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), live, true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(nodeWireFixture(request.path, frame))
-                        }
-                        val body =
-                            when {
-                                path == "/api/installations" ->
-                                    beaconInstallationsFixture()
-                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
-                                path == "/api/account/session" ->
-                                    beaconAccountFixture("fixture")
-                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
-                                path == "/api/installations/fixture/api/usable-agents" ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.UsableAgentsOutput(
-                                            if (hasAgentAccess)
-                                                listOf(requesterAgentId, privateAgentId)
-                                            else listOf(requesterAgentId)
-                                        )
-                                    )
-                                path == "/api/installations/fixture/api/overview" -> "{}"
-                                path.endsWith("/models") -> "{}"
-                                path.endsWith("/agents") ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(emptyList())
-                                    )
-                                else ->
-                                    if (path.endsWith("/projects")) "{\"projects\":[]}"
-                                    else if (path.endsWith("/tasks")) "{\"tasks\":[]}"
-                                    else if (path.endsWith("/mcps")) "{\"mcps\":[]}" else "[]"
-                            }
-                        return MockResponse().setBody(nodeWireFixture(request.path, body))
-                    }
-                }
-            server.start()
-            val vm = connectedViewModel()
-            val conversations =
-                LiveSnapshot(
-                    state = LiveState(chats = listOf(requestingChat, delegatedChat)),
-                    synced = true,
-                    catchingUp = false,
-                )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    androidx.compose.runtime.CompositionLocalProvider(
-                        LocalFilSnapshot provides FilSnapshot(conversations)
-                    ) {
-                        if (state.session.authenticated) RunScreen(vm, state, run.id, openRun = {})
-                    }
-                }
-            }
-            try {
-                compose.waitUntil(20000) {
-                    compose
-                        .onAllNodesWithText("Travail délégué privé", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
-                if (wakeup != null) {
-                    compose.onNodeWithContentDescription("Arrêter").assertExists()
-                    assertTrue(
-                        compose
-                            .onAllNodesWithText("Reprise programmée en pause")
-                            .fetchSemanticsNodes()
-                            .isNotEmpty()
-                    )
-                }
-                compose.onNodeWithContentDescription("Options de l’exécution").performClick()
-                compose.onNodeWithText("Détails de l’exécution").performClick()
-                compose.onNodeWithText("Espace de travail").assertExists()
-                val cleanup = compose.onNodeWithText("Nettoyer le worktree")
-                if (hasAgentAccess && wakeup == null && !pendingInput) cleanup.assertExists()
-                else cleanup.assertDoesNotExist()
-            } finally {
-                vm.api.closeStreams()
-            }
-        }
-    }
-
-    private fun suspendedTimeline(chatPage: Boolean) {
+    fun suspendedChatTimelineShowsAStaticNoticeInsteadOfWorking() {
         MockWebServer().use { server ->
             val reservation =
                 ExclusiveReservation(
                     id = "00000000-0000-4000-8000-000000000094",
                     nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                    ownerRunId = "owner",
+                    ownerChatId = "owner",
                     reason = "Compilation Android",
                     state = "acquired",
                 )
-            val run =
-                Run(
-                    id = "00000000-0000-4000-8000-000000000095",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "running",
-                    taskName = "Exécution voisine",
                     suspendedByExclusive = reservation,
-                    taskId = "",
                 )
             val chat =
                 Chat(
@@ -869,7 +686,7 @@ abstract class NodePlacementCases {
                     title = "Conversation suspendue",
                     agentName = "Agent principal",
                     status = "running",
-                    run = run,
+                    execution = execution,
                     suspendedByExclusive = reservation,
                 )
             server.dispatcher =
@@ -882,8 +699,6 @@ abstract class NodePlacementCases {
                                     LiveState(chats = listOf(chat))
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream" ->
                                     LiveState(chat = chat)
-                                "/api/installations/fixture/api/runs/neighbor/stream" ->
-                                    LiveState(run = run)
                                 else -> null
                             }
                         if (live != null) {
@@ -924,7 +739,7 @@ abstract class NodePlacementCases {
                                             )
                                         )
                                     )
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -937,11 +752,6 @@ abstract class NodePlacementCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -962,15 +772,12 @@ abstract class NodePlacementCases {
                 }
                 CairnTheme {
                     if (state.session.authenticated) {
-                        if (chatPage)
-                            ChatScreen(
-                                vm,
-                                state,
-                                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                                openChat = {},
-                                openRun = {},
-                            )
-                        else RunScreen(vm, state, "neighbor", openRun = {})
+                        ChatScreen(
+                            vm,
+                            state,
+                            "6cc6efab-10af-54c7-a91b-dcff664166a1",
+                            openChat = {},
+                        )
                     }
                 }
             }
@@ -982,12 +789,7 @@ abstract class NodePlacementCases {
             }
             compose.onNodeWithTag("agent-working").assertDoesNotExist()
             compose.onNodeWithTag("chat-working-avatar").assertDoesNotExist()
-            capture(if (chatPage) "exclusive-chat-timeline" else "exclusive-run-timeline")
-            if (!chatPage) {
-                compose.onNodeWithText("Résultat").performClick()
-                compose.onNodeWithText("Exécution suspendue").assertExists()
-                compose.onNodeWithText("Le travail est en cours").assertDoesNotExist()
-            }
+            capture("exclusive-chat-timeline")
         }
     }
 
@@ -1007,10 +809,10 @@ abstract class NodePlacementCases {
                                     "/api/installations/fixture/api/nodes/reservations/exclusive/00000000-0000-4000-8000-000000000094/release" -> {
                                     releases += request
                                     releasing.set(true)
-                                    """{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"releasing","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}"""
+                                    """{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"releasing","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservations":true,"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
@@ -1027,11 +829,6 @@ abstract class NodePlacementCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -1066,11 +863,11 @@ abstract class NodePlacementCases {
                 compose.onAllNodesWithText("Exclusivité acquise").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Compilation Android").assertExists()
-            compose.onNodeWithText("2 tâches suspendues").assertExists()
+            compose.onNodeWithText("2 conversations suspendues").assertExists()
             compose.onNodeWithText("Expire le", substring = true).assertExists()
             compose.onNodeWithText("RAM disponible demandée : 4 Gio").assertExists()
-            compose.onNodeWithText("Ouvrir l’exécution").performScrollTo().performClick()
-            assertEquals(listOf("owner-run"), opened.toList())
+            compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
+            assertEquals(listOf("owner-chat"), opened.toList())
             capture("exclusive-reservation")
             compose.waitUntil(10000) {
                 compose
@@ -1089,7 +886,7 @@ abstract class NodePlacementCases {
             assertEquals("POST", releases.single().method)
             assertEquals("fixture", releases.single().getHeader("X-CSRF-Token"))
             compose.onNodeWithText("Libérer la réservation").assertIsNotEnabled()
-            compose.onNodeWithText("2 tâches suspendues").assertExists()
+            compose.onNodeWithText("2 conversations suspendues").assertExists()
         }
     }
 
@@ -1120,11 +917,6 @@ abstract class NodePlacementCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -1136,22 +928,21 @@ abstract class NodePlacementCases {
                 }
             server.start()
             val vm = connectedViewModel()
-            val run =
+            val execution =
                 mutableStateOf(
-                    Run(
-                        id = "00000000-0000-4000-8000-000000000095",
+                    ConversationExecution(
+                        chatId = "00000000-0000-4000-8000-000000000095",
                         status = "running",
                         nodeId = LOCAL_NODE_ID,
                         suspendedByExclusive =
                             ExclusiveReservation(
                                 id = "00000000-0000-4000-8000-000000000094",
                                 nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                                ownerRunId = "owner-run",
+                                ownerChatId = "owner-chat",
                                 reason = "Compilation Android",
                                 state = "acquired",
                                 expiresAt = 4102444800000,
                             ),
-                        taskId = "",
                     )
                 )
             compose.setContent {
@@ -1163,8 +954,8 @@ abstract class NodePlacementCases {
                 CairnTheme {
                     if (state.session.authenticated)
                         Page {
-                            RunCard(run.value) {}
-                            NodePlacement(vm, run.value)
+                            Status(runPresentationStatus(execution.value))
+                            NodePlacement(vm, execution.value)
                         }
                 }
             }
@@ -1175,8 +966,6 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Suspendue (exclusivité)").assertExists()
-            compose.runOnIdle { run.value = run.value.copy(movementError = "Transfert impossible") }
-            compose.onNodeWithText("Déplacement en échec").assertExists()
             compose.onNodeWithText("Node : Runner du master").performClick()
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
@@ -1185,10 +974,9 @@ abstract class NodePlacementCases {
                     "La reprise est automatique après la libération, dès que la node est disponible."
                 )
                 .assertExists()
-            compose.onNodeWithText("Transfert impossible").assertExists()
             capture("exclusive-suspended-run")
             compose.onNodeWithContentDescription("Fermer Node d’exécution").performClick()
-            compose.runOnIdle { run.value = run.value.copy(status = "failed") }
+            compose.runOnIdle { execution.value = execution.value.copy(status = "failed") }
             compose.onNodeWithText("Échec").assertExists()
             compose.onNodeWithText("Suspendue (exclusivité)").assertDoesNotExist()
             compose.onNodeWithText("Suspendue pour une réservation exclusive").assertDoesNotExist()
@@ -1205,7 +993,7 @@ abstract class NodePlacementCases {
                         val body =
                             when (request.path!!.substringBefore('?')) {
                                 "/api/installations/fixture/api/nodes/placement/beac7d45-75ca-544c-a4f6-a61c1e5787f2" ->
-                                    """{"nodes":[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Bureau GPU","status":"online","capabilities":{"backend":"native","ublk":true},"nativeModeStatus":"${privilegeStatus.get()}","nativeModeObserved":{"mode":"${if (privilegeStatus.get() == "applied") "administrator" else "protected"}"}}]}"""
+                                    """{"nodes":[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Bureau GPU","status":"online","capabilities":{"backend":"native"},"nativeModeStatus":"${privilegeStatus.get()}","nativeModeObserved":{"mode":"${if (privilegeStatus.get() == "applied") "administrator" else "protected"}"}}]}"""
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("fixture")
                                 "/api/installations/fixture/api/overview" ->
@@ -1223,11 +1011,6 @@ abstract class NodePlacementCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -1240,15 +1023,14 @@ abstract class NodePlacementCases {
             server.start()
             val vm = connectedViewModel()
             // A legacy native file workspace is only saved once execution stops.
-            val run =
+            val execution =
                 mutableStateOf(
-                    Run(
-                        id = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
+                    ConversationExecution(
+                        chatId = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
                         status = "running",
                         nodeId = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
                         executionBackend = "native",
-                        storage = RunStorage(mode = "native", dirtyBytes = 0),
-                        taskId = "",
+                        storage = RunStorage(mode = "native"),
                     )
                 )
             compose.setContent {
@@ -1258,22 +1040,20 @@ abstract class NodePlacementCases {
                     vm.connect(server.url("/").toString())
                 }
                 CairnTheme {
-                    if (state.session.authenticated) Page { NodePlacement(vm, run.value) }
+                    if (state.session.authenticated) Page { NodePlacement(vm, execution.value) }
                 }
             }
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Disque local").fetchSemanticsNodes().isNotEmpty()
             }
-            // Native ublk disks synchronize while running, like VM disks.
+            // Native directories report their usage while running, like VM disks.
             compose.runOnIdle {
-                run.value = run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 0))
+                execution.value =
+                    execution.value.copy(
+                        storage = RunStorage(mode = "native", localBytes = 191392768)
+                    )
             }
             compose.onNodeWithText("Disque local").assertExists()
-            compose.runOnIdle {
-                run.value =
-                    run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 4096))
-            }
-            compose.onNodeWithText("4 Kio à consolider").assertExists()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Node : Bureau GPU").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1303,8 +1083,8 @@ abstract class NodePlacementCases {
             compose
                 .onNodeWithText("Dernière exécution : Natif protégé · GPU partagé")
                 .assertExists()
-            compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
-            compose.onNodeWithText("Sauvegarde entre les tours").assertDoesNotExist()
+            compose.onNodeWithText("Sauvegarde entre les tours").assertExists()
+            compose.onNodeWithText("Image disque locale de la VM").assertDoesNotExist()
             capture("native-run-synchronized")
         }
     }
@@ -1325,7 +1105,7 @@ abstract class NodePlacementCases {
         )
 
     @Test
-    fun ownerCanPreferOrPinAnAuthorizedNodeAndSeeSynchronizationAge() {
+    fun ownerCanPreferOrPinAnAuthorizedNode() {
         val expired = mutableStateOf(false)
         MockWebServer().use { server ->
             val saved = CopyOnWriteArrayList<JsonObject>()
@@ -1372,11 +1152,6 @@ abstract class NodePlacementCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -1414,10 +1189,10 @@ abstract class NodePlacementCases {
                         Page {
                             NodePlacement(
                                 vm,
-                                Run(
-                                    id = "00000000-0000-4000-8000-000000000095",
+                                ConversationExecution(
+                                    chatId = "00000000-0000-4000-8000-000000000095",
                                     status = "succeeded",
-                                    environmentState = if (expired.value) "expired" else null,
+                                    environmentExpired = expired.value,
                                     nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
                                     resources =
                                         ExecutionResources(
@@ -1427,12 +1202,9 @@ abstract class NodePlacementCases {
                                         ),
                                     storage =
                                         RunStorage(
-                                            mode = "on-demand",
+                                            mode = "vm-image",
                                             localBytes = 191392768,
-                                            dirtyBytes = 183890000,
-                                            dirtySince = System.currentTimeMillis() - 60000,
                                         ),
-                                    taskId = "",
                                 ),
                             )
                         }
@@ -1445,10 +1217,8 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Node : Mon serveur").performClick()
-            compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
-            compose
-                .onNodeWithText("182,5 Mio sur cette node · 175,4 Mio à consolider")
-                .assertExists()
+            compose.onNodeWithText("Image disque locale de la VM").assertExists()
+            compose.onNodeWithText("182,5 Mio sur cette node").assertExists()
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()
             compose.onNodeWithText("Préférer").performClick()
@@ -1483,9 +1253,6 @@ abstract class NodePlacementCases {
                 saved[1]["selection"]?.jsonObject?.get("pinnedNodeId")?.jsonPrimitive?.content,
             )
             assertEquals(JsonNull, saved[1]["selection"]?.jsonObject?.get("preferredNodeId"))
-            compose
-                .onNodeWithText("Le journal est durable sur cette node", substring = true)
-                .assertExists()
             compose.onNodeWithText("Préférence enregistrée", substring = true).assertExists()
             // Changing node discards files; it does not require a published recovery point.
             compose.onNodeWithText("Déplacer…").performScrollTo().performClick()
@@ -1568,11 +1335,6 @@ abstract class NodePlacementCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -1642,6 +1404,15 @@ abstract class NodePlacementCases {
                             inConfirmation
                     )
                     .assertDoesNotExist()
+            } else {
+                compose
+                    .onNode(
+                        hasText(
+                            "Cairn conserve l’attente, les résultats enregistrés",
+                            substring = true,
+                        ) and inConfirmation
+                    )
+                    .assertExists()
             }
             assertTrue(submitted.isEmpty())
             capture(if (expired) "expired-backend-confirm" else "backend-migration-confirm")
@@ -1735,7 +1506,7 @@ abstract class NodePlacementCases {
                                     """{"freedMiB":2048,"failed":0}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"memoryCacheMiB":512},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"reserveMiB":4096},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
                                 path == "/api/installations/fixture/api/agents" ->
                                     """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","instructions":"","model":"","name":"Agent test","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["f65d5a2a-81d0-5580-bfa4-7ec33313e328"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","instructions":"","model":"","name":"Agent autorisé","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","instructions":"","model":"","name":"Agent tardif","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":null,"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","instructions":"","model":"","name":"Agent global","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"native","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":[],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"38235acc-317f-50db-b506-53809ad1c8a0","instructions":"","model":"","name":"Agent natif","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
@@ -1754,11 +1525,6 @@ abstract class NodePlacementCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -1835,7 +1601,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("1/1 connectée · ", substring = true).assertExists()
             capture("nodes")
             compose.onNodeWithText("Stockage").performScrollTo().performClick()
-            compose.onNodeWithText("Cache mémoire partagé (Mio)").performTextReplacement("1024")
+            compose.onNodeWithText("Espace libre minimum (Mio)").performTextReplacement("2048")
             compose.onNodeWithText("Cache propre (Mio)").assertDoesNotExist()
             compose.onNodeWithText("Synchroniser toutes les (secondes)").assertDoesNotExist()
             capture("storage")
@@ -1860,8 +1626,8 @@ abstract class NodePlacementCases {
             assertEquals("fixture", storage["revision"]!!.jsonPrimitive.content)
             val policy = storage["storage"]!!.jsonObject
             // Generated contracts omit unchanged policy defaults from the request.
-            assertEquals(setOf("memoryCacheMiB"), policy.keys)
-            assertEquals(1024, policy["memoryCacheMiB"]!!.jsonPrimitive.int)
+            assertEquals(setOf("reserveMiB"), policy.keys)
+            assertEquals(2048, policy["reserveMiB"]!!.jsonPrimitive.int)
             // Agent access is read-only here: it is set on each agent's page.
             compose.onNodeWithText("Choisir les agents").assertDoesNotExist()
             compose.onNodeWithText("Aucun agent ne peut exécuter ici.").assertExists()

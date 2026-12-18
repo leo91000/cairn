@@ -1,6 +1,5 @@
 [workspace]
 members = [
-  "crates/block-storage",
   "crates/code-mode",
   "crates/contracts",
   "crates/installation",
@@ -27,7 +26,6 @@ rust-version = "1.97"
 publish = false
 
 [workspace.dependencies]
-cairn-block-storage = { path = "crates/block-storage" }
 cairn-code-mode = { path = "crates/code-mode" }
 cairn-contracts = { path = "crates/contracts" }
 cairn-installation = { path = "crates/installation" }

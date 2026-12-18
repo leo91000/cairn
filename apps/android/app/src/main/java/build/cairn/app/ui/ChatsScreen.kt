@@ -7,16 +7,23 @@
 package build.cairn.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -39,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -50,34 +58,41 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import build.cairn.app.data.*
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.ChatMessageReference
-import build.cairn.contracts.ConfirmChatInput
 import build.cairn.contracts.CreateChatInput
 import build.cairn.contracts.EditChatMessage
 import build.cairn.contracts.EditChatMessageInput
+import build.cairn.contracts.ForkChatInput
 import build.cairn.contracts.PlanApproval
 import build.cairn.contracts.RenameChatInput
+import build.cairn.contracts.ResolveChatDeliveryInput
 import build.cairn.contracts.ResumeChatInput
+import build.cairn.contracts.ResumeChatWaitInput
 import build.cairn.contracts.ResumeExecutionSelection
 import build.cairn.contracts.SendChatMessageInput
 import build.cairn.contracts.SetChatPausedInput
 import build.cairn.contracts.compactChat
 import build.cairn.contracts.createChat
+import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
+import build.cairn.contracts.forkChat
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
-import build.cairn.contracts.restartChatSession
-import build.cairn.contracts.restoreChat
+import build.cairn.contracts.resolveChatDelivery
 import build.cairn.contracts.resumeChat
+import build.cairn.contracts.resumeChatWait
 import build.cairn.contracts.sendChatMessage
 import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -100,13 +115,16 @@ internal fun savedIsCurrent(saved: CachedHistory, chats: List<Chat>?): Boolean {
     val chat = saved.state.chat ?: return true
     if (chats.isNullOrEmpty()) return true
     val known = chats.find { it.id == chat.id } ?: return false
-    val run = saved.state.run
-    return known.runId == run?.id &&
-        known.status == (run?.status ?: "idle") &&
+    val execution = saved.state.execution
+    return known.status == (execution?.status ?: "idle") &&
         known.status !in listOf("queued", "running") &&
-        known.finishedAt == run?.finishedAt &&
+        known.finishedAt == execution?.finishedAt &&
         known.updatedAt <= chat.updatedAt
 }
+
+internal fun chatDeletionConfirmed(chat: Chat?, live: LiveSnapshot): Boolean =
+    chat?.lifecycle in listOf("deleted", "purging") ||
+        (live.httpStatus == 404 && live.error == "Chat not found")
 
 @Composable
 internal fun ChatPage(
@@ -117,8 +135,8 @@ internal fun ChatPage(
     selected: Boolean = true,
     initialAgent: String = MAIN_AGENT_ID,
     initialProject: String = "",
+    composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
-    openRun: (String) -> Unit,
     back: () -> Unit = {},
     create: () -> Unit = back,
     openConnections: () -> Unit = {},
@@ -135,14 +153,13 @@ internal fun ChatPage(
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
-    val savedResumeRun = chat?.run
-    val savedResumeAgent = savedResumeRun?.snapshot?.agent
-    val savedResumeTurnId = savedResumeRun?.chatExecution?.messageId
+    val savedResumeExecution = chat?.execution
+    val savedResumeAgent = savedResumeExecution?.snapshot?.agent
+    val savedResumeTurnId = savedResumeExecution?.chatExecution?.messageId
     val resumeReasoningContext =
         listOf(
                 id,
                 chat?.id,
-                savedResumeRun?.id,
                 savedResumeTurnId,
                 savedResumeAgent?.id,
                 savedResumeAgent?.provider,
@@ -158,7 +175,7 @@ internal fun ChatPage(
         vm,
         chat
             ?.takeIf { selected && live.synced && !live.catchingUp }
-            ?.let { it.readAt ?: it.run?.finishedAt }
+            ?.let { it.readAt ?: it.execution?.finishedAt }
             ?.let { "chat:${chat.id}" to it },
     )
     var createdId by rememberSaveable(id) { mutableStateOf<String?>(null) }
@@ -218,22 +235,41 @@ internal fun ChatPage(
     var submissionId by rememberSaveable(id) { mutableStateOf(savedDraft.submissionId) }
     var submissionKey by rememberSaveable(id) { mutableStateOf(savedDraft.submissionKey) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
+    var showLive by rememberSaveable(id) { mutableStateOf(false) }
     var gallery by rememberSaveable(id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var fullscreen by rememberSaveable(id) { mutableStateOf(false) }
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
-    var newSession by remember(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
+    var point by remember(id) { mutableStateOf<Long?>(null) }
+    var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
-    var cancelledExpanded by rememberSaveable(id) { mutableStateOf(false) }
+    var unconfirmedExpanded by rememberSaveable(id) { mutableStateOf(false) }
     BackHandler(selected && fullscreen) { fullscreen = false }
     var choosing by rememberSaveable(id) { mutableStateOf(false) }
     var details by rememberSaveable(id) { mutableStateOf(false) }
     var connection by rememberSaveable(id) { mutableStateOf(false) }
-    var outgoing by remember(id) { mutableStateOf<ChatMessage?>(null) }
+    // A conversation opened on the message just sent has nothing to show while it connects.
+    val firstMessage =
+        remember(id) {
+            id?.let { vm.firstMessages[it] }
+                ?.takeIf { System.currentTimeMillis() - it.openedAt < FIRST_MESSAGE_HANDOFF_MS }
+        }
+    var outgoing by remember(id) { mutableStateOf(firstMessage?.message) }
+    val handedOff = firstMessage != null
+    // A new conversation's first message rises from the composer to the top, where the reply is
+    // written, while the introduction gives way; the conversation then opens at the same place.
+    val launching = id == null && outgoing != null
+    val rise = remember(id) { Animatable(0f) }
+    LaunchedEffect(launching) {
+        if (launching) {
+            rise.snapTo(1f)
+            rise.animateTo(0f, tween(520, easing = FastOutSlowInEasing))
+        } else rise.snapTo(0f)
+    }
     fun persistDraft() {
-        if (vm.state.value.session.authenticated && !vm.state.value.signingOut)
+        if (vm.canSaveChatDraft(draftKey))
             vm.chatDrafts[draftKey] =
                 ChatDraft(
                     draft,
@@ -249,26 +285,20 @@ internal fun ChatPage(
                     speed,
                 )
     }
-    SideEffect { persistDraft() }
+    SideEffect {
+        if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
+        persistDraft()
+    }
     DisposableEffect(draftKey) { onDispose { persistDraft() } }
-    LaunchedEffect(chat?.messages, live.entries) {
-        outgoing?.let { pending ->
-            if (
-                chat?.messages.orEmpty().any { it.id == pending.id && it.status == "delivered" } ||
-                    live.entries.any {
-                        (it.content as? build.cairn.contracts.TimelineContent.A)?.messageId ==
-                            pending.id
-                    }
-            )
-                outgoing = null
-        }
+    LaunchedEffect(chat?.messages, chat?.resolvedDeliveryIds, live.entries) {
+        outgoing = optimisticMessage(outgoing, chat, live.entries)
     }
     val timelineKeys = remember(id) { TimelineKeys() }
     // A turn whose message went back to the composer is over: sending it again is the way on.
     val returnedTurn = chat?.turnReturned == true
     val quota =
-        remember(chat?.run, live.entries, returnedTurn) {
-            if (returnedTurn) null else chatQuota(chat?.run, live.entries)
+        remember(chat?.execution, live.entries, returnedTurn) {
+            if (returnedTurn) null else chatQuota(chat?.execution, live.entries)
         }
     // A failed or interrupted turn never resumes its wakeup, even when the record lingers.
     val pendingWakeup = liveWakeup(chat)
@@ -303,6 +333,9 @@ internal fun ChatPage(
 
     // A member the owner has not yet given any agent cannot start a conversation.
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
+    val composerEnabled = !state.busy && !readOnly && !noAgent
+    val composerFocus = remember { FocusRequester() }
+    var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     // Approval uses the latest durable source, not the row chosen for reading.
     val implementable =
@@ -366,8 +399,8 @@ internal fun ChatPage(
         }
     // Neighbors need a real preview, not an unbounded backwards history crawl.
     val loadOlder = rememberHistoryPaging(live, listState, selected && positionReady && !gallery)
-    val active = chat?.run?.active == true
-    val running = chat?.run?.status == "running" && quota == null
+    val active = chat?.execution?.active == true
+    val running = chat?.execution?.status == "running" && quota == null
     val waitingTasks =
         remember(live.entries, running) {
             if (running) backgroundWait(live.entries) else null
@@ -396,30 +429,118 @@ internal fun ChatPage(
         remember(timeline, requestPlan) {
             if (requestPlan == null) null else timeline.lastOrNull { it.plan != null }?.key
         }
+    val delivery =
+        chatDelivery(
+            chat,
+            live.entries,
+            outgoing,
+            foregroundSubagent =
+                currentSubagents.any {
+                    !it.background &&
+                        it.delegation == null &&
+                        it.state(active) == SubagentState.RUNNING
+                },
+        )
+    // From the moment a message leaves, the agent is thinking about it, however its engine starts.
+    val awaiting =
+        quota == null &&
+            chat?.exclusiveSuspended != true &&
+            delivery.sending.any { !it.held && it.label.isEmpty() }
+    val awaitingSince =
+        if (awaiting) delivery.sending.first { !it.held && it.label.isEmpty() }.message.createdAt
+        else null
+    val queuedToStart =
+        chat?.execution?.status == "queued" && chatWaitNotice(chat.execution) == null
     val working =
         remember(
             live.events,
+            live.entries,
             running,
+            awaitingSince,
+            queuedToStart,
             waitingTasks,
             currentSubagents,
             chat?.agentName,
-            chat?.run?.startedAt,
+            agent,
+            chat?.execution?.startedAt,
         ) {
-            if (!running) null
+            if (!running && awaitingSince == null) null
             else
-                waitingTasks?.let {
-                    waitingStep(it)
-                        .copy(subagents = waitingForSubagents(it.taskIds, currentSubagents))
-                } ?: workingStep(live.events, chat?.agentName.orEmpty(), chat?.run?.startedAt)
+                waitingTasks
+                    ?.takeIf { awaitingSince == null }
+                    ?.let {
+                        waitingStep(it)
+                            .copy(subagents = waitingForSubagents(it.taskIds, currentSubagents))
+                    }
+                    ?: workingStep(
+                        live.events,
+                        chat?.agentName ?: state.agents.find { it.id == agent }?.name.orEmpty(),
+                        chat?.execution?.startedAt,
+                        live.entries,
+                        awaitingSince,
+                        queuedToStart,
+                    )
         }
     val sideChat = chat?.let { if (readOnly) it.copy(canAskSideQuestion = false) else it }
     val sideStatus = sideChat?.takeIf(::hasSideQuestionAction)?.let { SideQuestionStatus(it, side) }
-    val showWorkingIndicator =
+    // The reply being written is the agent's sign of life: the indicator steps aside meanwhile.
+    val streaming =
+        live.entries
+            .lastOrNull {
+                it.content is build.cairn.contracts.TimelineContent.A ||
+                    it.content is build.cairn.contracts.TimelineContent.B
+            }
+            ?.let {
+                (it.content as? build.cairn.contracts.TimelineContent.B)?.state == "running"
+            } == true
+    val wantsWorkingIndicator =
         chat?.exclusiveSuspended != true &&
             working != null &&
-            !live.catchingUp &&
+            (!live.catchingUp || handedOff) &&
+            // A row carrying an action stays while the reply streams, with only its action shown,
+            // so the action never moves elsewhere and back.
+            (!streaming || sideStatus != null) &&
             // The bar already shows the subagents it waits for.
             !(subagentBar && working.subagents)
+    // After a reply streamed, the indicator returns only once the agent stays quiet for a moment,
+    // so the end of a reply or a pause between two sentences never makes it blink.
+    var showWorkingIndicator by remember(id) { mutableStateOf(wantsWorkingIndicator) }
+    var streamedLately by remember(id) { mutableStateOf(false) }
+    var quietWorking by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(streaming) {
+        if (streaming) {
+            streamedLately = true
+            quietWorking = true
+        } else {
+            delay(1000)
+            quietWorking = false
+        }
+    }
+    LaunchedEffect(wantsWorkingIndicator) {
+        if (!wantsWorkingIndicator) {
+            showWorkingIndicator = false
+            if (working == null) streamedLately = false
+            return@LaunchedEffect
+        }
+        if (streamedLately) {
+            delay(1000)
+            streamedLately = false
+        }
+        showWorkingIndicator = true
+    }
+    // The indicator's row lives for the turn and for its closing animation after it.
+    var workingRow by remember(id) { mutableStateOf(working != null) }
+    LaunchedEffect(working != null) {
+        if (working != null) workingRow = true
+        else {
+            delay(320)
+            workingRow = false
+        }
+    }
+    // The last step stays on screen while the indicator closes.
+    val lastStep = remember(id) { arrayOfNulls<WorkingStep>(1) }
+    if (working != null) lastStep[0] = working
+    val shownStep = working ?: lastStep[0]
     val sidePlacement =
         when {
             sideStatus == null -> null
@@ -437,14 +558,15 @@ internal fun ChatPage(
     }
     val errorShown = remember(chat, live.entries) { failureShown(chat, live.entries) }
     var errorDismissed by
-        remember(error, chat?.id, chat?.run?.id, chat?.run?.finishedAt) { mutableStateOf(false) }
+        remember(error, chat?.id, chat?.execution?.finishedAt) { mutableStateOf(false) }
     val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: agent) }
-    val currentProvider = chat?.run?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
+    val currentProvider =
+        chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
     val editedMessage = chat?.messages?.firstOrNull { it.id == editing }
     val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
     val chosenProvider = provider.ifBlank { currentProvider }
-    val switchingProvider = chat?.run != null && chosenProvider != currentProvider
-    val conversationAssistant = chat?.run?.snapshot?.agent
+    val switchingProvider = chat?.execution != null && chosenProvider != currentProvider
+    val conversationAssistant = chat?.execution?.snapshot?.agent
     val inheritConversation = chosenProvider == conversationAssistant?.provider
     val nativeDefaults = selectedAgent?.codingAgentDefaults?.get(chosenProvider)
     val inheritedAssistant =
@@ -483,7 +605,7 @@ internal fun ChatPage(
     val planRequested = planning
     val planBlocked = planRequested && (!planAllowed || !planAvailable)
     // A plan request cannot join a turn that can already change files.
-    val steerBlocked = planRequested && chat?.run?.chatExecution?.plan != true
+    val steerBlocked = planRequested && chat?.execution?.chatExecution?.plan != true
     val skillOptions =
         remember(state.skills, selectedAgent, chat?.projectId, project, chat == null) {
             chatSkills(state.skills, selectedAgent, if (chat != null) chat.projectId else project)
@@ -516,11 +638,10 @@ internal fun ChatPage(
             selectedAgent?.access?.projects == null ||
                 it.id in selectedAgent.access.projects.orEmpty()
         }
-    val delivery = chatDelivery(chat, live.entries, outgoing)
     val pending = delivery.queued
     // The running turn keeps its coding agent, model, reasoning and speed: a message changing
     // them waits for the next turn, as the server requires.
-    val runningAgent = chat?.run?.snapshot?.agent
+    val runningAgent = chat?.execution?.snapshot?.agent
     val changesRunningAgent =
         runningAgent != null &&
             (switchingProvider ||
@@ -530,7 +651,8 @@ internal fun ChatPage(
     // While the agent works, a message joins its turn unless it must wait for the next one.
     // A turn being stopped or compacting reads no steering: a message waits for the next turn.
     val steerable =
-        chat?.run?.cancelRequestedAt == null && chat?.run?.chatExecution?.operation != "compact"
+        chat?.execution?.cancelRequestedAt == null &&
+            chat?.execution?.chatExecution?.operation != "compact"
     val steers =
         active && steerable && chat?.paused != true && !changesRunningAgent && !steerBlocked
     // After a Stop or a failed turn, the next message resumes an empty queue, whoever paused it.
@@ -726,6 +848,13 @@ internal fun ChatPage(
             if (id == null) {
                 // Plan mode follows the first message into the conversation it created.
                 if (plan) vm.chatDrafts[chatId] = ChatDraft(plan = true)
+                outgoing?.let {
+                    val now = System.currentTimeMillis()
+                    vm.firstMessages.values.removeAll {
+                        now - it.openedAt > FIRST_MESSAGE_HANDOFF_MS
+                    }
+                    vm.firstMessages[chatId] = FirstMessage(it, now)
+                }
                 openChat(chatId)
             }
         }
@@ -881,8 +1010,21 @@ internal fun ChatPage(
     // One callback for every wait card, so a new page state does not invalidate their rows.
     val latestChat by rememberUpdatedState(chat)
     val busy by rememberUpdatedState(state.busy)
+    val mayResumeWait by rememberUpdatedState(!readOnly)
     // Pausing, not toggling: a snapshot that turned paused meanwhile must not resume it.
     val pauseWait = remember { { if (!busy) latestChat?.let { setPaused(it, true) } } }
+    // Stops the turn that blocks a ready wait; Cairn then continues with the wait's result.
+    val resumeWait = remember {
+        { wakeupId: String ->
+            val current = latestChat
+            if (!busy && current != null && mayResumeWait)
+                vm.perform {
+                    api.resumeChatWait(
+                        ResumeChatWaitInput(chatId = current.id, wakeupId = wakeupId)
+                    )
+                }
+        }
+    }
     val followGesture = rememberHistoryFollowGesture(listState, follow) { follow = it }
     FollowHistoryTail(
         listState,
@@ -907,9 +1049,12 @@ internal fun ChatPage(
                 }
             }
         }
+    val activityReader = rememberActivityReader(vm, state, id?.let(::savedChatPath), live)
+    val messageFiles = chat?.let { MessageFiles(vm, it.id, live.state?.artifacts.orEmpty()) }
     CompositionLocalProvider(
         LocalSkillNames provides skillNames,
         LocalAttachmentReuse provides reuse,
+        LocalActivityReader provides activityReader,
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
             Column(Modifier.fillMaxSize()) {
@@ -993,7 +1138,7 @@ internal fun ChatPage(
                             // Options of this conversation only: new conversations start from the
                             // list.
                             DropdownMenu(menu, { menu = false }) {
-                                if (chat?.run != null) {
+                                if (chat?.execution != null) {
                                     Text(
                                         "Contexte · ${contextSummary(chat.contextUsage).short}",
                                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
@@ -1003,6 +1148,14 @@ internal fun ChatPage(
                                     )
                                     HorizontalDivider()
                                 }
+                                if (chat?.lifecycle == "active" && state.isOwner)
+                                    DropdownMenuItem(
+                                        text = { Text("Sessions Live") },
+                                        onClick = {
+                                            menu = false
+                                            showLive = true
+                                        },
+                                    )
                                 if (chat?.lifecycle == "active" && state.isOwner)
                                     DropdownMenuItem(
                                         text = { Text("Partager la conversation") },
@@ -1018,6 +1171,18 @@ internal fun ChatPage(
                                         onClick = {
                                             menu = false
                                             renaming = true
+                                        },
+                                    )
+                                if (
+                                    chat?.lifecycle == "active" &&
+                                        canUseAgent(state.usableAgents, chat.agentId)
+                                )
+                                    DropdownMenuItem(
+                                        text = { Text("Forker") },
+                                        onClick = {
+                                            menu = false
+                                            point = null
+                                            forking = true
                                         },
                                     )
                                 chat
@@ -1109,16 +1274,6 @@ internal fun ChatPage(
                                                 togglePause(current)
                                             },
                                         )
-                                    current.runId?.let { runId ->
-                                        DropdownMenuItem(
-                                            text = { Text("Voir l’exécution") },
-                                            leadingIcon = { Icon(CairnIcons.Terminal, null) },
-                                            onClick = {
-                                                menu = false
-                                                openRun(runId)
-                                            },
-                                        )
-                                    }
                                 }
                                 Text(
                                     "Avancé",
@@ -1149,7 +1304,10 @@ internal fun ChatPage(
                                     },
                                 )
                                 chat?.let { current ->
-                                    if (current.run?.stoppable == true || current.wakeup != null) {
+                                    if (
+                                        current.execution?.stoppable == true ||
+                                            current.wakeup != null
+                                    ) {
                                         HorizontalDivider()
                                         DropdownMenuItem(
                                             text = {
@@ -1237,7 +1395,7 @@ internal fun ChatPage(
                             ConversationConnection(
                                 agentName,
                                 chat?.projectName ?: state.projects.find { it.id == project }?.name,
-                                chat?.run,
+                                chat?.execution,
                             ),
                     )
                 if (details)
@@ -1254,21 +1412,21 @@ internal fun ChatPage(
                         Text(
                             if (chat?.paused == true) "En pause"
                             else if (chat?.exclusiveSuspended == true) "Suspendue (exclusivité)"
-                            else if (chat?.run?.status == "queued") "En attente"
+                            else if (chat?.execution?.status == "queued") "En attente"
                             else if (waitingTasks != null) {
                                 val now = rememberNow(waitingTasks.since)
                                 "${waitingStep(waitingTasks).title} · ${elapsed(waitingTasks.since, now)}"
                             } else if (active) "L’agent travaille…"
                             else if (scheduledWakeup(chat) != null)
                                 waitStatus(chat!!.wakeup!!, rememberNow(chat.wakeup?.id))
-                            else if (chat?.run?.status in listOf("failed", "interrupted"))
-                                statusLabel(chat?.run?.status.orEmpty())
+                            else if (chat?.execution?.status in listOf("failed", "interrupted"))
+                                statusLabel(chat?.execution?.status.orEmpty())
                             else "Prêt"
                         )
                         Text(
                             "${live.state?.artifacts?.size ?: 0} fichiers · ${questions.size} questions en attente"
                         )
-                        if (chat?.run != null) {
+                        if (chat?.execution != null) {
                             val context = contextSummary(chat.contextUsage)
                             Text("Contexte : ${context.label}", Modifier.testTag("context-usage"))
                             context.details.forEach {
@@ -1305,11 +1463,12 @@ internal fun ChatPage(
                                         )
                                     }
                             }
-                        chat?.run?.let {
-                            if (state.isOwner) NodePlacement(vm, it)
+                        chat?.execution?.let { execution ->
+                            if (state.isOwner) NodePlacement(vm, execution)
                             Text(
-                                "Dernière activité : ${date(it.finishedAt ?: it.startedAt ?: it.createdAt)}"
+                                "Dernière activité : ${date(execution.finishedAt ?: execution.startedAt ?: execution.createdAt)}"
                             )
+                            ConversationTechnicalDetailsSection(execution)
                         }
                     }
                 if (error != null && !errorDismissed && isOpenCodePrivacyError(error))
@@ -1336,7 +1495,7 @@ internal fun ChatPage(
                     }
                 if (quota == null)
                     ChatRunWaitingNotice(
-                        chat?.run,
+                        chat?.execution,
                         openConnections,
                         state.isOwner,
                         state.busy,
@@ -1367,7 +1526,16 @@ internal fun ChatPage(
                             }
                         }
                         Box(Modifier.fillMaxHeight(0.85f)) {
-                            Page { ArtifactsPanel(vm, live.state?.artifacts.orEmpty()) }
+                            key(id) {
+                                ArtifactsPanel(
+                                    vm,
+                                    live.state?.artifacts.orEmpty(),
+                                    delete =
+                                        if (state.isOwner)
+                                            { input -> vm.api.deleteChatArtifacts(input) }
+                                        else null,
+                                )
+                            }
                         }
                     }
                 }
@@ -1376,43 +1544,19 @@ internal fun ChatPage(
                         Modifier.weight(1f).fillMaxWidth().padding(24.dp),
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        val recoverable =
-                            chat.lifecycle == "trash" &&
-                                (chat.purgeAt ?: 0L) > System.currentTimeMillis()
+                        // Deletion is irreversible, whether or not cleanup has claimed it yet.
                         Text(
-                            when (chat.lifecycle) {
-                                "trash" ->
-                                    if (recoverable) "Cette conversation est dans la corbeille."
-                                    else "Effacement en cours…"
-                                "purging" -> "Effacement en cours…"
-                                else -> "Cette conversation est indisponible."
-                            },
+                            "Suppression définitive en cours…",
                             style = MaterialTheme.typography.titleLarge,
                         )
-                        if (recoverable)
-                            chat.purgeAt?.let { Text("Effacement prévu : ${date(it)}") }
+                        Text(
+                            "Cette conversation ne peut pas être restaurée. Ses messages et ses fichiers de travail sont en cours de suppression.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         chat.lifecycleError?.let {
                             Text(it, color = MaterialTheme.colorScheme.error)
                         }
-                        // Restoring, like deleting, needs access to the conversation's own
-                        // agent.
-                        if (recoverable && canUseAgent(state.usableAgents, chat.agentId))
-                            Button(
-                                onClick = {
-                                    vm.perform {
-                                        api.restoreChat(ChatInput(chatId = chat.id))
-                                    }
-                                },
-                                enabled = !state.busy,
-                            ) {
-                                Text("Restaurer la conversation")
-                            }
-                        else if (recoverable)
-                            Text(
-                                "Seules les personnes ayant accès à ${chat.agentName.ifBlank { "son agent" }} peuvent la restaurer.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                     }
                 } else
                     Column(
@@ -1422,74 +1566,104 @@ internal fun ChatPage(
                             .align(Alignment.CenterHorizontally)
                     ) {
                         // Labels align with the error banner above.
-                        chat?.environmentState?.let { state ->
-                            EnvironmentExpirationNotice(state, chat.environmentError)
+                        if (chat != null && chat.environmentExpired) {
+                            EnvironmentExpirationNotice(chat.environmentError)
                         }
-                        if (chat?.canRequestNewSession == true && !readOnly)
-                            TextButton(
-                                { newSession = true },
-                                Modifier.padding(horizontal = 8.dp),
-                            ) {
-                                Text("Repartir avec une nouvelle session agent")
-                            }
-                        if (chat?.sessionRestartRequested == true && !readOnly)
-                            Text(
-                                if (held) "Reprenez la file pour démarrer la nouvelle session."
-                                else "Votre prochain message démarre la nouvelle session.",
-                                Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        // Cancelled by a deletion and restored from the trash: returned messages
-                        // go to their author's composer instead.
-                        val cancelled =
+                        val unconfirmed =
                             chat?.messages.orEmpty().filter {
                                 it.status == "cancelled" && it.returnedTo == null
                             }
-                        if (cancelled.isNotEmpty()) {
-                            TextButton({ cancelledExpanded = !cancelledExpanded }) {
-                                Text("Messages annulés (${cancelled.size})")
+                        if (unconfirmed.isNotEmpty()) {
+                            TextButton({ unconfirmedExpanded = !unconfirmedExpanded }) {
+                                Text("Livraison non confirmée (${unconfirmed.size})")
                             }
-                            if (cancelledExpanded)
+                            if (unconfirmedExpanded)
                                 Column(
                                     Modifier.heightIn(max = 200.dp)
                                         .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 12.dp)
                                 ) {
-                                    cancelled.forEach { message ->
-                                        Text(message.text)
+                                    Text(
+                                        "L’agent a peut-être déjà lu ces messages. Renvoyer ajoute une copie avec ses fichiers à la file. Ignorer masque l’avis pour tout le monde.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    for (message in unconfirmed) {
+                                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                                        if (message.text.isNotBlank()) Text(message.text)
+                                        if (message.requiresPlanApproval == true)
+                                            Text(
+                                                "Vérifiez le plan actuel avant de l’approuver à nouveau."
+                                            )
+                                        if (message.attachments.isNotEmpty())
+                                            MessageAttachments(
+                                                vm,
+                                                message.attachments,
+                                                alignment = Alignment.Start,
+                                            )
                                         if (!readOnly)
-                                            TextButton({
-                                                composer.setTextAndPlaceCursorAtEnd(message.text)
-                                                attachments =
-                                                    message.attachments.map { DraftAttachment(it) }
-                                                cancelledExpanded = false
-                                            }) {
-                                                Text("Copier dans le message")
+                                            Row {
+                                                fun resolve(resend: Boolean) {
+                                                    vm.perform {
+                                                        api.resolveChatDelivery(
+                                                            ResolveChatDeliveryInput(
+                                                                message.chatId,
+                                                                message.id,
+                                                                resend,
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                                if (
+                                                    message.questionId == null &&
+                                                        message.requiresPlanApproval != true
+                                                )
+                                                    TextButton(
+                                                        { resolve(true) },
+                                                        enabled = !state.busy,
+                                                    ) {
+                                                        Text("Renvoyer")
+                                                    }
+                                                TextButton(
+                                                    { resolve(false) },
+                                                    enabled = !state.busy,
+                                                ) {
+                                                    Text("Ignorer")
+                                                }
                                             }
                                     }
                                 }
                         }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
-                            if (live.catchingUp && id != null) {
+                            if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
                                 LazyColumn(
                                     Modifier.fillMaxSize()
-                                        .historyVisibility(positionReady)
+                                        // A conversation just created has no reading position to
+                                        // restore: it shows its first message rising at once.
+                                        .historyVisibility(positionReady || handedOff)
+                                        .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
                                         .historyFollowGesture(followGesture),
                                     state = listState,
                                     overscrollEffect = rememberHistoryOverscroll(),
-                                    contentPadding = PaddingValues(16.dp),
-                                    // A short history sits above the composer, so older pages
-                                    // appear above it.
-                                    verticalArrangement =
-                                        Arrangement.spacedBy(
-                                            12.dp,
-                                            if (id == null) Alignment.Top else Alignment.Bottom,
+                                    // The indicator's row comes last: its spacing is part of
+                                    // the bottom padding, so adding or removing it moves nothing.
+                                    contentPadding =
+                                        PaddingValues(
+                                            start = 16.dp,
+                                            top = 16.dp,
+                                            end = 16.dp,
+                                            bottom =
+                                                if (workingRow && (id != null || launching)) 4.dp
+                                                else 16.dp,
                                         ),
+                                    // As on the web, a short conversation starts at the top,
+                                    // where its reply is written.
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(12.dp, Alignment.Top),
                                 ) {
-                                    if (id == null)
+                                    if (id == null && !launching)
                                         item(key = "new-conversation") {
                                             NewConversationIntro(
                                                 // Members start conversations only with the
@@ -1508,52 +1682,73 @@ internal fun ChatPage(
                                                 chooseProject = { project = it },
                                             )
                                         }
-                                    items(timeline, key = { it.key }) {
-                                        CompositionLocalProvider(
-                                            LocalOpenSubagent provides openSubagent,
-                                            LocalSideQuestions provides sideActions,
-                                            LocalLiveWait provides
-                                                chat?.let {
-                                                    LiveWait(
-                                                        liveWakeup(it),
-                                                        it.paused,
-                                                        pauseWait,
-                                                        settled = it.run?.status == "succeeded",
-                                                        busy = state.busy,
-                                                        openRun = openRun,
-                                                        openChat = openChat,
-                                                    )
-                                                },
-                                        ) {
-                                            TimelineRow(
-                                                vm,
-                                                it,
-                                                chat?.agentName ?: "Cairn",
-                                                rendering,
-                                                hideRunning = chat?.run?.status == "running",
-                                                active = active,
-                                                livePlan = livePlan,
-                                                implement =
-                                                    if (it.key == implementable)
-                                                        ({ implementPlan(it) })
+                                    items(timeline, key = { messageKey(it) }) {
+                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
+                                            CompositionLocalProvider(
+                                                LocalOpenSubagent provides openSubagent,
+                                                LocalSideQuestions provides sideActions,
+                                                LocalMessageFiles provides
+                                                    if (it.message || it.proposal) messageFiles
                                                     else null,
-                                                canImplement =
-                                                    !readOnly &&
-                                                        !state.busy &&
-                                                        !active &&
-                                                        pending.isEmpty() &&
-                                                        delivery.sending.isEmpty() &&
-                                                        editing == null &&
-                                                        draft.isBlank() &&
-                                                        attachments.isEmpty() &&
-                                                        rejected.isEmpty(),
-                                            )
+                                                LocalLiveWait provides
+                                                    chat?.let {
+                                                        LiveWait(
+                                                            liveWakeup(it),
+                                                            it.paused,
+                                                            pauseWait,
+                                                            settled =
+                                                                it.execution?.status == "succeeded",
+                                                            busy = state.busy,
+                                                            openChat = openChat,
+                                                            resume = it.waitResume,
+                                                            resumeWait =
+                                                                resumeWait.takeUnless { readOnly },
+                                                        )
+                                                    },
+                                            ) {
+                                                TimelineRow(
+                                                    vm,
+                                                    it,
+                                                    chat?.agentName ?: "Cairn",
+                                                    rendering,
+                                                    hideRunning =
+                                                        chat?.execution?.status == "running",
+                                                    active = active,
+                                                    livePlan = livePlan,
+                                                    implement =
+                                                        if (it.key == implementable)
+                                                            ({ implementPlan(it) })
+                                                        else null,
+                                                    canImplement =
+                                                        !readOnly &&
+                                                            !state.busy &&
+                                                            !active &&
+                                                            pending.isEmpty() &&
+                                                            delivery.sending.isEmpty() &&
+                                                            editing == null &&
+                                                            draft.isBlank() &&
+                                                            attachments.isEmpty() &&
+                                                            rejected.isEmpty(),
+                                                )
+                                                if (it.message && it.card != null && chat != null) {
+                                                    MessageActions(
+                                                        it.card,
+                                                        canUseAgent(
+                                                            state.usableAgents,
+                                                            chat.agentId,
+                                                        ) && chat.lifecycle == "active",
+                                                    ) { source ->
+                                                        point = source
+                                                        forking = true
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     chat
                                         ?.takeIf { quota != null || it.codingAgentSwitch != null }
                                         ?.let { currentChat ->
-                                            item(key = "quota:${chat?.run?.id}") {
+                                            item(key = "quota:${currentChat.id}") {
                                                 ChatQuotaRecovery(
                                                     vm,
                                                     currentChat,
@@ -1566,10 +1761,10 @@ internal fun ChatPage(
                                                     resume = {
                                                         chat?.let { current ->
                                                             vm.perform {
-                                                                val run = current.run
+                                                                val execution = current.execution
                                                                 if (
-                                                                    run != null &&
-                                                                        run.status in
+                                                                    execution != null &&
+                                                                        execution.status in
                                                                             setOf(
                                                                                 "failed",
                                                                                 "interrupted",
@@ -1577,16 +1772,18 @@ internal fun ChatPage(
                                                                             )
                                                                 ) {
                                                                     val savedAgent =
-                                                                        run.snapshot?.agent
+                                                                        execution.snapshot?.agent
                                                                     val selection =
                                                                         if (
-                                                                            run.resumeAvailable &&
+                                                                            execution
+                                                                                .resumeAvailable &&
                                                                                 savedAgent !=
                                                                                     null &&
                                                                                 chosenProvider ==
                                                                                     savedAgent
                                                                                         .provider &&
-                                                                                !run.chatExecution
+                                                                                !execution
+                                                                                    .chatExecution
                                                                                     ?.messageId
                                                                                     .isNullOrBlank()
                                                                         ) {
@@ -1678,9 +1875,9 @@ internal fun ChatPage(
                                                                     api.resumeChat(
                                                                         ResumeChatInput(
                                                                             chatId = current.id,
-                                                                            runId = run.id,
                                                                             turnId =
-                                                                                run.chatExecution
+                                                                                execution
+                                                                                    .chatExecution
                                                                                     ?.messageId,
                                                                             selection = selection,
                                                                         )
@@ -1700,7 +1897,7 @@ internal fun ChatPage(
                                             }
                                         }
                                     if (!active && delivery.sending.isEmpty() && !live.catchingUp)
-                                        chat?.run?.outcome?.let { outcome ->
+                                        chat?.execution?.outcome?.let { outcome ->
                                             item(
                                                 key =
                                                     "outcome:${outcome.messageId}:${outcome.reportedAt}"
@@ -1708,9 +1905,11 @@ internal fun ChatPage(
                                                 CompletionEvidence(outcome, chat.agentName)
                                             }
                                         }
-                                    items(delivery.sending, key = { "sending:${it.message.id}" }) {
-                                        sending ->
-                                        Column {
+                                    items(
+                                        delivery.sending,
+                                        key = { "message:${it.message.id}" },
+                                    ) { sending ->
+                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
                                             MessageRow(
                                                 vm,
                                                 user = true,
@@ -1723,46 +1922,70 @@ internal fun ChatPage(
                                                 chat?.agentName ?: "Cairn",
                                                 planRequest = sending.message.plan == true,
                                             )
-                                            Text(
-                                                sending.label,
-                                                Modifier.align(Alignment.End).padding(end = 16.dp),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
+                                            if (sending.label.isNotEmpty())
+                                                Text(
+                                                    sending.label,
+                                                    Modifier.align(Alignment.End)
+                                                        .padding(end = 16.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color =
+                                                        MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
                                         }
                                     }
                                     if (chat?.exclusiveSuspended == true)
                                         item(key = "exclusive-suspended") {
                                             Text(
-                                                "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.run?.suspendedByExclusive?.reason.orEmpty()}",
+                                                "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.execution?.suspendedByExclusive?.reason.orEmpty()}",
                                                 color = signal.warning,
                                             )
                                         }
-                                    else if (showWorkingIndicator && working != null)
+                                    else if (workingRow && (id != null || launching))
                                         item(key = "agent-working") {
-                                            WorkingIndicator(
-                                                working,
-                                                action =
-                                                    if (sideChat != null && sideStatus != null) {
-                                                        {
-                                                            SideQuestionButton(
-                                                                sideChat,
-                                                                side,
-                                                                sideButtonFocus,
-                                                                status = sideStatus,
-                                                            )
-                                                        }
-                                                    } else null,
-                                            )
+                                            // The indicator opens and closes its own height, so
+                                            // the conversation glides instead of jumping.
+                                            androidx.compose.animation.AnimatedVisibility(
+                                                showWorkingIndicator && shownStep != null,
+                                                enter =
+                                                    fadeIn(tween(200)) +
+                                                        expandVertically(tween(260)),
+                                                exit =
+                                                    fadeOut(tween(160)) +
+                                                        shrinkVertically(tween(260)),
+                                            ) {
+                                                shownStep?.let { step ->
+                                                    WorkingIndicator(
+                                                        step,
+                                                        quiet = quietWorking,
+                                                        action =
+                                                            if (
+                                                                sideChat != null &&
+                                                                    sideStatus != null
+                                                            ) {
+                                                                {
+                                                                    SideQuestionButton(
+                                                                        sideChat,
+                                                                        side,
+                                                                        sideButtonFocus,
+                                                                        status = sideStatus,
+                                                                    )
+                                                                }
+                                                            } else null,
+                                                    )
+                                                }
+                                            }
                                         }
                                 }
                                 HistoryStatus(
                                     live,
                                     listState,
                                     loadOlder,
-                                    (live.error ?: live.status).takeIf {
-                                        live.status != "En direct"
-                                    },
+                                    // A conversation opened on the message just sent shows
+                                    // the agent thinking, not its connection.
+                                    live.error
+                                        ?: live.status.takeIf {
+                                            it != "En direct" && !(handedOff && live.catchingUp)
+                                        },
                                 )
                                 HistoryBottomButton(listState, follow, "Derniers messages") {
                                     follow = true
@@ -1940,9 +2163,30 @@ internal fun ChatPage(
                                                 selection = inserted.selection
                                             }
                                         }
+                                    val lifecycle = LocalLifecycleOwner.current.lifecycle
+                                    LaunchedEffect(
+                                        lifecycle,
+                                        composerEnabled,
+                                        composerFocusRequest,
+                                    ) {
+                                        if (
+                                            id == null &&
+                                                composerEnabled &&
+                                                focusedComposerRequest != composerFocusRequest
+                                        ) {
+                                            // Wait for the outgoing screen or dialog to release
+                                            // focus.
+                                            lifecycle.withResumed {
+                                                if (composerFocus.requestFocus()) {
+                                                    focusedComposerRequest = composerFocusRequest
+                                                }
+                                            }
+                                        }
+                                    }
                                     BasicTextField(
                                         composer,
                                         Modifier.fillMaxWidth()
+                                            .focusRequester(composerFocus)
                                             // Images pasted or inserted from the keyboard join the
                                             // attachments.
                                             .contentReceiver { content ->
@@ -1971,7 +2215,7 @@ internal fun ChatPage(
                                             SkillMentionHighlight(skillNames, skillMentionStyle()),
                                         lineLimits =
                                             TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
-                                        enabled = !state.busy && !readOnly && !noAgent,
+                                        enabled = composerEnabled,
                                         decorator = { inner ->
                                             Box {
                                                 if (draft.isEmpty())
@@ -2108,7 +2352,7 @@ internal fun ChatPage(
                                                 send("queue")
                                             }
                                         if (
-                                            (chat?.run?.stoppable == true ||
+                                            (chat?.execution?.stoppable == true ||
                                                 chat?.wakeup != null) && (!hasDraft || readOnly)
                                         )
                                             RoundAction(
@@ -2217,21 +2461,89 @@ internal fun ChatPage(
                         }
                     } else side.unreachable(itemId, replyEventId)
                 }
-            if (newSession && chat != null)
-                Confirm(
-                    "Nouvelle session agent ?",
-                    "L’historique et les fichiers sont conservés. Votre prochain message utilisera une nouvelle session native.",
-                    state.busy,
-                    state.error,
-                    { newSession = false },
-                ) {
-                    vm.perform {
-                        api.restartChatSession(ConfirmChatInput(chatId = chat.id, confirm = true))
-                        newSession = false
-                    }
-                }
+            if (showLive && chat?.lifecycle == "active" && state.isOwner)
+                key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }
+            if (forking && chat != null && !readOnly) {
+                val points =
+                    remember(live.entries) {
+                        live.entries
+                            .asReversed()
+                            .filter { it.canForkHere() }
+                            .map { card ->
+                                val speaker = if (card.userMessage) "Vous" else "Agent"
+                                val preview = card.messageText().take(80).ifBlank { "Pièce jointe" }
+                                card.source to "$speaker · $preview"
+                            }
+                    }
+                var expanded by remember { mutableStateOf(false) }
+                val request = remember(point) { UUID.randomUUID().toString() }
+                AlertDialog(
+                    onDismissRequest = { if (!state.busy) forking = false },
+                    title = { Text("Forker la conversation") },
+                    text = {
+                        Column {
+                            Text(
+                                "Copier les messages livrés et les réponses terminées avec le même agent et le même projet. La session et l’espace de travail seront neufs, avec les réglages de l’agent. Les fichiers et les tâches restent ici."
+                            )
+                            Text("Copier jusqu’au message")
+                            Box {
+                                TextButton({ expanded = true }, enabled = !state.busy) {
+                                    Text(
+                                        points.find { it.first == point }?.second
+                                            ?: "Dernier message"
+                                    )
+                                }
+                                DropdownMenu(expanded, { expanded = false }) {
+                                    DropdownMenuItem(
+                                        { Text("Dernier message") },
+                                        {
+                                            point = null
+                                            expanded = false
+                                        },
+                                    )
+                                    points.forEach { (source, label) ->
+                                        DropdownMenuItem(
+                                            { Text(label) },
+                                            {
+                                                point = source
+                                                expanded = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            if (!state.error.isNullOrBlank())
+                                Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton({ forking = false }, enabled = !state.busy) { Text("Annuler") }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            {
+                                vm.perform {
+                                    val fork =
+                                        api.forkChat(
+                                            ForkChatInput(
+                                                chatId = chat.id,
+                                                eventId = point,
+                                                requestId = request,
+                                            )
+                                        )
+                                    forking = false
+                                    openChat(fork.id)
+                                }
+                            },
+                            enabled = !state.busy,
+                        ) {
+                            Text("Forker")
+                        }
+                    },
+                )
+            }
             if (renaming && chat != null)
                 ConversationRename(chat.title, state.busy, state.error, { renaming = false }) {
                     title,
@@ -2276,7 +2588,7 @@ internal fun ChatPage(
             if (stopping && chat != null)
                 Confirm(
                     "Arrêter l’agent ?",
-                    "La conversation sera mise en pause. Le travail déjà effectué sera conservé.",
+                    "La conversation sera mise en pause et toutes ses tâches déléguées en cours seront arrêtées. Le travail déjà effectué sera conservé.",
                     state.busy,
                     state.error,
                     { stopping = false },
@@ -2341,5 +2653,190 @@ internal fun OpeningOutline(status: String, modifier: Modifier = Modifier) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
+    }
+}
+
+/** New rows of a conversation ease in; rows already shown never move or fade. */
+private val arrivalFade = tween<Float>(240, easing = FastOutSlowInEasing)
+
+private const val FIRST_MESSAGE_HANDOFF_MS = 5000L
+
+/**
+ * A new conversation rises as one, its first message and the agent thinking under it, from the
+ * composer to the top, where the reply is written.
+ */
+private fun Modifier.firstMessageRise(list: LazyListState, progress: () -> Float) = graphicsLayer {
+    val amount = progress()
+    if (amount > 0f) {
+        val info = list.layoutInfo
+        val bottom = info.visibleItemsInfo.lastOrNull()?.let { it.offset + it.size } ?: 0
+        translationY = (info.viewportEndOffset - bottom).coerceAtLeast(0) * amount
+        alpha = 1f - 0.5f * amount
+    }
+}
+
+@Composable
+internal fun ConversationTechnicalDetailsSection(execution: ConversationExecution) {
+    var expanded by rememberSaveable(execution.chatId) { mutableStateOf(false) }
+    TextButton(
+        onClick = { expanded = !expanded },
+        modifier = Modifier.testTag("conversation-technical-details-toggle"),
+        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+    ) {
+        Text("Détails techniques")
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            CairnIcons.Down,
+            contentDescription = if (expanded) "Masquer" else "Afficher",
+            modifier =
+                Modifier.size(18.dp).graphicsLayer { rotationZ = if (expanded) 180f else 0f },
+        )
+    }
+    if (!expanded) return
+
+    val accessSummary =
+        execution.snapshot?.agent?.let { snapshotAgent ->
+            buildList {
+                    add(snapshotAgent.access.sandbox)
+                    if (execution.isolated) add("isolé")
+                    if (snapshotAgent.timeoutMinutes > 0)
+                        add("${snapshotAgent.timeoutMinutes} min max")
+                }
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+        } ?: if (execution.isolated) "Espace isolé" else ""
+
+    val revisions =
+        execution.workspaces.mapNotNull { workspace ->
+            val revision = workspace.revision?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val projectName =
+                execution.snapshot?.projects?.find { it.id == workspace.projectId }?.name
+                    ?: workspace.projectId
+            projectName to revision.take(12)
+        }
+
+    val skills = execution.snapshot?.skills.orEmpty().map { it.name }.filter { it.isNotBlank() }
+
+    val usageEntries =
+        execution.usage.orEmpty().mapNotNull { (key, element) ->
+            val primitive = element as? JsonPrimitive ?: return@mapNotNull null
+            if (primitive.isString) return@mapNotNull null
+            val longValue = primitive.longOrNull
+            val doubleValue = primitive.doubleOrNull ?: return@mapNotNull null
+            if (doubleValue <= 0.0) return@mapNotNull null
+            val label = key.replace('_', ' ').replace('-', ' ')
+            val formatted =
+                if (longValue != null && longValue.toDouble() == doubleValue)
+                    java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(longValue)
+                else
+                    java.text.NumberFormat.getNumberInstance(java.util.Locale.US)
+                        .format(doubleValue)
+            label to formatted
+        }
+
+    Panel {
+        Column(
+            Modifier.fillMaxWidth().testTag("conversation-technical-details"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            execution.accountName
+                ?.takeIf { it.isNotBlank() }
+                ?.let { Text("Compte : $it", style = MaterialTheme.typography.bodySmall) }
+            Text("Durée : ${duration(execution)}", style = MaterialTheme.typography.bodySmall)
+            Text(
+                buildString {
+                    append("Créée : ${date(execution.createdAt)}")
+                    execution.startedAt?.let { append("\nDébut : ${date(it)}") }
+                    execution.finishedAt?.let { append("\nFin : ${date(it)}") }
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (accessSummary.isNotBlank())
+                Text("Exécution : $accessSummary", style = MaterialTheme.typography.bodySmall)
+            if (revisions.isNotEmpty()) {
+                Text(
+                    if (revisions.size == 1) "Commit de départ" else "Commits de départ",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                revisions.forEach { (projectName, revision) ->
+                    Code(if (revisions.size > 1) "$projectName · $revision" else revision)
+                }
+            }
+            if (skills.isNotEmpty())
+                Text(
+                    "Skills figés : ${skills.joinToString()}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            if (usageEntries.isNotEmpty()) {
+                Text("Usage", style = MaterialTheme.typography.labelMedium)
+                usageEntries.forEach { (label, value) ->
+                    Text("$label : $value", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            execution.workspace
+                ?.takeIf { it.isNotBlank() }
+                ?.let { workspace ->
+                    Text("Espace de travail", style = MaterialTheme.typography.labelMedium)
+                    Code(workspace)
+                }
+            Code("Conversation : ${execution.chatId}")
+            execution.sessionId
+                ?.takeIf { it.isNotBlank() }
+                ?.let { sessionId -> Code("Session : $sessionId") }
+        }
+    }
+}
+
+// A stopped draft settles on a later event than the last text snapshot.
+private fun TimelineCard.canForkHere(): Boolean =
+    when (val item = content) {
+        is build.cairn.contracts.TimelineContent.A -> true
+        is build.cairn.contracts.TimelineContent.B ->
+            item.state == "done" && source == revision && item.echo != true
+        else -> false
+    }
+
+@Composable
+private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val text = card.messageText()
+    val showFork = canFork && card.canForkHere()
+    if (text.isEmpty() && !showFork) return
+
+    CompositionLocalProvider(
+        LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
+        ) {
+            if (text.isNotEmpty()) {
+                var copied by remember(card.source) { mutableStateOf(false) }
+                if (copied)
+                    LaunchedEffect(Unit) {
+                        kotlinx.coroutines.delay(2000)
+                        copied = false
+                    }
+                ActionIcon(
+                    if (copied) "Message copié" else "Copier le message",
+                    if (copied) Icons.Default.Check else CairnIcons.Copy,
+                    compact = true,
+                ) {
+                    context
+                        .getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("Message", text))
+                    copied = true
+                }
+            }
+            if (showFork) {
+                ActionIcon(
+                    "Forker à partir de ce message",
+                    CairnIcons.Branch,
+                    compact = true,
+                ) {
+                    fork(card.source)
+                }
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Expensive diagnostics never own the controller liveness path.
 use super::super::capacity::NATIVE_CAPACITY_SAMPLE_PERIOD;
 use super::*;
-use crate::nodes::disk_capacity::StagingCapacity;
+use crate::nodes::disk_capacity::{STAGING_PRESSURE, StagingCapacity};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::unix::fs::MetadataExt,
@@ -12,8 +12,6 @@ const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
 
 const FOCUSED_DELIVERY_AGE: Duration = NATIVE_CAPACITY_SAMPLE_PERIOD.saturating_mul(3);
 const MAX_FOCUSED_SAMPLES: usize = 3;
-
-const STAGING_PRESSURE: &str = "controller staging filesystem capacity";
 
 fn controller_staging_capacity(
     state: &Path,
@@ -128,15 +126,8 @@ fn equal_exclusive_pool_usage(previous: &Value, current: &Value) -> bool {
 }
 
 fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
-    if !equal_report_fields(
-        &previous["diskGrowth"],
-        &current["diskGrowth"],
-        &["capturedAt"],
-    ) {
-        return false;
-    }
-    let previous = &previous["nativeDiskCapacity"];
-    let current = &current["nativeDiskCapacity"];
+    let previous = &previous["diskGrowth"];
+    let current = &current["diskGrowth"];
     current["stamp"].is_object()
         && current["retainedInventoryBusy"] != true
         && previous["stamp"]["bootId"] == current["stamp"]["bootId"]
@@ -144,12 +135,13 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
             previous,
             current,
             &[
+                "capturedAt",
                 "stamp",
                 "reclaimable",
                 "measuringReclaimable",
                 "canMeasureReclaimable",
                 "preparedWorkAttempts",
-                "unverifiedRetainedWorkspaces",
+                "reactiveGrowthAttempts",
                 "exclusivePoolUsage",
             ],
         )
@@ -158,8 +150,8 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
             &current["preparedWorkAttempts"],
         )
         && equal_attempt_membership(
-            &previous["unverifiedRetainedWorkspaces"],
-            &current["unverifiedRetainedWorkspaces"],
+            &previous["reactiveGrowthAttempts"],
+            &current["reactiveGrowthAttempts"],
         )
         && equal_exclusive_pool_usage(
             &previous["exclusivePoolUsage"],
@@ -176,8 +168,8 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
 }
 
 fn covers_proofs(current: &Value, previous: &Value) -> bool {
-    let current = &current["nativeDiskCapacity"]["reclaimable"];
-    previous["nativeDiskCapacity"]["reclaimable"]
+    let current = &current["diskGrowth"]["reclaimable"];
+    previous["diskGrowth"]["reclaimable"]
         .as_object()
         .is_some_and(|proofs| {
             proofs
@@ -192,7 +184,7 @@ impl Controller {
         // Include this controller's log epoch alongside cross-process writers.
         let log = self.log_lock.try_lock().ok()?;
         let disk = disk::independent_storage_generation(&self.state)?;
-        Some(format!("{disk}/{log}"))
+        Some(format!("{disk}/{}", log.epoch))
     }
 
     pub(super) async fn health(&self) -> Value {
@@ -214,7 +206,6 @@ impl Controller {
                 // The original stamp covers the equivalent capacity inputs
                 // and this proof set. Ordinary health always comes from latest.
                 latest["diskGrowth"] = focused["diskGrowth"].clone();
-                latest["nativeDiskCapacity"] = focused["nativeDiskCapacity"].clone();
             }
             sample
         };
@@ -222,12 +213,15 @@ impl Controller {
             Some((sampled, value)) => (value, Some(sampled.elapsed())),
             None => (json!({}), None),
         };
+        // Health remains available if an in-flight allocation owns capacity.
+        // Reactive requests require a fresh ownership check in that case too.
+        super::super::capacity::Capacity::filter_cached_reactive_requests(
+            &mut value,
+            self.capacity.try_lock().ok().as_deref(),
+        );
         let fresh = age.is_some_and(|age| age <= MAX_SAMPLE_AGE);
         value["status"] = if fresh { "ok" } else { "degraded" }.into();
         value["backend"] = "native".into();
-        value["nodeProtocol"] = 2.into();
-        value["environmentProtocol"] = 1.into();
-        value["diskRetirementProtocol"] = crate::storage::retirement::PROTOCOL.into();
         value["runtimeId"] = crate::nodes::component_runtime().into();
         value["dataRoot"] = json!(self.data);
         if let Ok(active) = self.active.try_lock() {
@@ -317,9 +311,6 @@ impl Controller {
             observation.reclaimable.clear();
             observation.observed_free_bytes = None;
             observation.retained_quota.clear();
-            observation.retained_workspace_attempts = None;
-            observation.unverified_retained_workspaces.clear();
-            observation.retained_workspace_inventory_truncated = false;
             observation.measuring_reclaimable = false;
             observation.can_measure_reclaimable = false;
             observation.reflink_pool = false;
@@ -337,9 +328,7 @@ impl Controller {
                 .reclaimable
                 .values()
                 .any(|proof| proof.bytes > 0);
-        let (disk_growth, native_disk_capacity) =
-            crate::nodes::disk_capacity::split_report(observation)?;
-        let used = disk_growth["usedBytes"].as_u64().unwrap_or(0);
+        let used = observation.used_bytes;
         let usage = json!({
             "memoryMiB": 0, "diskMiB": used.div_ceil(disk::MIB), "diskBytes": used,
         });
@@ -349,15 +338,13 @@ impl Controller {
             "nativeMode": self.mode.lock().await.clone(),
             "pool": { "capacity": budget["slots"] },
             "sharedResources": true,
-            "exclusiveReservations": true,
             "budget": budget,
             "usage": usage,
             "pressure": staging.is_some_and(|capacity| {
                 !capacity.shares_pool
                     && (capacity.headroom_bytes <= disk::METADATA_RESERVE || capacity.free_inodes == 0)
             }).then_some(STAGING_PRESSURE),
-            "diskGrowth": disk_growth,
-            "nativeDiskCapacity": native_disk_capacity,
+            "diskGrowth": observation,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
         });
@@ -391,74 +378,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn legacy_host_health_probe_omits_the_opt_in_workspace_inventory() {
-        use axum::{body::Body, extract::State, http::Request};
-
-        let (_root, controller) = super::super::tests::fixture().await;
-        let owners = (0..1024)
-            .map(|_| (crate::config::id(), crate::config::id()))
-            .collect::<std::collections::HashMap<_, _>>();
-        let sampled = json!({
-            "nativeDiskCapacity": {
-                "observedFreeBytes": 32,
-                "retainedWorkspaceAttempts": owners,
-                "unverifiedRetainedWorkspaces": [],
-                "retainedWorkspaceInventoryTruncated": false,
-            },
-        });
-        controller.telemetry.0.lock().await.publish(sampled, false);
-
-        let probe = super::super::handler(
-            State(controller.clone()),
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-        // The already installed host script reads exactly this much before decoding.
-        let bytes = axum::body::to_bytes(probe.into_body(), 65_536)
-            .await
-            .unwrap();
-        let health: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(health["status"], "ok");
-        assert_eq!(health["runtimeId"], crate::nodes::component_runtime());
-        let capacity = health["nativeDiskCapacity"].as_object().unwrap();
-        assert_eq!(capacity["observedFreeBytes"], 32);
-        assert!(!capacity.contains_key("retainedWorkspaceAttempts"));
-
-        let detailed = super::super::handler(
-            State(controller),
-            Request::builder()
-                .uri("/health?nativeCapacity=1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-        let bytes = axum::body::to_bytes(detailed.into_body(), 1_000_000)
-            .await
-            .unwrap();
-        let health: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            health["nativeDiskCapacity"]["retainedWorkspaceAttempts"],
-            json!(owners)
-        );
-    }
-
-    #[tokio::test]
     async fn next_heartbeat_gets_focused_proofs_even_after_a_later_health_sample() {
         let (_root, controller) = super::super::tests::fixture().await;
         let report = |at, reclaimable| {
             json!({
-                "diskGrowth": { "capturedAt": at, "freeBytes": 100 },
-            "nativeMode": { "observedAt": at },
-                "nativeDiskCapacity": {
+                "nativeMode": { "observedAt": at },
+                "diskGrowth": {
+                    "capturedAt": at, "freeBytes": 100,
                     "stamp": { "bootId": "boot", "bootMs": at },
                     "independentStorageGeneration": "pool",
                     "preparedWorkAttempts": ["first", "second"],
-                    "unverifiedRetainedWorkspaces": ["uncertain-a", "uncertain-b"],
                     "exclusivePoolUsage": { "usablePoolBytes": 100, "matchedAttempts": ["first", "second"] },
                     "retainedQuota": { "old": { "attemptId": "a" }, "new": { "attemptId": "b" } },
                     "reclaimable": reclaimable,
@@ -472,10 +401,8 @@ mod tests {
             telemetry.publish(report(10, json!({ "old": old })), true);
             telemetry.publish(report(11, json!({ "old": old, "new": new })), true);
             let mut fewer_proofs = report(12, json!({ "new": new }));
-            fewer_proofs["nativeDiskCapacity"]["preparedWorkAttempts"] = json!(["second", "first"]);
-            fewer_proofs["nativeDiskCapacity"]["unverifiedRetainedWorkspaces"] =
-                json!(["uncertain-b", "uncertain-a"]);
-            fewer_proofs["nativeDiskCapacity"]["exclusivePoolUsage"]["matchedAttempts"] =
+            fewer_proofs["diskGrowth"]["preparedWorkAttempts"] = json!(["second", "first"]);
+            fewer_proofs["diskGrowth"]["exclusivePoolUsage"]["matchedAttempts"] =
                 json!(["second", "first"]);
             telemetry.publish(fewer_proofs, true);
         }
@@ -494,7 +421,7 @@ mod tests {
         assert_eq!(sample["diskGrowth"]["capturedAt"], 11);
         assert_eq!(sample["nativeMode"]["observedAt"], 12);
         assert_eq!(
-            sample["nativeDiskCapacity"]["reclaimable"],
+            sample["diskGrowth"]["reclaimable"],
             json!({ "old": old, "new": new })
         );
         assert_eq!(
@@ -503,7 +430,7 @@ mod tests {
         );
 
         let mut newer = report(14, json!({ "new": new }));
-        newer["nativeDiskCapacity"]["retainedQuota"]["old"]["attemptId"] = "replacement".into();
+        newer["diskGrowth"]["retainedQuota"]["old"]["attemptId"] = "replacement".into();
         {
             let mut telemetry = controller.telemetry.0.lock().await;
             telemetry.publish(report(13, json!({ "old": old, "new": new })), true);
@@ -528,7 +455,7 @@ mod tests {
             let mut telemetry = controller.telemetry.0.lock().await;
             telemetry.publish(report(17, json!({ "old": old, "new": new })), true);
             let mut staging_changed = report(18, json!({ "new": new }));
-            staging_changed["nativeDiskCapacity"]["staging"]["freeInodes"] = 32.into();
+            staging_changed["diskGrowth"]["staging"]["freeInodes"] = 32.into();
             telemetry.publish(staging_changed, true);
         }
         assert_eq!(
@@ -591,7 +518,6 @@ mod tests {
             policy: storage::policy::Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..Default::default()
             },
         };
         let (fresh, _) =
@@ -651,13 +577,12 @@ mod tests {
             let (_root, controller) = super::super::tests::fixture().await;
             let run = crate::config::id();
             let root = workspace::directory(&controller.state, &run).unwrap();
-            let journal = storage::environment::directory(&controller.state, &run)
-                .unwrap()
-                .join("lazy");
+            let directory = storage::environment::directory(&controller.state, &run).unwrap();
             std::fs::create_dir_all(&root).unwrap();
-            std::fs::create_dir_all(&journal).unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("directory.json"), b"{}").unwrap();
             std::fs::write(
-                journal.join("capacity.json"),
+                directory.join("capacity.json"),
                 serde_json::to_vec(&json!({ "workspaceBytes": disk::MIB })).unwrap(),
             )
             .unwrap();
@@ -954,7 +879,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value["status"], "degraded");
-        assert_eq!(value["nodeProtocol"], 2);
         assert_eq!(value["runtimeId"], crate::nodes::component_runtime());
         assert_eq!(value["activeRuns"], 0);
     }
@@ -966,7 +890,7 @@ mod tests {
         let value = tokio::time::timeout(Duration::from_secs(1), controller.health())
             .await
             .unwrap();
-        assert_eq!(value["nodeProtocol"], 2);
+        assert_eq!(value["runtimeId"], crate::nodes::component_runtime());
         assert_eq!(value["status"], "degraded");
         assert!(value["activeRuns"].is_null());
     }
@@ -1046,6 +970,6 @@ mod tests {
         let value = controller.health().await;
         assert_eq!(value["status"], "degraded");
         assert_eq!(value["pool"]["capacity"], 3);
-        assert_eq!(value["nodeProtocol"], 2);
+        assert_eq!(value["runtimeId"], crate::nodes::component_runtime());
     }
 }

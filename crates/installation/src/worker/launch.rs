@@ -1,10 +1,13 @@
 use super::{
     Admission,
     checkpoint::{
-        Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
+        Checkpoint, NativeResume, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
         antigravity_execution_id,
     },
-    held::HELD_DEADLINE_CODE,
+    held::{
+        HELD_DEADLINE_CODE, OBSERVATION_HANDED_OFF, OBSERVATION_STOPPED, ObservationRequest,
+        ObservationRetry,
+    },
     output,
 };
 use crate::{
@@ -43,7 +46,6 @@ use tracing::Instrument;
 /// Exit code reported for processes the worker had to stop.
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
-const HISTORY_LIMIT: usize = 16_000;
 
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
@@ -59,7 +61,7 @@ pub(super) async fn execute(
     existing: bool,
     sensitive: &History,
 ) -> Result<()> {
-    let span = tracing::info_span!(target: "cairn_performance", "agent_execution", run_id = text(run, "id"));
+    let span = tracing::info_span!(target: "cairn_performance", "agent_execution", run_id = text(run, "chatId"));
     Box::pin(execute_inner(
         s, run, admission, cancel, checkpoint, existing, sensitive,
     ))
@@ -76,15 +78,8 @@ async fn execute_inner(
     existing: bool,
     sensitive: &History,
 ) -> Result<()> {
-    let id = text(run, "id").to_owned();
+    let id = text(run, "chatId").to_owned();
     if !run["environmentExpiredAt"].is_null() {
-        if !s.config.runner_url.is_empty() {
-            crate::conversation_deletion::ensure_local_retirement_protocol(s)
-                .await
-                .map_err(|error| {
-                    Error::unavailable(format!("{} {}", placement::NO_CAPACITY, error.message))
-                })?;
-        }
         crate::conversation_deletion::retired::mark_manager_namespace(s, &id).await?;
     }
     let mut timing = Operation::new("agent_prepare", &id, "mark_running");
@@ -111,41 +106,58 @@ async fn execute_inner(
     let result = async {
         execution.mark_running().await?;
         timing.next("access");
-        execution.refresh_access().await?;
-        let staged = execution.resolve_backend(existing).await?;
-        timing.next("workspace");
-        let mut workspace = execution.prepare(existing, staged).await?;
+        let mut workspace = execution.prepare_workspace(existing, &mut timing).await?;
         timing.next("session_lookup");
         let mut resume = execution.resume_session(&workspace).await?;
         timing.finish();
         let mut log_total = 0;
+        let mut replacing_account = false;
+        let mut window = ResumeWindow::default();
         loop {
-            match Box::pin(execution.attempt(&mut workspace, resume.as_deref(), &mut log_total))
-                .await?
-            {
+            let next = Box::pin(execution.attempt(
+                &mut workspace,
+                resume.as_deref(),
+                &mut log_total,
+                replacing_account,
+                &mut window,
+            ))
+            .await?;
+            match next {
+                Attempt::Reprepare => {
+                    execution.discard_preparation().await?;
+                    if execution.retained {
+                        execution.prepare_retained_workspace(&mut workspace).await?;
+                    } else {
+                        let mut retry = Operation::new("agent_prepare", &execution.id, "access");
+                        workspace = execution.prepare_workspace(true, &mut retry).await?;
+                        retry.finish();
+                    }
+                }
                 Attempt::Finished => return Ok(()),
-                Attempt::Held => {
-                    if !Box::pin(execution.wait_for_next_turn(&mut workspace)).await? {
+                Attempt::Held(native) => {
+                    // One receiver follows the environment through idle,
+                    // account selection, preparation and the next admission.
+                    window = ResumeWindow {
+                        native,
+                        ..ResumeWindow::default()
+                    };
+                    replacing_account = false;
+                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, &mut window.native))
+                        .await?
+                    {
                         return Ok(());
                     }
                     resume = execution.resume_session(&workspace).await?;
                 }
-                Attempt::Resume(session) => resume = Some(session),
+                Attempt::Resume(session) => {
+                    replacing_account = true;
+                    resume = Some(session);
+                }
             }
         }
     }
     .await;
-    if let Some((runner, _)) = execution.reservation.take() {
-        // No controller received this attempt: ownership did not reach its
-        // durable checkpoint, so preparation must release the reservation.
-        let revision = execution.admission_revision;
-        execution
-            .checkpoint
-            .decide(move |saved, db| {
-                placement::release_before_publication(db, &runner, &revision, saved)
-            })
-            .await?;
-    }
+    execution.release_reservation().await?;
     result
 }
 
@@ -166,9 +178,7 @@ async fn saved_session(
                 && allow_fresh_native_session
                 && crate::native::policy::native(&run["snapshot"]["agent"])
                 && run["nativeModeInterruption"].is_string()
-                && text(run, "sessionId").is_empty()
-                && (error.message == crate::coding_agent::SAVED_CODEX_SESSION_UNAVAILABLE
-                    || Provider::of_run(run)? != Provider::Codex) =>
+                && text(run, "sessionId").is_empty() =>
         {
             Ok(None)
         }
@@ -228,22 +238,93 @@ impl Workspace {
     }
 }
 
+#[derive(Clone)]
+struct NativeTurn {
+    runner: String,
+    maintenance: tokio::sync::watch::Receiver<()>,
+}
+
+impl NativeTurn {
+    fn draining(&self) -> bool {
+        self.maintenance.has_changed().unwrap_or(true)
+    }
+
+    async fn register(s: &Service, runner: &str) -> Self {
+        let (pause, maintenance) = tokio::sync::watch::channel(());
+        let mut turns = s.worker.native_turns.lock().await;
+        turns.retain(|_, turn| !turn.is_closed());
+        turns.insert(runner.to_owned(), pause);
+        Self {
+            runner: runner.to_owned(),
+            maintenance,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RelayControl {
+    native: Option<NativeTurn>,
+    retained_stop: Option<reqwest::RequestBuilder>,
+}
+
 struct Launch {
+    native: Option<NativeTurn>,
     binary: String,
     args: Vec<String>,
     prompt: String,
+    wait_input: Option<crate::chats::continuation::WaitInputAuthorization>,
 }
 
 #[derive(Default)]
 struct Exit {
+    // Successful completion still needs the controller receipt before
+    // maintenance may retire this generation.
+    native: Option<NativeTurn>,
     code: Option<i32>,
     timed_out: bool,
     exhausted: bool,
 }
 
+/// Last boundary crossed by this attempt. Only an unsubmitted turn can
+/// restart preparation, and a published reservation first needs its fence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchPhase {
+    Preparing,
+    Admitted,
+    Submitted,
+}
+
+/// One retained turn keeps the first node clock sample and the earliest
+/// quota cutoff, even when a profile save invalidates its workspace plan.
+#[derive(Default)]
+struct ResumeWindow {
+    // Keep the receiver through a discarded plan so maintenance cannot
+    // fall between an invalidated preparation and the next attempt.
+    native: Option<NativeTurn>,
+    clock: Option<(nodes::disk_capacity::PoolStamp, tokio::time::Instant)>,
+    quota_cutoff: Option<u64>,
+    quota_deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+struct NativeAdmission {
+    runner: String,
+    replacement: bool,
+    recovery_deadline: Option<i64>,
+}
+
+#[derive(Default)]
+struct RelayOptions {
+    paid_retry: bool,
+    manual_antigravity_resume: bool,
+    replacing_account: bool,
+}
+
 enum Attempt {
+    /// Authorization changed before the turn could reach a controller or provider.
+    Reprepare,
     Finished,
-    Held,
+    Held(Option<NativeTurn>),
     /// Usage ran out; continue the saved session, possibly on another account.
     Resume(String),
 }
@@ -260,8 +341,6 @@ struct RunnerPlan<'a> {
     id: &'a str,
     run_id: &'a str,
     resume_workspace: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    require_retained_workspace_attempt: Option<&'a str>,
     args: &'a [String],
     cwd: &'a Value,
     project_root: &'a Value,
@@ -278,15 +357,20 @@ struct RunnerPlan<'a> {
     storage: RunnerStorage<'a>,
     chat: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wait_input_authorization: Option<&'a crate::chats::continuation::WaitInputAuthorization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requires_project_archives: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     full_native_seed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_only: Option<bool>,
+    turn_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    environment_protocol: Option<u32>,
+    native_recovery_before_boot_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a str>,
+    native_recovery_boot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_resume_quota_required: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -316,7 +400,7 @@ impl Execution<'_> {
     /// so the expiry decision uses this authorized seed.
     async fn resolve_backend(&mut self, existing: bool) -> Result<Option<StagedWorkspace>> {
         let automatic = policy(&self.run["snapshot"]["agent"])["backend"] == "auto";
-        let fresh_environment = self.run["environmentState"] == "expired";
+        let fresh_environment = self.run["environmentExpired"] == true;
         if !automatic && !fresh_environment {
             return Ok(None);
         }
@@ -384,15 +468,6 @@ impl Execution<'_> {
             // Keep the selected backend, but never give recovery a node to contact.
             placement::release(self.s, &runner).await?;
             self.reservation = None;
-            if self
-                .checkpoint
-                .read(|checkpoint| checkpoint.required_native_workspace_node.is_some())
-                .await
-            {
-                return Err(Error::conflict(
-                    "The fresh session requires its original native workspace.",
-                ));
-            }
             if rebuild_workspace || staged.is_some() {
                 let revision = self.admission_revision.clone();
                 let id = self.id.clone();
@@ -474,6 +549,28 @@ impl Execution<'_> {
 
     async fn mark_running(&self) -> Result<()> {
         let s = self.s;
+        // A queue or direct resume can win the race with failure settlement
+        // and reuse the first message ID. Clear the old inbox before Running
+        // permits any new steering, even after a crash. Automatic retries
+        // retain their original claims and do not have a pending new turn.
+        if self.run["sessionId"].is_null()
+            && self
+                .checkpoint
+                .read(|saved| {
+                    saved.turn_pending == Some(true)
+                        && !saved.launched()
+                        && saved.native_execution(self.run)
+                })
+                .await
+        {
+            let inbox = self.directory.join("chat-input/messages.json");
+            match tokio::fs::remove_file(inbox).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
         let account_name = match self.account.as_ref() {
             Some(account) => {
                 serde_json::to_value(s.accounts.account(s, &account.account_id).await?.name)?
@@ -496,6 +593,9 @@ impl Execution<'_> {
             boundary: Some(json!({
                 "sideQuestions": null,
                 "sideQuestionsCompacting": null,
+                "providerBackgroundTasks": null,
+                "providerUnfinishedTools": null,
+                "providerTurnTerminal": null,
                 "sideQuestionsClosed": null,
             })),
             ..Default::default()
@@ -513,6 +613,7 @@ impl Execution<'_> {
         self.checkpoint
             .update_and_publish(
                 |state| {
+                    state.paused_native_turn = None;
                     state.capacity_retry_at = None;
                     state.provider_failed = None;
                 },
@@ -534,6 +635,117 @@ impl Execution<'_> {
         private_dir(&self.directory).await
     }
 
+    async fn release_reservation(&mut self) -> Result<()> {
+        if let Some((runner, _)) = self.reservation.take() {
+            // No controller received this attempt: ownership did not reach its
+            // durable checkpoint, so preparation must release the reservation.
+            let revision = self.admission_revision.clone();
+            self.checkpoint
+                .decide(move |saved, db| {
+                    placement::release_before_publication(db, &runner, &revision, saved)
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn can_reprepare(&self, error: &Error) -> bool {
+        error.stale_agent_revision && !self.stopping() && !self.checkpoint.expired()
+    }
+
+    async fn preparation_failure(&self, phase: LaunchPhase, error: Error) -> Result<Attempt> {
+        if phase == LaunchPhase::Submitted || !self.can_reprepare(&error) {
+            return Err(error);
+        }
+
+        if phase == LaunchPhase::Admitted {
+            // A remote node may already have copied the old plan and credentials.
+            // Reusing its attempt ID would reuse that preparation.
+            let current = self.s.store.run(&self.id).await?;
+            self.checkpoint.fence(self.s, &current).await?;
+            let retired = self
+                .checkpoint
+                .decide(|saved, _| {
+                    if saved.pending_native_cleanup().is_some()
+                        || saved.finalization_failure_attempt.is_some()
+                    {
+                        return Err(Error::conflict(saved.finalization_error().unwrap_or(
+                            "The previous workspace preparation could not be retired.",
+                        )));
+                    }
+
+                    // This candidate was fenced before dispatch. Carry the original
+                    // charge forward so a replacement can still prove a no-start.
+                    if let Some(paid) = saved.pending_paid_admission.as_ref()
+                        && saved.runner_id() == Some(paid.attempt.as_str())
+                    {
+                        if paid.controller {
+                            saved.controller_recovery_reservation = Some(paid.attempt.clone());
+                        }
+                        if paid.provider_cause.is_some() {
+                            saved.provider_retry_reservation = Some(paid.attempt.clone());
+                        }
+                    }
+                    saved
+                        .runner_id()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::conflict("Missing retired preparation identity."))
+                })
+                .await?;
+            // Final cleanup sees only the replacement's runner ID.
+            crate::conversation_deletion::retired::erase_plans(self.s, &[retired]).await?;
+        }
+        Ok(Attempt::Reprepare)
+    }
+
+    async fn discard_preparation(&mut self) -> Result<()> {
+        self.release_reservation().await?;
+        self.s.mcps.revoke_run(self.s, &self.id).await?;
+
+        let current = self.s.store.run(&self.id).await?;
+        crate::environment_expiration::require_admission_revision(
+            &current,
+            &self.admission_revision,
+        )?;
+        if crate::waits::execution_id(&current) != crate::waits::execution_id(self.run)
+            || !current["cancelRequestedAt"].is_null()
+            || nodes::run_agent(&current) != nodes::run_agent(self.run)
+        {
+            return Err(Error::conflict(
+                "Execution stopped or changed during preparation.",
+            ));
+        }
+        *self.run = current;
+        Ok(())
+    }
+
+    async fn prepare_workspace(
+        &mut self,
+        mut existing: bool,
+        timing: &mut Operation,
+    ) -> Result<Workspace> {
+        loop {
+            let result = async {
+                self.refresh_access().await?;
+                let staged = self.resolve_backend(existing).await?;
+                timing.next("workspace");
+                self.prepare(existing, staged).await
+            }
+            .await;
+            let Err(error) = &result else { return result };
+            if !self.can_reprepare(error) {
+                return result;
+            }
+
+            self.discard_preparation().await?;
+            timing.next("access");
+
+            // Restore a published seed, or start a fresh workspace generation
+            // if a fetch was interrupted before publication.
+            existing = true;
+        }
+    }
+
     /// Refuses grants reduced since the run was queued. The run keeps the grants it
     /// was queued with, except node grants: placement follows the current ones,
     /// including whether execution needs a VM.
@@ -553,9 +765,7 @@ impl Execution<'_> {
             .await?;
         nodes::require_node(&current)?;
         if !covers(&current, &self.run["snapshot"]["agent"]) {
-            return Err(Error::conflict(
-                "Agent access was reduced after this run was queued. Run the task again with the current policy.",
-            ));
+            return Err(Error::conflict(crate::agent_grants::ACCESS_REDUCED));
         }
         let saved = self.checkpoint.snapshot().await;
         if let Some(observation) = super::held::Observation::capture(self.run, &saved) {
@@ -582,10 +792,9 @@ impl Execution<'_> {
                 latest["snapshot"]["agent"]["access"]["nodes"] = nodes;
                 db.change_run(
                     &id,
-                    crate::runs::RunChanges {
-                        snapshot: Some(serde_json::from_value(latest["snapshot"].clone())?),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::snapshot(serde_json::from_value(
+                        latest["snapshot"].clone(),
+                    )?),
                 )?;
                 Ok(())
             })
@@ -659,7 +868,7 @@ impl Execution<'_> {
         crate::delegation::authorize_async(s, self.run).await?;
         credentials.authorize(s).await?;
         authorization.recheck().await?;
-        if !execution::uses_vm(self.run, &s.config) && self.run["environmentState"] == "expired" {
+        if !execution::uses_vm(self.run, &s.config) && self.run["environmentExpired"] == true {
             let id = self.id.clone();
             let revision = self.admission_revision.clone();
             self.checkpoint
@@ -683,7 +892,7 @@ impl Execution<'_> {
                                 ..Default::default()
                             },
                         )?;
-                        db.update_run_boundary(&id, &json!({ "environmentState":null }))
+                        db.update_run_boundary(&id, &json!({ "environmentExpired": false }))
                     },
                 )
                 .await?;
@@ -726,6 +935,7 @@ impl Execution<'_> {
         .await?;
         let authorization =
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        let mut seed = execution::UnpublishedSeed::default();
         let prepared = match saved.prepared() {
             Some(prepared) => {
                 let mut prepared = prepared.clone();
@@ -743,15 +953,27 @@ impl Execution<'_> {
             }
             None => {
                 let account_home = self.account.as_ref().map(|a| a.home.as_path());
-                execution::prepare_authorized(
-                    self.run,
+                let preparation_run =
+                    crate::delegation::snapshot::preparation_run(&s.store, self.run).await?;
+                match execution::prepare_authorized(
+                    &preparation_run,
                     &s.config,
                     &credentials,
                     account_home,
                     saved.generation.as_deref(),
                     &authorization,
+                    &mut seed,
                 )
-                .await?
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if error.stale_agent_revision {
+                            seed.discard(s, self.run).await?;
+                        }
+                        return Err(error);
+                    }
+                }
             }
         };
         let mut saved_prepared = prepared.clone();
@@ -761,7 +983,8 @@ impl Execution<'_> {
         let publication = authorization.clone();
         let id = self.id.clone();
         let revision = self.admission_revision.clone();
-        self.checkpoint
+        if let Err(error) = self
+            .checkpoint
             .update_and_publish(
                 |c| c.prepared = Some(Some(saved_prepared)),
                 move |db| {
@@ -772,7 +995,13 @@ impl Execution<'_> {
                     publication.authorize_in(db)
                 },
             )
-            .await?;
+            .await
+        {
+            if error.stale_agent_revision {
+                seed.discard(s, self.run).await?;
+            }
+            return Err(error);
+        }
         // Plugin credentials written into the run are masked wherever they appear.
         self.sensitive.extend(credentials.secrets.iter().cloned());
         authorization.recheck().await?;
@@ -836,34 +1065,20 @@ impl Execution<'_> {
         {
             return Ok(None);
         }
-        let (pending_startup, unconfirmed_antigravity_start, uncertain_retained_codex_start) = self
+        let (pending_startup, unconfirmed_antigravity_start) = self
             .checkpoint
             .read(|saved| {
-                let confirmed_retained_startup = saved.confirmed_retained_codex_startup(self.run);
-                let pending_startup = confirmed_retained_startup
-                    || saved.retries_antigravity_without_session(
-                        self.run["chatExecution"]["messageId"].as_str(),
-                    )
-                    || saved
-                        .retry_cause
-                        .as_ref()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|cause| cause.startup);
-                let uncertain_retained_codex_start = self.provider == Provider::Codex
-                    && saved.required_native_workspace_node.is_some()
-                    && !confirmed_retained_startup;
-                (
-                    pending_startup,
-                    saved.antigravity_start_unconfirmed(),
-                    uncertain_retained_codex_start,
-                )
+                let pending_startup = saved.retries_antigravity_without_session(
+                    self.run["chatExecution"]["messageId"].as_str(),
+                ) || saved
+                    .retry_cause
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|cause| cause.startup);
+                (pending_startup, saved.antigravity_start_unconfirmed())
             })
             .await;
-        // A retained launch may have contacted Codex without recording its session.
-        // Require an attempt-confirmed startup retry when the prior launch is still recorded.
-        let can_start_without_session =
-            !unconfirmed_antigravity_start && !uncertain_retained_codex_start;
-        if !self.run["sessionId"].is_string() && pending_startup && can_start_without_session {
+        if !self.run["sessionId"].is_string() && pending_startup && !unconfirmed_antigravity_start {
             // The adapter confirmed no new turn was submitted; preserve the same
             // prepared workspace and start the same turn without a session.
             return Ok(None);
@@ -873,7 +1088,7 @@ impl Execution<'_> {
             self.run,
             &workspace.state_home,
             workspace.cwd(),
-            can_start_without_session,
+            !unconfirmed_antigravity_start,
         )
         .await
         {
@@ -975,6 +1190,8 @@ impl Execution<'_> {
         workspace: &mut Workspace,
         resume: Option<&str>,
         log_total: &mut usize,
+        replacing_account: bool,
+        window: &mut ResumeWindow,
     ) -> Result<Attempt> {
         let s = self.s;
         self.attempt_id = crate::config::id();
@@ -995,7 +1212,11 @@ impl Execution<'_> {
             )
             .await?;
         }
-        workspace.authorization.recheck().await?;
+        if let Err(error) = workspace.authorization.recheck().await {
+            return self
+                .preparation_failure(LaunchPhase::Preparing, error)
+                .await;
+        }
         let output = workspace.output().to_owned();
         match tokio::fs::remove_file(&output).await {
             Ok(()) => {}
@@ -1015,9 +1236,11 @@ impl Execution<'_> {
             home,
         );
         let mut launch = Launch {
+            native: window.native.clone(),
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),
             prompt: self.prompt(resume).await?,
+            wait_input: None,
         };
         self.observation = match self.account.as_ref() {
             Some(account) => {
@@ -1033,6 +1256,15 @@ impl Execution<'_> {
             None => None,
         };
         let broker_result = match self.account.as_ref() {
+            Some(account) if self.retained && workspace.prepared["backend"] == "native" => {
+                broker::serve_retained_native(
+                    s,
+                    account,
+                    self.observation.as_ref().map(Observation::handle),
+                )
+                .await
+                .map(Some)
+            }
             Some(account) => match &self.observation {
                 Some(observation) => broker::serve_observed(s, account, observation.handle())
                     .await
@@ -1048,6 +1280,7 @@ impl Execution<'_> {
                 return Err(error);
             }
         };
+        let mut phase = LaunchPhase::Preparing;
         // Capture every result, including preparation/wait/reconcile failures,
         // before completing the account-scope and broker cleanup barrier.
         let result = async {
@@ -1061,16 +1294,28 @@ impl Execution<'_> {
             } else {
                 None
             };
+            if replacing_account {
+                // The replacement's route announcement belongs to the new attempt.
+                s.store
+                    .event(
+                        &self.id,
+                        &EventKind::Status,
+                        "Starting the replacement provider attempt",
+                        Some(json!({ "attempt": true })),
+                    )
+                    .await?;
+            }
             let chat = self.chat_plan(workspace, resume, &mut launch).await?;
             let paid_retry = chat["antigravityRetryAuthorized"] == true;
             let manual_antigravity_resume = chat["antigravityManualResume"] == true;
             workspace.authorization.recheck().await?;
             if workspace.isolated() {
                 if self.retained {
-                    self.resume_environment(workspace, chat, &mut launch)
+                    self.resume_environment(workspace, chat, &mut launch, window)
                         .await?;
+                    phase = LaunchPhase::Submitted;
                 } else {
-                    self.prepare_runner(workspace, resume, chat, &mut launch)
+                    self.prepare_runner(workspace, resume, chat, &mut launch, &mut phase)
                         .await?;
                 }
             }
@@ -1078,8 +1323,12 @@ impl Execution<'_> {
                 workspace,
                 launch,
                 log_total,
-                paid_retry,
-                manual_antigravity_resume,
+                &mut phase,
+                RelayOptions {
+                    paid_retry,
+                    manual_antigravity_resume,
+                    replacing_account,
+                },
             ))
             .await?;
             let receipt =
@@ -1157,6 +1406,13 @@ impl Execution<'_> {
                     }
                 })
                 .await?;
+            if self
+                .checkpoint
+                .read(RunCheckpoint::native_turn_paused)
+                .await
+            {
+                return Err(Error::unavailable("Native turn paused."));
+            }
             if exit.code != Some(0) && !exit.timed_out {
                 super::execution::reconcile(s, self.checkpoint, self.cancel).await?;
                 if let Some(code) = self.checkpoint.snapshot().await.terminal_code() {
@@ -1172,8 +1428,14 @@ impl Execution<'_> {
         }
         .await;
         self.close_account_output(auth_broker).await;
-        let exit = result?;
+        let mut exit = match result {
+            Ok(exit) => exit,
+            Err(error) => return self.preparation_failure(phase, error).await,
+        };
         let saved = self.checkpoint.snapshot().await;
+        if saved.terminal_disk_failure_in_budget.is_some() {
+            exit.exhausted = false;
+        }
         let retained_completion = self.retained_completion(&saved, &exit);
         #[cfg(feature = "worker-fixture-hooks")]
         if retained_completion.is_some() {
@@ -1197,6 +1459,28 @@ impl Execution<'_> {
         let session = s.store.run(&self.id).await?["sessionId"]
             .as_str()
             .map(str::to_owned);
+        if workspace.prepared["backend"] == "native"
+            && let Some(attempt) = saved.runner_id()
+        {
+            if exit.code != Some(0) {
+                let deadline = self
+                    .checkpoint
+                    .deadline()
+                    .into_iter()
+                    .chain(saved.held_environment.as_ref().map(|held| held.expires_at))
+                    .min();
+                super::held::settle_failed_native_turn_disk_activity(
+                    s,
+                    self.run,
+                    attempt,
+                    self.cancel,
+                    deadline,
+                )
+                .await;
+            } else if saved.held_environment.is_none() {
+                super::held::harvest_native_disk_activity(s, self.run, attempt).await;
+            }
+        }
         let stopped_by_controller =
             !self.cancel.is_cancelled() && !exit.timed_out && !exit.exhausted;
         let managed = matches!(
@@ -1223,6 +1507,9 @@ impl Execution<'_> {
             self.finish(workspace, &exit, &saved, session.is_some())
                 .await?;
             return Ok(Attempt::Finished);
+        }
+        if stopped_by_controller && saved.native_recovery_capacity_refused() {
+            return Err(Error::unavailable(saved.last_error().to_owned()));
         }
         let interrupted = exit.code == Some(crate::runner::CONTROLLER_INTERRUPTED);
         if managed && stopped_by_controller && interrupted && !saved.provider_failed() {
@@ -1257,18 +1544,29 @@ impl Execution<'_> {
             )));
         }
 
+        // Closing a managed environment returns zero even though the provider
+        // failed. Re-enter admission only after the normal cleanup fence.
+        if saved.confirmed_codex_quota() {
+            return Err(Error::conflict(saved.last_error()));
+        }
         if let Some(session) = session.as_ref()
             && self.may_switch_account(&exit)
         {
+            if saved.wait_launch_claimed(self.run) {
+                let account = self.account.as_ref().unwrap();
+                let model = text(&self.run["snapshot"]["agent"], "model");
+                s.accounts.exhausted(s, &account.account_id, model).await?;
+                return Err(Error::conflict(
+                    "Provider account exhausted before the wait continuation finished. Check its effects before repeating any work.",
+                ));
+            }
             if has_live_environment(&saved, self.retained, &workspace.env) {
                 // A failed provider turn must not implicitly replay jobs or
                 // resume a controller that account rotation would fence.
-                // A conversation continues with its next message (ADR-0091); a mission is resumed.
-                return Err(Error::conflict(if self.run["trigger"] == "chat" {
-                    "Provider account exhausted in a live environment. Background work will stop."
-                } else {
-                    "Provider account exhausted in a live environment. Background work will stop; resume explicitly with an available account."
-                }));
+                // A conversation continues with its next message (ADR-0091).
+                return Err(Error::conflict(
+                    "Provider account exhausted in a live environment. Background work will stop.",
+                ));
             }
             // This adapter has exited; its side questions cannot wait for a different
             // account, even though the run and turn remain running during the switch.
@@ -1291,7 +1589,7 @@ impl Execution<'_> {
         self.finish(workspace, &exit, &saved, session.is_some())
             .await?;
         if exit.code == Some(0) && saved.completed() && saved.held_environment.is_some() {
-            return Ok(Attempt::Held);
+            return Ok(Attempt::Held(exit.native));
         }
         Ok(Attempt::Finished)
     }
@@ -1311,14 +1609,8 @@ impl Execution<'_> {
                     .run(&id)?
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 let owner = crate::waits::Owner::for_run(db, &record)?;
-                let owner_id = if record["trigger"] == "chat" {
-                    db.conversation_for_run(&id)?.map(|chat| chat.id)
-                } else {
-                    Some(id.clone())
-                };
                 if owner.resumable(&record)
-                    && let Some(owner_id) = owner_id
-                    && crate::waits::observation(db, &owner_id, &record, now())?.is_some()
+                    && crate::waits::observation(db, &id, &record, now())?.is_some()
                 {
                     // Completion can become visible before the scheduler queues
                     // its continuation. Keep its original environment for that handoff.
@@ -1347,64 +1639,112 @@ impl Execution<'_> {
             .await
     }
 
-    async fn wait_for_next_turn(&mut self, workspace: &mut Workspace) -> Result<bool> {
+    async fn wait_for_next_turn(
+        &mut self,
+        workspace: &mut Workspace,
+        slot: &mut Option<NativeTurn>,
+    ) -> Result<bool> {
         let s = self.s;
-        let held = self
-            .checkpoint
-            .snapshot()
-            .await
+        let saved = self.checkpoint.snapshot().await;
+        let native = saved.native_execution(self.run);
+        let held = saved
             .held_environment
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
         s.worker.held.lock().await.insert(self.id.clone());
+        s.worker.resuming.lock().await.remove(&self.id);
         let checkpoint = self.checkpoint;
+        let cancel = self.cancel.clone();
+        let admission_revision = self.admission_revision.clone();
+        let expires_at = || {
+            checkpoint
+                .deadline()
+                .map_or(held.expires_at, |deadline| deadline.min(held.expires_at))
+        };
         let expired = || checkpoint.expired() || now() >= held.expires_at;
+        // An invalidated read has no outcome to settle. If the owner is
+        // already retiring, retain its shutdown or deadline disposition.
+        let retiring = |error: &Error| {
+            error.code.as_deref() == Some(OBSERVATION_STOPPED)
+                || (error.stale_agent_revision
+                    && (expired() || cancel.is_cancelled() || s.shutdown.is_cancelled()))
+        };
+        let mut disk_results_seen = Vec::new();
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
             }
             s.mcps.revoke_run(s, &self.id).await?;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
                     () = self.cancel.cancelled() => return Ok(HeldTurn::Close),
-                    () = s.shutdown.cancelled() => return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close }),
+                    () = super::held::wait_for_pause(
+                        s, slot.as_mut().map(|turn| &mut turn.maintenance),
+                    ) => return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close }),
                     _ = timer.tick() => {}
                 }
                 if expired() {
                     return Ok(HeldTurn::Expired);
                 }
                 let current = s.store.run(&self.id).await?;
-                if !current["cancelRequestedAt"].is_null() { return Ok(HeldTurn::Close); }
+                if !current["cancelRequestedAt"].is_null() {
+                    return Ok(HeldTurn::Close);
+                }
                 let run_id = self.id.clone();
-                s.store.read(move |db| crate::conversation_lifecycle::require_active_run(db, &run_id)).await?;
+                s.store
+                    .read(move |db| crate::conversation_lifecycle::require_active_run(db, &run_id))
+                    .await?;
                 *self.run = current;
                 let expected_execution = crate::waits::execution_id(self.run).clone();
+                let owner = super::held::Observation::for_held(self.run, &held);
+                let retry = ObservationRetry {
+                    owner: &owner,
+                    expires_at: expires_at(),
+                    cancel: &cancel,
+                    admission_revision: &admission_revision,
+                };
                 let refreshed = match self.refresh_access().await {
                     Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                         return Ok(HeldTurn::Expired);
                     }
                     Err(error) => Err(error),
                     Ok(()) => {
-                        if expired() { return Ok(HeldTurn::Expired); }
-                        let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot()).await;
-                        if expired() && observed.as_ref().err().is_none_or(super::held::observation_ended) {
+                        if expired() {
+                            return Ok(HeldTurn::Expired);
+                        }
+                        let observed = super::jobs::refresh_redacted(
+                            s,
+                            self.run,
+                            &self.sensitive.snapshot(),
+                            Some(&retry),
+                        )
+                        .await;
+                        if expired()
+                            && observed
+                                .as_ref()
+                                .err()
+                                .is_none_or(super::held::observation_ended)
+                        {
                             return Ok(HeldTurn::Expired);
                         }
                         observed
                     }
                 };
                 if let Err(error) = refreshed {
-                    if super::held::reported_control_failure(&error) {
-                        return Err(error);
+                    if retiring(&error) {
+                        return Ok(if expired() {
+                            HeldTurn::Expired
+                        } else {
+                            HeldTurn::Close
+                        });
                     }
-                    let current = s.store.run(&self.id).await?;
-                    if crate::waits::execution_id(&current) != &expected_execution
-                        && current["status"] == RunStatus::Queued
-                        && current["cancelRequestedAt"].is_null()
+                    if error.stale_agent_revision
+                        || self
+                            .held_observation_handed_off(&expected_execution, &error)
+                            .await?
                     {
-                        // A scheduler handoff invalidates the previous turn's
-                        // observation authority. Recheck the new selection on
-                        // the next tick instead of stopping its environment.
                         continue;
                     }
                     return Err(error);
@@ -1413,10 +1753,16 @@ impl Execution<'_> {
                     // The scheduler has queued a fresh turn. Keep the existing
                     // owner and lease; acquiring another placement would deadlock
                     // against our still-live environment.
-                    let saved = RunCheckpoint::load(&s.store, &self.id).await?
+                    let saved = RunCheckpoint::load(&s.store, &self.id)
+                        .await?
                         .ok_or_else(|| Error::conflict("Continuation checkpoint missing."))?;
-                    if saved.held_environment.as_ref().is_none_or(|value| value.attempt != held.attempt || value.generation != held.generation) {
+                    if saved.held_environment.as_ref().is_none_or(|value| {
+                        value.attempt != held.attempt || value.generation != held.generation
+                    }) {
                         return Err(Error::conflict("Continuation environment changed."));
+                    }
+                    if !s.worker.reserve_resume(s, &self.id).await? {
+                        continue;
                     }
                     self.checkpoint.adopt_continuation().await?;
                     let model = text(&self.run["snapshot"]["agent"], "model").to_owned();
@@ -1425,7 +1771,23 @@ impl Execution<'_> {
                         // owner stops its old environment and background work.
                         return Ok(HeldTurn::Close);
                     }
-                    match self.wait_for_account(&model).await {
+                    if workspace.prepared["backend"] == "native" {
+                        let owner = owner.clone();
+                        let revision = admission_revision.clone();
+                        let deadline = expires_at();
+                        self.checkpoint
+                            .decide(move |saved, db| {
+                                owner.authorize_current(db, Some(&revision))?;
+                                let deadline = saved
+                                    .native_resume
+                                    .and_then(NativeResume::preparing_until)
+                                    .map_or(deadline, |queued| queued.min(deadline));
+                                saved.native_resume = Some(NativeResume::Preparing { deadline });
+                                Ok(())
+                            })
+                            .await?;
+                    }
+                    match self.wait_for_account(&model, slot.as_ref()).await {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
                         }
@@ -1434,8 +1796,17 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
-                    if self.stopping() { return Ok(HeldTurn::Close); }
+                    if self.stopping() || slot.as_ref().is_some_and(NativeTurn::draining) {
+                        return Ok(HeldTurn::Close);
+                    }
                     match self.prepare_retained_turn(workspace).await {
+                        Err(error) if retiring(&error) => {
+                            return Ok(if expired() {
+                                HeldTurn::Expired
+                            } else {
+                                HeldTurn::Close
+                            });
+                        }
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
                         }
@@ -1448,19 +1819,57 @@ impl Execution<'_> {
                     return Ok(HeldTurn::Resume);
                 }
                 let id = self.id.clone();
-                let pending = s.store.read(move |db| {
-                    let jobs: i64 = db.0.query_row("SELECT count(*) FROM background_jobs WHERE run_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", [id], |row| row.get(0))?;
-                    Ok(jobs > 0)
-                }).await?;
-                let activity = super::held::request(s,self.run,&crate::background_jobs::protocol::Request::Activity { request_id: crate::config::id() }).await;
+                let (pending, recovering) = s
+                    .store
+                    .read(move |db| {
+                        Ok((
+                            super::jobs::has_pending_job(db, &id, None)?,
+                            super::jobs::has_recovering_job(db, &id)?,
+                        ))
+                    })
+                    .await?;
+                if recovering {
+                    // The node already received a settled receipt. Its guest may
+                    // be frozen at the shared disk reserve during classification.
+                    continue;
+                }
+                let activity = super::held::observe(
+                    s,
+                    self.run,
+                    &held.attempt,
+                    ObservationRequest::Activity,
+                    Some(&retry),
+                )
+                .await;
                 if expired()
-                    && (matches!(activity, Ok(crate::background_jobs::protocol::Event::Activity { .. }))
-                        || activity.as_ref().is_err_and(super::held::observation_ended))
+                    && (matches!(
+                        activity,
+                        Ok(crate::background_jobs::protocol::Event::Activity { .. })
+                    ) || activity.as_ref().is_err_and(super::held::observation_ended))
                 {
                     return Ok(HeldTurn::Expired);
                 }
-                match activity? {
-                    crate::background_jobs::protocol::Event::Activity { jobs, containers, .. } => {
+                match activity {
+                    Ok(crate::background_jobs::protocol::Event::Activity {
+                        jobs,
+                        containers,
+                        disk,
+                        ..
+                    }) => {
+                        if let Some(disk) = disk {
+                            let pending = disk.pending;
+                            super::held::record_disk_activity(
+                                s,
+                                &self.id,
+                                &held.attempt,
+                                &mut disk_results_seen,
+                                disk,
+                            )
+                            .await?;
+                            if pending {
+                                continue;
+                            }
+                        }
                         if !pending && !jobs && !containers {
                             if let Some(retirement) = self.close_idle_environment().await? {
                                 return Ok(retirement);
@@ -1468,11 +1877,40 @@ impl Execution<'_> {
                             s.worker.notify();
                         }
                     }
-                    crate::background_jobs::protocol::Event::Refused { message, .. } => return Err(Error::unavailable(message)),
-                    _ => return Err(Error::bad_gateway("Invalid environment activity observation.")),
+                    Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
+                        return Err(Error::unavailable(message));
+                    }
+                    Ok(_) => {
+                        return Err(Error::bad_gateway(
+                            "Invalid environment activity observation.",
+                        ));
+                    }
+                    Err(error) => {
+                        if retiring(&error) {
+                            return Ok(if expired() {
+                                HeldTurn::Expired
+                            } else {
+                                HeldTurn::Close
+                            });
+                        }
+                        if error.stale_agent_revision
+                            || error.code.as_deref() == Some(OBSERVATION_HANDED_OFF)
+                        {
+                            continue;
+                        }
+                        if super::held::observation_transport_failed(&error)
+                            && self
+                                .held_observation_handed_off(&expected_execution, &error)
+                                .await?
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 }
             }
-        }.await;
+        }
+        .await;
         if matches!(result, Ok(HeldTurn::Resume)) {
             s.worker.held.lock().await.remove(&self.id);
             return Ok(true);
@@ -1492,11 +1930,17 @@ impl Execution<'_> {
         } else {
             let attempt = held.attempt.clone();
             let generation = held.generation.clone();
+            let shutdown = s.shutdown.is_cancelled();
+            let until = expires_at();
+            let id = self.id.clone();
             self.checkpoint
-                .decide(move |state, _db| {
+                .decide(move |state, db| {
                     if state.held_environment.as_ref().is_some_and(|current| {
                         current.attempt == attempt && current.generation == generation
                     }) {
+                        if shutdown && native {
+                            state.remember_native_wake(db, &id, &attempt, until)?;
+                        }
                         state.closing_held_generation = Some(generation);
                     }
                     Ok(())
@@ -1514,6 +1958,16 @@ impl Execution<'_> {
                 .deadline()
                 .map_or(held.expires_at, |deadline| deadline.min(held.expires_at))
         });
+        if native {
+            tokio::join!(
+                super::jobs::harvest_retiring_native_jobs(s, self.run, &held.attempt),
+                async {
+                    if reached_deadline {
+                        super::held::harvest_native_disk_activity(s, self.run, &held.attempt).await;
+                    }
+                },
+            );
+        }
         let interruption = result
             .err()
             .or(early_failure)
@@ -1522,12 +1976,14 @@ impl Execution<'_> {
         let original_hold = held.clone();
         self.checkpoint
             .decide(move |state, db| {
-                super::jobs::unknown(
-                    db,
-                    &id,
-                    &original_hold.attempt,
-                    "Background supervision ended before job completion was confirmed.",
-                )?;
+                if !native {
+                    super::jobs::unknown(
+                        db,
+                        &id,
+                        &original_hold.attempt,
+                        "Background supervision ended before job completion was confirmed.",
+                    )?;
+                }
                 let Some(retiring) = state.held_environment.take() else {
                     // Idle closure released the hold before the helper request.
                     // A follow-up may already own the checkpoint now.
@@ -1575,19 +2031,52 @@ impl Execution<'_> {
         Ok(false)
     }
 
+    async fn held_observation_handed_off(
+        &self,
+        expected_execution: &Value,
+        error: &Error,
+    ) -> Result<bool> {
+        if super::held::reported_control_failure(error) {
+            return Ok(false);
+        }
+        // A scheduler handoff supersedes the old turn's observation authority.
+        let current = self.s.store.run(&self.id).await?;
+        Ok(crate::waits::execution_id(&current) != expected_execution
+            && current["status"] == RunStatus::Queued
+            && current["cancelRequestedAt"].is_null())
+    }
+
     async fn prepare_retained_turn(&mut self, workspace: &mut Workspace) -> Result<()> {
-        let s = self.s;
         self.mark_running().await?;
+        self.prepare_retained_workspace(workspace).await
+    }
+
+    async fn prepare_retained_workspace(&mut self, workspace: &mut Workspace) -> Result<()> {
+        loop {
+            let result = self.refresh_retained_workspace(workspace).await;
+            let Err(error) = &result else { return result };
+            if !self.can_reprepare(error) {
+                return result;
+            }
+
+            self.discard_preparation().await?;
+        }
+    }
+
+    async fn refresh_retained_workspace(&mut self, workspace: &mut Workspace) -> Result<()> {
         self.refresh_access().await?;
-        let authority =
-            crate::capabilities::plugin_packages::Authority::for_run(s, self.run).await?;
-        let credentials = crate::plugins::run_credentials::for_execution_authorized(
-            s,
-            self.run,
-            &crate::project_workspaces::catalog(self.run),
-            authority.clone(),
-        )
-        .await?;
+        let s = self.s;
+        let owner = super::held::Observation::capture(self.run, &self.checkpoint.snapshot().await)
+            .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
+        let (authorization, credentials) =
+            crate::plugins::run_credentials::Authorization::for_retained_turn(
+                s,
+                self.run,
+                &crate::project_workspaces::catalog(self.run),
+                owner,
+                self.admission_revision.clone(),
+            )
+            .await?;
         self.sensitive.extend(credentials.secrets.iter().cloned());
         let previous_files = execution::credential_files(&self.directory).await;
         if workspace.prepared["backend"] == "native"
@@ -1602,8 +2091,7 @@ impl Execution<'_> {
         }
         execution::run_credentials(&self.directory.join("home"), &self.directory, &credentials)
             .await?;
-        workspace.authorization =
-            crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        workspace.authorization = authorization;
         let home = self.prepare_state_home(&workspace.prepared).await?;
         workspace.env = self.environment(true, &home).await?;
         workspace.state_home = home;
@@ -1621,7 +2109,7 @@ impl Execution<'_> {
                 .env
                 .insert(key.clone(), value.as_str().unwrap_or("").into());
         }
-        Ok(())
+        workspace.authorization.recheck().await
     }
 }
 

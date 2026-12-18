@@ -45,9 +45,9 @@ async fn exercise(blocked: &'static str) {
                     }
                     let slots = if blocked == "budget" { 1 } else { 2 };
                     return Json(json!({
-                        "status": "ok", "backend": "native", "runtimeId": "fixture-version", "nodeProtocol": 2,
+                        "status": "ok", "backend": "native", "runtimeId": "fixture-version",
                         "dataRoot": data, "capabilities": {}, "pool": {"capacity": 2},
-                        "sharedResources": true, "exclusiveReservations": true,
+                        "sharedResources": true,
                         "budget": {"slots": slots, "limits": {"cpu": 2,"memoryMiB": 2048,"diskMiB": 4096}},
                         "nativeMode": {"mode": "protected", "generation": null,"status": "applied"},
                         "storagePolicy": {"generation": 1, "policy": {}},
@@ -77,7 +77,7 @@ async fn exercise(blocked: &'static str) {
                 if request.uri().path() == "/internal/nodes/heartbeat" {
                     let bytes = axum::body::to_bytes(request.into_body(), 100000).await.unwrap();
                     let report: Value = serde_json::from_slice(&bytes).unwrap();
-                    if report["nodeProtocol"] != 2 {
+                    if report["runtimeId"] != "fixture-version" {
                         version_errors.fetch_add(1, Ordering::SeqCst);
                         return axum::http::StatusCode::CONFLICT.into_response();
                     }

@@ -196,7 +196,7 @@ async fn run() -> Result<(), String> {
         Ok("false") | Err(_) => false,
         _ => return Err("CAIRN_BEACON_INSTALLATION_SUBDOMAINS must be true or false".into()),
     };
-    let hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
+    let mut hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
 
     let endpoint = env::var("CAIRN_BEACON_EMAIL_ENDPOINT")
         .unwrap_or_else(|_| "https://api.resend.com/emails".into());
@@ -205,6 +205,11 @@ async fn run() -> Result<(), String> {
         return Err("CAIRN_BEACON_EMAIL_ENDPOINT requires HTTPS outside development".into());
     }
 
+    if let Some(domain) = email_url.domain() {
+        hosts.reserve_service_host(domain);
+    }
+    let from = required("CAIRN_BEACON_EMAIL_FROM")?;
+    hosts.reserve_sender(&from);
     let sender = HttpEmailSender {
         client: Client::builder()
             .timeout(Duration::from_secs(10))
@@ -213,7 +218,7 @@ async fn run() -> Result<(), String> {
             .map_err(|_| "Could not configure email delivery")?,
         endpoint,
         key: required("CAIRN_BEACON_EMAIL_KEY")?,
-        from: required("CAIRN_BEACON_EMAIL_FROM")?,
+        from,
         origin: origin.clone(),
     };
 
@@ -263,7 +268,10 @@ async fn run() -> Result<(), String> {
             .filter(|value| !value.is_empty()),
     ) {
         (None, None) => None,
-        (Some(private), Some(subject)) => Some(WebPushSender::new(&private, subject)?),
+        (Some(private), Some(subject)) => {
+            hosts.reserve_endpoint(&subject);
+            Some(WebPushSender::new(&private, subject)?)
+        }
         _ => {
             return Err(
                 "Set both CAIRN_BEACON_VAPID_PRIVATE_KEY and CAIRN_BEACON_VAPID_SUBJECT".into(),
@@ -297,7 +305,27 @@ async fn run() -> Result<(), String> {
         } else {
             None
         };
-    let relay = Relay::default();
+    let mut relay = Relay::default();
+    if let Ok(value) = env::var("CAIRN_BEACON_WEBHOOK_KEY")
+        && !value.is_empty()
+    {
+        let mut key = [0; 32];
+        hex::decode_to_slice(value, &mut key).map_err(|_| "Invalid CAIRN_BEACON_WEBHOOK_KEY")?;
+        relay = relay.with_webhook_key(key);
+    }
+    let setting = |name| env::var(name).ok().filter(|value| !value.is_empty());
+    match (
+        setting("CAIRN_BEACON_LIVE_DOMAIN"),
+        setting("CAIRN_BEACON_LIVE_ORIGIN"),
+        setting("CAIRN_BEACON_LIVE_KEY"),
+    ) {
+        (None, None, None) => {}
+        (Some(domain), Some(control), Some(key)) => {
+            hosts.reserve_endpoint(&control);
+            relay = relay.with_live(&origin_url, &domain, &control, key)?;
+        }
+        _ => return Err("Configure all three Beacon Live settings or leave them empty".into()),
+    }
     relay.set_stun_url(
         env::var("CAIRN_BEACON_STUN_URL").unwrap_or(cairn_beacon::stun::url(&origin)?.to_owned()),
     )?;
@@ -308,6 +336,7 @@ async fn run() -> Result<(), String> {
             "0.0.0.0:3478".into()
         }
     });
+    hosts.reserve_endpoint(&format!("stun:{stun_address}"));
     let stun_socket = tokio::net::UdpSocket::bind(&stun_address)
         .await
         .map_err(|_| "Could not bind beacon STUN listener")?;
@@ -428,6 +457,21 @@ async fn run() -> Result<(), String> {
         }
     });
 
+    let webhook_pool = pool.clone();
+    let webhook_maintenance = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if cairn_beacon::cleanup_provider_webhooks(&webhook_pool)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Beacon webhook expiration cleanup failed");
+            }
+        }
+    });
+
     let maintenance = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -458,6 +502,7 @@ async fn run() -> Result<(), String> {
     .map_err(|_| "Beacon HTTP server stopped unexpectedly".to_owned());
     readiness_probe.abort();
     maintenance.abort();
+    webhook_maintenance.abort();
     stun.abort();
     result
 }

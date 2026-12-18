@@ -21,8 +21,6 @@
         "arch": "x86_64",
         "backend": "native",
         "kvm": false,
-        "ublk": true,
-        "nativeModeProtocol": 1,
         "cpu": 8,
         "memoryMiB": 16384,
         "diskMiB": 65536,
@@ -53,7 +51,6 @@
       },
       "nativeModeProposal": null,
       "nativeModeStatus": "applied",
-      "exclusiveReservations": true,
       "exclusiveReservation": null,
       "exclusiveAgents": [],
       "usage": {
@@ -74,12 +71,10 @@
       "lastSeen": 9007199254740991,
       "createdAt": 0,
       "storage": {
-        "memoryCacheMiB": 256,
         "reserveMiB": 10240,
         "reservePercent": 5
       },
       "retainedRuns": [],
-      "diskGrowthProtocol": null,
       "diskCapacity": null,
       "occupiedSlots": 1,
       "availableSlots": 3,

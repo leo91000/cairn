@@ -480,13 +480,6 @@ async fn protect_startup<T>(
 }
 
 impl Vm {
-    pub(super) fn bind_stop(&self, stop: &crate::storage::runtime::AttemptStop) -> Result<()> {
-        if stop.execution.is_cancelled() {
-            return Err(Error::unavailable("VM preparation stopped."));
-        }
-        Ok(())
-    }
-
     pub async fn boot(
         state: &Path,
         image: &Path,
@@ -509,9 +502,6 @@ impl Vm {
         let current_kernel = image.join("vmlinux");
         let current_control = image.join("control.squashfs");
         let image = current_image(image, &disk_dir).await?;
-        if disk_dir.join("restore.pending").exists() {
-            return Err(Error::conflict("VM restore is incomplete."));
-        }
 
         timing.next("open_image");
         let disk_bytes = resources.disk_mi_b * 1024 * 1024;
@@ -767,7 +757,7 @@ impl Vm {
     }
 
     /// Only a confirmed process exit permits retiring an unpublished idle VM.
-    /// Uncertain process state keeps its physical ownership and journal pinned.
+    /// Uncertain process state keeps its physical ownership and image pinned.
     pub(super) fn storage_failed(&self) -> bool {
         self.storage_watchdog
             .as_ref()
@@ -989,17 +979,6 @@ pub(crate) async fn refresh_imports(socket: &Path, plan: &Plan) -> Result<()> {
         if import.target != HOME {
             continue;
         }
-        if let Some(provider) = plan.chat_provider()?
-            && provider.adapter().refresh_state_on_resume()
-            && plan.as_value()["environmentProtocol"] != 1
-        {
-            let adapter = provider.adapter();
-            let source = import.source.join(adapter.state_directory());
-            let target = format!("{HOME}/{}", adapter.state_directory());
-            if source.exists() {
-                host::import(socket, &source, &target).await?;
-            }
-        }
         // Plugin run credentials, including files a withdrawn grant emptied.
         let Some(run_directory) = import.source.parent() else {
             continue;
@@ -1121,10 +1100,15 @@ async fn run(
                             .begin(&turn_id, logs.metadata().await?.len())
                             .await?;
                     }
-                    EnvironmentEvent::TurnFinished { turn_id, code } => {
+                    EnvironmentEvent::TurnFinished { turn_id, code, .. } => {
                         control
                             .finished(plan.id(), &turn_id, code, logs.metadata().await?.len())
                             .await?;
+                    }
+                    EnvironmentEvent::ProcessUnstopped { uid } => {
+                        let _ = control.unstopped_uid.set(uid);
+                        let reason = crate::runner::TerminalReason::UnstoppedProcess(uid);
+                        return Err(Error::coded(502, CONTROL_INTERRUPTED, reason.message()));
                     }
                     EnvironmentEvent::TurnFailed { message, .. } => {
                         return Err(Error::coded(502, CONTROL_INTERRUPTED, message));
@@ -1247,7 +1231,6 @@ mod tests {
                 .await
                 .unwrap();
             let plan = Plan::new(json!({
-                "environmentProtocol": 1,
                 "chat": { "provider": provider },
                 "imports": [{ "source": home, "target": HOME }],
             }));

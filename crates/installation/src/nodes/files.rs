@@ -30,7 +30,7 @@ fn seed_path(relative: &Path) -> Result<Option<&str>> {
     let path = relative
         .to_str()
         .ok_or_else(|| Error::bad("Workspace path is not UTF-8."))?;
-    Ok((!path.ends_with(".codex/auth.json")).then_some(path))
+    Ok((!relative.ends_with(".codex/auth.json")).then_some(path))
 }
 
 fn seed_link(target: PathBuf) -> Result<String> {
@@ -455,6 +455,13 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.poll_flush(cx)
         }
+    }
+
+    #[test]
+    fn seed_credential_filter_matches_complete_path_components() {
+        assert_eq!(seed_path(Path::new("home/.codex/auth.json")).unwrap(), None);
+        let sample = "workspace/docs/sample.codex/auth.json";
+        assert_eq!(seed_path(Path::new(sample)).unwrap(), Some(sample));
     }
 
     #[tokio::test]

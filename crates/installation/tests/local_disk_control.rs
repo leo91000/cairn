@@ -1,14 +1,12 @@
 use cairn_installation::{
     config::id,
-    nodes::snapshots,
-    storage::{Disk, LazyDisk, environment, policy::Policy, runtime},
+    storage::{image, policy::Policy},
 };
 use serde_json::{Value, json};
 use std::{
-    io::{Seek, SeekFrom, Write},
     path::Path,
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -20,48 +18,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-
-const MIB: u64 = 1024 * 1024;
-
-/// The manifest of a 4 KiB disk that was never written.
-static EMPTY_DISK: LazyLock<Value> = LazyLock::new(|| {
-    json!({
-        "version": 1,
-        "size": 4096,
-        "blockSize": 4_194_304,
-        "blocks": [{ "offset": 0, "size": 4096, "hash": null }],
-    })
-});
-
-#[tokio::test]
-async fn holes_are_indexed_as_zero_blocks_without_reading_them() {
-    let root = TempDir::new().unwrap();
-    let disk = root.path().join("disk");
-    // A 1 GiB sparse disk with data in two places, like a mostly empty VM disk.
-    let mut file = std::fs::File::create(&disk).unwrap();
-    file.set_len(1024 * MIB).unwrap();
-    file.seek(SeekFrom::Start(3 * MIB)).unwrap();
-    file.write_all(b"workspace").unwrap();
-    file.seek(SeekFrom::Start(700 * MIB)).unwrap();
-    file.write_all(&[7; 4096]).unwrap();
-    file.sync_all().unwrap();
-    let manifest = snapshots::index(&disk).await.unwrap();
-    snapshots::validate(&manifest).unwrap();
-    let hashed = manifest["blocks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|b| b["hash"].is_string())
-        .map(|b| b["offset"].as_u64().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(hashed, vec![0, 700 * MIB / (4 * MIB) * 4 * MIB]);
-    // Only allocated extents are read, not the whole logical size.
-    assert!(
-        manifest["localBytesRead"].as_u64().unwrap() <= 16 * MIB,
-        "{}",
-        manifest["localBytesRead"]
-    );
-}
 
 /// How a VM controller command is exercised, and which acknowledgement is lost.
 #[derive(Clone, Copy)]
@@ -112,16 +68,7 @@ fn reserve(reserve_mi_b: u64) -> Policy {
     Policy {
         reserve_mi_b,
         reserve_percent: 1,
-        ..Policy::default()
     }
-}
-
-/// Creates a lazily restored disk whose reserve is exhausted in an `emergency`.
-fn create_lazy_disk(disk: &Path, emergency: bool) {
-    let policy = reserve(if emergency { 16 * 1024 * 1024 } else { 64 });
-    let context = json!({ "master": "http://127.0.0.1:1/", "grant": "fixture", "policy": policy });
-    let journal = LazyDisk::create(&disk.join("lazy"), &EMPTY_DISK).unwrap();
-    journal.set_context(&context).unwrap();
 }
 
 /// Serves the Firecracker API: records the requested VM state, and never
@@ -186,15 +133,12 @@ async fn check_monitor(
     paused: &AtomicBool,
 ) {
     let stop = CancellationToken::new();
-    let volume = runtime::load(disk).await.unwrap();
-    volume.disk.write_at(0, b"unsaved").unwrap();
-    volume.set_paused(case.resume_ack());
     if matches!(case, ControlScenario::Starting) {
         std::fs::remove_file(root.join(format!("{attempt}.vm.json"))).unwrap();
     }
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        volume.enforce_limits(root, attempt, &stop),
+        image::enforce_limits(root, attempt, &stop),
     )
     .await
     .unwrap();
@@ -203,28 +147,21 @@ async fn check_monitor(
             result.unwrap();
             assert!(!stop.is_cancelled());
             assert!(!paused.load(Ordering::SeqCst));
-            assert!(!volume.paused());
         }
         ControlScenario::Healthy => {
             result.unwrap();
-            assert!(volume.paused());
             assert!(paused.load(Ordering::SeqCst));
             std::fs::write(
                 root.join("storage-policy.json"),
                 serde_json::to_vec(&reserve(64)).unwrap(),
             )
             .unwrap();
-            // Policy files are applied by the settings endpoint and inspection,
-            // never reread by the controller's CPU safety decision.
-            volume.inspect().await.unwrap();
-            volume.enforce_limits(root, attempt, &stop).await.unwrap();
-            assert!(!volume.paused());
+            image::enforce_limits(root, attempt, &stop).await.unwrap();
             assert!(!paused.load(Ordering::SeqCst));
             assert!(!stop.is_cancelled());
-            assert!(!volume.stop.is_cancelled());
         }
         _ => {
-            result.unwrap();
+            assert_eq!(result.unwrap_err().status, 408);
             assert_eq!(
                 paused.load(Ordering::SeqCst),
                 !case.resume_ack(),
@@ -234,15 +171,11 @@ async fn check_monitor(
                 !stop.is_cancelled(),
                 "a lost reply must not restart the attempt"
             );
-            assert!(!volume.stop.is_cancelled());
-            volume.enforce_limits(root, attempt, &stop).await.unwrap();
-            assert_eq!(volume.paused(), !case.resume_ack());
+            image::enforce_limits(root, attempt, &stop).await.unwrap();
             assert!(!stop.is_cancelled());
         }
     }
-    let mut saved = [0; 7];
-    volume.read_at(0, &mut saved).unwrap();
-    assert_eq!(&saved, b"unsaved");
+    assert_eq!(std::fs::read(disk.join("canary")).unwrap(), b"unsaved");
 }
 
 async fn exercise_vm_control(case: ControlScenario) {
@@ -256,15 +189,17 @@ async fn exercise_vm_control(case: ControlScenario) {
         json!({ "vmId": vm, "runId": run }).to_string(),
     )
     .unwrap();
-    create_lazy_disk(&disk, case.emergency());
-    let live = runtime::load(&disk).await.unwrap();
-    let resolved = environment::directory(root.path(), &run).unwrap();
-    assert!(Arc::ptr_eq(&live, &runtime::load(&resolved).await.unwrap()));
+    let policy = reserve(if case.emergency() {
+        16 * 1024 * 1024
+    } else {
+        64
+    });
     std::fs::write(
-        disk.join("runtime.json"),
-        json!({"runtimeId":"development"}).to_string(),
+        root.path().join("storage-policy.json"),
+        serde_json::to_vec(&policy).unwrap(),
     )
     .unwrap();
+    std::fs::write(disk.join("canary"), b"unsaved").unwrap();
     let api = root.path().join("jails/firecracker").join(&vm).join("root");
     std::fs::create_dir_all(&api).unwrap();
     std::fs::write(

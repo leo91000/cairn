@@ -19,7 +19,7 @@ pub(crate) use reducer::{covers, reply_snapshot};
 /// Cards are keyed by run; positions and revisions are event sequences of that run.
 /// The reducer checkpoint is the minimal state needed to apply the next event.
 pub(crate) const SCHEMA: &str = "CREATE TABLE timeline_entries(
- run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 1024),
  position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 9007199254740991),
  revision INTEGER NOT NULL CHECK(revision BETWEEN position AND 9007199254740991),
@@ -30,12 +30,12 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE timeline_entries(
  updated_at INTEGER NOT NULL CHECK(updated_at BETWEEN 0 AND 9007199254740991),
  kind TEXT NOT NULL CHECK(kind IN ('userMessage','agentMessage','notice')),
  content TEXT NOT NULL CHECK(json_valid(content) AND json_type(content)='object'),
- PRIMARY KEY(run_id,id)
+ PRIMARY KEY(chat_id,id)
 ) WITHOUT ROWID;
-CREATE INDEX timeline_entries_position ON timeline_entries(run_id,position);
-CREATE INDEX timeline_entries_revision ON timeline_entries(run_id,revision);
+CREATE INDEX timeline_entries_position ON timeline_entries(chat_id,position);
+CREATE INDEX timeline_entries_revision ON timeline_entries(chat_id,revision);
 CREATE TABLE timeline_state(
- run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+ chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object')
 ) WITHOUT ROWID;";
 
@@ -50,7 +50,7 @@ impl Cards for StoredCards<'_> {
             .0
             .prepare_cached(
                 "SELECT id,position,revision,source,turn,attempt,created_at,updated_at,kind,content
-                 FROM timeline_entries WHERE run_id=? AND id=?",
+                 FROM timeline_entries WHERE chat_id=? AND id=?",
             )?
             .query_row(params![self.run, id], card_row)
             .optional()?
@@ -124,6 +124,7 @@ fn card_with(mut card: Card, (kind, content): &(String, String)) -> Result<Card>
             plan: false,
             text: String::new(),
             message_id: None,
+            received_by: None,
             question_id: None,
             sent_at: 0,
             attachments: Vec::new(),
@@ -197,9 +198,9 @@ fn content_kind(content: &TimelineContent) -> &'static str {
 
 pub(crate) fn save_card(db: &Db<'_>, run: &str, card: &Card) -> Result<()> {
     db.0.prepare_cached(
-        "INSERT INTO timeline_entries(run_id,id,position,revision,source,turn,attempt,created_at,updated_at,kind,content)
+        "INSERT INTO timeline_entries(chat_id,id,position,revision,source,turn,attempt,created_at,updated_at,kind,content)
          VALUES(?,?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(run_id,id) DO UPDATE SET revision=excluded.revision,source=excluded.source,
+         ON CONFLICT(chat_id,id) DO UPDATE SET revision=excluded.revision,source=excluded.source,
            updated_at=excluded.updated_at,content=excluded.content",
     )?
     .execute(params![
@@ -220,7 +221,7 @@ pub(crate) fn save_card(db: &Db<'_>, run: &str, card: &Card) -> Result<()> {
 
 fn state(db: &Db<'_>, run: &str) -> Result<State> {
     let state: Option<String> =
-        db.0.prepare_cached("SELECT state FROM timeline_state WHERE run_id=?")?
+        db.0.prepare_cached("SELECT state FROM timeline_state WHERE chat_id=?")?
             .query_row([run], |row| row.get(0))
             .optional()?;
     Ok(state
@@ -231,8 +232,8 @@ fn state(db: &Db<'_>, run: &str) -> Result<State> {
 
 pub(crate) fn save_state(db: &Db<'_>, run: &str, state: &State) -> Result<()> {
     db.0.prepare_cached(
-        "INSERT INTO timeline_state(run_id,state) VALUES(?,?)
-         ON CONFLICT(run_id) DO UPDATE SET state=excluded.state",
+        "INSERT INTO timeline_state(chat_id,state) VALUES(?,?)
+         ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state",
     )?
     .execute(params![run, serde_json::to_string(state)?])?;
     Ok(())
@@ -252,17 +253,6 @@ pub(crate) fn record(db: &Db<'_>, run: &str, event: Event<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Cards whose source event was pruned can no longer be read; the history that
-/// referenced them is gone too, so the stream resets its readers.
-pub(crate) fn prune(db: &Db<'_>, run: &str) -> Result<()> {
-    db.0.prepare_cached(
-        "DELETE FROM timeline_entries WHERE run_id=?1
-           AND source<COALESCE((SELECT MIN(id) FROM events WHERE run_id=?1),9007199254740991)",
-    )?
-    .execute([run])?;
-    Ok(())
-}
-
 /// A source event, as the reader hydrates its card.
 struct Source {
     created_at: i64,
@@ -272,7 +262,7 @@ struct Source {
 }
 
 const SELECT: &str = "SELECT t.id,t.position,t.revision,t.source,t.turn,t.attempt,t.created_at,t.updated_at,t.kind,t.content,
- e.created_at,e.type,e.text,e.payload FROM timeline_entries t JOIN events e ON e.id=t.source AND e.run_id=t.run_id";
+ e.created_at,e.type,e.text,e.payload FROM timeline_entries t JOIN events e ON e.id=t.source AND e.chat_id=t.chat_id";
 
 fn entries(
     db: &Db<'_>,
@@ -396,7 +386,7 @@ fn hydrate_reply(card: Card, text: &str, payload: Option<&str>, run: &str) -> Ti
     };
     TimelineEntry {
         id: card.id,
-        run_id: run.to_owned(),
+        chat_id: run.to_owned(),
         position: card.position,
         revision: card.revision,
         source: card.source,
@@ -440,6 +430,7 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
                 plan: payload["plan"].as_bool().unwrap_or(false),
                 text: reducer::message_text(&event),
                 message_id: string("messageId"),
+                received_by: string("receivedBy"),
                 question_id: string("questionId"),
                 sent_at,
                 attachments: serde_json::from_value::<Vec<ChatAttachment>>(
@@ -477,7 +468,7 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
     };
     TimelineEntry {
         id: card.id,
-        run_id: run.to_owned(),
+        chat_id: run.to_owned(),
         position: card.position,
         revision: card.revision,
         source: card.source,
@@ -502,7 +493,7 @@ pub fn changed_chunk(
     entries_bounded(
         db,
         run,
-        "t.run_id=?1 AND t.revision>?2 AND t.revision<=?3 AND (t.revision>?4 OR (t.revision=?4 AND t.id>?5)) ORDER BY t.revision,t.id",
+        "t.chat_id=?1 AND t.revision>?2 AND t.revision<=?3 AND (t.revision>?4 OR (t.revision=?4 AND t.id>?5)) ORDER BY t.revision,t.id",
         params![run, after, upto, revision.max(after), id],
         Some(256 * 1024 - 1024),
         false,
@@ -522,7 +513,7 @@ pub(crate) fn active_wait(db: &Db<'_>, run: &str) -> Result<Option<TimelineEntry
 /// Read one interpreted card, including its hydrated content.
 pub(crate) fn entry(db: &Db<'_>, run: &str, id: &str) -> Result<Option<TimelineEntry>> {
     Ok(
-        entries(db, run, "t.run_id=?1 AND t.id=?2", params![run, id])?
+        entries(db, run, "t.chat_id=?1 AND t.id=?2", params![run, id])?
             .into_iter()
             .next(),
     )
@@ -536,14 +527,14 @@ pub(crate) fn snapshot_from_source(
     snapshot: TimelineEntry,
 ) -> Result<TimelineEntry> {
     use crate::error::{Error, required};
-    if snapshot.run_id != run
+    if snapshot.chat_id != run
         || snapshot.source < snapshot.position
         || snapshot.source > snapshot.revision
     {
         return Err(Error::bad("Invalid timeline snapshot."));
     }
     let valid: bool = db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM timeline_entries WHERE run_id=?1 AND id=?2 AND position=?3 AND revision>=?4)",
+        "SELECT EXISTS(SELECT 1 FROM timeline_entries WHERE chat_id=?1 AND id=?2 AND position=?3 AND revision>=?4)",
         params![run, snapshot.id, snapshot.position, snapshot.revision],
         |row| row.get(0),
     )?;
@@ -633,7 +624,7 @@ pub(crate) fn changes_after(
     entries_bounded(
         db,
         run,
-        "t.run_id=?1 AND (t.revision>?2 OR (t.revision=?2 AND ?3 IS NOT NULL AND t.id>?3)) ORDER BY t.revision,t.id LIMIT ?4",
+        "t.chat_id=?1 AND (t.revision>?2 OR (t.revision=?2 AND ?3 IS NOT NULL AND t.id>?3)) ORDER BY t.revision,t.id LIMIT ?4",
         params![run, revision, id, limit],
         Some(256 * 1024 - 1024),
         false,
@@ -649,11 +640,11 @@ fn window(db: &Db<'_>, run: &str, oldest: i64) -> Result<Vec<TimelineEntry>> {
     let changed_earlier = SELECT.replace(
         "FROM timeline_entries t",
         "FROM timeline_entries t INDEXED BY timeline_entries_revision",
-    ) + " WHERE t.run_id=?1 AND t.revision>=?2 AND t.position<?2";
+    ) + " WHERE t.chat_id=?1 AND t.revision>=?2 AND t.position<?2";
     entries(
         db,
         run,
-        &format!("t.run_id=?1 AND t.position>=?2 UNION ALL {changed_earlier} ORDER BY 2"),
+        &format!("t.chat_id=?1 AND t.position>=?2 UNION ALL {changed_earlier} ORDER BY 2"),
         params![run, oldest],
     )
 }
@@ -670,9 +661,9 @@ pub fn window_chunk(
     earlier: bool,
 ) -> Result<(Vec<TimelineEntry>, bool)> {
     let filter = if earlier {
-        "t.run_id=?1 AND t.revision>=?2 AND t.position<?2 AND t.revision<=?3 AND (t.revision>?4 OR (t.revision=?4 AND t.id>?5)) ORDER BY t.revision,t.id"
+        "t.chat_id=?1 AND t.revision>=?2 AND t.position<?2 AND t.revision<=?3 AND (t.revision>?4 OR (t.revision=?4 AND t.id>?5)) ORDER BY t.revision,t.id"
     } else {
-        "t.run_id=?1 AND t.position>=?2 AND t.revision<=?3 AND (t.position>?4 OR (t.position=?4 AND t.id>?5)) ORDER BY t.position,t.id"
+        "t.chat_id=?1 AND t.position>=?2 AND t.revision<=?3 AND (t.position>?4 OR (t.position=?4 AND t.id>?5)) ORDER BY t.position,t.id"
     };
     // SQLite uses the pagination cursor as the index seek bound. Clamp it to
     // the window so the first page does not scan every older card in the run.
@@ -699,7 +690,7 @@ pub(crate) fn between_bounded(
     let (mut cards, more) = entries_bounded(
         db,
         run,
-        "t.run_id=?1 AND t.position>=?2 AND t.position<?3 ORDER BY t.position DESC,t.id DESC",
+        "t.chat_id=?1 AND t.position>=?2 AND t.position<?3 ORDER BY t.position DESC,t.id DESC",
         params![run, oldest, before],
         Some(256 * 1024 - 1024),
         true,
@@ -719,7 +710,7 @@ pub(crate) fn page(
     let (mut cards, limited) = entries_bounded(
         db,
         run,
-        "t.run_id=?1 AND t.position<?2 ORDER BY t.position DESC LIMIT ?3",
+        "t.chat_id=?1 AND t.position<?2 ORDER BY t.position DESC LIMIT ?3",
         params![run, before, limit + 1],
         Some(256 * 1024 - 1024),
         false,

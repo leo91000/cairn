@@ -238,19 +238,12 @@ async function main() {
       const conversation = path.join(process.env.CODEX_HOME, 'fixture-conversation.json')
       if (request.method === 'thread/read' || request.method === 'thread/list') {
         if (!existsSync(conversation)) {
-          const response = request.method === 'thread/list'
-            ? { result: { data: [], nextCursor: null } }
-            : { error: { code: -32000, message: 'Session missing' } }
-          process.stdout.write(`${JSON.stringify({ id: request.id, ...response })}\n`)
+          process.stdout.write(`${JSON.stringify({ id: request.id, error: { code: -32000, message: 'Session missing' } })}\n`)
           continue
         }
 
         const thread = JSON.parse(readFileSync(conversation, 'utf8'))
-        const included = !thread.source || !request.params.sourceKinds
-          || request.params.sourceKinds.includes(thread.source)
-        result = request.method === 'thread/read'
-          ? { thread }
-          : { data: included ? [thread] : [], nextCursor: null }
+        result = request.method === 'thread/read' ? { thread } : { data: [thread] }
       }
 
       if (request.method === 'initialize') {
@@ -274,8 +267,17 @@ async function main() {
         }
       }
 
-      if (request.method === 'account/rateLimits/read' && process.env.CAIRN_FIXTURE_USAGE)
+      if (request.method === 'account/rateLimits/read' && process.env.CAIRN_FIXTURE_USAGE) {
         result = JSON.parse(readFileSync(process.env.CAIRN_FIXTURE_USAGE, 'utf8'))[id] ?? result
+        if (result.fixtureUsageGate) {
+          const socket = connect(result.fixtureUsageGate)
+          await once(socket, 'connect')
+          await once(socket, 'data')
+          socket.end()
+          delete result.fixtureUsageGate
+        }
+      }
+
       process.stdout.write(`${JSON.stringify({ id: request.id, result })}\n`)
     }
 

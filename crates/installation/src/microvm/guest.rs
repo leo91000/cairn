@@ -225,24 +225,22 @@ async fn handle(
                 .map_err(|_| Error::conflict("Guest already running."))?;
             let plan = Plan::new(plan);
             prepare_run(&plan).await?;
-            if plan.as_value()["environmentProtocol"] == 1 {
+            if plan.chat_provider()?.is_some() {
                 // Provider processes for this protocol must belong to the
                 // per-turn subreaper, including Codex's app-server process.
                 codex.retire().await;
                 return stream_environment(
                     &mut write,
                     &plan,
-                    &codex,
                     timing_endpoint.as_deref(),
                     environment,
                     stop,
                 )
                 .await;
             }
-            let (child, events, output) =
-                spawn_agent(&plan, &codex, timing_endpoint.as_deref(), None)?;
+            let (child, events, _) = spawn_agent(&plan, timing_endpoint.as_deref(), None)?;
             let result = tokio::select! {
-                result = stream_agent(&mut write, child, events, output, &plan) => result,
+                result = stream_agent(&mut write, child, events, &plan) => result,
                 () = stop.cancelled() => Ok(()),
             };
             if result.is_err() || stop.is_cancelled() {
@@ -381,14 +379,11 @@ async fn import_project(
         return Ok(());
     }
     timing.next("prepare_staging");
-    let staging = destination.with_file_name(format!(
-        ".cairn-import-{}",
-        crate::auth::hex_digest(import.target)
-    ));
+    let staging = super::projects::staging_path(destination)?;
     if staging.exists() {
         tokio::fs::remove_dir_all(&staging).await?;
     }
-    std::fs::create_dir_all(staging.parent().unwrap())?;
+    std::fs::create_dir_all(destination.parent().unwrap())?;
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
     timing.next("send_ready");
     wire::write(write, &Reply::ready()).await?;
@@ -397,11 +392,6 @@ async fn import_project(
     // Publish only complete data with its access policy already applied.
     timing.next("publish");
     super::projects::publish(&content, destination, import.read_only).await?;
-    if !import.read_only {
-        tokio::fs::remove_dir(&staging).await?;
-    }
-    timing.next("sync");
-    Command::new("sync").status().await?;
     timing.next("send_reply");
     wire::write(write, &Reply::ok(true)).await?;
     timing.finish();
@@ -594,22 +584,13 @@ async fn prepare_run(plan: &Plan) -> Result<()> {
         // Absent on disks where sudo was already revoked.
         let _ = tokio::fs::remove_file("/etc/sudoers.d/cairn").await;
     }
-    let read_only = plan
+    let imports = plan
         .imports()
-        .filter(|import| import.read_only && import.target != CHAT_INBOX);
-    for import in read_only {
-        let target = import.target;
-        for args in [
-            ["--bind", target, target],
-            ["-o", "remount,bind,ro", target],
-        ] {
-            if !Command::new("mount").args(args).status().await?.success() {
-                return Err(Error::bad("Could not apply guest read-only policy."));
-            }
-        }
-    }
+        .filter(|import| import.target != CHAT_INBOX)
+        .map(|import| (Path::new(import.target), import.read_only))
+        .collect::<Vec<_>>();
     let _guard = PROJECT_IMPORT_CONTROL.lock().await;
-    super::projects::restore().await
+    super::projects::restore_for_plan(&imports, plan.sandbox() == Some(Sandbox::ReadOnly)).await
 }
 
 async fn seed_codex() -> Result<usize> {
@@ -692,15 +673,18 @@ async fn prepare_anonymous_codex_home(
 /// Starts the agent process and streams its output as run events.
 fn spawn_agent(
     plan: &Plan,
-    codex: &codex::Codex,
     timing_endpoint: Option<&str>,
     environment_fd: Option<std::os::fd::RawFd>,
-) -> Result<(Child, mpsc::Receiver<Event>, Option<codex::OutputLease>)> {
+) -> Result<(
+    Child,
+    mpsc::Receiver<Event>,
+    Option<crate::background_jobs::cgroup::Directory>,
+)> {
     let invocation = if environment_fd.is_some() {
         vec![super::plan::ENTRYPOINT, "environment-entry"]
     } else {
         plan.command()
-            .unwrap_or_else(|| vec!["/usr/local/bin/cairn", "runner-entry"])
+            .ok_or_else(|| Error::bad("Missing guest command."))?
     };
     let binary = invocation
         .first()
@@ -718,22 +702,11 @@ fn spawn_agent(
     if let Some(endpoint) = timing_endpoint {
         command.env("CAIRN_CODEX_TIMING_ENDPOINT", endpoint);
     }
-    let socket = if environment_fd.is_some() {
-        None
-    } else {
-        codex.socket()?
-    };
-    if let Some(socket) = socket {
-        if !plan.as_value()["chat"].is_object()
-            || plan.chat_provider()? != Some(crate::provider::Provider::Codex)
-            || plan.command() != Some(vec![super::plan::ENTRYPOINT, "runner-entry"])
-        {
-            return Err(Error::conflict(
-                "Prepared Codex VM requires a managed Codex chat.",
-            ));
-        }
-        command.env("CAIRN_CODEX_SERVICE", socket);
-    }
+    // Install the membership hook before remapping descriptor 3 and
+    // dropping the guest controller's UID. Older kernels can lack v2.
+    let delegation = environment_fd.and_then(|_| {
+        crate::background_jobs::cgroup::delegate_guest(command.as_std_mut(), AGENT_ID).ok()
+    });
     if let Some(fd) = environment_fd {
         command.env("CAIRN_ENVIRONMENT_FD", "3");
         unsafe {
@@ -747,11 +720,10 @@ fn spawn_agent(
     }
     unprivileged(&mut command);
     let (tx, events) = mpsc::channel(32);
-    let output = socket.map(|_| codex.attach(tx.clone())).transpose()?;
     let mut child = command.spawn()?;
     forward_output(child.stdout.take().unwrap(), false, tx.clone());
     forward_output(child.stderr.take().unwrap(), true, tx);
-    Ok((child, events, output))
+    Ok((child, events, delegation))
 }
 
 fn unprivileged(command: &mut Command) {
@@ -819,7 +791,6 @@ async fn reply_to_environment_request(
 async fn stream_environment(
     write: &mut (impl AsyncWrite + Unpin),
     plan: &Plan,
-    codex: &codex::Codex,
     timing: Option<&str>,
     environment: Arc<Mutex<Option<crate::background_jobs::channel::Channel>>>,
     stop: CancellationToken,
@@ -828,8 +799,8 @@ async fn stream_environment(
     use std::os::fd::AsRawFd;
     let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
-    let (mut child, mut output, _lease) =
-        spawn_agent(plan, codex, timing, Some(child_control.as_raw_fd()))?;
+    let (mut child, mut output, _delegation) =
+        spawn_agent(plan, timing, Some(child_control.as_raw_fd()))?;
     drop(child_control);
     let (channel, mut events, event_reader) =
         Channel::attach_guest(tokio::net::UnixStream::from_std(parent)?);
@@ -947,13 +918,9 @@ async fn stream_agent(
     write: &mut (impl AsyncWrite + Unpin),
     child: Child,
     events: mpsc::Receiver<Event>,
-    output: Option<codex::OutputLease>,
     plan: &Plan,
 ) -> Result<()> {
-    let code = wait_agent(write, child, events, output)
-        .await?
-        .code()
-        .unwrap_or(1);
+    let code = wait_agent(write, child, events).await?.code().unwrap_or(1);
     finish_agent(write, plan, code, "/usr/bin/sync").await
 }
 
@@ -998,16 +965,13 @@ async fn wait_agent(
     write: &mut (impl AsyncWrite + Unpin),
     mut child: Child,
     mut events: mpsc::Receiver<Event>,
-    output: Option<codex::OutputLease>,
 ) -> Result<std::process::ExitStatus> {
-    let mut output = output;
     let mut status = None;
     let mut drained = false;
     while status.is_none() || !drained {
         tokio::select! {
             result = child.wait(), if status.is_none() => {
                 status = Some(result?);
-                drop(output.take());
             },
             event = events.recv(), if !drained => match event {
                 Some(event) => wire::write(write, &event).await?,
@@ -1053,6 +1017,26 @@ async fn read_result(plan: &Plan) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run in a disposable guest with a root-owned cgroup2 mount and the
+    /// background_jobs integration binary at CAIRN_GUEST_JOB_TEST. Stage
+    /// cairn at its build-time CARGO_BIN_EXE_cairn path. Also run with
+    /// procfs hidepid=1 to cover unreadable privileged child identities.
+    #[tokio::test]
+    #[ignore = "requires guest root and the VM workload account with sudo"]
+    async fn guest_delegation_reaps_privileged_daemons_and_preserves_jobs() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let mut command = Command::new(std::env::var_os("CAIRN_GUEST_JOB_TEST").unwrap());
+        command.args(["--ignored", "privileged_daemon", "--nocapture"]);
+        let _delegation =
+            crate::background_jobs::cgroup::delegate_guest(command.as_std_mut(), AGENT_ID).unwrap();
+        unprivileged(&mut command);
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("2 passed"),
+            "{output:?}"
+        );
+    }
 
     #[tokio::test]
     async fn environment_forwards_startup_stderr_after_child_exit() {

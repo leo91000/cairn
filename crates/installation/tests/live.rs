@@ -54,7 +54,7 @@ impl Fixture {
             url,
             token,
             chat: text(&chat, "id").into(),
-            run: text(&run, "id").into(),
+            run: text(&run, "chatId").into(),
             server,
         }
     }
@@ -69,7 +69,7 @@ impl Fixture {
 
     async fn open(&self, after: i64) -> Stream {
         self.open_path(
-            &format!("/api/runs/{}/stream?after={after}", self.run),
+            &format!("/api/chats/{}/stream?after={after}", self.run),
             None,
         )
         .await
@@ -96,6 +96,7 @@ impl Fixture {
             response,
             pending: String::new(),
             received: 0,
+            list_pages: Vec::new(),
         }
     }
 
@@ -103,7 +104,7 @@ impl Fixture {
     async fn history(&self, query: &str) -> reqwest::Response {
         reqwest::Client::new()
             .get(format!(
-                "{}/api/runs/{}/history?{query}",
+                "{}/api/chats/{}/history?{query}",
                 self.url, self.run
             ))
             .header("x-test-relay-token", &self.token)
@@ -121,7 +122,7 @@ impl Fixture {
             let body = json!({"snapshot": snapshot, "offset": offset, "sha256": if checksum.is_empty() { None } else { Some(&checksum) }});
             let response = reqwest::Client::new()
                 .post(format!(
-                    "{}/api/runs/{}/timeline-content",
+                    "{}/api/chats/{}/timeline-content",
                     self.url, self.run
                 ))
                 .header("x-test-relay-token", &self.token)
@@ -193,7 +194,7 @@ async fn many_updated_cards_are_delivered_in_bounded_batches_after_reconnect() {
         .await
         .unwrap();
     let path = format!(
-        "/api/runs/{}/stream?after={before}&history={history}",
+        "/api/chats/{}/stream?after={before}&history={history}",
         f.run
     );
     let mut interrupted = f.open_path(&path, None).await;
@@ -308,7 +309,7 @@ async fn oversized_card_chunks_remain_stable_when_the_reply_changes() {
         }
     };
     assert_eq!(preview["snapshot"]["content"]["kind"], "agentMessage");
-    let url = format!("{}/api/runs/{}/timeline-content", f.url, f.run);
+    let url = format!("{}/api/chats/{}/timeline-content", f.url, f.run);
     let client = reqwest::Client::new();
     let first = client
         .post(&url)
@@ -365,7 +366,7 @@ async fn oversized_notice_arguments_are_recovered_from_their_source() {
         .store
         .read(move |db| {
             Ok(db.0.query_row(
-                "SELECT content FROM timeline_entries WHERE run_id=? AND kind='notice' ORDER BY position DESC LIMIT 1",
+                "SELECT content FROM timeline_entries WHERE chat_id=? AND kind='notice' ORDER BY position DESC LIMIT 1",
                 [run],
                 |row| row.get::<_, String>(0),
             )?)
@@ -417,6 +418,7 @@ struct Stream {
     pending: String,
     /// Bytes read from the response body so far.
     received: usize,
+    list_pages: Vec<usize>,
 }
 
 impl Stream {
@@ -429,6 +431,16 @@ impl Stream {
             loop {
                 if let Some(end) = self.pending.find("\n\n") {
                     let frame: String = self.pending.drain(..end + 2).collect();
+                    if frame.lines().any(|l| l == "event: list-page") {
+                        assert!(!frame.lines().any(|l| l.starts_with("id: ")));
+                        let data = frame
+                            .lines()
+                            .find_map(|l| l.strip_prefix("data: "))
+                            .unwrap();
+                        let rows: Vec<Value> = serde_json::from_str(data).unwrap();
+                        self.list_pages.push(rows.len());
+                        continue;
+                    }
                     if !frame.lines().any(|l| l == "event: batch") {
                         continue;
                     }
@@ -611,7 +623,8 @@ async fn following_viewer_resumes_a_long_backlog_on_the_recent_window() {
     assert_eq!(window["hasOlder"], true);
     assert_eq!(window["state"]["chat"]["id"], chat_id.as_str());
     let events = event_ids(&window["events"]);
-    assert_eq!(events, backlog[backlog.len() - 100..]);
+    // The window opens on up to 300 summarized events.
+    assert_eq!(events, backlog[backlog.len() - 300..]);
     assert_eq!(window["oldest"], events[0]);
 
     // Older messages remain available from the window's boundary.
@@ -628,7 +641,7 @@ async fn following_viewer_resumes_a_long_backlog_on_the_recent_window() {
         .await
         .unwrap();
     let previous = event_ids(&older["events"]);
-    assert_eq!(previous, backlog[backlog.len() - 1100..backlog.len() - 100]);
+    assert_eq!(previous, backlog[backlog.len() - 1300..backlog.len() - 300]);
 
     // The viewer then follows live output without another reset.
     f.append(1).await;
@@ -729,7 +742,9 @@ async fn idle_streams_refresh_lists_after_external_database_writes() {
     async fn refreshed(stream: &mut Stream, chat_id: &str) {
         loop {
             let (_, batch) = stream.batch_with_timeout(Duration::from_secs(20)).await;
-            let chats = batch["state"]["chats"].as_array().unwrap();
+            let Some(chats) = batch["chatChanges"]["upserts"].as_array() else {
+                continue;
+            };
             if chats
                 .iter()
                 .any(|chat| chat["id"] == chat_id && chat["title"] == "After maintenance")
@@ -777,6 +792,33 @@ async fn idle_streams_refresh_lists_after_external_database_writes() {
 }
 
 #[tokio::test]
+async fn a_delegated_opening_identifies_the_requesting_agent_before_the_list() {
+    let f = Fixture::new().await;
+    let parent = f.service.chat_create(json!({})).await.unwrap();
+    let child = f.service.chat_create(json!({})).await.unwrap();
+    let id = text(&child, "id");
+    let mut stored = f.service.conversation_boundary(id).await.unwrap();
+    stored["requestedBy"] = json!({ "chatId": parent["id"], "requestId": null });
+    f.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+    let path = format!("/api/chats/{id}/stream?window=1&list=1&listPages=1");
+    let mut stream = f.open_path(&path, None).await;
+    let (_, first) = stream.batch().await;
+    assert_eq!(first["state"]["listPending"], true);
+    assert!(first["state"]["requesterAgentId"].is_string());
+    assert_eq!(first["state"]["requesterAgentId"], parent["agentId"]);
+    let (_, second) = stream.batch().await;
+    assert!(second["state"].get("requesterAgentId").is_none());
+    let rows = second["state"]["chats"].as_array().unwrap();
+    for chat in [parent, child] {
+        assert!(rows.iter().any(|row| row["id"] == chat["id"]));
+    }
+}
+
+#[tokio::test]
 async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
     async fn paused_list(stream: &mut Stream, first: Option<Value>) {
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -786,7 +828,7 @@ async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
                     Some(batch) => batch,
                     None => stream.batch().await.1,
                 };
-                if batch["state"]["chats"][0]["paused"] == true {
+                if batch["chatChanges"]["upserts"][0]["paused"] == true {
                     break;
                 }
             }
@@ -802,6 +844,20 @@ async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
     let (_, batch) = conversation.batch().await;
     assert_eq!(batch["state"]["chat"]["id"], chat["id"]);
     assert!(batch["state"].get("chats").is_none());
+
+    // New clients ask for the conversation first. The list still follows
+    // without waiting for another write, on that same subscription.
+    let mut paged = f
+        .open_path(&format!("{path}&list=1&listPages=1"), None)
+        .await;
+    let (_, first) = paged.batch().await;
+    assert_eq!(first["state"]["chat"]["id"], chat["id"]);
+    assert_eq!(first["state"]["listPending"], true);
+    assert!(first["state"].get("chats").is_none());
+    let (_, second) = paged.batch().await;
+    assert_eq!(second["state"]["chats"][0]["id"], chat["id"]);
+    assert!(second["state"].get("listPending").is_none());
+    drop(paged);
 
     // A browser tab reading a conversation follows the list on the same stream.
     let mut carrying = f.open_path(&format!("{path}&list=1"), None).await;
@@ -822,6 +878,40 @@ async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
         paused_list(&mut carrying, Some(batch)),
         paused_list(&mut list, None)
     );
+}
+
+#[tokio::test]
+async fn paged_lists_commit_only_after_all_rows_on_open_and_bulk_updates() {
+    let f = Fixture::new().await;
+    let seed = || {
+        f.service.store.transaction(move |db| {
+            let start = now();
+            for index in 0..257 {
+                let time = start - index * 60000;
+                db.save_conversation_boundary(&json!({
+                    "id": id(),
+                    "agentId": MAIN_AGENT_ID,
+                    "title": format!("Performance fixture {index:05}"),
+                    "createdAt": time,
+                    "updatedAt": time,
+                }))?;
+            }
+            Ok(())
+        })
+    };
+    seed().await.unwrap();
+    let mut list = f.open_path("/api/chats/stream?listPages=1", None).await;
+    let (_, first) = list.batch().await;
+    assert_eq!(list.list_pages, [256, 2]);
+    assert_eq!(first["state"]["listCount"], 258);
+    assert!(first["state"].get("chats").is_none());
+
+    list.list_pages.clear();
+    seed().await.unwrap();
+    let (_, second) = list.batch().await;
+    assert_eq!(list.list_pages, [256, 256, 3]);
+    assert_eq!(second["state"]["listCount"], 515);
+    assert!(second.get("chatChanges").is_none());
 }
 
 #[tokio::test]
@@ -871,7 +961,7 @@ async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
 
     let mut conversation = f
         .open_path(
-            &format!("/api/chats/{older_id}/stream?window=1&list=1&compact=1"),
+            &format!("/api/chats/{older_id}/stream?window=1&list=1"),
             None,
         )
         .await;
@@ -880,18 +970,13 @@ async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
         ids(&batch["state"]["chats"]),
         [newer_id, older_id, f.chat.as_str()]
     );
-    // The chat's run is the stream's own `run`, sent once.
+    // The chat's execution is the stream's own `execution`, sent once.
     assert_eq!(batch["state"]["chat"]["id"], older["id"]);
-    assert!(batch["state"]["chat"].get("run").is_none());
-    assert!(batch["state"].get("run").is_some());
+    assert!(batch["state"]["chat"].get("execution").is_none());
+    assert!(batch["state"].get("execution").is_some());
     let revision = batch["state"]["historyRevision"].clone();
     assert_eq!(revision, "initial");
-    let mut legacy = f.open_path("/api/chats/stream", None).await;
-    let (_, batch) = legacy.batch().await;
-    let legacy_revision = batch["state"]["cacheRevision"].clone();
-    assert!(batch["state"].get("historyRevision").is_none());
-
-    let mut list = f.open_path("/api/chats/stream?compact=1", None).await;
+    let mut list = f.open_path("/api/chats/stream", None).await;
     let (_, batch) = list.batch().await;
     assert_eq!(
         ids(&batch["state"]["chats"]),
@@ -923,76 +1008,18 @@ async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
         assert_eq!(order, [older_id, newer_id, f.chat.as_str()]);
     }
 
-    // A trashed conversation leaves the list; other saved conversations stay valid.
-    f.service.chat_trash(newer_id, true).await.unwrap();
+    // A deleted conversation leaves the list; other saved conversations stay valid.
+    f.service.chat_delete(newer_id, true).await.unwrap();
     for stream in [&mut conversation, &mut list] {
         let changes = changes(stream).await;
         assert_eq!(changes["removed"], json!([newer_id]));
         assert_eq!(changes["upserts"], json!([]));
         assert!(changes.get("order").is_none());
     }
-    let mut reopened = f.open_path("/api/chats/stream?compact=1", None).await;
+    let mut reopened = f.open_path("/api/chats/stream", None).await;
     let (_, batch) = reopened.batch().await;
     assert_eq!(ids(&batch["state"]["chats"]), [older_id, f.chat.as_str()]);
     assert_eq!(batch["state"]["historyRevision"], revision);
-    // Clients without list changes still drop every saved conversation.
-    let mut legacy = f.open_path("/api/chats/stream", None).await;
-    let (_, batch) = legacy.batch().await;
-    assert_ne!(batch["state"]["cacheRevision"], legacy_revision);
-}
-
-/// Bytes a list-carrying conversation stream receives while other conversations change:
-/// the full list each time, the compact changes, and the compact changes as one gzip stream.
-/// Run with `CAIRN_PROFILE_OPENING=1 ... -- --nocapture profile_compact_list_updates`.
-#[tokio::test]
-async fn profile_compact_list_updates() {
-    if std::env::var_os("CAIRN_PROFILE_OPENING").is_none() {
-        return;
-    }
-    let f = Fixture::new().await;
-    let mut chats = Vec::new();
-    for _ in 0..300 {
-        chats.push(f.service.chat_create(json!({})).await.unwrap());
-    }
-    let open = text(&chats[0], "id").to_owned();
-    let changing = text(&chats[1], "id").to_owned();
-    let path = format!("/api/chats/{open}/stream?after=0&window=1&list=1");
-    let mut full = f.open_path(&path, None).await;
-    let mut compact = f.open_path(&format!("{path}&compact=1"), None).await;
-    full.batch().await;
-    let (cursor, first) = compact.batch().await;
-    let (full_first, compact_first) = (full.received, compact.received);
-
-    // The relay encodes one gzip stream, flushed after every SSE chunk.
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut encode = |id: i64, batch: &Value| {
-        let frame = format!("event: batch\nid: {id}\ndata: {batch}\n\n");
-        std::io::Write::write_all(&mut encoder, frame.as_bytes()).unwrap();
-        std::io::Write::flush(&mut encoder).unwrap();
-        std::mem::take(encoder.get_mut()).len()
-    };
-    let gzip_first = encode(cursor, &first);
-    let mut gzip_updates = 0;
-    let updates = 20;
-    for n in 0..updates {
-        f.service.chat_pause(&changing, n % 2 == 0).await.unwrap();
-        full.batch().await;
-        let (id, batch) = compact.batch().await;
-        gzip_updates += encode(id, &batch);
-    }
-    println!(
-        "{}",
-        json!({
-            "conversations": chats.len(),
-            "updates": updates,
-            "fullFirstBytes": full_first,
-            "compactFirstBytes": compact_first,
-            "compactGzipFirstBytes": gzip_first,
-            "fullUpdateBytes": full.received - full_first,
-            "compactUpdateBytes": compact.received - compact_first,
-            "compactGzipUpdateBytes": gzip_updates,
-        })
-    );
 }
 
 #[tokio::test]
@@ -1017,7 +1044,7 @@ async fn multiple_clients_refresh_disconnect_and_catch_up_without_gaps() {
     );
     // Header takes precedence over a stale URL cursor (native EventSource resume).
     let mut resumed = f
-        .open_path(&format!("/api/runs/{}/stream?after=0", f.run), Some(end))
+        .open_path(&format!("/api/chats/{}/stream?after=0", f.run), Some(end))
         .await;
     assert_eq!(resumed.through(*all.last().unwrap()).await, new);
     let mut refreshed = f.open(0).await;
@@ -1116,7 +1143,7 @@ async fn metadata_shutdown_and_invalid_requests() {
         .await
         .unwrap();
     let (_, batch) = stream.batch().await;
-    assert_eq!(batch["state"]["run"]["result"], "Done");
+    assert_eq!(batch["state"]["execution"]["result"], "Done");
     f.service.shutdown.cancel();
     let ended = tokio::time::timeout(Duration::from_secs(2), stream.response.chunk())
         .await
@@ -1125,7 +1152,7 @@ async fn metadata_shutdown_and_invalid_requests() {
     let client = reqwest::Client::new();
     assert_eq!(
         client
-            .get(format!("{}/api/runs/{}/stream", f.url, f.run))
+            .get(format!("{}/api/chats/{}/stream", f.url, f.run))
             .send()
             .await
             .unwrap()
@@ -1135,11 +1162,11 @@ async fn metadata_shutdown_and_invalid_requests() {
     let token = text(&common::relay_fixture::context(&f.service).await, "value").to_owned();
     for (path, code) in [
         (
-            format!("/api/runs/{}/stream?after=-1", f.run),
+            format!("/api/chats/{}/stream?after=-1", f.run),
             StatusCode::BAD_REQUEST,
         ),
-        ("/api/runs/not-an-id/stream".into(), StatusCode::BAD_REQUEST),
-        (format!("/api/runs/{}/stream", id()), StatusCode::NOT_FOUND),
+        ("/api/chats/not-an-id/stream".into(), StatusCode::NOT_FOUND),
+        (format!("/api/chats/{}/stream", id()), StatusCode::NOT_FOUND),
     ] {
         assert_eq!(
             client
@@ -1163,7 +1190,7 @@ async fn chat_state_questions_and_artifacts_update_without_text_events() {
         .open_path(&format!("/api/chats/{chat_id}/stream"), None)
         .await;
     let (_, first) = stream.batch().await;
-    assert!(first["state"]["run"].is_null());
+    assert!(first["state"]["execution"].is_null());
     f.service
         .chat_send(
             chat_id,
@@ -1172,21 +1199,18 @@ async fn chat_state_questions_and_artifacts_update_without_text_events() {
         .await
         .unwrap();
     f.service.chat_tick(&HashSet::new()).await.unwrap();
-    let run = f.service.chat_detail(chat_id).await.unwrap()["runId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let run = chat_id.to_owned();
     let mut batch = stream.batch().await.1;
-    while batch["state"]["run"].is_null() {
+    while batch["state"]["execution"].is_null() {
         batch = stream.batch().await.1;
     }
-    assert_eq!(batch["state"]["run"]["id"], run);
+    assert_eq!(batch["state"]["execution"]["chatId"], run);
     assert_eq!(batch["reset"], true);
     f.service.chat_pause(chat_id, true).await.unwrap();
     assert_eq!(stream.batch().await.1["state"]["chat"]["paused"], true);
     // Mutations of metadata have no event id of their own and still reach every client.
     let question = serde_json::from_value(json!({
-        "id": "question", "chatId": chat_id, "runId": run,
+        "id": "question", "chatId": chat_id,
         "source": "cairn", "blocking": false, "status": "pending",
         "fields": [{"id":"scope","title":"Pending question"}],
     }))
@@ -1323,7 +1347,7 @@ async fn cache_revision_resumes_valid_history_and_resets_pruned_or_foreign_histo
     let mut resumed = fixture
         .open_path(
             &format!(
-                "/api/runs/{}/stream?after={cursor}&history={history}",
+                "/api/chats/{}/stream?after={cursor}&history={history}",
                 fixture.run
             ),
             None,
@@ -1335,7 +1359,7 @@ async fn cache_revision_resumes_valid_history_and_resets_pruned_or_foreign_histo
     let mut foreign = fixture
         .open_path(
             &format!(
-                "/api/runs/{}/stream?after={cursor}&history=v1:other:1",
+                "/api/chats/{}/stream?after={cursor}&history=v1:other:1",
                 fixture.run
             ),
             None,
@@ -1350,7 +1374,7 @@ async fn cache_revision_resumes_valid_history_and_resets_pruned_or_foreign_histo
         .store
         .transaction(move |db| {
             db.0.execute(
-                "DELETE FROM events WHERE run_id=? AND id<?",
+                "DELETE FROM events WHERE chat_id=? AND id<?",
                 rusqlite::params![run, cursor],
             )?;
             Ok(())
@@ -1360,7 +1384,7 @@ async fn cache_revision_resumes_valid_history_and_resets_pruned_or_foreign_histo
     let mut pruned = fixture
         .open_path(
             &format!(
-                "/api/runs/{}/stream?after={cursor}&history={history}",
+                "/api/chats/{}/stream?after={cursor}&history={history}",
                 fixture.run
             ),
             None,
@@ -1378,14 +1402,14 @@ async fn recent_window_pages_backwards_without_gaps_and_keeps_live_cursor() {
     f.append(2450).await;
     let all = ids(&f).await;
     let mut stream = f
-        .open_path(&format!("/api/runs/{}/stream?window=1", f.run), None)
+        .open_path(&format!("/api/chats/{}/stream?window=1", f.run), None)
         .await;
     let (cursor, batch) = stream.batch().await;
     assert_eq!(cursor, *all.last().unwrap());
     assert_eq!(batch["more"], false);
     assert_eq!(batch["hasOlder"], true);
-    assert!(batch["state"]["chat"].is_null());
-    assert_eq!(batch["events"].as_array().unwrap().len(), 100);
+    assert_eq!(batch["state"]["chat"]["id"], f.chat);
+    assert_eq!(batch["events"].as_array().unwrap().len(), 300);
     let history = batch["history"].as_str().unwrap();
     let mut before = batch["oldest"].as_i64().unwrap();
     let mut collected = event_ids(&batch["events"]);
@@ -1419,7 +1443,7 @@ async fn recent_window_pages_backwards_without_gaps_and_keeps_live_cursor() {
     }
     let response = reqwest::Client::new()
         .get(format!(
-            "{}/api/runs/{}/history?history={history}",
+            "{}/api/chats/{}/history?history={history}",
             f.url, f.run
         ))
         .send()
@@ -1652,7 +1676,7 @@ async fn paginated_chat_metadata_keeps_pending_messages_without_replaying_delive
 async fn profile_long_answer_delivery_with_small_wire_deltas() {
     let f = Fixture::new().await;
     let mut stream = f
-        .open_path(&format!("/api/runs/{}/stream?window=1", f.run), None)
+        .open_path(&format!("/api/chats/{}/stream?window=1", f.run), None)
         .await;
     stream.batch().await;
     for length in [2000, 20000, 100000] {
@@ -1733,7 +1757,7 @@ async fn backwards_pages_skip_superseded_long_answers_but_keep_reused_ids_in_old
         .await
         .unwrap();
     let mut stream = f
-        .open_path(&format!("/api/runs/{}/stream?window=1", f.run), None)
+        .open_path(&format!("/api/chats/{}/stream?window=1", f.run), None)
         .await;
     let (_, first) = stream.batch().await;
     // The window holds only the latest snapshot; the reply arrives as its complete card,
@@ -1820,7 +1844,7 @@ fn summary(mut samples: Vec<f64>) -> Value {
 }
 
 /// Opt-in: `CAIRN_PROFILE_OPENING=1 cargo test --release --test live profile_conversation_opening -- --nocapture`.
-/// Seeds a Fil with 80 active conversations and 200 in the trash, one of them a
+/// Seeds a Fil with 80 active conversations and 200 deleted ones, one of them a
 /// 40-turn conversation with tool calls and streamed answers, then measures what
 /// opening, paging and resuming that conversation costs the installation.
 #[tokio::test]
@@ -1831,13 +1855,13 @@ async fn profile_conversation_opening() {
     let f = Fixture::new().await;
     let template = f.service.store.run(&f.run).await.unwrap();
     let mut chats = Vec::new();
-    for n in 0..281 {
+    for n in 0..280 {
         chats.push(f.service.chat_create(json!({})).await.unwrap());
         if n % 50 == 0 {
             tokio::task::yield_now().await;
         }
     }
-    let heavy = text(&chats[0], "id").to_owned();
+    let heavy = f.chat.clone();
     let seeded = chats.clone();
     let heavy_run = f.run.clone();
     f.service
@@ -1845,26 +1869,17 @@ async fn profile_conversation_opening() {
         .transaction(move |db| {
             let summary = "A finished answer with **Markdown** and a few lines.\n".repeat(60);
             for (n, chat) in seeded.into_iter().enumerate() {
-                let run_id = if n == 0 {
-                    heavy_run.clone()
-                } else {
-                    let mut run = template.clone();
-                    let id = id();
-                    run["id"] = id.clone().into();
-                    run["status"] = "succeeded".into();
-                    run["trigger"] = "chat".into();
-                    run["summary"] = summary.clone().into();
-                    run["finishedAt"] = 1.into();
-                    db.add_run_fixture(&run, None)?;
-                    id
-                };
-                let mut chat = chat;
-                chat["runId"] = run_id.into();
-                if n > 80 {
-                    chat["lifecycle"] = "trash".into();
-                    chat["purgeAt"] = 9_007_199_254_740_991_i64.into();
+                let mut run = template.clone();
+                run["chatId"] = chat["id"].clone();
+                run["status"] = "succeeded".into();
+                run["summary"] = summary.clone().into();
+                run["finishedAt"] = 1.into();
+                db.add_run_fixture(&run)?;
+                if n >= 80 {
+                    let mut chat = chat;
+                    chat["lifecycle"] = "deleted".into();
+                    db.save_conversation_boundary(&chat)?;
                 }
-                db.save_conversation_boundary(&chat)?;
             }
             let output = "test output line\n".repeat(90);
             for turn in 0..40 {
@@ -2097,7 +2112,7 @@ async fn typed_history_get_keeps_native_history_readable_to_members_after_agent_
         .unwrap();
     let response = reqwest::Client::new()
         .get(format!(
-            "{}/api/runs/{}/history?history=v2:{}:{first}",
+            "{}/api/chats/{}/history?history=v2:{}:{first}",
             fixture.url, fixture.run, fixture.run
         ))
         .header("x-test-relay-token", text(&token, "value"))
@@ -2223,7 +2238,7 @@ async fn large_plan_proposals_use_bounded_stream_and_history_references() {
     );
 
     let client = reqwest::Client::new();
-    let url = format!("{}/api/runs/{}/event-content", f.url, f.run);
+    let url = format!("{}/api/chats/{}/event-content", f.url, f.run);
     let mut restored = String::new();
     let mut offset = 0;
     let mut sha = Value::Null;
@@ -2232,7 +2247,7 @@ async fn large_plan_proposals_use_bounded_stream_and_history_references() {
         let response = client
             .post(&url)
             .header("x-test-relay-token", &f.token)
-            .json(&json!({"runId": f.run, "eventId": event_id, "offset": offset, "sha256": sha}))
+            .json(&json!({"chatId": f.run, "eventId": event_id, "offset": offset, "sha256": sha}))
             .send()
             .await
             .unwrap();
@@ -2240,7 +2255,7 @@ async fn large_plan_proposals_use_bounded_stream_and_history_references() {
         let bytes = response.bytes().await.unwrap();
         assert!(bytes.len() < 256 * 1024);
         let part: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(part["runId"], f.run);
+        assert_eq!(part["chatId"], f.run);
         assert_eq!(part["encoding"], "utf-8");
         assert_eq!(part["format"], "json");
         let total = part["totalBytes"].as_u64().unwrap();
@@ -2288,7 +2303,7 @@ async fn large_plan_proposals_use_bounded_stream_and_history_references() {
     let wrong_run = client
         .post(&url)
         .header("x-test-relay-token", &f.token)
-        .json(&json!({"runId": id(), "eventId": event_id, "offset": 0}))
+        .json(&json!({"chatId": id(), "eventId": event_id, "offset": 0}))
         .send()
         .await
         .unwrap();
@@ -2296,7 +2311,7 @@ async fn large_plan_proposals_use_bounded_stream_and_history_references() {
     let wrong_digest = client
         .post(&url)
         .header("x-test-relay-token", &f.token)
-        .json(&json!({"runId": f.run, "eventId": event_id, "offset": 1, "sha256": "0".repeat(64)}))
+        .json(&json!({"chatId": f.run, "eventId": event_id, "offset": 1, "sha256": "0".repeat(64)}))
         .send()
         .await
         .unwrap();
@@ -2352,39 +2367,37 @@ async fn member_can_hydrate_native_proposals_without_execution_authority_or_reta
             .unwrap();
         let event_id = *ids(&f).await.last().unwrap();
         let token = common::relay_fixture::member_context(&f.service, "history-only-member").await;
-        for (kind, target) in [("runs", &f.run), ("chats", &chat_id)] {
-            let url = format!("{}/api/{kind}/{target}/event-content", f.url);
-            let client = reqwest::Client::new();
-            let mut offset = 0;
-            let mut sha = Value::Null;
-            let mut restored = String::new();
-            loop {
-                let response = client.post(&url)
-                    .header("x-test-relay-token", text(&token, "value"))
-                    .json(&json!({ "runId": f.run, "eventId": event_id, "offset": offset, "sha256": sha }))
-                    .send().await.unwrap();
-                let status = response.status();
-                let part: Value = response.json().await.unwrap();
-                assert_eq!(status, StatusCode::OK, "deleted={deleted} {kind}: {part}");
-                restored.push_str(part["data"].as_str().unwrap());
-                sha = part["sha256"].clone();
-                if part["nextOffset"].is_null() {
-                    break;
-                }
-                offset = part["nextOffset"].as_u64().unwrap();
-            }
-            let restored: Value = serde_json::from_str(&restored).unwrap();
-            assert_eq!(restored["id"], event_id);
-            assert_eq!(restored["payload"]["item"]["text"], approach);
-            let response = client
-                .post(&url)
+        let url = format!("{}/api/chats/{chat_id}/event-content", f.url);
+        let client = reqwest::Client::new();
+        let mut offset = 0;
+        let mut sha = Value::Null;
+        let mut restored = String::new();
+        loop {
+            let response = client.post(&url)
                 .header("x-test-relay-token", text(&token, "value"))
-                .json(&json!({ "runId": id(), "eventId": event_id, "offset": 0 }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
+                .json(&json!({ "chatId": f.run, "eventId": event_id, "offset": offset, "sha256": sha }))
+                .send().await.unwrap();
+            let status = response.status();
+            let part: Value = response.json().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "deleted={deleted}: {part}");
+            restored.push_str(part["data"].as_str().unwrap());
+            sha = part["sha256"].clone();
+            if part["nextOffset"].is_null() {
+                break;
+            }
+            offset = part["nextOffset"].as_u64().unwrap();
         }
+        let restored: Value = serde_json::from_str(&restored).unwrap();
+        assert_eq!(restored["id"], event_id);
+        assert_eq!(restored["payload"]["item"]["text"], approach);
+        let response = client
+            .post(&url)
+            .header("x-test-relay-token", text(&token, "value"))
+            .json(&json!({ "chatId": id(), "eventId": event_id, "offset": 0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }
 

@@ -67,7 +67,7 @@ async fn terminal_reason_is_bounded_closed_and_never_follows_child_output_or_sym
         "the same terminal record must not be rewritten"
     );
     assert!(
-        serde_json::from_str::<Value>(&exit_record(0, false, Some(NativeOutputLimit), None))
+        serde_json::from_str::<Value>(&exit_record(0, false, Some(NativeOutputLimit)))
             .unwrap()
             .get("TerminalReason")
             .is_none()
@@ -139,19 +139,66 @@ async fn terminal_metadata_write_failure_preserves_the_original_guard_error() {
     assert!(controller.terminal_reason(&id).await.is_none());
 }
 
+#[tokio::test]
+async fn native_exit_drains_the_last_process_failure_before_writing_the_receipt() {
+    let control = crate::background_jobs::controller::Control::default();
+    let uid = control.unstopped_uid.clone();
+    let reader = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        control.unstopped_uid.set(113).unwrap();
+    });
+    drain_environment(reader).await;
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    controller
+        .preserve_process_failure(&id, &uid)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&exit_record(
+        143,
+        false,
+        controller.terminal_reason(&id).await,
+    ))
+    .unwrap();
+    let observed = crate::runner::fence_failure(&receipt).unwrap();
+    assert_eq!(
+        observed.terminal_reason,
+        Some(crate::runner::TerminalReason::UnstoppedProcess(113))
+    );
+}
+
+#[tokio::test]
+async fn native_restart_after_failed_stop_recovers_the_uid_without_a_flush_claim() {
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let marker = controller.file(&attempt, "active");
+    let control = crate::background_jobs::controller::Control::default();
+    let error = controller.process_failure(&attempt, &control, 113).await;
+    assert!(error.message.contains("UID 113"));
+    // Simulate losing the in-memory owner during a stalled systemd stop,
+    // before the outer cleanup can make its second persistence attempt.
+    drop(control);
+    let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+    preserve_interrupted_exit(&marker).await.unwrap();
+    let exit = controller.stopped_result(&attempt).await;
+    let observed = crate::runner::fence_failure(&exit).unwrap();
+    assert_eq!(observed.code, crate::runner::CONTROLLER_INTERRUPTED);
+    assert_eq!(observed.terminal_reason, Some(reason));
+    assert!(!observed.physical_finalized);
+}
+
 #[test]
 fn finalization_and_other_exit_codes_cannot_carry_a_budget_reason() {
     use crate::runner::TerminalReason::NativeOutputLimit;
 
     for (code, failed) in [(0, false), (143, false), (75, false), (70, true)] {
         let result: Value =
-            serde_json::from_str(&exit_record(code, failed, Some(NativeOutputLimit), None))
-                .unwrap();
+            serde_json::from_str(&exit_record(code, failed, Some(NativeOutputLimit))).unwrap();
         assert!(result.get("TerminalReason").is_none());
     }
-    let reference: Value = serde_json::from_str(&exit_record(70, false, None, None)).unwrap();
+    let reference: Value = serde_json::from_str(&exit_record(70, false, None)).unwrap();
     let result: Value =
-        serde_json::from_str(&exit_record(70, false, Some(NativeOutputLimit), None)).unwrap();
+        serde_json::from_str(&exit_record(70, false, Some(NativeOutputLimit))).unwrap();
     assert_eq!(result["StatusCode"], reference["StatusCode"]);
     assert_eq!(result["PhysicalFinalized"], reference["PhysicalFinalized"]);
     assert_eq!(result["TerminalReason"], "native_output_limit");
@@ -177,8 +224,8 @@ async fn terminal_reason_metadata_measurement() {
     use crate::runner::TerminalReason::NativeOutputLimit;
 
     let (_root, controller) = fixture().await;
-    let reference = exit_record(70, false, None, None);
-    let candidate = exit_record(70, false, Some(NativeOutputLimit), None);
+    let reference = exit_record(70, false, None);
+    let candidate = exit_record(70, false, Some(NativeOutputLimit));
     let mut writes = Vec::new();
     let mut first_reads = Vec::new();
     let mut warm_reads = Vec::new();
@@ -243,4 +290,131 @@ async fn terminal_reason_metadata_measurement() {
         "referenceLimit": "The reference has no terminal metadata channel, so its metadata read/write latency is inapplicable, not zero-cost measured latency",
     });
     eprintln!("NATIVE_TERMINAL_REASON_MEASUREMENT {measurement}");
+}
+
+/// A retained environment serves every continuation of its attempt from one
+/// journal. Earlier sealed turns must not consume the budget of a later turn,
+/// including output drained after the environment's control is removed.
+#[tokio::test]
+async fn output_budget_applies_to_the_current_turn_of_a_retained_environment() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let log = controller.file(&attempt, "log");
+    atomic_write(&log, b"").await.unwrap();
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({}));
+    control.attach(channel, "generation".into()).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    let output = b"{\"type\":\"item.completed\"}\n";
+
+    let sealed = crate::config::id();
+    controller
+        .turn_started(&attempt, &control, &sealed)
+        .await
+        .unwrap();
+    grow(&log, MAX_LOG + 1).await;
+    controller
+        .turn_finished(&attempt, &control, &sealed, 0)
+        .await
+        .unwrap();
+    controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap();
+
+    let continuation = crate::config::id();
+    controller
+        .turn_started(&attempt, &control, &continuation)
+        .await
+        .unwrap();
+    let before = tokio::fs::metadata(&log).await.unwrap().len();
+    controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap();
+    assert!(tokio::fs::metadata(&log).await.unwrap().len() > before);
+
+    controller.environments.lock().await.remove(&attempt);
+    controller
+        .output(&attempt, true, output.as_slice())
+        .await
+        .unwrap();
+    assert!(controller.terminal_reason(&attempt).await.is_none());
+
+    grow(&log, MAX_LOG + 1).await;
+    let error = controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Native output exceeded its bounded log budget."
+    );
+    assert_eq!(
+        controller.terminal_reason(&attempt).await,
+        Some(crate::runner::TerminalReason::NativeOutputLimit)
+    );
+}
+
+/// Per-turn budgets do not let one retained journal grow without bound.
+#[tokio::test]
+async fn attempt_ceiling_bounds_a_retained_journal_across_turns() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let log = controller.file(&attempt, "log");
+    atomic_write(&log, b"").await.unwrap();
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({}));
+    control.attach(channel, "generation".into()).await.unwrap();
+    let output = b"{\"type\":\"item.completed\"}\n";
+
+    grow(&log, MAX_ATTEMPT_LOG - 1).await;
+    let continuation = crate::config::id();
+    controller
+        .turn_started(&attempt, &control, &continuation)
+        .await
+        .unwrap();
+    controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap();
+
+    controller
+        .turn_finished(&attempt, &control, &continuation, 0)
+        .await
+        .unwrap();
+    grow(&log, 1).await;
+    let error = controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Native output exceeded its bounded log budget."
+    );
+    assert_eq!(
+        controller.terminal_reason(&attempt).await,
+        Some(crate::runner::TerminalReason::NativeOutputLimit)
+    );
+}
+
+/// Sparse growth models a turn's output without storing child payloads.
+async fn grow(log: &std::path::Path, bytes: u64) {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(log)
+        .await
+        .unwrap();
+    let length = file.metadata().await.unwrap().len();
+    file.set_len(length + bytes).await.unwrap();
 }

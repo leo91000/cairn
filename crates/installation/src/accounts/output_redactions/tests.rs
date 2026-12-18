@@ -79,25 +79,9 @@ impl CommitGate {
 
 async fn fixture() -> (tempfile::TempDir, Arc<Service>, Lease) {
     let root = tempfile::tempdir().unwrap();
-    let s = Service::new(crate::config::Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
-        public_url: "http://localhost:4310".into(),
-        host: "127.0.0.1".into(),
-        port: 0,
-        codex_bin: "unused".into(),
-        claude_bin: "unused".into(),
-        opencode_bin: "unused".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
-        runner_url: String::new(),
-    })
-    .await
-    .unwrap();
+    let s = Service::new(crate::config::Config::for_test(root.path()))
+        .await
+        .unwrap();
     let account = super::super::Account::new(
         Provider::Codex,
         "History test",
@@ -229,6 +213,43 @@ async fn uncovered_providers_never_enable_codex_prefix_aggregation() {
         );
     }
     s.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn planned_native_drain_preserves_only_the_current_broker_scope() {
+    use crate::accounts::{broker, codex};
+    let (_root, s, lease) = fixture().await;
+    codex::replace_credentials_fixture(&s, &lease.account_id, Some(&auth("fixture-A")))
+        .await
+        .unwrap();
+    let observer = s
+        .accounts
+        .observe_output_credentials(&s, &lease, "attempt", History::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = broker::serve_retained_native(&s, &lease, Some(observer.handle()))
+        .await
+        .unwrap();
+    let socket = lease.home.join(broker::SOCKET);
+    s.shutdown.cancel();
+    let read = async || {
+        broker::request(
+            &socket,
+            &broker::Request::default(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+    };
+    assert!(
+        read()
+            .await
+            .is_ok_and(|value| value["accessToken"] == "fixture-A")
+    );
+    observer.revoke();
+    assert!(read().await.is_err());
+    owner.close().await;
+    assert!(!socket.exists());
 }
 
 #[tokio::test]

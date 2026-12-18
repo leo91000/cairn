@@ -1,37 +1,31 @@
 import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
-import acquireSchema from '../../../packages/contracts/generated/AcquireExclusiveInput.json'
-import viewSchema from '../../../packages/contracts/generated/ExclusiveReservation.json'
-import statusSchema from '../../../packages/contracts/generated/ExclusiveStatusOutput.json'
-import allocationSchema from '../../../packages/contracts/generated/ExecutionResources.json'
-import moveSchema from '../../../packages/contracts/generated/MoveToNodeInput.json'
-import moveOperationSchema from '../../../packages/contracts/generated/NodeMoveOperation.json'
-import budgetSchema from '../../../packages/contracts/generated/NodeResources.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/placement-contracts.json'
 
 it('qualifies placement commands and every exclusive lifecycle state against Rust schemas', () => {
   const ajv = new Ajv({ strict: false })
   addFormats(ajv)
-  const allocation = ajv.compile(allocationSchema)
-  const budget = ajv.compile(budgetSchema)
+  const allocation = ajv.compile(contractSchema('ExecutionResources'))
+  const budget = ajv.compile(contractSchema('NodeResources'))
   for (const value of corpus.allocations) {
     expect(allocation(value), JSON.stringify(allocation.errors)).toBe(true)
     expect(budget(value), JSON.stringify(value)).toBe(false)
   }
 
-  const view = ajv.compile(viewSchema)
-  const status = ajv.compile(statusSchema)
+  const view = ajv.compile(contractSchema('ExclusiveReservation'))
+  const status = ajv.compile(contractSchema('ExclusiveStatusOutput'))
   expect(status({ reservations: corpus.views }), JSON.stringify(status.errors)).toBe(true)
   expect(status(corpus.views)).toBe(false)
   expect(status({ reservations: Array.from({ length: 21 }).fill(corpus.views[0]) })).toBe(false)
-  const move = ajv.compile(moveSchema)
-  const operation = ajv.compile(moveOperationSchema)
+  const move = ajv.compile(contractSchema('MoveToNodeInput'))
+  const operation = ajv.compile(contractSchema('NodeMoveOperation'))
   for (const value of corpus.moveOperations)
     expect(operation(value), JSON.stringify(operation.errors)).toBe(true)
   for (const value of corpus.invalidMoveOperations)
     expect(operation(value), JSON.stringify(value)).toBe(false)
-  const acquire = ajv.compile(acquireSchema)
+  const acquire = ajv.compile(contractSchema('AcquireExclusiveInput'))
   for (const value of corpus.views)
     expect(view(value), JSON.stringify(view.errors)).toBe(true)
   for (const value of corpus.moves)

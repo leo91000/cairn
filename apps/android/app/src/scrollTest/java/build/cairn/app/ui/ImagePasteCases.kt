@@ -22,8 +22,11 @@ import org.junit.Assert.*
 abstract class ImagePasteCases {
     @get:Rule val compose = createComposeRule()
 
-    @Test
-    fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() {
+    @Test fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() = conversation(false)
+
+    @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
+
+    private fun conversation(unconfirmed: Boolean) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
@@ -44,30 +47,48 @@ abstract class ImagePasteCases {
                     id = MAIN_AGENT_ID,
                     name = "Agent principal",
                 )
-            val run =
-                Run(
-                    id = "run",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "succeeded",
                     snapshot =
                         Snapshot(
                             agent = agent,
                             task =
-                                build.cairn.contracts.RunTaskSnapshot(
+                                build.cairn.contracts.ConversationTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
                                     name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    taskId = "",
+                )
+            val resolutions = CopyOnWriteArrayList<JsonObject>()
+            val messageId = "55555555-5555-4555-8555-555555555555"
+            val imageOnly =
+                ChatMessage(
+                    chatId = execution.chatId,
+                    id = messageId,
+                    status = "cancelled",
+                    attachments =
+                        listOf(
+                            ChatAttachment(
+                                id = "77777777-7777-4777-8777-777777777777",
+                                chatId = execution.chatId,
+                                name = "image.png",
+                                size = 40,
+                                mediaType = "image/png",
+                                kind = "image",
+                            )
+                        ),
                 )
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Capture",
-                    runId = "run",
+                    messages = if (unconfirmed) listOf(imageOnly) else emptyList(),
                     agentName = agent.name,
-                    run = run,
+                    execution = execution,
                 )
             server.dispatcher =
                 object : Dispatcher() {
@@ -78,7 +99,7 @@ abstract class ImagePasteCases {
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val frame =
-                                "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, run = run), true, false))}\n\n"
+                                "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame + ": keepalive\n\n".repeat(10000))
@@ -111,6 +132,11 @@ abstract class ImagePasteCases {
                                     )
                                 )
                         }
+                        if (path.endsWith("/messages/$messageId/resolve")) {
+                            resolutions +=
+                                wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
+                            return MockResponse().setBody("""{"resentMessageId":"new"}""")
+                        }
                         val body =
                             when (path) {
                                 "/api/installations" -> beaconInstallationsFixture()
@@ -130,7 +156,8 @@ abstract class ImagePasteCases {
                                         )
                                     )
                                 }
-                                "/api/installations/fixture/api/codex/models" -> """{"models":[]}"""
+                                "/api/installations/fixture/api/codex/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->
@@ -145,11 +172,6 @@ abstract class ImagePasteCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -176,13 +198,33 @@ abstract class ImagePasteCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                         )
                 }
             }
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty() &&
                     !vm.state.value.busy
+            }
+            if (unconfirmed) {
+                val field = compose.onNode(hasSetTextAction())
+                field.performTextInput("Brouillon")
+
+                // The composer can be ready before the stream delivers the cancelled message.
+                val notice = compose.onNodeWithText("Livraison non confirmée (1)")
+                compose.waitUntil(10000) { notice.isDisplayed() }
+                notice.performClick()
+                compose.onNodeWithText("Renvoyer").performScrollTo().performClick()
+                // Read semantics to advance Robolectric's UI loop while the
+                // request completes, just as the normal-send case does below.
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Renvoyer").fetchSemanticsNodes().isNotEmpty() &&
+                        resolutions.isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                assertEquals(JsonPrimitive(true), resolutions.single()["resend"])
+                assertTrue(sent.isEmpty())
+                field.assertTextContains("Brouillon")
+                return
             }
             // Account restoration purges files from the previous installation context.
             val image =

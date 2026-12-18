@@ -9,13 +9,13 @@ const props = defineProps<{
   /** Shown in the conversation header when the working row is absent. */
   header?: boolean
 }>()
-const emit = defineEmits<{ click: [], moveFocus: [] }>()
+const emit = defineEmits<{ click: [], moveFocus: [leaving: HTMLButtonElement] }>()
 const button = ref<HTMLButtonElement>()
 defineExpose({ button })
 
 onBeforeUnmount(() => {
   if (button.value && button.value === document.activeElement)
-    emit('moveFocus')
+    emit('moveFocus', button.value)
 })
 
 const surfaceClass = computed(() => {

@@ -9,7 +9,6 @@ import {
   backendOf,
   changes,
   draftOf,
-  effectiveExclusive,
   errorSection,
   grantableConnection,
   grantablePackages,
@@ -56,7 +55,6 @@ const gpu = {
   imageDigest: null,
   updateError: null,
   retainedRuns: null,
-  diskGrowthProtocol: null,
   diskCapacity: null,
   occupiedSlots: 0,
   availableSlots: 4,
@@ -64,7 +62,6 @@ const gpu = {
   staleDisks: { count: 0, diskMiB: 0 },
   diskAccounting: null,
   storage: {
-    memoryCacheMiB: 256,
     reserveMiB: 10240,
     reservePercent: 5,
   },
@@ -75,13 +72,10 @@ const gpu = {
   revoked: false,
   status: 'online',
   accepting: true,
-  exclusiveReservations: true,
   tags: [],
   capabilities: {
     backend: 'firecracker',
-    ublk: false,
 
-    nativeModeProtocol: 0,
     diskTotalMiB: 0,
     cpu: 8,
     memoryMiB: 1024,
@@ -131,8 +125,8 @@ it('labels skills by name and origin, never by their key', () => {
   expect(skillLabel('p2/lint', context.projects)).toEqual({ name: 'lint', origin: 'cairn' })
 })
 
-it('fills the live grants older agents omit and counts every changed value', () => {
-  const saved = draftOf({ id: 'a', name: 'Agent', access: { projects: null } } as unknown as Agent)
+it('fills empty live grants omitted by the server and counts every changed value', () => {
+  const saved = draftOf({ id: 'a', name: 'Agent', access: { ...newAgentDraft().access } } as unknown as Agent)
   expect(saved.access).toMatchObject({ nodes: [LOCAL_NODE_ID] })
   expect(saved).toMatchObject({ exclusiveNodes: [], plugins: [] })
   const draft = structuredClone(saved)
@@ -285,11 +279,12 @@ it('treats live grants the server omits as none, so a loaded agent is not change
     id: 'a',
     name: 'Agent',
     access: {
+      ...newAgentDraft().access,
       nodes: [LOCAL_NODE_ID],
       projects: null,
       skills: null,
       mcps: null,
-      // An older installation may still send the removed shared GitHub setting.
+      // A removed setting must stay out of the editor.
       github: true,
       installation: false,
       sandbox: 'yolo',
@@ -310,7 +305,16 @@ it('treats live grants the server omits as none, so a loaded agent is not change
 })
 
 it('rebases the owner\'s edits onto a newer agent, like Android', () => {
-  const base = draftOf({ id: 'a', name: 'Docs writer', access: { projects: ['p1'], mcps: null, mcpTools: {} } } as unknown as Agent)
+  const base = draftOf({
+    id: 'a',
+    name: 'Docs writer',
+    access: {
+      ...newAgentDraft().access,
+      projects: ['p1'],
+      mcps: null,
+      mcpTools: {},
+    },
+  } as unknown as Agent)
   const mine = structuredClone(base)
   mine.description = 'Keeps the documentation current'
   mine.access.mcpTools = { m1: ['echo'] }
@@ -344,8 +348,8 @@ it('keeps the live grants out of the access policy sent to the server', () => {
   expect(draft).toMatchObject({ exclusiveNodes: ['gpu'], plugins: ['prod'] })
   expect(draft.access).not.toHaveProperty('exclusiveNodes')
   expect(draft.access).not.toHaveProperty('plugins')
-  // A grant left inside an older response's access is not a live grant.
-  const legacy = draftOf({ id: 'a', name: 'Agent', access: { exclusiveNodes: ['gpu'], plugins: ['prod'] } } as unknown as Agent)
+  // Live grants come from the agent profile.
+  const legacy = draftOf({ id: 'a', name: 'Agent', access: { ...newAgentDraft().access, exclusiveNodes: ['gpu'], plugins: ['prod'] } } as unknown as Agent)
   expect(legacy).toMatchObject({ exclusiveNodes: [], plugins: [] })
   expect(accessSummary(agent, context)).toBe('All projects · 2 nodes · 1Password · Exclusive reservation')
 
@@ -482,32 +486,6 @@ it('lists the accounts and hook rules affected by widened agent rights', () => {
   })
 })
 
-it('treats an exclusive reservation on a runtime without support as inactive', () => {
-  const old = {
-    ...gpu,
-    id: 'old',
-    name: 'old-box',
-    exclusiveReservations: false,
-  } as ExecutionNode
-  const nodes = [gpu, old]
-  const draft = newAgentDraft()
-  draft.access.nodes = ['gpu', 'old']
-  draft.exclusiveNodes = ['gpu', 'old']
-  expect(effectiveExclusive(draft, nodes)).toEqual(['gpu'])
-  expect(issues(draft, { ...context, nodes }, false).map(issue => issue.text)).toEqual([
-    'The exclusive reservation on old-box is inactive: its runtime must be updated for exclusive reservations.',
-  ])
-  draft.exclusiveNodes = ['old']
-  expect(effectiveExclusive(draft, nodes)).toEqual([])
-  const agent = {
-    id: 'a',
-    name: 'Agent',
-    access: draft.access,
-    exclusiveNodes: ['old'],
-  } as unknown as Agent
-  expect(accessSummary(agent, { ...context, nodes })).toBe('No projects · 2 nodes')
-})
-
 it('raises no plugin issue while the plugin catalogue is not loaded', () => {
   const draft = newAgentDraft()
   draft.plugins = ['prod', 'gone']
@@ -591,8 +569,9 @@ it('saves tool choices only for granted MCP connections', () => {
   expect(draft.access.mcpTools).toEqual({ m1: ['echo'], m2: [] })
 })
 
-it('runs agents in Firecracker VMs unless native execution is chosen, and only on nodes of their backend', () => {
-  expect(backendOf(draftOf({ id: 'a', name: 'Agent', access: {} } as unknown as Agent).access)).toBe('firecracker')
+it('matches agents to nodes allowed by their configured backend', () => {
+  expect(backendOf(undefined)).toBe('firecracker')
+  expect(backendOf(newAgentDraft().access)).toBe('auto')
   const local = {
     ...gpu,
     id: LOCAL_NODE_ID,
@@ -778,7 +757,6 @@ it('never reports the current runner missing when the node list omits it', () =>
 it('keeps read-only exclusive reservations when run permissions or the backend change', () => {
   const access = { ...newAgentDraft().access, nodes: ['gpu', 'box'] }
   expect(withRun(access, ['gpu'], 'gpu', false)).toEqual({ nodes: ['box'], exclusiveNodes: [] })
-  // An older installation keeps them on its nodes and never receives them: nothing to remove.
   expect(withRun(access, ['gpu'], 'other', true)).toEqual({ nodes: ['gpu', 'box', 'other'], exclusiveNodes: ['gpu'] })
   expect(withBackend()).toEqual({ nodes: [], exclusiveNodes: [] })
 })

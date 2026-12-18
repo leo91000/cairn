@@ -169,9 +169,9 @@ it('bounds categories, pending tracking, samples and the serialized upload', () 
   }
 
   let data = f.report().measurements
-  expect(data.operations).toHaveLength(80)
+  expect(data.operations).toHaveLength(70)
   expect(data.inFlight.reduce((total, item) => total + item.count, 0)).toBe(64)
-  expect(data.omittedInFlight).toBe(16)
+  expect(data.omittedInFlight).toBe(6)
   expect(data.recentSlowSamples).toHaveLength(40)
   expect(new TextEncoder().encode(JSON.stringify(f.report())).length).toBeLessThan(65536)
   for (const end of finish)

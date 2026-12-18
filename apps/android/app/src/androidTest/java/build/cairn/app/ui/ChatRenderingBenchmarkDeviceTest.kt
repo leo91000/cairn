@@ -88,7 +88,7 @@ class ChatRenderingBenchmarkDeviceTest {
     private fun card(position: Long, revision: Long, user: Boolean, text: String): TimelineCard =
         TimelineCard(
             id = "message:$position",
-            runId = "benchmark",
+            chatId = "benchmark",
             position = position,
             revision = revision,
             source = revision,

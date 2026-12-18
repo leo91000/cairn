@@ -3,12 +3,8 @@ use super::*;
 #[tokio::test]
 async fn task_storage_limits_have_http_and_both_mcp_parity_without_agent_increases() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
@@ -55,51 +51,41 @@ async fn task_storage_limits_have_http_and_both_mcp_parity_without_agent_increas
         StatusCode::CONFLICT
     );
 
-    for (endpoint, token, maximum) in [
-        ("/mcp", owner_token.as_str(), 240),
-        ("/mcp-installation", agent_token, 150),
+    for (rpc, maximum) in [
+        (McpEndpoint::public(&app, &owner_token), 240),
+        (McpEndpoint::installation(&app, agent_token), 150),
     ] {
-        let (_, view) =
-            node_management_call(&app, endpoint, token, "get_task_storage_limits", json!({})).await;
+        let (_, view) = rpc.call("get_task_storage_limits", json!({})).await;
         assert_eq!(result(&view), &current);
-        let (_, saved) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "save_task_storage_limits",
-            json!({
-                "maxDiskGiB": maximum, "revision": current["revision"],
-            }),
-        )
-        .await;
+        let (_, saved) = rpc
+            .call(
+                "save_task_storage_limits",
+                json!({
+                    "maxDiskGiB": maximum, "revision": current["revision"],
+                }),
+            )
+            .await;
         current = result(&saved).clone();
         assert_eq!(current["maxDiskGiB"], maximum);
     }
 
-    for (endpoint, token) in [
-        ("/mcp-installation", agent_token),
-        ("/mcp", read_token.as_str()),
+    for rpc in [
+        McpEndpoint::installation(&app, agent_token),
+        McpEndpoint::public(&app, &read_token),
     ] {
-        let (_, denied) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "save_task_storage_limits",
-            json!({
-                "maxDiskGiB": 151, "revision": current["revision"],
-            }),
-        )
-        .await;
+        let (_, denied) = rpc
+            .call(
+                "save_task_storage_limits",
+                json!({
+                    "maxDiskGiB": 151, "revision": current["revision"],
+                }),
+            )
+            .await;
         assert_eq!(denied["result"]["isError"], true);
     }
-    let (_, unchanged) = node_management_call(
-        &app,
-        "/mcp",
-        &owner_token,
-        "get_task_storage_limits",
-        json!({}),
-    )
-    .await;
+    let (_, unchanged) = McpEndpoint::public(&app, &owner_token)
+        .call("get_task_storage_limits", json!({}))
+        .await;
     assert_eq!(result(&unchanged), &current);
 
     s.agent_fixture(
@@ -108,66 +94,37 @@ async fn task_storage_limits_have_http_and_both_mcp_parity_without_agent_increas
     )
     .await
     .unwrap();
-    let (status, _) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "get_task_storage_limits",
-        json!({}),
-    )
-    .await;
+    let (status, _) = McpEndpoint::installation(&app, agent_token)
+        .call("get_task_storage_limits", json!({}))
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let target = json!({ "provider": "codex", "agentId": null });
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
-        let (_, current) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "get_coding_agent_configuration",
-            target.clone(),
-        )
-        .await;
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+        let (_, current) = rpc
+            .call("get_coding_agent_configuration", target.clone())
+            .await;
         let revision = result(&current)["revision"].clone();
         let command = json!({ "provider": "codex", "agentId": null, "revision": revision, "document": "model_context_window = 1000000\n", "changes": [], "reset": false });
-        let (_, preview) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "preview_coding_agent_configuration",
-            command.clone(),
-        )
-        .await;
+        let (_, preview) = rpc
+            .call("preview_coding_agent_configuration", command.clone())
+            .await;
         assert!(
             result(&preview)["document"]
                 .as_str()
                 .unwrap()
                 .contains("1000000")
         );
-        let (_, saved) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "save_coding_agent_configuration",
-            command,
-        )
-        .await;
+        let (_, saved) = rpc.call("save_coding_agent_configuration", command).await;
         assert!(
             result(&saved)["document"]
                 .as_str()
@@ -182,33 +139,21 @@ async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(common::read_json(response).await, *result(&saved));
     }
-    let (_, current) = node_management_call(
-        &app,
-        "/mcp",
-        &owner_token,
-        "get_coding_agent_configuration",
-        target,
-    )
-    .await;
+    let (_, current) = McpEndpoint::public(&app, &owner_token)
+        .call("get_coding_agent_configuration", target)
+        .await;
     let revision = result(&current)["revision"].clone();
     let command = json!({ "provider": "codex", "agentId": null, "revision": revision, "document": "model_context_window = 500000\n", "changes": [], "reset": false });
-    let (_, refused) = node_management_call(
-        &app,
-        "/mcp",
-        &read_token,
-        "save_coding_agent_configuration",
-        command,
-    )
-    .await;
+    let (_, refused) = McpEndpoint::public(&app, &read_token)
+        .call("save_coding_agent_configuration", command)
+        .await;
     assert_eq!(refused["result"]["isError"], true);
-    let (_, unchanged) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "get_coding_agent_configuration",
-        json!({ "provider": "codex", "agentId": null }),
-    )
-    .await;
+    let (_, unchanged) = McpEndpoint::installation(&app, agent_token)
+        .call(
+            "get_coding_agent_configuration",
+            json!({ "provider": "codex", "agentId": null }),
+        )
+        .await;
     assert_eq!(result(&unchanged)["revision"], revision);
 
     for (provider, document) in [
@@ -263,29 +208,20 @@ async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
         ("opencode", r#"{"mode":{"build":{"tools":{"*":true}}}}"#),
     ] {
         let target = json!({ "provider": provider, "agentId": null });
-        let (_, current) = node_management_call(
-            &app,
-            "/mcp",
-            &owner_token,
-            "get_coding_agent_configuration",
-            target.clone(),
-        )
-        .await;
+        let (_, current) = McpEndpoint::public(&app, &owner_token)
+            .call("get_coding_agent_configuration", target.clone())
+            .await;
         let revision = result(&current)["revision"].clone();
         let command = json!({ "provider": provider, "agentId": null, "revision": revision, "document": document, "changes": [], "reset": false });
-        for (endpoint, token) in [
-            ("/mcp", owner_token.as_str()),
-            ("/mcp-installation", agent_token),
-        ] {
-            let (_, refused) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "save_coding_agent_configuration",
-                command.clone(),
-            )
-            .await;
-            assert_eq!(refused["result"]["isError"], true, "{provider}: {endpoint}");
+        for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+            let (_, refused) = rpc
+                .call("save_coding_agent_configuration", command.clone())
+                .await;
+            assert_eq!(
+                refused["result"]["isError"], true,
+                "{provider}: {}",
+                rpc.path
+            );
         }
         let request = common::request("PUT", "/api/settings/coding-agents")
             .header("x-test-relay-token", &owner_token)
@@ -296,14 +232,9 @@ async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
             StatusCode::BAD_REQUEST,
             "{provider}"
         );
-        let (_, unchanged) = node_management_call(
-            &app,
-            "/mcp",
-            &owner_token,
-            "get_coding_agent_configuration",
-            target,
-        )
-        .await;
+        let (_, unchanged) = McpEndpoint::public(&app, &owner_token)
+            .call("get_coding_agent_configuration", target)
+            .await;
         assert_eq!(result(&unchanged)["revision"], revision);
     }
 }
@@ -311,70 +242,51 @@ async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
 #[tokio::test]
 async fn pending_recovery_can_be_inspected_and_cancelled_through_both_tool_interfaces() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "run", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
-        for chat_retry in [true, false] {
-            let chat = s.chat_create(json!({})).await.unwrap();
-            s.chat_send(
-                chat["id"].as_str().unwrap(),
-                json!({ "text": "Keep this request", "id": uuid::Uuid::new_v4().to_string() }),
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+        let chat = s.chat_create(json!({})).await.unwrap();
+        s.chat_send(
+            chat["id"].as_str().unwrap(),
+            json!({ "text": "Keep this request", "id": uuid::Uuid::new_v4().to_string() }),
+        )
+        .await
+        .unwrap();
+        s.chat_tick(&std::collections::HashSet::default())
+            .await
+            .unwrap();
+        let chat = s.chat_detail(chat["id"].as_str().unwrap()).await.unwrap();
+        let chat_id = chat["id"].as_str().unwrap();
+        let retry = json!({
+            "attempt": 2,
+            "limit": 5,
+            "nextAttemptAt": cairn_installation::config::now() + 60_000,
+            "startedAt": cairn_installation::config::now(),
+            "deadlineAt": cairn_installation::config::now() + 600_000,
+            "cause": { "kind": "timeout", "message": "Temporary timeout", "startup": true },
+        });
+        s.store
+            .change_run(
+                chat_id,
+                cairn_installation::runs::RunChanges::retry(Some(
+                    serde_json::from_value(retry.clone()).unwrap(),
+                )),
             )
             .await
             .unwrap();
-            s.chat_tick(&std::collections::HashSet::default())
-                .await
-                .unwrap();
-            let chat = s.chat_detail(chat["id"].as_str().unwrap()).await.unwrap();
-            let run_id = chat["runId"].as_str().unwrap();
-            let retry = json!({
-                "attempt": 2,
-                "limit": 5,
-                "nextAttemptAt": cairn_installation::config::now() + 60_000,
-                "startedAt": cairn_installation::config::now(),
-                "deadlineAt": cairn_installation::config::now() + 600_000,
-                "cause": { "kind": "timeout", "message": "Temporary timeout", "startup": true },
-            });
-            s.store
-                .change_run(
-                    run_id,
-                    cairn_installation::runs::RunChanges {
-                        retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            let (_, history) =
-                node_management_call(&app, endpoint, token, "get_run", json!({ "runId": run_id }))
-                    .await;
-            assert_eq!(result(&history)["run"]["run"]["retry"], retry);
-            let (name, args) = if chat_retry {
-                ("stop_chat", json!({ "chatId": chat["id"] }))
-            } else {
-                ("cancel_run", json!({ "runId": run_id }))
-            };
-            let (status, response) = node_management_call(&app, endpoint, token, name, args).await;
-            assert_eq!(status, StatusCode::OK, "{response}");
-            result(&response);
-            let stopped = s.store.run(run_id).await.unwrap();
-            assert_eq!(stopped["status"], RunStatus::Cancelled);
-            assert!(stopped["retry"].is_null());
-            let retained = s.chat_detail(chat["id"].as_str().unwrap()).await.unwrap();
-            assert_eq!(retained["messages"].as_array().unwrap().len(), 1);
-            if chat_retry {
-                assert_eq!(retained["paused"], true);
-            }
-        }
+        let (_, history) = rpc.call("get_chat", json!({ "chatId": chat_id })).await;
+        assert_eq!(result(&history)["chat"]["execution"]["retry"], retry);
+        let (status, response) = rpc.call("stop_chat", json!({ "chatId": chat_id })).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        result(&response);
+        let stopped = s.store.run(chat_id).await.unwrap();
+        assert_eq!(stopped["status"], RunStatus::Cancelled);
+        assert!(stopped["retry"].is_null());
+        let retained = s.chat_detail(chat_id).await.unwrap();
+        assert_eq!(retained["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(retained["paused"], true);
     }
 }
 
@@ -383,17 +295,12 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (run, client) = active_run(&s, &main).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let trusted = uuid::Uuid::new_v4().to_string();
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
         s.store
             .set(
                 "native-authority",
@@ -405,58 +312,47 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
             )
             .await
             .unwrap();
-        let (_, callers) =
-            node_management_call(&app, endpoint, token, "list_native_callers", json!({})).await;
+        let (_, callers) = rpc.call("list_native_callers", json!({})).await;
         assert_eq!(result(&callers)[0]["id"], trusted);
         let mut identities = Vec::new();
         for backend in ["firecracker", "native"] {
-            let (_, response) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "create_node_enrollment",
-                json!({
-                    "name": "Desk", "backend": backend,
-                }),
-            )
-            .await;
+            let (_, response) = rpc
+                .call(
+                    "create_node_enrollment",
+                    json!({
+                        "name": "Desk", "backend": backend,
+                    }),
+                )
+                .await;
             identities.push(enroll_management_node(&app, result(&response)).await);
         }
         let previous = identities[0]["nodeId"].as_str().unwrap();
         let next = identities[1]["nodeId"].as_str().unwrap();
-        let (_, updated) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "update_node",
-            json!({
-                "nodeId": next,
-                "node": {
-                    "revision": s.get_node(next).await.unwrap().revision,
-                    "name": "Trusted desktop", "tags": ["gpu"],
-                    "limits": { "cpu": 2, "memoryMiB": 2048, "diskMiB": 8192 },
-                    "slots": 6, "accepting": true,
-                    "nativeEnabled": true, "nativeAccounts": [trusted],
-                },
-            }),
-        )
-        .await;
+        let (_, updated) = rpc
+            .call(
+                "update_node",
+                json!({
+                    "nodeId": next,
+                    "node": {
+                        "revision": s.get_node(next).await.unwrap().revision,
+                        "name": "Trusted desktop", "tags": ["gpu"],
+                        "limits": { "cpu": 2, "memoryMiB": 2048, "diskMiB": 8192 },
+                        "slots": 6, "accepting": true,
+                        "nativeEnabled": true, "nativeAccounts": [trusted],
+                    },
+                }),
+            )
+            .await;
         assert_eq!(result(&updated)["nativeEnabled"], true);
         assert_eq!(result(&updated)["capabilities"]["backend"], "native");
-        let mut capable = s.node_boundary(next).await.unwrap();
-        capable["capabilities"]["nativeModeProtocol"] = 1.into();
-        capable["exclusiveReservations"] = true.into();
-        s.store.put_node_fixture(capable).await.unwrap();
-        let (_, preview) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "change_native_node_mode",
-            json!({
-                "nodeId": next, "change": { "mode": "administrator" },
-            }),
-        )
-        .await;
+        let (_, preview) = rpc
+            .call(
+                "change_native_node_mode",
+                json!({
+                    "nodeId": next, "change": { "mode": "administrator" },
+                }),
+            )
+            .await;
         let preview = result(&preview);
         assert!(
             preview["preview"]["warning"]
@@ -464,10 +360,10 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
                 .unwrap()
                 .contains("real host")
         );
-        let (_, requested) = node_management_call(&app, endpoint, token, "change_native_node_mode", json!({
+        let (_, requested) = rpc.call("change_native_node_mode", json!({
             "nodeId": next, "change": { "mode": "administrator", "previewId": preview["previewId"], "confirm": true },
         })).await;
-        if endpoint == "/mcp-installation" {
+        if rpc.path == "/mcp-installation" {
             assert_eq!(result(&requested)["kind"], "awaitingOwner", "{requested}");
             assert!(s.node_boundary(next).await.unwrap()["nativeModeRequest"].is_null());
         } else {
@@ -482,82 +378,78 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
             );
         }
 
-        let (_, listed) =
-            node_management_call(&app, endpoint, token, "list_nodes", json!({})).await;
+        let outdated = common::request("POST", "/internal/nodes/native-release")
+            .header(
+                "authorization",
+                format!("Bearer {}", identities[1]["token"].as_str().unwrap()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = common::send(&app, outdated).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refusal = common::read_json(response).await;
+        let (_, listed) = rpc.call("list_nodes", json!({})).await;
         let node = result(&listed)
             .as_array()
             .unwrap()
             .iter()
             .find(|node| node["id"] == next)
             .unwrap();
+        assert_eq!(node["updateError"], refusal["error"]);
         assert_eq!(node["nativeAccounts"], json!([trusted]));
         assert_eq!(node["slots"], 6);
-        assert_eq!(node["exclusiveReservations"], true);
         s.store
             .update_run_boundary_fixture(
-                run["id"].as_str().unwrap(),
+                run["chatId"].as_str().unwrap(),
                 json!({ "pinnedNodeId": previous }),
             )
             .await
             .unwrap();
-        let (_, refused) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "revoke_node",
-            json!({ "nodeId": previous }),
-        )
-        .await;
+        let (_, refused) = rpc.call("revoke_node", json!({ "nodeId": previous })).await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert!(
             refused.to_string().contains("discardWorkingFiles: true"),
             "{refused}"
         );
-        let (_, retired) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "revoke_node",
-            json!({
-                "nodeId": previous, "releasePlacements": true, "discardWorkingFiles": true,
-            }),
-        )
-        .await;
+        let (_, retired) = rpc
+            .call(
+                "revoke_node",
+                json!({
+                    "nodeId": previous, "releasePlacements": true, "discardWorkingFiles": true,
+                }),
+            )
+            .await;
         assert_eq!(result(&retired)["node"]["revoked"], true);
         assert_eq!(result(&retired)["releasedPlacements"], 1);
-        assert!(s.store.run(run["id"].as_str().unwrap()).await.unwrap()["pinnedNodeId"].is_null());
+        assert!(
+            s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["pinnedNodeId"].is_null()
+        );
         // Ordinary revocation preserves an explicit preference, as the owner UI does.
         s.store
             .update_run_boundary_fixture(
-                run["id"].as_str().unwrap(),
+                run["chatId"].as_str().unwrap(),
                 json!({ "preferredNodeId": next }),
             )
             .await
             .unwrap();
-        let (_, retired) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "revoke_node",
-            json!({ "nodeId": next, "discardWorkingFiles": true }),
-        )
-        .await;
+        let (_, retired) = rpc
+            .call(
+                "revoke_node",
+                json!({ "nodeId": next, "discardWorkingFiles": true }),
+            )
+            .await;
         assert_eq!(result(&retired)["releasedPlacements"], 0);
         assert_eq!(
-            s.store.run(run["id"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
+            s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
             next
         );
     }
 
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp",
-        &read_token,
-        "create_node_enrollment",
-        json!({ "name": "Denied" }),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::public(&app, &read_token)
+        .call("create_node_enrollment", json!({ "name": "Denied" }))
+        .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert!(denied["result"]["_meta"]["mcp/www_authenticate"].is_string());
     s.agent_fixture(
@@ -566,14 +458,9 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
     )
     .await
     .unwrap();
-    let (status, _) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "create_node_enrollment",
-        json!({ "name": "Denied" }),
-    )
-    .await;
+    let (status, _) = McpEndpoint::installation(&app, agent_token)
+        .call("create_node_enrollment", json!({ "name": "Denied" }))
+        .await;
     assert!(matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -581,67 +468,39 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
 }
 
 #[tokio::test]
-async fn node_storage_controls_share_probes_persistence_and_permissions_across_both_tools() {
+async fn node_storage_controls_share_persistence_and_permissions_across_both_tools() {
     use std::sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     let root = TempDir::new().unwrap();
     std::fs::create_dir(root.path().join("home")).unwrap();
-    let probes = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let fail_probe = Arc::new(AtomicBool::new(false));
-    let hold_probe = Arc::new(AtomicBool::new(false));
-    let probed = Arc::new(tokio::sync::Notify::new());
-    let release_probe = Arc::new(tokio::sync::Notify::new());
     let applied = Arc::new(Mutex::new(
         std::collections::BTreeMap::<String, Value>::new(),
     ));
-    let holding = hold_probe.clone();
-    let entered = probed.clone();
-    let released = release_probe.clone();
+    let applications = Arc::new(AtomicUsize::new(0));
     let configured = applied.clone();
-    let recorded = probes.clone();
-    let failure = fail_probe.clone();
-    let controller = axum::Router::new()
-        .route(
-            "/internal/execution/{node}/storage-policy/probe",
-            axum::routing::post(move |axum::Json(policy): axum::Json<Value>| {
-                let recorded = recorded.clone();
-                let failure = failure.clone();
-                let holding = holding.clone();
-                let entered = entered.clone();
-                let released = released.clone();
+    let counted = applications.clone();
+    let controller = axum::Router::new().route(
+        "/internal/execution/{node}/storage-policy",
+        axum::routing::post(
+            move |axum::extract::Path(node): axum::extract::Path<String>,
+                  axum::Json(configuration): axum::Json<Value>| {
+                let configured = configured.clone();
+                let counted = counted.clone();
                 async move {
-                    recorded.lock().unwrap().push(policy);
-                    if failure.load(Ordering::SeqCst) {
-                        return StatusCode::CONFLICT;
-                    }
-                    if holding.swap(false, Ordering::SeqCst) {
-                        entered.notify_one();
-                        released.notified().await;
-                    }
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    assert!(configuration["generation"].as_u64().unwrap() > 0);
+                    configured
+                        .lock()
+                        .unwrap()
+                        .insert(node, configuration["policy"].clone());
                     StatusCode::OK
                 }
-            }),
-        )
-        .route(
-            "/internal/execution/{node}/storage-policy",
-            axum::routing::post(
-                move |axum::extract::Path(node): axum::extract::Path<String>,
-                      axum::Json(configuration): axum::Json<Value>| {
-                    let configured = configured.clone();
-                    async move {
-                        assert!(configuration["generation"].as_u64().unwrap() > 0);
-                        configured
-                            .lock()
-                            .unwrap()
-                            .insert(node, configuration["policy"].clone());
-                        StatusCode::OK
-                    }
-                },
-            ),
-        );
+            },
+        ),
+    );
     let (url, server) = common::serve_locally(controller).await;
     let mut config = common::config(root.path());
     config.public_url = url;
@@ -654,64 +513,53 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
     )
     .unwrap();
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (_, client) = active_run(&s, &main).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let policy = json!({
-        "memoryCacheMiB": 512,
         "reserveMiB": 2048,
         "reservePercent": 7,
     });
     let mut last_node = String::new();
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
-        let (_, invitation) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "create_node_enrollment",
-            json!({ "name": "Storage host", "backend": "native" }),
-        )
-        .await;
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+        let (_, invitation) = rpc
+            .call(
+                "create_node_enrollment",
+                json!({ "name": "Storage host", "backend": "native" }),
+            )
+            .await;
         let identity = enroll_management_node(&app, result(&invitation)).await;
         let node = identity["nodeId"].as_str().unwrap();
-        let (_, updated) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "update_node_storage",
+        let (_, updated) = rpc.call("update_node_storage",
             json!({ "nodeId": node, "revision": s.get_node(node).await.unwrap().revision, "storage": policy }),
         )
         .await;
         assert_eq!(result(&updated)["storage"], policy);
-        for removed in ["cacheMiB", "backupSeconds", "maxDirtySeconds"] {
+        for removed in [
+            "cacheMiB",
+            "memoryCacheMiB",
+            "backupSeconds",
+            "maxDirtySeconds",
+        ] {
             let mut obsolete = policy.clone();
             obsolete[removed] = 60.into();
             let revision = s.get_node(node).await.unwrap().revision;
-            let (_, refused) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "update_node_storage",
-                json!({
-                    "nodeId": node,
-                    "revision": revision,
-                    "storage": obsolete,
-                }),
-            )
-            .await;
+            let (_, refused) = rpc
+                .call(
+                    "update_node_storage",
+                    json!({
+                        "nodeId": node,
+                        "revision": revision,
+                        "storage": obsolete,
+                    }),
+                )
+                .await;
             assert_eq!(refused["result"]["isError"], true, "{removed}: {refused}");
             let stored = s.get_node(node).await.unwrap().storage;
             assert_eq!(serde_json::to_value(stored).unwrap(), policy);
         }
-        assert_eq!(probes.lock().unwrap().last(), Some(&policy));
-        let (_, listed) =
-            node_management_call(&app, endpoint, token, "list_nodes", json!({})).await;
+        let (_, listed) = rpc.call("list_nodes", json!({})).await;
         let saved = result(&listed)
             .as_array()
             .unwrap()
@@ -722,104 +570,16 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
 
         assert_eq!(applied.lock().unwrap().get(node), Some(&policy));
 
-        // A draft that loses its revision during the side-effect-free probe
-        // must not reach the mutating controller route.
-        hold_probe.store(true, Ordering::SeqCst);
-        let pending_app = app.clone();
-        let pending_token = token.to_owned();
-        let pending_node = node.to_owned();
-        let mut draft = policy.clone();
-        draft["memoryCacheMiB"] = 1024.into();
-        let revision = s.get_node(node).await.unwrap().revision;
-        let pending = tokio::spawn(async move {
-            node_management_call(
-                &pending_app,
-                endpoint,
-                &pending_token,
-                "update_node_storage",
-                json!({ "nodeId": pending_node, "revision": revision, "storage": draft }),
-            )
-            .await
-        });
-        probed.notified().await;
-        let current = s.get_node(node).await.unwrap();
-        let (_, changed) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "update_node",
-            json!({ "nodeId": node, "node": {
-                "revision": current.revision, "name": "Changed during probe",
-                "tags": current.tags, "limits": current.limits,
-                "slots": current.slots, "accepting": current.accepting
-            } }),
-        )
-        .await;
-        assert_eq!(result(&changed)["name"], "Changed during probe");
-        release_probe.notify_one();
-        let (_, rejected) = pending.await.unwrap();
-        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-        assert_eq!(
-            s.get_node(node).await.unwrap().storage,
-            serde_json::from_value(policy.clone()).unwrap()
-        );
-        assert_eq!(applied.lock().unwrap().get(node), Some(&policy));
-
-        fail_probe.store(true, Ordering::SeqCst);
-        let mut rejected = policy.clone();
-        rejected["memoryCacheMiB"] = 1024.into();
-        let (_, response) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "update_node_storage",
-            json!({ "nodeId": node, "revision": s.get_node(node).await.unwrap().revision, "storage": rejected }),
-        )
-        .await;
-        assert_eq!(response["result"]["isError"], true, "{response}");
-        assert_eq!(s.node_boundary(node).await.unwrap()["storage"], policy);
-        fail_probe.store(false, Ordering::SeqCst);
         last_node = node.to_owned();
     }
-    hold_probe.store(true, Ordering::SeqCst);
-    let pending_app = app.clone();
-    let pending_token = agent_token.to_owned();
-    let pending_node = last_node.clone();
-    let revision = s.get_node(&last_node).await.unwrap().revision;
-    let mut draft = policy.clone();
-    draft["memoryCacheMiB"] = 1024.into();
-    let pending = tokio::spawn(async move {
-        node_management_call(
-            &pending_app,
-            "/mcp-installation",
-            &pending_token,
-            "update_node_storage",
-            json!({ "nodeId": pending_node, "revision": revision, "storage": draft }),
-        )
-        .await
-    });
-    probed.notified().await;
-    s.agent_fixture(
-        json!({ "name": "Main agent", "access": { "installation": false } }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
-    release_probe.notify_one();
-    let (_, denied) = pending.await.unwrap();
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert_eq!(applied.lock().unwrap().get(&last_node), Some(&policy));
-
-    let before = probes.lock().unwrap().len();
+    let before = applications.load(Ordering::SeqCst);
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp",
-        &read_token,
-        "update_node_storage",
-        json!({ "nodeId": last_node, "storage": policy }),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::public(&app, &read_token)
+        .call(
+            "update_node_storage",
+            json!({ "nodeId": last_node, "storage": policy }),
+        )
+        .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     s.agent_fixture(
         json!({ "name": "Main agent", "access": { "installation": false } }),
@@ -827,31 +587,26 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
     )
     .await
     .unwrap();
-    let (status, _) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "update_node_storage",
-        json!({ "nodeId": last_node, "storage": policy }),
-    )
-    .await;
+    let (status, _) = McpEndpoint::installation(&app, agent_token)
+        .call(
+            "update_node_storage",
+            json!({ "nodeId": last_node, "storage": policy }),
+        )
+        .await;
     assert!(matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ));
-    assert_eq!(probes.lock().unwrap().len(), before);
+    assert_eq!(applications.load(Ordering::SeqCst), before);
+    assert_eq!(applied.lock().unwrap().get(&last_node), Some(&policy));
     server.abort();
 }
 
 #[tokio::test]
 async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mcp() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let token = client.token();
     let (_, catalog) = request(&s, token, "tools/list", json!({})).await;
     let tools = catalog["result"]["tools"].as_array().unwrap();
     assert_eq!(
@@ -861,13 +616,12 @@ async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mc
             .collect::<Vec<_>>(),
         ["search", "execute"]
     );
-    let catalog = call(
-        &s,
-        &configuration,
-        "search",
-        json!({ "names": ["save_agent", "replace_agent"], "detail": "schema" }),
-    )
-    .await;
+    let catalog = client
+        .call(
+            "search",
+            json!({ "names": ["save_agent", "replace_agent"], "detail": "schema" }),
+        )
+        .await;
     let operations = result(&catalog)["operations"].as_array().unwrap();
     assert_eq!(operations.len(), 2);
     for name in ["save_agent", "replace_agent"] {
@@ -880,29 +634,24 @@ async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mc
         assert!(schema["properties"]["reasoning"].get("enum").is_none());
     }
 
-    let saved = call(
-        &s,
-        &configuration,
-        "save_agent",
-        json!({ "name": "Default engine" }),
-    )
-    .await;
+    let saved = client
+        .call("save_agent", json!({ "name": "Default engine" }))
+        .await;
     assert_eq!(result(&saved)["provider"], "codex");
     assert_eq!(result(&saved)["reasoning"], "high");
 
     for provider in ["codex", "claude", "opencode"] {
-        let saved = call(
-            &s,
-            &configuration,
-            "save_agent",
-            json!({
-                "name": "Selected engine",
-                "provider": provider,
-                "model": if provider == "opencode" { "opencode/test-model" } else { "" },
-                "reasoning": if provider == "claude" { "max" } else { "future_effort-2" },
-            }),
-        )
-        .await;
+        let saved = client
+            .call(
+                "save_agent",
+                json!({
+                    "name": "Selected engine",
+                    "provider": provider,
+                    "model": if provider == "opencode" { "opencode/test-model" } else { "" },
+                    "reasoning": if provider == "claude" { "max" } else { "future_effort-2" },
+                }),
+            )
+            .await;
         let agent = result(&saved);
         assert_eq!(agent["provider"], provider);
         assert_eq!(
@@ -931,7 +680,7 @@ async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mc
         args.as_object_mut()
             .unwrap()
             .extend(invalid.as_object().unwrap().clone());
-        let rejected = call(&s, &configuration, "save_agent", args).await;
+        let rejected = client.call("save_agent", args).await;
         assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     }
 }
@@ -939,9 +688,7 @@ async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mc
 #[tokio::test]
 async fn agent_replacements_keep_explicit_settings_and_accept_new_engine_settings() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let saved = s
         .agent_fixture(
             json!({
@@ -958,16 +705,15 @@ async fn agent_replacements_keep_explicit_settings_and_accept_new_engine_setting
         .await
         .unwrap();
     let original = &saved;
-    let updated = call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({
-            "id": original["id"],
-            "agent": { "description": "New description" },
-        }),
-    )
-    .await;
+    let updated = client
+        .call(
+            "replace_agent",
+            json!({
+                "id": original["id"],
+                "agent": { "description": "New description" },
+            }),
+        )
+        .await;
     let agent = result(&updated);
     for field in [
         "provider",
@@ -980,37 +726,35 @@ async fn agent_replacements_keep_explicit_settings_and_accept_new_engine_setting
         assert_eq!(agent[field], original[field], "{field}");
     }
 
-    let updated = call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({
-            "id": original["id"],
-            "agent": {
-                "provider": "opencode",
-                "model": "opencode/test-model",
-                "reasoning": "future_effort-2",
-                "access": {},
-            },
-        }),
-    )
-    .await;
+    let updated = client
+        .call(
+            "replace_agent",
+            json!({
+                "id": original["id"],
+                "agent": {
+                    "provider": "opencode",
+                    "model": "opencode/test-model",
+                    "reasoning": "future_effort-2",
+                    "access": {},
+                },
+            }),
+        )
+        .await;
     let agent = result(&updated);
     assert_eq!(agent["provider"], "opencode");
     assert_eq!(agent["reasoning"], "future_effort-2");
     assert_eq!(agent["access"]["nodes"], json!([]));
     assert_eq!(agent["access"]["installation"], true);
 
-    let updated = call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({
-            "id": original["id"],
-            "agent": { "reasoning": "" },
-        }),
-    )
-    .await;
+    let updated = client
+        .call(
+            "replace_agent",
+            json!({
+                "id": original["id"],
+                "agent": { "reasoning": "" },
+            }),
+        )
+        .await;
     assert_eq!(result(&updated)["reasoning"], "");
     assert_eq!(result(&updated)["provider"], "opencode");
 
@@ -1023,16 +767,15 @@ async fn agent_replacements_keep_explicit_settings_and_accept_new_engine_setting
             .agent_snapshot(original["id"].as_str().unwrap())
             .await
             .unwrap();
-        let rejected = call(
-            &s,
-            &configuration,
-            "replace_agent",
-            json!({
-                "id": original["id"],
-                "agent": patch,
-            }),
-        )
-        .await;
+        let rejected = client
+            .call(
+                "replace_agent",
+                json!({
+                    "id": original["id"],
+                    "agent": patch,
+                }),
+            )
+            .await;
         assert_eq!(rejected["result"]["isError"], true, "{rejected}");
         assert_eq!(
             s.agent_snapshot(original["id"].as_str().unwrap())
@@ -1054,9 +797,9 @@ async fn model_speeds_and_agent_speeds_match_public_mcp_and_installation_tools()
     let s = Service::new(config).await.unwrap();
     common::relay_fixture::claimed(&s).await.unwrap();
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
 
-    let internal = call(&s, &configuration, "list_models", json!({})).await;
+    let internal = client.call("list_models", json!({})).await;
     let public = public_call(&s, &["read"], "list_models", json!({ "provider": "codex" })).await;
     assert_eq!(result(&internal), result(&public));
     let fast = result(&public)["models"]
@@ -1071,13 +814,12 @@ async fn model_speeds_and_agent_speeds_match_public_mcp_and_installation_tools()
     let denied = public_call(&s, &["run"], "list_models", json!({})).await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
 
-    let saved = call(
-        &s,
-        &configuration,
-        "save_agent",
-        json!({ "name": "Fast reviewer", "speed": "priority" }),
-    )
-    .await;
+    let saved = client
+        .call(
+            "save_agent",
+            json!({ "name": "Fast reviewer", "speed": "priority" }),
+        )
+        .await;
     let agent = result(&saved).clone();
     assert_eq!(agent["speed"], "priority");
     let kept = public_call(
@@ -1088,13 +830,12 @@ async fn model_speeds_and_agent_speeds_match_public_mcp_and_installation_tools()
     )
     .await;
     assert_eq!(result(&kept)["speed"], "priority");
-    let standard = call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({ "id": agent["id"], "agent": { "speed": "standard" } }),
-    )
-    .await;
+    let standard = client
+        .call(
+            "replace_agent",
+            json!({ "id": agent["id"], "agent": { "speed": "standard" } }),
+        )
+        .await;
     assert_eq!(result(&standard)["speed"], "standard");
 
     // Speed belongs to Codex: other coding agents reject it, and switching drops it.
@@ -1106,18 +847,14 @@ async fn model_speeds_and_agent_speeds_match_public_mcp_and_installation_tools()
     )
     .await;
     assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-    let rejected = call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({ "id": agent["id"], "agent": { "provider": "claude", "speed": "priority" } }),
-    )
-    .await;
+    let rejected = client
+        .call(
+            "replace_agent",
+            json!({ "id": agent["id"], "agent": { "provider": "claude", "speed": "priority" } }),
+        )
+        .await;
     assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-    let switched = call(
-        &s,
-        &configuration,
-        "replace_agent",
+    let switched = client.call("replace_agent",
         json!({ "id": agent["id"], "agent": { "provider": "claude", "reasoning": "max", "speed": "" } }),
     )
     .await;
@@ -1148,18 +885,14 @@ async fn model_speeds_and_agent_speeds_match_public_mcp_and_installation_tools()
     )
     .await;
     assert_eq!(result(&edited)["speed"], "priority", "{edited}");
-    let edited = call(
-        &s,
-        &configuration,
-        "edit_chat_message",
-        json!({ "chatId": chat_id, "messageId": message_id, "message": { "text": "Again" } }),
-    )
-    .await;
+    let edited = client
+        .call(
+            "edit_chat_message",
+            json!({ "chatId": chat_id, "messageId": message_id, "message": { "text": "Again" } }),
+        )
+        .await;
     assert_eq!(result(&edited)["speed"], "priority", "{edited}");
-    let standard = call(
-        &s,
-        &configuration,
-        "edit_chat_message",
+    let standard = client.call("edit_chat_message",
         json!({ "chatId": chat_id, "messageId": message_id, "message": { "text": "Again", "speed": "standard" } }),
     )
     .await;
@@ -1172,9 +905,13 @@ async fn installation_access_is_opt_in_and_complete_profile_replacements_preserv
     let s = service(&root).await;
     let main = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
     let (_, disabled) = active_run(&s, &main).await;
-    assert!(disabled["codexConfig"].get("cairn_installation").is_none());
     assert!(
-        disabled["claudeMcps"]["mcpServers"]
+        disabled.config["codexConfig"]
+            .get("cairn_installation")
+            .is_none()
+    );
+    assert!(
+        disabled.config["claudeMcps"]["mcpServers"]
             .get("cairn_installation")
             .is_none()
     );
@@ -1184,12 +921,12 @@ async fn installation_access_is_opt_in_and_complete_profile_replacements_preserv
     );
 
     let enabled = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &enabled).await;
+    let (_, client) = active_run(&s, &enabled).await;
     assert_eq!(
-        configuration["codexConfig"]["cairn_installation"]["url"],
+        client.config["codexConfig"]["cairn_installation"]["url"],
         "http://localhost:4310/mcp-installation"
     );
-    assert!(configuration.get("claudeMcps").is_none());
+    assert!(client.config.get("claudeMcps").is_none());
     let claude = s
         .agent_fixture(
             json!({
@@ -1200,17 +937,15 @@ async fn installation_access_is_opt_in_and_complete_profile_replacements_preserv
         )
         .await
         .unwrap();
-    let (_, claude_configuration) = active_run(&s, &claude).await;
-    assert!(claude_configuration.get("codexConfig").is_none());
+    let (_, claude_client) = active_run(&s, &claude).await;
+    assert!(claude_client.config.get("codexConfig").is_none());
     assert_eq!(
-        claude_configuration["claudeMcps"]["mcpServers"]["cairn_installation"]["url"],
+        claude_client.config["claudeMcps"]["mcpServers"]["cairn_installation"]["url"],
         "http://localhost:4310/mcp-installation"
     );
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let token = client.token();
     assert!(
-        configuration["redactions"]
+        client.config["redactions"]
             .as_array()
             .unwrap()
             .contains(&json!(token))
@@ -1234,10 +969,8 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (run, client) = active_run(&s, &main).await;
+    let token = client.token();
     let (_, catalog) = request(&s, token, "tools/list", json!({})).await;
     let native = catalog["result"]["tools"].as_array().unwrap();
     assert_eq!(
@@ -1252,13 +985,12 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     let mut tools = Vec::new();
     let mut offset = 0;
     loop {
-        let page = call(
-            &s,
-            &configuration,
-            "search",
-            json!({ "detail": "schema", "limit": 20, "offset": offset }),
-        )
-        .await;
+        let page = client
+            .call(
+                "search",
+                json!({ "detail": "schema", "limit": 20, "offset": offset }),
+            )
+            .await;
         tools.extend(result(&page)["operations"].as_array().unwrap().clone());
         let Some(next) = result(&page)["nextOffset"].as_u64() else {
             break;
@@ -1269,7 +1001,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "run_hook_rule",
         "preview_schedule",
         "snooze_chat",
-        "get_run",
+        "get_chat",
         "delete_agent",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
@@ -1284,6 +1016,11 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "delete_task",
         "list_task_activity",
         "run_task",
+        "list_runs",
+        "get_run",
+        "cancel_run",
+        "cleanup_run",
+        "resume_run",
         "retry_run",
         "convert_run_to_chat",
         "set_outcome_aside",
@@ -1318,15 +1055,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "cancel_mcp_connection",
     ]);
     public_names.extend([
-        "cancel_run",
-        "cleanup_run",
-        "list_runs",
-        "get_run",
-        "read_run_history",
-        "read_run_timeline",
-        "read_run_content",
-    ]);
-    public_names.extend([
         "get_conversation_retention",
         "set_conversation_retention",
         "get_chat_coding_agent_options",
@@ -1334,26 +1062,30 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "list_chats",
         "get_chat",
         "create_chat",
+        "fork_chat",
         "send_chat_message",
         "edit_chat_message",
+        "resolve_chat_delivery",
         "delete_chat_message",
         "rename_chat",
         "set_chat_paused",
         "stop_chat",
+        "resume_chat_wait",
         "compact_chat",
         "delete_chat",
         "resume_chat",
-        "restart_chat_session",
-        "restore_chat",
+        "read_chat_history",
+        "read_chat_activity",
+        "read_chat_timeline",
         "read_chat_content",
     ]);
     public_names.extend(["get_chat_share", "set_chat_share", "revoke_chat_share"]);
     public_names.insert("upload_chat_attachment");
-    public_names.insert(cairn_contracts::RESUME_RUN_ID);
     public_names.extend([
-        "list_run_artifacts",
-        "read_run_artifact",
-        "set_run_artifact_visibility",
+        "list_chat_artifacts",
+        "read_chat_artifact",
+        "set_chat_artifact_visibility",
+        "delete_chat_artifacts",
     ]);
     public_names.insert("manage_plugin");
     public_names.extend([
@@ -1481,25 +1213,18 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     assert_eq!(deletion["annotations"]["readOnlyHint"], false);
 
     let (target, _) = active_run(&s, &main).await;
-    let queued_id = target["id"].clone();
+    let queued_id = target["chatId"].clone();
     s.store
         .change_run(
             queued_id.as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Queued),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Queued),
         )
         .await
         .unwrap();
-    let cancelled = call(
-        &s,
-        &configuration,
-        "cancel_run",
-        json!({ "runId": queued_id }),
-    )
-    .await;
-    assert_eq!(result(&cancelled)["cancelled"], true);
+    let cancelled = client
+        .call("stop_chat", json!({ "chatId": queued_id }))
+        .await;
+    assert_eq!(result(&cancelled)["paused"], true);
     assert_eq!(
         s.store.run(queued_id.as_str().unwrap()).await.unwrap()["status"],
         RunStatus::Cancelled
@@ -1509,48 +1234,42 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         json!({ "type": "engine.retry", "attempt": 2, "maxRetries": 10, "reason": "overloaded" });
     s.store
         .event(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             &EventKind::EngineRetry,
             "retry",
             Some(engine.clone()),
         )
         .await
         .unwrap();
-    let history = call(&s, &configuration, "get_run", json!({ "runId": run["id"] })).await;
-    assert_eq!(result(&history)["run"]["run"]["id"], run["id"]);
-    let events = result(&history)["events"].as_array().unwrap().clone();
-    let window = call(
-        &s,
-        &configuration,
-        "read_run_history",
-        json!({
-            "runId": run["id"], "history": result(&history)["history"],
-        }),
-    )
-    .await;
+    let history = client
+        .call("get_chat", json!({ "chatId": run["chatId"] }))
+        .await;
+    assert_eq!(result(&history)["chat"]["id"], run["chatId"]);
+    assert_eq!(
+        result(&history)["chat"]["execution"]["chatId"],
+        run["chatId"]
+    );
+    let window = client
+        .call(
+            "read_chat_history",
+            json!({
+                "chatId": run["chatId"], "history": result(&history)["history"],
+            }),
+        )
+        .await;
     assert_ne!(window["result"]["isError"], true);
     assert!(
         result(&window)["events"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|record| record["event"]["type"] == "engine.retry")
-    );
-
-    assert!(
-        events
-            .iter()
             .any(|record| record["event"]["type"] == "engine.retry"
                 && record["event"]["payload"] == engine)
     );
     // The timeline gives agents the same interpreted card the apps present.
-    let timeline = call(
-        &s,
-        &configuration,
-        "read_run_timeline",
-        json!({ "runId": run["id"] }),
-    )
-    .await;
+    let timeline = client
+        .call("read_chat_timeline", json!({ "chatId": run["chatId"] }))
+        .await;
     let cards = result(&timeline)["entries"].as_array().unwrap().clone();
     let card = cards
         .iter()
@@ -1562,22 +1281,99 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         json!({"attempt": 2, "maxRetries": 10, "reason": "overloaded", "httpStatus": null, "delayMs": null, "noResponse": false})
     );
     assert_eq!(card["entry"]["content"]["notice"]["prominent"], true);
-    let chunk = call(
-        &s,
-        &configuration,
-        "read_run_content",
-        json!({ "runId": run["id"] }),
-    )
-    .await;
-    assert_eq!(result(&chunk)["runId"], run["id"]);
+    let chunk = client
+        .call("read_chat_content", json!({ "chatId": run["chatId"] }))
+        .await;
+    assert_eq!(result(&chunk)["chatId"], run["chatId"]);
+
+    // A subagent's steps and a folded run read as the apps open them, summarized.
+    let chat_id = run["chatId"].as_str().unwrap();
+    for (index, item) in [
+        json!({"id": "agent", "type": "subagent", "name": "Reviewer", "status": "in_progress"}),
+        json!({"id": "step", "parent_id": "agent", "type": "command_execution", "command": "cargo test", "aggregated_output": "x".repeat(4_000), "exit_code": 0, "status": "completed"}),
+        json!({"id": "own", "type": "command_execution", "command": "ls", "aggregated_output": "a\nb", "exit_code": 0, "status": "completed"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.store
+            .event(
+                chat_id,
+                &EventKind::ItemCompleted,
+                &format!("item {index}"),
+                Some(json!({ "type": "item.completed", "item": item })),
+            )
+            .await
+            .unwrap();
+    }
+    let chat_detail = client.call("get_chat", json!({ "chatId": chat_id })).await;
+    let history = result(&chat_detail)["history"].as_str().unwrap().to_owned();
+    let all = client
+        .call(
+            "read_chat_history",
+            json!({ "chatId": chat_id, "history": history }),
+        )
+        .await;
+    let ids: Vec<i64> = ["agent", "step", "own"]
+        .iter()
+        .map(|item| {
+            result(&all)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["event"]["payload"]["item"]["id"] == *item)
+                .unwrap()["event"]["id"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    let steps = client
+        .call(
+            "read_chat_activity",
+            json!({ "chatId": chat_id, "parentIds": ["agent"] }),
+        )
+        .await;
+    let steps = result(&steps);
+    assert_eq!(steps["hasMore"], false);
+    let step = &steps["events"].as_array().unwrap()[0];
+    assert_eq!(step["id"], ids[1]);
+    assert_eq!(step["payload"]["item"]["detail_omitted"], true);
+    assert!(step["payload"]["item"].get("aggregated_output").is_none());
+    let own = client
+        .call(
+            "read_chat_activity",
+            json!({ "chatId": chat_id, "after": ids[0] - 1, "before": ids[2] + 1 }),
+        )
+        .await;
+    let own: Vec<Value> = result(&own)["events"].as_array().unwrap().clone();
+    assert_eq!(
+        own.iter()
+            .map(|event| event["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(ids[0]), json!(ids[2])]
+    );
+    for public in [false, true] {
+        let args = json!({ "chatId": chat_id, "parentIds": ["agent"] });
+        let response = if public {
+            public_call(&s, &["read"], "read_chat_activity", args).await
+        } else {
+            client.call("read_chat_activity", args).await
+        };
+        assert_eq!(result(&response)["events"][0]["id"], ids[1]);
+    }
+    let invalid = client
+        .call(
+            "read_chat_activity",
+            json!({ "chatId": chat_id, "after": 5, "before": 5 }),
+        )
+        .await;
+    assert_eq!(invalid["result"]["isError"], true);
 }
 
 #[tokio::test]
 async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let agent = s
         .agent_fixture(json!({ "name": "Retired maintainer" }), None)
         .await
@@ -1586,11 +1382,8 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
     let (run, _) = active_run(&s, &agent).await;
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            run["chatId"].as_str().unwrap(),
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -1630,7 +1423,7 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
         .await
         .unwrap();
 
-    let deleted = call(&s, &configuration, "delete_agent", json!({ "id": id })).await;
+    let deleted = client.call("delete_agent", json!({ "id": id })).await;
     assert_eq!(result(&deleted)["deleted"], true);
     assert!(s.store.agent_snapshot(id).await.unwrap().is_none());
     assert!(
@@ -1649,10 +1442,10 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
         json!([MAIN_AGENT_ID])
     );
     assert_eq!(
-        s.store.run(run["id"].as_str().unwrap()).await.unwrap()["snapshot"]["agent"]["id"],
+        s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["snapshot"]["agent"]["id"],
         id
     );
-    let missing = call(&s, &configuration, "delete_agent", json!({ "id": id })).await;
+    let missing = client.call("delete_agent", json!({ "id": id })).await;
     assert_eq!(missing["result"]["isError"], true);
 }
 
@@ -1661,14 +1454,10 @@ async fn delete_agent_rejects_main_task_references_and_active_work() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let main_delete = call(
-        &s,
-        &configuration,
-        "delete_agent",
-        json!({ "id": MAIN_AGENT_ID }),
-    )
-    .await;
+    let (_, client) = active_run(&s, &main).await;
+    let main_delete = client
+        .call("delete_agent", json!({ "id": MAIN_AGENT_ID }))
+        .await;
     assert_eq!(main_delete["result"]["isError"], true);
     assert_eq!(
         main_delete["result"]["content"][0]["text"],
@@ -1682,7 +1471,7 @@ async fn delete_agent_rejects_main_task_references_and_active_work() {
     let id = agent["id"].as_str().unwrap();
 
     let (_run, _) = active_run(&s, &agent).await;
-    let busy = call(&s, &configuration, "delete_agent", json!({ "id": id })).await;
+    let busy = client.call("delete_agent", json!({ "id": id })).await;
     assert_eq!(busy["result"]["isError"], true);
     assert_eq!(
         busy["result"]["content"][0]["text"],
@@ -1696,18 +1485,16 @@ async fn delete_agent_cannot_use_a_revoked_installation_grant() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
+    let (run, client) = active_run(&s, &main).await;
     let agent = s
         .agent_fixture(json!({ "name": "Keep this profile" }), None)
         .await
         .unwrap();
     s.mcps
-        .revoke_run(&s, run["id"].as_str().unwrap())
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let token = client.token();
     let (status, _) = request(
         &s,
         token,
@@ -1733,18 +1520,16 @@ async fn merge_agents_cannot_use_a_revoked_installation_grant() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
+    let (run, client) = active_run(&s, &main).await;
     let agent = s
         .agent_fixture(json!({ "name": "Keep this profile" }), None)
         .await
         .unwrap();
     s.mcps
-        .revoke_run(&s, run["id"].as_str().unwrap())
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let token = client.token();
     let (status, _) = request(
         &s,
         token,
@@ -1789,28 +1574,23 @@ async fn installation_access_manages_resources_and_other_agents_work() {
         )
         .await
         .unwrap();
-    let (_, configuration) = active_run(&s, &manager).await;
+    let (_, client) = active_run(&s, &manager).await;
 
-    let saved = call(
-        &s,
-        &configuration,
-        "save_agent",
-        json!({ "name": "Created through MCP" }),
-    )
-    .await;
+    let saved = client
+        .call("save_agent", json!({ "name": "Created through MCP" }))
+        .await;
     let agent = result(&saved);
-    let updated = call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({
-            "id": agent["id"],
-            "agent": { "description": "Updated through MCP" }
-        }),
-    )
-    .await;
+    let updated = client
+        .call(
+            "replace_agent",
+            json!({
+                "id": agent["id"],
+                "agent": { "description": "Updated through MCP" }
+            }),
+        )
+        .await;
     assert_eq!(result(&updated)["description"], "Updated through MCP");
-    let agents = call(&s, &configuration, "list_agents", json!({})).await;
+    let agents = client.call("list_agents", json!({})).await;
     assert!(
         result(&agents)["agents"]
             .as_array()
@@ -1821,17 +1601,14 @@ async fn installation_access_manages_resources_and_other_agents_work() {
 
     let project_path = root.path().join("managed-project");
     std::fs::create_dir(&project_path).unwrap();
-    let project = call(
-        &s,
-        &configuration,
-        "save_project",
+    let project = client.call("save_project",
         json!({
             "settings": { "name": "Managed project", "path": project_path, "sourceMode": "local" }
         }),
     )
     .await;
     let project_id = result(&project)["id"].clone();
-    let projects = call(&s, &configuration, "list_projects", json!({})).await;
+    let projects = client.call("list_projects", json!({})).await;
     assert!(
         result(&projects)["projects"]
             .as_array()
@@ -1840,43 +1617,41 @@ async fn installation_access_manages_resources_and_other_agents_work() {
             .any(|item| item["id"] == project_id)
     );
 
-    let connection = call(
-        &s,
-        &configuration,
-        "create_mcp",
-        json!({
-            "name": "Managed connection",
-            "url": "https://example.com/mcp",
-            "enabled": false
-        }),
-    )
-    .await;
-    let connection_id = result(&connection)["id"].clone();
-    let updated = call(
-        &s,
-        &configuration,
-        "update_mcp",
-        json!({
-            "id": connection_id,
-            "revision": result(&connection)["revision"],
-            "connection": {
-                "name": "Renamed connection",
+    let connection = client
+        .call(
+            "create_mcp",
+            json!({
+                "name": "Managed connection",
                 "url": "https://example.com/mcp",
-                "enabled": false,
-                "enabledTools": null,
-                "allowPrivateNetwork": false,
-                "transport": "http",
-                "command": "",
-                "args": [],
-                "auth": "none",
-                "clientId": "",
-                "scopes": ""
-            }
-        }),
-    )
-    .await;
+                "enabled": false
+            }),
+        )
+        .await;
+    let connection_id = result(&connection)["id"].clone();
+    let updated = client
+        .call(
+            "update_mcp",
+            json!({
+                "id": connection_id,
+                "revision": result(&connection)["revision"],
+                "connection": {
+                    "name": "Renamed connection",
+                    "url": "https://example.com/mcp",
+                    "enabled": false,
+                    "enabledTools": null,
+                    "allowPrivateNetwork": false,
+                    "transport": "http",
+                    "command": "",
+                    "args": [],
+                    "auth": "none",
+                    "clientId": "",
+                    "scopes": ""
+                }
+            }),
+        )
+        .await;
     assert_eq!(result(&updated)["name"], "Renamed connection");
-    let connections = call(&s, &configuration, "list_mcps", json!({})).await;
+    let connections = client.call("list_mcps", json!({})).await;
     assert!(
         result(&connections)["mcps"]
             .as_array()
@@ -1884,45 +1659,35 @@ async fn installation_access_manages_resources_and_other_agents_work() {
             .iter()
             .any(|item| item["id"] == connection_id)
     );
-    let disconnected = call(
-        &s,
-        &configuration,
-        "disconnect_mcp",
-        json!({ "id": connection_id }),
-    )
-    .await;
+    let disconnected = client
+        .call("disconnect_mcp", json!({ "id": connection_id }))
+        .await;
     assert_eq!(result(&disconnected)["completed"], true);
-    let deleted = call(
-        &s,
-        &configuration,
-        "delete_mcp",
-        json!({ "id": connection_id }),
-    )
-    .await;
+    let deleted = client
+        .call("delete_mcp", json!({ "id": connection_id }))
+        .await;
     assert_eq!(result(&deleted)["completed"], true);
-    let connections = call(&s, &configuration, "list_mcps", json!({})).await;
+    let connections = client.call("list_mcps", json!({})).await;
     assert!(result(&connections)["mcps"].as_array().unwrap().is_empty());
 
-    let runs = call(&s, &configuration, "list_runs", json!({})).await;
+    let chats = client.call("list_chats", json!({})).await;
     assert!(
-        result(&runs)
+        result(&chats)["chats"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["id"] == foreign["id"])
+            .any(|item| item["id"] == foreign["chatId"])
     );
-    for name in ["get_run", "read_run_content"] {
-        let read = call(&s, &configuration, name, json!({ "runId": foreign["id"] })).await;
+    for name in ["get_chat", "read_chat_content"] {
+        let read = client
+            .call(name, json!({ "chatId": foreign["chatId"] }))
+            .await;
         result(&read);
     }
-    let cancelled = call(
-        &s,
-        &configuration,
-        "cancel_run",
-        json!({ "runId": foreign["id"] }),
-    )
-    .await;
-    assert_eq!(result(&cancelled)["cancelled"], true);
+    let cancelled = client
+        .call("stop_chat", json!({ "chatId": foreign["chatId"] }))
+        .await;
+    assert_eq!(result(&cancelled)["paused"], true);
 }
 
 #[tokio::test]
@@ -1943,7 +1708,7 @@ async fn installation_access_can_save_global_and_project_skills() {
         )
         .await
         .unwrap();
-    let (_, configuration) = active_run(&s, &manager).await;
+    let (_, client) = active_run(&s, &manager).await;
     let project_path = root.path().join("project");
     std::fs::create_dir(&project_path).unwrap();
     let project = s
@@ -1981,9 +1746,9 @@ async fn installation_access_can_save_global_and_project_skills() {
             args["scope"] = project_id.clone();
             list["scope"] = project_id;
         }
-        let saved = call(&s, &configuration, "save_skill", args).await;
+        let saved = client.call("save_skill", args).await;
         result(&saved);
-        let skills = call(&s, &configuration, "list_skills", list).await;
+        let skills = client.call("list_skills", list).await;
         assert!(
             result(&skills)
                 .as_array()
@@ -1995,18 +1760,17 @@ async fn installation_access_can_save_global_and_project_skills() {
         );
     }
 
-    let invalid = call(
-        &s,
-        &configuration,
-        "save_skill",
-        json!({
-            "name": "invalid",
-            "content": "Missing required frontmatter"
-        }),
-    )
-    .await;
+    let invalid = client
+        .call(
+            "save_skill",
+            json!({
+                "name": "invalid",
+                "content": "Missing required frontmatter"
+            }),
+        )
+        .await;
     assert_eq!(invalid["result"]["isError"], true);
-    let unknown = call(&s, &configuration, "unknown_tool", json!({})).await;
+    let unknown = client.call("unknown_tool", json!({})).await;
     assert_eq!(unknown["result"]["isError"], true);
     assert_eq!(unknown["result"]["content"][0]["text"], "Unknown operation");
 }
@@ -2024,7 +1788,7 @@ async fn management_discovery_and_legacy_teardown_are_fenced_by_revocation() {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let main = enabled_main(&s).await;
-        let (run, configuration) = active_run(&s, &main).await;
+        let (run, client) = active_run(&s, &main).await;
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let blocked = Arc::new(AtomicBool::new(false));
@@ -2111,23 +1875,18 @@ async fn management_discovery_and_legacy_teardown_are_fenced_by_revocation() {
         let before = s.mcps.list(&s).await.unwrap();
         blocked.store(true, Ordering::SeqCst);
         let pending = tokio::spawn({
-            let s = s.clone();
-            let configuration = configuration.clone();
+            let client = client.clone();
             async move {
-                call(
-                    &s,
-                    &configuration,
-                    "test_mcp",
-                    json!({"id":connection["id"]}),
-                )
-                .await
+                client
+                    .call("test_mcp", json!({"id":connection["id"]}))
+                    .await
             }
         });
         tokio::time::timeout(Duration::from_secs(10), started.notified())
             .await
             .unwrap();
         s.mcps
-            .revoke_run(&s, run["id"].as_str().unwrap())
+            .revoke_run(&s, run["chatId"].as_str().unwrap())
             .await
             .unwrap();
         release.notify_one();
@@ -2155,7 +1914,7 @@ async fn management_oauth_refresh_cannot_save_credentials_after_revocation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
+    let (run, client) = active_run(&s, &main).await;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let app = Router::new().route(
@@ -2215,23 +1974,18 @@ async fn management_oauth_refresh_cannot_save_credentials_after_revocation() {
         .unwrap();
     let before = s.mcps.list(&s).await.unwrap();
     let pending = tokio::spawn({
-        let s = s.clone();
-        let configuration = configuration.clone();
+        let client = client.clone();
         async move {
-            call(
-                &s,
-                &configuration,
-                "test_mcp",
-                json!({ "id": connection["id"] }),
-            )
-            .await
+            client
+                .call("test_mcp", json!({ "id": connection["id"] }))
+                .await
         }
     });
     tokio::time::timeout(Duration::from_secs(10), started.notified())
         .await
         .unwrap();
     s.mcps
-        .revoke_run(&s, run["id"].as_str().unwrap())
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
     release.notify_one();
@@ -2253,11 +2007,9 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
-    let id = run["id"].as_str().unwrap();
+    let (run, client) = active_run(&s, &main).await;
+    let token = client.token();
+    let id = run["chatId"].as_str().unwrap();
     s.store
         .update_run_boundary_fixture(id, json!({ "chatExecution": { "messageId": "new-turn" } }))
         .await
@@ -2299,10 +2051,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     s.store
         .change_run(
             id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -2328,10 +2077,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     s.store
         .change_run(
             id,
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(None),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(None),
         )
         .await
         .unwrap();
@@ -2347,10 +2093,8 @@ async fn workspace_grants_do_not_acquire_installation_access_and_vm_channels_bin
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (run, client) = active_run(&s, &main).await;
+    let token = client.token();
     let key = hex_digest(token);
     let mut grant = s.store.mcp_run_grant(&key).await.unwrap().unwrap();
     grant.installation = false;
@@ -2363,12 +2107,10 @@ async fn workspace_grants_do_not_acquire_installation_access_and_vm_channels_bin
         StatusCode::UNAUTHORIZED
     );
 
-    let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let client = RunClient::new(&s, &run).await;
+    let token = client.token();
     let home = root.path().join("channel");
-    let _channel = channel::serve(&s, &home, run["id"].as_str().unwrap())
+    let _channel = channel::serve(&s, &home, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
     let http = reqwest::Client::builder()
@@ -2385,7 +2127,7 @@ async fn workspace_grants_do_not_acquire_installation_access_and_vm_channels_bin
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert!(response.json::<Value>().await.unwrap()["result"]["tools"].is_array());
     let (_, other) = active_run(&s, &main).await;
-    let other_token = other["env"]["CAIRN_MCP_RUN_TOKEN"].as_str().unwrap();
+    let other_token = other.token();
     assert_eq!(
         send(other_token).send().await.unwrap().status(),
         reqwest::StatusCode::UNAUTHORIZED

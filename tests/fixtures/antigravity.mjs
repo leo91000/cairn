@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -470,9 +471,21 @@ async function print() {
     if (content.includes('fixture:agy-expired-before-user-step') && failExpiredToken())
       return
 
+    if (content.includes('fixture:agy-disk-result')) {
+      insert.run(step++, 'user', content)
+      process.stderr.write('PRIVATE WORKSPACE ENOSPC\n')
+      result({ status: 'ERROR', error: 'Could not finish saving the conversation.' })
+      return
+    }
+
     const earlier = count()
     const userIndex = step++
     insert.run(userIndex, 'user', content)
+    if (content.includes('fixture:agy-hold-user-step')) {
+      writeFileSync(path.join(process.cwd(), 'agy-before-user-step'), 'received')
+      await new Promise(resolve => setTimeout(resolve, 30000))
+    }
+
     write({
       event: 'step_update',
       step_update: {
@@ -482,6 +495,13 @@ async function print() {
         text: content,
       },
     })
+    if (content.includes('fixture:agy-closed-output')) {
+      await new Promise(resolve => process.stdout.write('', resolve))
+      closeSync(1)
+      writeFileSync(path.join(process.cwd(), 'agy-closed-output'), 'closed')
+      await new Promise(resolve => setTimeout(resolve, 30000))
+    }
+
     if (content.includes('fixture:agy-no-result')) {
       await new Promise(resolve => process.stdout.end(resolve))
       process.exit(3)

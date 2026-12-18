@@ -36,9 +36,7 @@ scans count the contents through the pool's `statvfs`, never twice.
 
 Controller startup, after attempt pins are recovered and before plans are
 admitted, removes interrupted builds and probes, contents without a control
-record, and unpinned control records without matching contents. Unpinned legacy
-records, with inline `contents/` or an older `ready.json` format, are removed as
-well; pinned ones remain until a later trim. Older keys never match format 3.
+record, and unpinned control records without matching contents.
 
 ## Verification
 
@@ -57,8 +55,7 @@ are preserved. A structural `rsync -aHAXn` dry run then verifies names, types,
 sizes, times, modes, owners, links, ACLs and xattrs; data needs no checksum
 because the clone's extents are the source's. Otherwise, as on ext4 pools, rsync
 copies every byte and `rsync -c` verifies it. Both run in a monitored process
-group without `CAP_SYS_RESOURCE`. Legacy journal migration copies from another
-filesystem and always uses the checksummed copy.
+group without `CAP_SYS_RESOURCE`. Cross-filesystem copies always use checksums.
 
 The copy does not fsync each file. After verification, one `syncfs` of the data
 pool flushes the copy; it is renamed and its format published only after that
@@ -77,8 +74,6 @@ per-file fsync and 2.0 s without it (0.2 s copy, 0.1 s verification, 1.7 s
 flushes other writers on the same pool and grows with their dirty data. It runs
 under the node storage lock and, unlike the copy, a stop does not interrupt it.
 
-[ADR-0088](adr/0088-native-directories-and-direct-vm-images.md) supersedes the
-journal-clone format in [ADR-0058](adr/0058-prepared-native-project-bases.md).
 A durable environment-qualified initialization pin keeps the verified source
 through copying, rename and format publication. Interrupted copies retry their
 private partial tree. Renamed data is verified without overwriting it. A committed
@@ -123,8 +118,7 @@ This is local filesystem preparation and IO, not production network latency.
 Pool-wide `syncfs` can include other writeback; the cases run serially on their
 owned filesystem. `POSIX_FADV_DONTNEED` is advisory, not proof of cold hardware.
 Actual execution, Docker, controller crash recovery and expiration are separately
-qualified by the full disposable native-runtime fixture. The local legacy-journal
-versus direct-file block comparison is documented in [journal qualification](JOURNAL-RECOVERY.md#qualification).
+qualified by the full disposable native-runtime fixture. The direct-image benchmark is documented in [storage qualification](JOURNAL-RECOVERY.md#qualification).
 
 The same native-runtime workflow drives the production connector and controller
 from a loopback fixture manager on both candidate XFS and the pinned ext4

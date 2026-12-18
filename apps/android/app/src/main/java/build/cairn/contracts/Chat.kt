@@ -18,8 +18,6 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val canAskSideQuestion: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val canRequestNewSession: Boolean = false,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val codingAgentSwitch: CodingAgentSwitch? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val compaction: ChatCompaction? = null,
@@ -32,11 +30,13 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val environmentExpirationCause: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val environmentExpired: Boolean = false,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val environmentExpiredAt: Long? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val environmentState: String? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val error: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val execution: ConversationExecution? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val finishedAt: Long? = null,
     val id: String,
@@ -71,8 +71,6 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val provider: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val purgeAt: Long? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val questions: List<ChatQuestion> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val readAt: Long? = null,
@@ -81,19 +79,13 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val requester: ChatRequester? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val restoredAt: Long? = null,
+    val resolvedDeliveryIds: List<String>? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val revision: String = "",
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val run: Run? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val runId: String? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val sessionRestartRequested: Boolean = false,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val sideQuestionReason: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val sideQuestionUnavailable: String? = null,
+    val sideQuestionUnavailable: SideQuestionUnavailable? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val sideQuestions: List<ChatSideQuestion> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -107,13 +99,13 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val title: String = "",
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val trashedAt: Long? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val turnReturned: Boolean? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val unread: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val updatedAt: Long = 0,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val waitResume: ChatWaitResume? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val wakeup: ChatWakeup? = null,
 ) {
@@ -123,30 +115,23 @@ data class Chat(
         }
         require(createdAt in 0L..9007199254740991L)
         environmentExpirationCause?.let {
-            require(
-                Regex("^(inactivity|node-change|node-revocation|storage-migration)\$")
-                    .containsMatchIn(it)
-            )
+            require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
         environmentExpiredAt?.let { require(it in 0L..9007199254740991L) }
-        environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
         finishedAt?.let { require(it in 0L..9007199254740991L) }
         lastActivityAt?.let { require(it in 0L..9007199254740991L) }
-        require(Regex("^(active|trash|purging)\$").containsMatchIn(lifecycle))
+        require(Regex("^(active|deleted|purging)\$").containsMatchIn(lifecycle))
         require(pendingQuestions >= 0L)
         require(pendingSideQuestions >= 0L)
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }
-        purgeAt?.let { require(it in 0L..9007199254740991L) }
         readAt?.let { require(it in 0L..9007199254740991L) }
-        restoredAt?.let { require(it in 0L..9007199254740991L) }
         snoozedUntil?.let { require(it in 1L..9007199254740991L) }
         require(
             Regex("^(idle|queued|running|waiting|succeeded|failed|cancelled|interrupted)\$")
                 .containsMatchIn(status)
         )
-        trashedAt?.let { require(it in 0L..9007199254740991L) }
         require(updatedAt in 0L..9007199254740991L)
     }
 }

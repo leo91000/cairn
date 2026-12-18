@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Cairn Live</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;background:#101316;color:#e4ebed;font:14px system-ui;display:flex;flex-direction:column}
+header,footer,form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,footer{padding:10px 14px;background:#1a2025}
+strong{font-size:16px}
+#status{color:#aedfd2;margin-right:auto}
+button,input{padding:10px 12px;color:inherit;background:#30393e;border:1px solid #49545c;border-radius:10px;font:inherit;min-height:42px}
+button{cursor:pointer}
+button:disabled{opacity:.5}
+#control{background:#a1e4ce;color:#0b3027;font-weight:600}
+input,form{min-width:0;flex:1}
+#address{flex:1 0 100%}
+#type{flex:1 1 240px;flex-wrap:nowrap}
+footer{max-height:45dvh;overflow-y:auto}
+main{flex:1;min-height:0;display:grid;place-items:center;overflow:hidden}
+main>*{grid-area:1/1;min-height:0;min-width:0;max-height:100%;max-width:100%;object-fit:contain;touch-action:none;user-select:none}
+[hidden]{display:none}
+#note{padding:6px 14px;font-size:12px;color:#c7cfd5}
+</style>
+<header>
+  <strong>Live</strong>
+  <span id="status" role="status">Connecting…</span>
+  <button id="capture">Capture</button>
+  <button id="full">Full screen</button>
+  <button disabled id="control">Take control</button>
+  <form hidden id="address"><input aria-label="Browser address" id="url" type="url" placeholder="https://" autocomplete="off"><button>Go</button></form>
+</header>
+<main><img draggable="false" alt="Remote screen"><video hidden autoplay playsinline muted></video></main>
+<div id="note">Access expires after five minutes. Closing while in control ends this session.</div>
+<footer hidden>
+  <button data-key="Back">Back</button>
+  <button class="android" data-key="Home">Home</button>
+  <button class="android" data-key="Recents">Apps</button>
+  <button class="android" id="rotate">Rotate</button>
+  <button class="android" id="location">GPS</button>
+  <select aria-label="Resolution" class="android" id="size"><option value="reset">Default size</option><option>720x1280</option><option>1080x1920</option></select>
+  <button class="android" id="dark">Theme</button>
+  <button data-key="Tab">Tab</button>
+  <button data-key="Backspace">⌫</button>
+  <button data-key="Enter">Enter</button>
+  <form id="type"><input id="text" aria-label="Type on remote screen" placeholder="Type here" type="password" autocomplete="off"><button>Send</button></form>
+</footer>
+<script>
+const el = selector => document.querySelector(selector)
+const socket = new WebSocket('wss://' + location.host + '/events')
+const send = event => socket.send(JSON.stringify(event))
+const screen = el('img'), video = el('video'), control = el('#control')
+let active = false, android = false, previous, peer, rotation = 0, dark = false
+let currentAddress = ''
+const address = el('#url')
+function restoreAddress() {
+  address.value = currentAddress
+}
+el('#address').addEventListener('focusout', event => {
+  if (!event.currentTarget.contains(event.relatedTarget)) restoreAddress()
+})
+function clearVideo() {
+  peer?.close()
+  peer = undefined
+  video.srcObject = null
+  video.hidden = true
+  screen.hidden = false
+}
+async function negotiate(offer) {
+  const rtc = peer = new RTCPeerConnection({iceServers:[]})
+  rtc.ontrack = event => { video.srcObject = new MediaStream([event.track]); video.play().catch(clearVideo) }
+  video.onplaying = () => { video.hidden = !active; screen.hidden = active }
+  rtc.onconnectionstatechange = () => {
+    if (rtc.connectionState === 'failed') clearVideo()
+  }
+  await rtc.setRemoteDescription({type:'offer',sdp:offer})
+  await rtc.setLocalDescription(await rtc.createAnswer())
+  if (rtc.iceGatheringState !== 'complete') await new Promise(resolve => {
+    rtc.onicegatheringstatechange = () => { if (rtc.iceGatheringState === 'complete') resolve() }
+    setTimeout(resolve, 2000)
+  })
+  if (peer === rtc && active) send({action:'answer',sdp:rtc.localDescription.sdp})
+}
+socket.onmessage = ({data}) => {
+  if (data instanceof Blob) {
+    if (previous) URL.revokeObjectURL(previous)
+    screen.src = previous = URL.createObjectURL(data)
+    return
+  }
+  const msg = JSON.parse(data)
+  if (msg.offer) { negotiate(msg.offer).catch(clearVideo); return }
+  if (msg.error) { restoreAddress(); el('#status').textContent = msg.error; return }
+  if (msg.address) {
+    currentAddress = msg.address
+    if (document.activeElement !== address || !active) restoreAddress()
+    return
+  }
+  active = msg.state === 'control'
+  android = msg.kind === 'android'
+  el('#status').textContent = active ? 'You have control' : 'Watching'
+  control.disabled = msg.state === 'locked'
+  control.textContent = active ? 'Return control' : 'Take control'
+  el('footer').hidden = !active
+  el('#address').hidden = android
+  address.readOnly = !active
+  restoreAddress()
+  el('#address button').disabled = !active
+  document.querySelectorAll('.android').forEach(button => {button.hidden = !android})
+  el('#note').textContent = android ? 'Use a test emulator only. The agent can still see this device.' :
+    msg.kind === 'nodeBrowser' ? 'Test browser on the agent’s node. Never enter private credentials here.' :
+    'While you have control, the agent cannot view or operate this browser. Closing ends the session. Returning control shares the signed-in page.'
+  if (active && window.RTCPeerConnection) send({action:'video'})
+  else clearVideo()
+}
+socket.onclose = () => {
+  active = false
+  clearVideo()
+  if (previous) URL.revokeObjectURL(previous)
+  screen.removeAttribute('src')
+  el('#status').textContent = 'Disconnected. Reopen from Cairn.'
+  el('footer').hidden = el('#address').hidden = control.disabled = true
+}
+control.onclick = () => {
+  if (active && !android && !confirm('Give the agent access to the current page and any signed-in accounts?')) return
+  el('#text').value = ''
+  send({action:active ? 'release' : 'take'})
+}
+el('#full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
+el('#capture').onclick = () => {
+  const view = video.hidden ? screen : video
+  const canvas = document.createElement('canvas')
+  canvas.width = view.naturalWidth || view.videoWidth
+  canvas.height = view.naturalHeight || view.videoHeight
+  if (!canvas.width || !canvas.height) return
+  canvas.getContext('2d').drawImage(view, 0, 0)
+  const link = document.createElement('a')
+  link.download = 'live.png'
+  link.href = canvas.toDataURL()
+  link.click()
+}
+el('#size').onchange = e => send({action:'resolution',size:e.target.value})
+el('#location').onclick = () => {
+  const pair = prompt('Latitude, longitude')?.split(',').map(Number)
+  if (pair?.length === 2 && Math.abs(pair[0]) <= 90 && Math.abs(pair[1]) <= 180)
+    send({action:'location',lat:pair[0],lon:pair[1]})
+}
+el('#rotate').onclick = () => send({action:'rotate',rotation:++rotation % 4})
+el('#dark').onclick = () => send({action:'dark',enabled:dark = !dark})
+el('#address').onsubmit = e => {
+  e.preventDefault()
+  if (active) send({action:'navigate',url:address.value})
+  restoreAddress()
+  address.blur()
+}
+el('#type').onsubmit = e => {
+  e.preventDefault()
+  if (active) send({action:'text',text:el('#text').value})
+  el('#text').value = ''
+}
+for (const button of document.querySelectorAll('[data-key]')) {
+  button.onclick = () => send({action:'key',key:button.dataset.key})
+}
+document.onkeydown = e => {
+  if (!active || e.target.closest('input,button') || e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key.length === 1) send({action:'text',text:e.key})
+  else send({action:'key',key:e.key})
+  e.preventDefault()
+}
+function position(e) {
+  const target = e.currentTarget
+  const w = target.naturalWidth || target.videoWidth, h = target.naturalHeight || target.videoHeight
+  const rect = target.getBoundingClientRect()
+  const scale = Math.min(rect.width/w, rect.height/h)
+  return {x:Math.round((e.clientX-rect.x-rect.width/2)/scale+w/2),y:Math.round((e.clientY-rect.y-rect.height/2)/scale+h/2)}
+}
+for (const target of [screen,video]) {
+  let start
+  target.onpointerdown = e => {
+    if (!active) return
+    target.setPointerCapture(e.pointerId)
+    document.activeElement?.blur()
+    start = position(e)
+  }
+  target.onpointerup = e => {
+    if (!active || !start) return
+    const end = position(e)
+    const swipe = Math.hypot(start.x-end.x,start.y-end.y) > 10
+    send({action:swipe ? 'swipe' : 'tap',...start,endX:end.x,endY:end.y})
+    start = undefined
+  }
+  target.onwheel = e => {
+    if (!active) return
+    e.preventDefault()
+    const {x,y} = position(e)
+    send({action:'swipe',x,y,endX:x-Math.round(e.deltaX),endY:y-Math.round(e.deltaY)})
+  }
+}
+</script>
+</html>

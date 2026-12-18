@@ -2,12 +2,10 @@
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type {
   Chat,
-  ChatAttachment,
   ChatDetail,
   ChatMessage,
 } from '../../../../packages/contracts/chats'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
-import type { DraftState } from '../attachments'
 import type { LiveWait } from '../chat-wait'
 import type { CachedHistory } from '../history-cache'
 import type { IconName } from '../icons'
@@ -19,46 +17,47 @@ import {
   onBeforeUnmount,
   provide,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { providers } from '../../../../packages/contracts/accounts'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
+import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { compactChat } from '../../../../packages/contracts/generated/compactChat'
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
-import { restartChatSession } from '../../../../packages/contracts/generated/restartChatSession'
-import { restoreChat } from '../../../../packages/contracts/generated/restoreChat'
+import { forkChat } from '../../../../packages/contracts/generated/forkChat'
+import { resolveChatDelivery } from '../../../../packages/contracts/generated/resolveChatDelivery'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
+import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
 import { setChatPaused } from '../../../../packages/contracts/generated/setChatPaused'
 import { stopChat } from '../../../../packages/contracts/generated/stopChat'
 import { sameReason } from '../activity'
+import { activityPathKey, expandFoldedKey } from '../activity-details'
 import {
   canDirectChat,
   canUseAgent,
+  chatAccessList,
   defaultAgent,
   readOnlyNotice,
 } from '../agent-use'
 import {
   api,
   ApiError,
-  apiUpload,
+  listStatus,
   refreshSkills,
   state,
 } from '../api'
-import { reuseAttachmentKey } from '../attachment-media'
-import {
-  isImage,
-  MAX_ATTACHMENTS,
-  MAX_MESSAGE_SIZE,
-  validateSelection,
-} from '../attachments'
+import { MAX_ATTACHMENTS } from '../attachments'
+import { rememberWorkingDraft } from '../beacon-location'
 import {
   chatDelivery,
   chatWaitNotice,
   failureReason,
+  optimisticMessage,
   restoredComposer,
   resumesOnSend as resumesOnSendFor,
   returnedMessages,
@@ -90,14 +89,18 @@ import ConversationDeletion from '../components/ConversationDeletion.vue'
 import ConversationRename from '../components/ConversationRename.vue'
 import ConversationSharing from '../components/ConversationSharing.vue'
 import ConversationSummary from '../components/ConversationSummary.vue'
+import ConversationTechnicalDetails from '../components/ConversationTechnicalDetails.vue'
 import Icon from '../components/Icon.vue'
+import LiveSessions from '../components/LiveSessions.vue'
 import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
 import QueueStrip from '../components/QueueStrip.vue'
 import RecoveryNotice from '../components/RecoveryNotice.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import SideQuestionButton from '../components/SideQuestionButton.vue'
 import SkillTextarea from '../components/SkillTextarea.vue'
 import SubagentBar from '../components/SubagentBar.vue'
@@ -106,6 +109,9 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
+import { takeTransferredConversationText } from '../draft-transfer'
+import { launchFirstMessage } from '../first-send'
+import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -115,7 +121,9 @@ import {
   Clock,
   CornerDownRight,
   FolderGit2,
+  GitFork,
   Hourglass,
+  Info,
   KeyRound,
   Layers,
   Link,
@@ -137,6 +145,7 @@ import {
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
 import { modelCatalogs } from '../models'
+import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
 import {
@@ -154,49 +163,54 @@ import {
   resumeSelectionReasoning,
   resumeSelectionSpeed,
 } from '../speeds'
-import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
+import {
+  delegatedChatsKey,
+  indexDelegatedChats,
+  openSubagentKey,
+  subagentState,
+} from '../subagents'
 import { iconButton } from '../ui'
+import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
+import { workspaceActionsKey } from '../workspace-actions'
+import {
+  activeWorkingDraftId,
+  captureWorkspaceDraftScope,
+  migrateWorkspaceDraft,
+  onDraftCleanup,
+  prepareWorkspaceDraftSend,
+  readWorkspaceDraft,
+  reconcileConversationDraft,
+  saveWorkspaceDraft,
+  workspaceDraftKey,
+  workspaceDraftStorageScope,
+} from '../workspace-drafts'
 import { chatPath } from '../workspace-links'
 
 const router = useRouter()
 const route = useRoute()
-const detail = ref<ChatDetail | null>(null)
-const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
+const workspaceActions = inject(workspaceActionsKey)
+const detail = shallowRef<ChatDetail | null>(null)
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
-const selectedChatId = computed(() => {
+const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
+const draftProject = computed(() => !chatId.value && typeof route.query.project === 'string' ? route.query.project : '')
+const resolvedChat = computed(() => {
   const key = chatId.value
   if (!key)
-    return undefined
-  const known = chats.value.find(chat => chat.id === key || chat.slug === key)
-  if (known)
-    return known.id
-  if (detail.value && (detail.value.id === key || detail.value.slug === key))
-    return detail.value.id
-  return key
+    return
+
+  return chats.value.find(chat => chat.id === key || chat.slug === key)
+    ?? (detail.value && (detail.value.id === key || detail.value.slug === key) ? detail.value : undefined)
 })
+const selectedChatId = computed(() => resolvedChat.value?.id ?? chatId.value)
+const resolvedChatSlug = computed(() => resolvedChat.value?.slug)
 // While a conversation opens, the header names it from the Fil.
 const listed = computed(() => chats.value.find(chat => chat.id === selectedChatId.value))
 const heading = computed(() => detail.value ?? listed.value)
 
-// A saved conversation is current when the Fil shows nothing new since it was saved:
-// the same finished turn, no work in progress and no later change. One the Fil does not list
-// may have been deleted meanwhile: it says it is updating until its stream answers.
-function savedIsCurrent(saved: CachedHistory) {
-  const chat = saved.state.chat
-  if (!chat || !chats.value.length)
-    return true
-  const known = chats.value.find(item => item.id === chat.id)
-  if (!known)
-    return false
-  const run = saved.state.run
-  return known.runId === (run?.id ?? null)
-    && known.status === (run?.status ?? 'idle')
-    && known.status !== 'queued' && known.status !== 'running'
-    && (known.finishedAt ?? null) === (run?.finishedAt ?? null)
-    && known.updatedAt <= chat.updatedAt
-}
+// A saved conversation is current when the Fil shows nothing new since it was saved.
+const currentCopy = (saved: CachedHistory) => savedIsCurrent(saved, chats.value)
 
 // The view shows the selected conversation only. A saved copy shows at once, saying it is
 // updating when outdated; otherwise an outline stands in until its first snapshot.
@@ -208,7 +222,7 @@ watch(chatId, (key) => {
   streamPath.value = key ? `/chats/${known ? known.slug || known.id : key}/stream` : undefined
 }, { immediate: true, flush: 'sync' })
 const live = useLiveRun(() => streamPath.value, {
-  current: savedIsCurrent,
+  current: currentCopy,
   list: true,
   // Also saved under its slug when a link by identifier opened it: the Fil links to slugs.
   savedAs: state => state.chat ? `/chats/${state.chat.slug || state.chat.id}/stream` : undefined,
@@ -231,12 +245,11 @@ const speed = ref('')
 const resumeReasoningIntent = ref<ResumeReasoningIntent>({ kind: 'untouched' })
 const resumeReasoningContext = computed(() => {
   const chat = detail.value
-  const run = chat?.run
-  const agent = run?.snapshot.agent
+  const execution = chat?.execution
+  const agent = execution?.snapshot?.agent
   return JSON.stringify([
     chat?.id ?? '',
-    run?.id ?? '',
-    run?.chatExecution?.messageId ?? '',
+    execution?.chatExecution?.messageId ?? '',
     agent?.id ?? '',
     agent?.provider ?? '',
     agent?.model ?? '',
@@ -258,10 +271,77 @@ const provider = ref<'' | Provider>('')
 // The next messages are plan turns until the user turns it off or implements a plan.
 const planning = ref(false)
 const history = ref(false)
-const historyView = ref<'active' | 'trash'>('active')
 const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
+const showLive = ref(false)
 const sharing = ref(false)
+const forking = ref(false)
+const forkRequest = ref('')
+const forkPoint = ref<number | null>(null)
+const forkError = ref('')
+const forkBusy = ref(false)
+const forkSources = computed(() => {
+  const chat = detail.value
+  if (!chat || inactive.value || !canUseAgent(state.usableAgents, chat.agentId))
+    return undefined
+  const sources = new Map<string, number>()
+  for (const {
+    id,
+    source,
+    revision,
+    content,
+  } of timeline.value) {
+    // A stopped draft settles on a later event than the last text snapshot.
+    if (content.kind === 'userMessage' || (content.kind === 'agentMessage' && content.state === 'done' && source === revision && !content.echo))
+      sources.set(id, source)
+  }
+
+  return sources
+})
+
+const forkPoints = computed(() => timeline.value.flatMap(({ id, source, content }) => {
+  if (!forkSources.value?.has(id))
+    return []
+  if (content.kind === 'userMessage') {
+    const preview = questionAnswerText(content.text, content.questionId).slice(0, 100)
+    return [{ source, label: `You · ${preview || 'Attachment'}` }]
+  }
+
+  if (content.kind === 'agentMessage')
+    return [{ source, label: `Agent · ${content.text.slice(0, 100)}` }]
+  return []
+}).reverse())
+
+function openFork(source: number | null) {
+  forkError.value = ''
+  forkPoint.value = source
+  forkRequest.value = crypto.randomUUID()
+  forking.value = true
+}
+
+watch(forkPoint, () => {
+  forkRequest.value = crypto.randomUUID()
+})
+
+async function createFork() {
+  const chatId = detail.value?.id
+  if (!chatId || forkBusy.value)
+    return
+  forkBusy.value = true
+  forkError.value = ''
+  try {
+    const fork = await forkChat(api, { chatId, eventId: forkPoint.value, requestId: forkRequest.value })
+    if (detail.value?.id === chatId) {
+      forking.value = false
+      await router.push(chatPath(fork))
+    }
+  }
+  catch (e) {
+    forkError.value = (e as Error).message
+  }
+  finally { forkBusy.value = false }
+}
+
 const renaming = ref(false)
 const renameOpener = ref<HTMLElement>()
 const detailsOpen = ref(false)
@@ -273,22 +353,27 @@ const workingSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
 const fullscreenSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
 const sideQuestionIndicator = computed(() => sideQuestions.value?.indicator ?? null)
 
-function sideQuestionFocusTarget() {
+function sideQuestionFocusTarget(leaving?: HTMLButtonElement) {
   const workingButton = workingSideQuestionButton.value?.button
-  if (workingButton && activity.value?.canFocusWorkingAction(workingButton))
+  if (workingButton && workingButton !== leaving && activity.value?.canFocusWorkingAction(workingButton))
     return workingButton
 
-  if (activity.value?.fullscreen)
-    return fullscreenSideQuestionButton.value?.button ?? activity.value.fullscreenButton
+  const fullscreen = activity.value?.fullscreen
+  const toolbarButton = fullscreen ? fullscreenSideQuestionButton.value?.button : headerSideQuestionButton.value?.button
+  if (toolbarButton && toolbarButton !== leaving)
+    return toolbarButton
 
-  return headerSideQuestionButton.value?.button ?? visibleMenuTrigger()
+  return fullscreen ? activity.value?.fullscreenButton : visibleMenuTrigger()
 }
 
-async function moveSideQuestionFocus() {
+async function moveSideQuestionFocus(leaving: HTMLButtonElement) {
   const conversation = detail.value?.id
   await nextTick()
-  if (detail.value?.id === conversation && document.activeElement === document.body)
-    sideQuestionFocusTarget()?.focus({ preventScroll: true })
+
+  // The working row can keep the unmounted button in the DOM until its leave transition ends.
+  const focused = document.activeElement
+  if (detail.value?.id === conversation && (focused === document.body || focused === leaving))
+    sideQuestionFocusTarget(leaving)?.focus({ preventScroll: true })
 }
 
 // How many side questions each reply has, for its badge in the conversation.
@@ -304,10 +389,14 @@ const sideQuestionCounts = computed(() => {
   return counts
 })
 const textarea = ref<InstanceType<typeof SkillTextarea>>()
+const assistantPicker = ref<InstanceType<typeof AssistantPicker>>()
+const composerForm = ref<HTMLFormElement>()
 const installation = inject(installationKey, null)
 const currentInstallation = computed(() => installation?.current.value ?? null)
 const connectionOpen = ref(false)
 const connectionOpener = ref<HTMLElement>()
+const technicalDetailsOpen = ref(false)
+const technicalDetailsOpener = ref<HTMLElement>()
 const fileCount = computed(() => latestArtifacts(deliverables.value).length)
 
 // A subagent's full activity opens beside the conversation on wide screens, in a drawer otherwise.
@@ -345,9 +434,13 @@ async function closeSubagent() {
 }
 
 provide(openSubagentKey, openSubagent)
-const delegatedChats = computed(() => new Map(chats.value.map(chat => [chat.id, chat])))
+// Calls, folded runs and subagent steps open from the conversation's own history.
+provide(activityPathKey, () => streamPath.value)
+provide(expandFoldedKey, live.expandFolded)
+const waitingForList = computed(() => live.restored.value || !!live.snapshot.value?.listPending)
+const delegatedChats = computed(() => indexDelegatedChats(chats.value, waitingForList.value))
 provide(delegatedChatsKey, delegatedChats)
-const runActive = computed(() => detail.value?.run?.status === 'running')
+const runActive = computed(() => detail.value?.execution?.status === 'running')
 const subagentTeam = computed(() => activity.value?.teams.find(team => team.some(agent => agent.id === openedSubagent.value)))
 const subagentBar = computed(() => currentSubagents.value.some(agent => subagentState(agent, runActive.value, delegatedChats.value) === 'running'))
 
@@ -368,157 +461,91 @@ function switcherAnchor() {
 }
 
 // A member without access to the conversation's agent reads it but cannot direct it.
-const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, chats.value))
+const accessList = computed(() => chatAccessList(chats.value, detail.value?.requester?.chatId, live.snapshot.value))
+const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, accessList.value))
 const error = ref('')
 const dismissedError = ref(false)
 // A turn whose message went back to its author is over: sending it again is the way on.
 const returnedTurn = computed(() => !!detail.value?.turnReturned)
-const quota = computed(() => returnedTurn.value ? null : chatQuota(detail.value?.run, timeline.value))
+const quota = computed(() => returnedTurn.value ? null : chatQuota(detail.value?.execution, timeline.value))
 const visibleError = computed(() => {
   if (error.value)
     return error.value
   const chatError = detail.value?.error
   if (quota.value && (!chatError || isQuotaMessage(chatError) || chatError === quota.value.message))
     return ''
-  const failedRun = detail.value?.run?.status === 'failed' ? detail.value.run : null
-  return chatError || (failedRun ? failureReason(detail.value, failedRun.error || (readOnly.value ? 'The response stopped before finishing.' : 'The response stopped before finishing. Send a message to continue.'), readOnly.value) : '')
+  const failedExecution = detail.value?.execution?.status === 'failed' ? detail.value.execution : null
+  return chatError || (failedExecution ? failureReason(detail.value, failedExecution.error || (readOnly.value ? 'The response stopped before finishing.' : 'The response stopped before finishing. Send a message to continue.'), readOnly.value) : '')
 })
 const openCodeRegionBlocked = computed(() => visibleError.value.startsWith('OpenCode Go requires Global regions for this model.'))
-// The conversation already shows a failed run's reason as its failure card.
+// The conversation already shows a failed turn's reason as its failure card.
 const errorShown = computed(() => {
-  const run = detail.value?.run
-  const reason = run?.status === 'failed' ? run.error : undefined
+  const execution = detail.value?.execution
+  const reason = execution?.status === 'failed' ? execution.error : undefined
   if (error.value || detail.value?.error || !reason)
     return false
   // The server hides usage-limit bookkeeping and the adapter's stop echoes: they show nothing.
-  return timeline.value.some(card => card.runId === run?.id && card.content.kind === 'notice' && card.content.notice.code === 'failure' && card.content.notice.prominent && sameReason(card.content.notice.detail ?? '', reason))
+  return timeline.value.some(card => card.chatId === execution?.chatId && card.content.kind === 'notice' && card.content.notice.code === 'failure' && card.content.notice.prominent && sameReason(card.content.notice.detail ?? '', reason))
 })
-watch(() => [visibleError.value, detail.value?.id, detail.value?.run?.finishedAt], () => {
+watch(() => [visibleError.value, detail.value?.id, detail.value?.execution?.finishedAt], () => {
   dismissedError.value = false
 })
 const busy = ref(false)
 const submitting = ref(false)
 const editing = ref<string | null>(null)
 
+// Keep the provisional draft key until choosing an agent can also validate
+// the linked project. An incomplete list says nothing about project access.
+const draftAccess = computed(() => {
+  if (!state.agents.length && state.usableAgents?.length)
+    return null
+  if (draftProject.value && !state.projects.length && listStatus.projects.phase === 'loading')
+    return null
+  return state.usableAgents
+})
+
 // A link may name an agent the member cannot use: start on one they can.
 function requestedAgent() {
-  const requested = typeof route.query.agent === 'string' ? route.query.agent : ''
-  return requested && canUseAgent(state.usableAgents, requested) ? requested : defaultAgent(state.usableAgents, state.agents)
+  const requested = draftAgent.value
+  return requested && canUseAgent(draftAccess.value, requested) ? requested : defaultAgent(draftAccess.value, state.agents)
 }
 
 const agentId = ref(requestedAgent())
-const projectId = ref(typeof route.query.project === 'string' ? route.query.project : '')
-const attachments = ref<ChatAttachment[]>([])
-const previews = ref<Record<string, string>>({})
-// Per-item upload state (A'): uploading during send, failed (retried by the next send), or rejected locally.
-const attachmentStates = ref<Record<string, DraftState>>({})
-const files = new Map<string, File>()
-const uploaded = new Set<string>()
-const dragging = ref(0)
-const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
-// Rejected files must be removed before sending; nothing is sent while a file uploads.
-const attachmentsBlocked = computed(() => Object.values(attachmentStates.value).some(item => item.status === 'rejected' || item.status === 'uploading'))
+const projectId = ref(draftProject.value)
 // A member the owner has not yet given any agent cannot start a conversation.
 const noAgent = computed(() => !route.params.id && state.usableAgents !== null && !state.usableAgents.length)
 
-function removeAttachment(id: string) {
-  if (previews.value[id])
-    URL.revokeObjectURL(previews.value[id])
-  delete previews.value[id]
-  delete attachmentStates.value[id]
-  files.delete(id)
-  uploaded.delete(id)
-  attachments.value = attachments.value.filter(attachment => attachment.id !== id)
-}
-
-function clearAttachments() {
-  for (const attachment of attachments.value)
-    removeAttachment(attachment.id)
-}
-
-function addFiles(selected: File[]) {
-  // Files only go with a message, which needs access to the agent.
-  if (busy.value || readOnly.value || noAgent.value)
-    return
-  const selection = validateSelection(attachments.value.map(attachment => ({ size: attachment.size, rejected: attachmentStates.value[attachment.id]?.status === 'rejected' })), selected)
-  if (selection.error) {
-    error.value = selection.error
-    return
-  }
-
-  error.value = ''
-  for (const [index, file] of selected.entries()) {
-    const id = crypto.randomUUID()
-    const attachment: ChatAttachment = {
-      id,
-      name: file.name || 'pasted-image.png',
-      size: file.size,
-      kind: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) ? 'image' : 'file',
-      mediaType: file.type,
-      chatId: '',
-      digest: '',
-      createdAt: 0,
-    }
-    const rejected = selection.rejected[index]
-    // A rejected file is shown with its reason but never uploaded.
-    if (rejected)
-      attachmentStates.value[id] = { status: 'rejected', error: rejected }
-    else
-      files.set(id, file)
-    if (isImage(attachment))
-      previews.value[id] = URL.createObjectURL(file)
-    attachments.value.push(attachment)
-  }
-}
-
-// C': an attachment already sent in this chat goes back into the draft as the same record; it has
-// no local file, so sending does not upload it again.
-function reuseAttachment(attachment: ChatAttachment) {
-  if (busy.value || !detail.value || attachment.chatId !== detail.value.id)
-    return
-  if (!attachments.value.some(item => item.id === attachment.id)) {
-    if (attachments.value.length >= MAX_ATTACHMENTS) {
-      error.value = `Attach up to ${MAX_ATTACHMENTS} files per message.`
-      return
-    }
-
-    const total = attachments.value.reduce((sum, item) => sum + (attachmentStates.value[item.id]?.status === 'rejected' ? 0 : item.size), 0)
-    if (total + attachment.size > MAX_MESSAGE_SIZE) {
-      error.value = 'Attachments must total at most 40 MB per message.'
-      return
-    }
-
-    error.value = ''
-    attachments.value.push({ ...attachment })
-  }
-
-  textarea.value?.focus()
-}
-
-provide(reuseAttachmentKey, { chatId: () => detail.value?.id, reuse: reuseAttachment })
-
-function dropFiles(event: DragEvent) {
-  dragging.value = 0
-  addFiles(Array.from(event.dataTransfer?.files ?? []))
-}
-
-function pasteFiles(event: ClipboardEvent) {
-  const pasted = Array.from(event.clipboardData?.files ?? [])
-  if (!pasted.length)
-    return
-  event.preventDefault()
-  addFiles(pasted)
-}
+const {
+  attachments,
+  previews,
+  attachmentStates,
+  dragging,
+  attachmentsBlocked,
+  removeAttachment,
+  clearAttachments,
+  addFiles,
+  dropFiles,
+  pasteFiles,
+  uploadAttachments,
+  restoreAttachments,
+} = useChatAttachments({
+  busy,
+  error,
+  canAdd: () => !readOnly.value && !noAgent.value,
+  chatId: () => detail.value?.id,
+  focus: () => textarea.value?.focus(),
+})
+const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
 
 // As on Android, a run waiting on its background work is still active.
-const active = computed(() => !!detail.value?.run && ['queued', 'running', 'waiting'].includes(detail.value.run.status))
-const suspended = computed(() => isExclusivelySuspended(detail.value?.run))
+const active = computed(() => !!detail.value?.execution && ['queued', 'running', 'waiting'].includes(detail.value.execution.status))
+const suspended = computed(() => isExclusivelySuspended(detail.value?.execution))
 // The plan of the current request stays in sight beside the composer while the agent follows it.
 const currentPlan = computed(() => runActive.value && !suspended.value ? activity.value?.plan : undefined)
-const recovery = useRetryState(() => detail.value?.run)
+const recovery = useRetryState(() => detail.value?.execution)
 const scheduled = computed(() => scheduledWakeup(detail.value))
-// The scheduled wait shows as a card in the conversation; these notices explain a run that cannot start.
-const waitNotice = computed(() => recovery.value ? null : chatWaitNotice(detail.value?.run))
+// The scheduled wait shows as a card in the conversation; these notices explain a conversation that cannot start.
+const waitNotice = computed(() => recovery.value ? null : chatWaitNotice(detail.value?.execution))
 const waitNow = ref(Date.now())
 let waitClock: ReturnType<typeof setInterval> | undefined
 watch(() => !!scheduled.value, (waiting) => {
@@ -538,16 +565,17 @@ const sleepStatus = computed(() => {
 const liveWait = computed<LiveWait | undefined>(() => detail.value
   ? {
       wakeup: liveWakeup(detail.value),
+      resume: detail.value.waitResume,
       paused: detail.value.paused,
-      settled: detail.value.run?.status === 'succeeded',
+      settled: detail.value.execution?.status === 'succeeded',
       busy: busy.value,
     }
   : undefined)
-const backgroundTasks = computed(() => detail.value?.run?.status === 'running' ? backgroundWait(timeline.value)?.tasks.length ?? 0 : 0)
+const backgroundTasks = computed(() => detail.value?.execution?.status === 'running' ? backgroundWait(timeline.value)?.tasks.length ?? 0 : 0)
 const chatStatus = computed(() => {
   if (quota.value && !quota.value.refusalTitle && !quota.value.requiresFollowUp && !detail.value?.paused)
     return 'Waiting for quota'
-  const status = detail.value?.run?.status
+  const status = detail.value?.execution?.status
   if (status === 'failed')
     return 'Failed'
   if (status === 'interrupted')
@@ -561,6 +589,8 @@ const chatStatus = computed(() => {
   if (status === 'queued')
     return 'Queued'
   if (status === 'running') {
+    if (detail.value?.waitResume?.state === 'blocked')
+      return 'Wait blocked'
     if (backgroundTasks.value)
       return backgroundTasks.value === 1 ? 'Background task' : 'Background tasks'
     return 'Working'
@@ -578,21 +608,27 @@ const headerProject = computed(() => {
   return route.params.id ? undefined : state.projects.find(project => project.id === projectId.value)?.name
 })
 // The avatar's ring is the header's only sign of work, on every width.
-const working = computed(() => detail.value?.run?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
+const working = computed(() => detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
 // Phones name the installation and its route with the connection dot, not in words.
 const connectionDescription = computed(() => currentInstallation.value
   ? `${currentInstallation.value.name} · ${currentInstallation.value.status} · ${routeLabel(state.transportRoute)}`
   : '')
 const outgoing = ref<ChatMessage | null>(null)
-const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value))
+const foregroundSubagent = computed(() => currentSubagents.value.some(agent =>
+  agent.subagent && !agent.subagent.background && !agent.subagent.delegation
+  && subagentState(agent, runActive.value, delegatedChats.value) === 'running',
+))
+const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value, foregroundSubagent.value))
+const unconfirmed = computed(() => detail.value?.messages.filter(message => message.status === 'cancelled' && !message.returnedTo) ?? [])
 const pending = computed(() => delivery.value.queued)
 const responding = computed(() => active.value || delivery.value.sending.length > 0)
-watch(timeline, (cards) => {
-  if (outgoing.value && cards.some(card => card.content.kind === 'userMessage' && card.content.messageId === outgoing.value?.id))
-    outgoing.value = null
+// From the moment a message leaves, the agent is thinking about it, however its engine starts.
+const awaitingReply = computed(() => !quota.value && !suspended.value && delivery.value.sending.some(item => !item.held && !item.label))
+watch([timeline, detail], ([cards, chat]) => {
+  outgoing.value = optimisticMessage(outgoing.value, chat, cards)
 })
 const selectedAgent = computed(() => state.agents.find(agent => agent.id === (detail.value?.agentId || agentId.value)))
-const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, chats.value) : '')
+const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, accessList.value) : '')
 // A conversation still loading names no agent yet; a new one names the agent it will start with.
 const headerAgent = computed(() => route.params.id && !heading.value ? '' : heading.value?.agentName || selectedAgent.value?.name || 'Main agent')
 // The phone title button's description carries what its subtitle shows, then the harness and route.
@@ -601,12 +637,10 @@ const phoneDescription = computed(() => [
   heading.value?.provider ? `Latest harness: ${providers[heading.value.provider].label}` : '',
   connectionDescription.value,
 ].filter(Boolean).join(' · '))
-const agents = computed(() => state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id)))
-watch(() => state.usableAgents, (usable) => {
-  if (!route.params.id && !canUseAgent(usable, agentId.value))
-    agentId.value = defaultAgent(usable, state.agents)
-})
-const currentProvider = computed(() => detail.value?.run?.snapshot.agent.provider || selectedAgent.value?.provider || 'codex')
+const agents = computed(() => state.installationRole === 'member' && draftAccess.value === null
+  ? []
+  : state.agents.filter(agent => canUseAgent(draftAccess.value, agent.id)))
+const currentProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
   return message
@@ -631,8 +665,14 @@ function switchedCodingAgent(value: Provider) {
   speed.value = ''
 }
 
-const switchingProvider = computed(() => !!detail.value?.run && chosenProvider.value !== currentProvider.value)
-const planEnabled = chatPlanEnabled
+const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
+// A current conversation may arrive before the first page of the Fil.
+const planEnabled = computed(() => {
+  const snapshot = live.snapshot.value
+  return !live.restored.value && snapshot?.listPending
+    ? snapshot.planTurnsEnabled ?? chatPlanEnabled.value
+    : chatPlanEnabled.value
+})
 // An accepted queued Plan request can still be edited without dropping its boundary.
 const planAllowed = computed(() => planEnabled.value || pending.value.some(message => message.id === editing.value && message.plan))
 const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
@@ -640,13 +680,22 @@ const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
 const planRequested = computed(() => planning.value)
 const planBlocked = computed(() => planRequested.value && (!planAllowed.value || !planAvailable.value))
 const planUnavailableMessage = computed(() => planEnabled.value ? 'Plan requires Codex, Claude Code or Antigravity. Choose a compatible agent, or turn Plan off to send an ordinary request.' : 'Plan is disabled for this installation. Enable it in installation settings, or turn Plan off to send an ordinary request.')
-const canSend = computed(() => !readOnly.value && !noAgent.value && !planBlocked.value && !inactive.value && (!route.params.id || (detail.value?.id === route.params.id || detail.value?.slug === route.params.id)) && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
+// A member can edit a provisional draft before the destination is known.
+const targetReady = computed(() => {
+  if (route.params.id)
+    return detail.value?.id === route.params.id || detail.value?.slug === route.params.id
+  if (state.installationRole === 'owner')
+    return !!agentId.value
+  return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
+})
+const canSend = computed(() => targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
+  && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
-const steerBlocked = computed(() => planRequested.value && !detail.value?.run?.chatExecution?.plan)
+const steerBlocked = computed(() => planRequested.value && !detail.value?.execution?.chatExecution?.plan)
 // The running turn keeps its coding agent, model, reasoning and speed: a message changing them
 // waits for the next turn, as the server requires.
 const changesRunningAgent = computed(() => {
-  const agent = detail.value?.run?.snapshot.agent
+  const agent = detail.value?.execution?.snapshot?.agent
   if (!agent)
     return false
   const differs = (value: string, current = '') => !!value && value !== current
@@ -654,7 +703,7 @@ const changesRunningAgent = computed(() => {
 })
 // While the agent works, a message joins its turn unless it must wait for the next one.
 // A turn being stopped or compacting reads no steering: a message waits for the next turn.
-const steerable = computed(() => !detail.value?.run?.cancelRequestedAt && detail.value?.run?.chatExecution?.operation !== 'compact')
+const steerable = computed(() => !detail.value?.execution?.cancelRequestedAt && detail.value?.execution?.chatExecution?.operation !== 'compact')
 const steers = computed(() => active.value && steerable.value && !detail.value?.paused && !changesRunningAgent.value && !steerBlocked.value)
 // Saving an edit keeps the queued message where it was, unless its new choices must wait for the next turn.
 const editedMode = computed(() => changesRunningAgent.value || steerBlocked.value ? 'queue' : pending.value.find(message => message.id === editing.value)?.mode ?? 'queue')
@@ -662,7 +711,7 @@ const editedMode = computed(() => changesRunningAgent.value || steerBlocked.valu
 // queue paused after a successful turn, or holding messages, keeps holding what is added to it.
 const resumesOnSend = computed(() => resumesOnSendFor(detail.value, pending.value.length))
 const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
-const conversationAssistant = computed(() => detail.value?.run?.snapshot.agent)
+const conversationAssistant = computed(() => detail.value?.execution?.snapshot?.agent)
 const inheritConversation = computed(() => chosenProvider.value === conversationAssistant.value?.provider)
 const inheritedAssistant = computed(() => {
   if (inheritConversation.value)
@@ -682,66 +731,133 @@ const projects = computed(() => [{
   value: '',
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
-const draftScope = state.installationId ? `${state.installationId}:` : ''
+const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
+let draftEdited = false
+let waitingForDraftAgent = draftAccess.value === null
 
-function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
-  if (!key)
-    return
-  sessionStorage.setItem(key, text)
-  sessionStorage.setItem(`${key}:plan`, String(plan))
+function slugDraftKey() {
+  const slug = resolvedChatSlug.value
+  return slug ? workspaceDraftKey(draftScope, slug, agentId.value, projectId.value) : undefined
 }
 
-function loadDraft(keepPlanning = false) {
+function persistDraft(key: string, text: string | null, plan: string | null, options?: { sent?: boolean }) {
+  saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
+  rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+}
+
+function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
+  if (key)
+    persistDraft(key, text, String(plan))
+}
+
+function validateProject() {
+  const allowed = selectedAgent.value?.access.projects
+  const restricted = allowed && !allowed.includes(projectId.value)
+  const missing = listStatus.projects.phase === 'ready' && !projects.value.some(project => project.value === projectId.value)
+  if (restricted || missing)
+    projectId.value = ''
+}
+
+function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boolean, previousKey?: string } = {}) {
   restoringDraft = true
   try {
-    draftKey = `cairn-chat-draft:${draftScope}${selectedChatId.value || `new:${agentId.value}:${projectId.value}`}`
-    draft.value = sessionStorage.getItem(draftKey) ?? (typeof route.query.draft === 'string' ? route.query.draft : '')
-    const savedPlan = sessionStorage.getItem(`${draftKey}:plan`)
-    if (savedPlan !== null || !keepPlanning)
-      planning.value = savedPlan === 'true'
+    if (previousKey)
+      validateProject()
+
+    draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
+    if (previousKey)
+      migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
+    const slugKey = slugDraftKey()
+    if (slugKey)
+      reconcileConversationDraft(slugKey, draftKey, draftScope)
+    const saved = readWorkspaceDraft(draftKey)
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+    const conversationText = window.location.pathname === '/chats'
+      ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
+      : undefined
+    draft.value = conversationText ?? saved.text ?? ''
+    if (saved.plan !== null || !keepPlanning)
+      planning.value = saved.plan === 'true'
+    if (conversationText !== undefined)
+      persistDraft(draftKey, draft.value, String(planning.value))
   }
   finally {
+    draftEdited = false
     restoringDraft = false
   }
 }
 
-loadDraft()
-watch(selectedChatId, (id, previous) => {
-  // Text or an explicit Plan choice can arrive before a slug resolves to its UUID.
-  if (id && previous === chatId.value && id !== previous) {
-    const previousKey = `cairn-chat-draft:${draftScope}${previous}`
-    const destinationKey = `cairn-chat-draft:${draftScope}${id}`
-    const text = sessionStorage.getItem(previousKey) ?? draft.value
-    const plan = sessionStorage.getItem(`${previousKey}:plan`)
-    if (text)
-      saveDraft(destinationKey, text, plan === 'true')
-    else if (plan !== null)
-      sessionStorage.setItem(`${destinationKey}:plan`, plan)
+// On a path-based installation, access can finish loading while Account settings is open.
+const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
+const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
+const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(draftAccess.value, MAIN_AGENT_ID)
+  ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, projectId.value)
+  : undefined
+loadDraft({ previousKey: provisionalMainKey })
+const stopDraftCleanup = onDraftCleanup((matches) => {
+  if (matches(draftKey)) {
+    draftKey = ''
+    draftEdited = false
+    draft.value = ''
+    planning.value = false
+  }
+})
+onBeforeUnmount(stopDraftCleanup)
+watch([draftAccess, agents], ([usable]) => {
+  if (route.params.id || usable === null)
+    return
+
+  if (canUseAgent(usable, agentId.value)) {
+    waitingForDraftAgent = false
+    return
   }
 
-  loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))
+  const agent = requestedAgent()
+  if (agent === agentId.value)
+    return
+
+  agentId.value = agent
+  // The initial agent can be a placeholder while a member's access is loading.
+  if (waitingForDraftAgent && agent)
+    loadDraft({ previousKey: draftKey })
+
+  if (agent)
+    waitingForDraftAgent = false
+})
+watch([selectedChatId, resolvedChatSlug], ([id]) => {
+  loadDraft({ keepPlanning: !!createdChat && (id === createdChat.id || chatId.value === createdChat.slug) })
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
-  if (!restoringDraft)
+  if (!restoringDraft && draftKey) {
+    draftEdited = true
     saveDraft()
+  }
 }, { flush: 'sync' })
-watch(agentId, () => {
-  if (!projects.value.some(project => project.value === projectId.value))
-    projectId.value = ''
-})
+watch(agentId, validateProject, { flush: 'sync' })
+// A full list can repeat the previous conversation after a rename has
+// already succeeded. Keep the saved title until the server advances it.
+watch(() => live.snapshot.value?.chat, (chat, previous) => {
+  const local = detail.value
+  if (chat && previous?.id === chat.id && local?.id === chat.id
+    && chat.revision === previous.revision && chat.title === previous.title && local.title !== chat.title) {
+    detail.value = { ...chat, title: local.title }
+    return
+  }
+
+  detail.value = chat ?? null
+}, { immediate: true })
 watch(live.snapshot, (value) => {
-  detail.value = value?.chat ?? null
   if (value?.chats)
     publishChats(value.chats, { saved: live.restored.value, planTurnsEnabled: value.planTurnsEnabled })
 }, { immediate: true })
 // The open conversation's finished turns are read while the page is visible.
 useReadWhileOpen(() => {
   const chat = detail.value
-  const readAt = chat?.readAt ?? chat?.run?.finishedAt
+  const readAt = chat?.readAt ?? chat?.execution?.finishedAt
   if (!chat || !live.synced.value || catchingUp.value || chat.id !== selectedChatId.value || !readAt)
     return null
   return { key: `chat:${chat.id}`, at: readAt }
@@ -756,7 +872,6 @@ watch(live.error, (value, previous) => {
 let compositionGeneration = 0
 onBeforeUnmount(() => {
   compositionGeneration++
-  clearAttachments()
 })
 let submission: {
   key: string
@@ -773,16 +888,41 @@ let submission: {
   }
 } | undefined
 
-function newConversation(text = '') {
+async function focusNewComposer(withContext = false) {
+  if (chatId.value)
+    return
+  const destination = route.fullPath
+  if (withContext) {
+    const agent = requestedAgent()
+    if (agentId.value !== agent || projectId.value !== draftProject.value)
+      loadConversation(undefined, undefined)
+  }
+
+  history.value = false
+  detailsOpen.value = false
+  connectionOpen.value = false
+  assistantPicker.value?.close()
+  await nextTick()
+
+  if (route.fullPath === destination)
+    textarea.value?.focus()
+}
+
+function replaceComposition() {
   const generation = ++compositionGeneration
   if (submitting.value) {
     busy.value = false
     submitting.value = false
   }
 
+  return generation
+}
+
+function newConversation(text = '', { focus = true } = {}) {
+  const generation = replaceComposition()
   if (chatId.value)
     saveDraft()
-  else
+  else if (draft.value || planning.value)
     saveDraft(draftKey, '', false)
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
@@ -797,36 +937,42 @@ function newConversation(text = '') {
   planning.value = false
   resumeReasoningIntent.value = { kind: 'untouched' }
   speed.value = ''
-  agentId.value = defaultAgent(state.usableAgents, state.agents)
+  agentId.value = defaultAgent(draftAccess.value, state.agents)
   projectId.value = ''
   createdChat = undefined
   submission = undefined
   editing.value = null
   error.value = ''
-  void router.push('/chats').finally(() => {
+  return router.push('/chats').finally(() => {
     if (generation !== compositionGeneration)
       return
     loadDraft()
     if (text)
       draft.value = text
+    if (focus)
+      void focusNewComposer()
   })
 }
 
-function openConversations(view: 'active' | 'trash' = 'active') {
-  historyView.value = view
+function openConversations() {
   history.value = true
 }
 
-defineExpose({ newConversation, openTrash: () => openConversations('trash') })
+defineExpose({
+  newConversation,
+  focusNewComposer,
+  setDraft: (text: string) => { draft.value = text },
+})
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
+  const originalPlan = planRequested.value
   const text = planApproval ? 'Implement the plan you proposed.' : originalDraft.trim()
   if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
-  const requestedPlan = !planApproval && planRequested.value
+  const requestedPlan = !planApproval && originalPlan
   const selectedProvider = chosenProvider.value
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
@@ -836,6 +982,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const target = detail.value ?? createdChat
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
+  const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
   submitting.value = true
   const origin = chatId.value
   const generation = compositionGeneration
@@ -849,40 +996,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     if (!currentComposition())
       return
     createdChat = chat
-    // Items without a local file (reused or already sent records) are never uploaded again.
-    const pendingUploads = selectedAttachments.filter(attachment => files.has(attachment.id) && !uploaded.has(attachment.id))
-    for (const attachment of pendingUploads)
-      attachmentStates.value[attachment.id] = { status: 'uploading' }
-    const results = await Promise.allSettled(pendingUploads.map(async (attachment) => {
-      try {
-        const saved = await apiUpload<ChatAttachment>(`/chats/${chat.id}/attachments/${attachment.id}?name=${encodeURIComponent(attachment.name)}`, files.get(attachment.id)!, {
-          headers: { 'Content-Type': 'application/octet-stream' },
-          onProgress: (progress) => {
-            if (!currentComposition())
-              return
-            const current = attachmentStates.value[attachment.id]
-            if (current?.status === 'uploading')
-              current.progress = progress
-          },
-        })
-        if (!currentComposition())
-          return
-        Object.assign(attachment, saved)
-        uploaded.add(attachment.id)
-        delete attachmentStates.value[attachment.id]
-      }
-      catch (e) {
-        // The item stays in the draft; the next send retries it.
-        if (currentComposition() && attachments.value.some(item => item.id === attachment.id))
-          attachmentStates.value[attachment.id] = { status: 'failed', error: (e as Error).message || 'Upload failed.' }
-        throw e
-      }
-    }))
-    // Failed items show their error on the tile; the message waits for the next send.
-    if (results.some(result => result.status === 'rejected'))
-      return
-
-    if (!currentComposition())
+    const uploaded = await uploadAttachments(chat.id, selectedAttachments, currentComposition)
+    if (!uploaded || !currentComposition())
       return
     const attachmentIds = selectedAttachments.map(attachment => attachment.id)
     const content = {
@@ -906,6 +1021,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     }
 
     if (direct) {
+      // A new conversation's first message rises from the composer to the top.
+      if (!target && composerForm.value)
+        launchFirstMessage(submission.message.id, composerForm.value.getBoundingClientRect().top)
       outgoing.value = {
         ...submission.message,
         chatId: chat.id,
@@ -920,19 +1038,30 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     else
       await sendChatMessage(api, { chatId: chat.id, message: submission.message })
+    acceptDraftSend()
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+
+    const sentDraft = currentComposition() && draft.value === originalDraft && planRequested.value === originalPlan
+    if (sentDraft) {
+      restoringDraft = true
+      try {
+        draft.value = ''
+      }
+      finally { restoringDraft = false }
+    }
+
     if (resumes)
       await setChatPaused(api, { chatId: chat.id, paused: false })
     // Another conversation was opened meanwhile; its composer is not this message's.
     if (!currentComposition())
       return
 
-    if (draft.value === originalDraft)
-      draft.value = ''
     editing.value = null
     clearAttachments()
     submission = undefined
     if (!detail.value) {
-      saveDraft(`cairn-chat-draft:${draftScope}${chat.id}`)
+      const key = workspaceDraftKey(draftScope, chat.id, agentId.value, projectId.value)
+      persistDraft(key, draft.value, String(planning.value), { sent: sentDraft && !draft.value })
       await router.push(chatPath(chat))
     }
 
@@ -962,7 +1091,6 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   }
 }
 
-const newSession = ref(false)
 const compacting = ref(false)
 // Where focus returns after the compaction dialog: the header pill may be gone by then.
 const compactionOpener = ref<HTMLElement>()
@@ -1109,6 +1237,16 @@ const conversationActions = computed(() => {
     })
   }
 
+  if (chat && !inactive.value && canUseAgent(state.usableAgents, chat.agentId)) {
+    actions.push({
+      id: 'fork',
+      label: 'Fork conversation',
+      icon: GitFork,
+      dialog: true,
+      run: () => openFork(null),
+    })
+  }
+
   if (chat?.compaction?.supported && !inactive.value && !readOnly.value) {
     actions.push({
       id: 'compact',
@@ -1124,13 +1262,23 @@ const conversationActions = computed(() => {
     })
   }
 
-  // A trashed conversation shows no activity to enlarge.
-  if (chat?.run && !inactive.value) {
+  // A deleted conversation shows no activity to enlarge.
+  if (chat?.execution && !inactive.value) {
     actions.push({
       id: 'fullscreen',
       label: 'Open activity fullscreen',
       icon: Maximize2,
       run: () => activity.value?.enterFullscreen(),
+    })
+  }
+
+  if (chat && !inactive.value && state.installationRole === 'owner') {
+    actions.push({
+      id: 'live',
+      label: 'Live sessions',
+      icon: Layers,
+      dialog: true,
+      run: () => { showLive.value = true },
     })
   }
 
@@ -1144,6 +1292,20 @@ const conversationActions = computed(() => {
       advanced: true,
       dialog: true,
       run: anchor => void node.show(anchor),
+    })
+  }
+
+  if (chat?.execution && !inactive.value) {
+    actions.push({
+      id: 'technical-details',
+      label: 'Technical details',
+      icon: Info,
+      advanced: true,
+      dialog: true,
+      run: (anchor) => {
+        technicalDetailsOpener.value = anchor
+        technicalDetailsOpen.value = true
+      },
     })
   }
 
@@ -1184,7 +1346,7 @@ const actionGroups = computed(() => [
   { id: 'danger', label: '', actions: conversationActions.value.filter(action => action.danger) },
 ].filter(group => group.actions.length))
 
-async function action(name: 'pause' | 'stop' | 'restore' | 'new-session' | 'compact', body?: { paused?: boolean, confirm?: boolean }) {
+async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
   if (!detail.value || busy.value)
     return false
   busy.value = true
@@ -1195,10 +1357,6 @@ async function action(name: 'pause' | 'stop' | 'restore' | 'new-session' | 'comp
       await setChatPaused(api, { chatId, paused: body?.paused ?? false })
     else if (name === 'stop')
       await stopChat(api, { chatId })
-    else if (name === 'restore')
-      await restoreChat(api, { chatId })
-    else if (name === 'new-session')
-      await restartChatSession(api, { chatId, confirm: body?.confirm ?? false })
     else
       await compactChat(api, { chatId })
     return true
@@ -1206,6 +1364,21 @@ async function action(name: 'pause' | 'stop' | 'restore' | 'new-session' | 'comp
   catch (e) {
     error.value = (e as Error).message
     return false
+  }
+  finally { busy.value = false }
+}
+
+/** Stops the turn that blocks a ready wait; Cairn then continues with the wait's result. */
+async function resumeWait(wakeupId: string) {
+  if (!detail.value || busy.value || readOnly.value)
+    return
+  busy.value = true
+  error.value = ''
+  try {
+    await resumeChatWait(api, { chatId: detail.value.id, wakeupId })
+  }
+  catch (e) {
+    error.value = (e as Error).message
   }
   finally { busy.value = false }
 }
@@ -1228,20 +1401,20 @@ async function resumeQuota() {
   busy.value = true
   error.value = ''
   try {
-    const run = chat.run
+    const execution = chat.execution
     const diagnosticProvider = chosenProvider.value
     reportResumeDiagnostic({
       stage: 'run-state',
-      runStatus: resumeDiagnosticRunStatus(run?.status),
-      resumeAvailable: run?.resumeAvailable === true,
+      runStatus: resumeDiagnosticRunStatus(execution?.status),
+      resumeAvailable: execution?.resumeAvailable === true,
       provider: resumeDiagnosticProvider(diagnosticProvider),
     })
-    if (run && ['failed', 'interrupted', 'cancelled'].includes(run.status)) {
-      const turnId = run.chatExecution?.messageId
+    if (execution && ['failed', 'interrupted', 'cancelled'].includes(execution.status)) {
+      const turnId = execution.chatExecution?.messageId
       let selection: ResumeExecutionSelection | undefined
-      if (run.resumeAvailable) {
+      if (execution.resumeAvailable) {
         reportResumeDiagnostic({ stage: 'selection-start' })
-        const savedAgent = run.snapshot?.agent
+        const savedAgent = execution.snapshot?.agent
         const catalog = modelCatalogs[chosenProvider.value].catalog.models
         reportResumeDiagnostic({
           stage: 'catalog-state',
@@ -1291,7 +1464,6 @@ async function resumeQuota() {
       reportResumeDiagnostic({ stage: 'resume-attempt' })
       await resumeChat(api, {
         chatId: chat.id,
-        runId: run.id,
         turnId,
         selection,
       })
@@ -1306,6 +1478,18 @@ async function resumeQuota() {
     reportResumeDiagnostic({ stage: 'caught' })
     error.value = (e as Error).message
   }
+  finally { busy.value = false }
+}
+
+async function resolveDelivery(message: ChatMessage, resend: boolean) {
+  if (busy.value || readOnly.value || detail.value?.id !== message.chatId)
+    return
+  busy.value = true
+  error.value = ''
+  try {
+    await resolveChatDelivery(api, { chatId: message.chatId, messageId: message.id, resend })
+  }
+  catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
 }
 
@@ -1376,8 +1560,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
   const empty = !hasDraft.value
   const composer = restoredComposer(returned, draft.value)
   draft.value = composer.text
-  const kept = new Set(attachments.value.map(attachment => attachment.id))
-  attachments.value = [...attachments.value, ...composer.attachments.filter(attachment => !kept.has(attachment.id))]
+  restoreAttachments(composer.attachments)
   if (empty) {
     provider.value = composer.provider || currentProvider.value
     model.value = composer.model
@@ -1404,12 +1587,19 @@ async function implementPlan(sourceId: string) {
   await send('queue', { sourceId, revision: detail.value!.revision })
 }
 
-// The view stays mounted across conversations: reset what belongs to the previous one.
-watch(chatId, (id) => {
+// The view stays mounted across conversations and across new drafts with different contexts.
+function loadConversation(id: string | undefined, previousId: string | undefined) {
+  if (!id && !previousId && draftKey)
+    replaceComposition()
+
   openedSubagent.value = null
   history.value = false
+  showLive.value = false
   sharing.value = false
+  forking.value = false
   renaming.value = false
+  deletingConversation.value = undefined
+  compacting.value = false
   // Coming back to a conversation opens it again, so its current status is not news; the previous
   // conversation's status no longer applies.
   openedId = undefined
@@ -1419,7 +1609,7 @@ watch(chatId, (id) => {
   // Focus inside the dropdown returns to its trigger rather than to the page.
   menuButton.value?.hide()
   connectionOpen.value = false
-  newSession.value = false
+  technicalDetailsOpen.value = false
   editing.value = null
   error.value = ''
   clearAttachments()
@@ -1437,12 +1627,15 @@ watch(chatId, (id) => {
     outgoing.value = null
   if (!id) {
     agentId.value = requestedAgent()
-    projectId.value = typeof route.query.project === 'string' ? route.query.project : ''
+    // Keep an explicit project so the server can validate it against the agent's access.
+    projectId.value = draftProject.value
   }
 
   // Plan mode follows the first message into the conversation it created.
-  loadDraft(opening)
-})
+  loadDraft({ keepPlanning: opening })
+}
+
+watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
 
 function key(event: KeyboardEvent) {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing)
@@ -1472,14 +1665,6 @@ function key(event: KeyboardEvent) {
       </UiButton>
     </div>
   </Modal>
-  <Modal v-if="newSession" title="Start a fresh agent session?" @close="newSession = false">
-    <div class="p-6">
-      <p>The conversation history and working files will be preserved. The next message will use a new native agent session.</p>
-      <UiButton :disabled="busy || readOnly" @click="action('new-session', { confirm: true }).then((succeeded) => { if (succeeded) newSession = false })">
-        Confirm new session
-      </UiButton>
-    </div>
-  </Modal>
   <Modal
     v-if="detailsOpen"
     title="Chat details"
@@ -1498,7 +1683,7 @@ function key(event: KeyboardEvent) {
         :status="detail ? chatStatus : undefined"
         :failed="headerState?.failed"
         :working="working"
-        :context="detail?.run ? context : undefined"
+        :context="detail?.execution ? context : undefined"
       />
       <RouterLink
         v-if="detail?.requester"
@@ -1540,7 +1725,13 @@ function key(event: KeyboardEvent) {
     v-if="deletingConversation"
     :chat="deletingConversation"
     @close="closeDeletion"
-    @deleted="() => { deletingConversation = undefined; newConversation() }"
+    @deleted="() => { deletingConversation = undefined; newConversation('', { focus: false }) }"
+  />
+  <LiveSessions
+    v-if="showLive && detail"
+    :key="detail.id"
+    :chat-id="detail.id"
+    @close="showLive = false"
   />
   <ConversationSharing
     v-if="sharing && detail"
@@ -1548,6 +1739,30 @@ function key(event: KeyboardEvent) {
     :chat-id="detail.id"
     @close="sharing = false"
   />
+  <Modal v-if="forking && detail" title="Fork conversation" @close="!forkBusy && (forking = false)">
+    <form class="grid min-w-0 gap-4 p-6 phone:p-5" @submit.prevent="createFork">
+      <p>Copy delivered messages and finished replies into a new conversation with the same agent and project. It starts with a fresh session, workspace and agent defaults. Files and pending work stay here.</p>
+      <label class="min-w-0">Copy through
+        <select v-model="forkPoint" class="w-full min-w-0" :disabled="forkBusy">
+          <option :value="null">Latest message</option>
+          <option v-for="point in forkPoints" :key="point.source" :value="point.source">
+            {{ point.label }}
+          </option>
+        </select>
+      </label>
+      <p v-if="forkError" role="alert" class="text-sm text-danger">
+        {{ forkError }}
+      </p>
+      <div class="flex justify-end gap-3">
+        <UiButton :disabled="forkBusy" @click="forking = false">
+          Cancel
+        </UiButton>
+        <UiButton type="submit" variant="primary" :disabled="forkBusy">
+          Fork
+        </UiButton>
+      </div>
+    </form>
+  </Modal>
   <ConversationRename
     v-if="renaming && detail"
     :chat="detail"
@@ -1556,23 +1771,28 @@ function key(event: KeyboardEvent) {
   />
   <ConnectionSheet
     v-if="connectionOpen"
-    :run="detail?.run"
+    :run="detail?.execution"
     :agent="detail?.agentName || selectedAgent?.name || 'Main agent'"
     :project="detail ? detail.projectName : state.projects.find(project => project.id === projectId)?.name"
     :return-focus="connectionOpener ?? detailsButton"
     @close="closeConnection"
   />
+  <ConversationTechnicalDetails
+    v-if="technicalDetailsOpen && detail?.execution"
+    :execution="detail.execution"
+    :return-focus="technicalDetailsOpener ?? detailsButton"
+    @close="technicalDetailsOpen = false"
+  />
   <div class="flex h-full min-h-0 min-w-0 flex-1">
     <div class="chat-page flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
       <ChatSwitcher
         v-if="history"
-        v-model:view="historyView"
         :chats="chats"
         :selected="selectedChatId"
         :anchor="switcherAnchor"
         @close="history = false"
-        @create="newConversation"
-        @deleted="id => { if (id === selectedChatId) newConversation() }"
+        @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
+        @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
       />
       <!-- One row, as on Android: who and what on the left, files and the ⋯ menu on the right. -->
       <header class="chat-header flex min-h-15 shrink-0 items-center gap-3 border-b border-line/70 pb-3 phone:h-15 phone:gap-2 phone:pb-0">
@@ -1580,8 +1800,20 @@ function key(event: KeyboardEvent) {
         <h1 class="sr-only hidden phone:block">
           {{ heading?.title || 'New conversation' }}
         </h1>
-        <RouterLink to="/" class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid" aria-label="Back to the Fil">
-          <Icon :name="ChevronLeft" :size="22" />
+        <RouterLink
+          v-slot="{ href, navigate }"
+          to="/"
+          custom
+        >
+          <a
+            :href="href"
+            class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
+            aria-label="Back to the Fil"
+            data-responsive-nav="fil-conversation-back"
+            @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"
+          >
+            <Icon :name="ChevronLeft" :size="22" />
+          </a>
         </RouterLink>
         <!-- On phones the trigger is the conversation itself: agent, title and where it runs. -->
         <button
@@ -1605,7 +1837,7 @@ function key(event: KeyboardEvent) {
               <span class="flex min-w-0 items-center gap-1 text-[14px] font-semibold leading-tight text-ink">
                 <span class="truncate">{{ heading?.title || 'New conversation' }}</span><Icon :name="ChevronDown" :size="14" class="shrink-0 text-muted" />
               </span>
-              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-coral' : 'text-muted'" :title="connectionDescription || undefined">
+              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-danger' : 'text-muted'" :title="connectionDescription || undefined">
                 <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(currentInstallation, state.transportRoute)" />
                 <span class="truncate" :data-header-status="headerState ? '' : undefined">{{ headerState?.label || headerProject || headerAgent }}</span>
               </span>
@@ -1641,7 +1873,7 @@ function key(event: KeyboardEvent) {
               v-if="headerState"
               data-header-status
               class="flex max-w-[45%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium"
-              :class="headerState.failed ? 'bg-coral-soft text-coral' : 'bg-hover'"
+              :class="headerState.failed ? 'bg-danger-surface text-danger' : 'bg-hover text-muted'"
               :title="headerState.label"
             ><Icon
               v-if="headerState.failed"
@@ -1655,7 +1887,7 @@ function key(event: KeyboardEvent) {
               ref="contextPill"
               :aria-description="canCompact ? 'Opens compaction' : undefined"
               class="flex max-w-[25%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium tabular-nums"
-              :class="(context.percent ?? 0) >= 85 ? 'bg-coral-soft text-coral' : 'bg-warning-surface text-warning'"
+              :class="(context.percent ?? 0) >= 85 ? 'bg-danger-surface text-danger' : 'bg-warning-surface text-warning'"
               :title="[context.label, ...context.details].join('\n')"
               :aria-haspopup="canCompact ? 'dialog' : undefined"
               data-testid="context-indicator"
@@ -1664,11 +1896,11 @@ function key(event: KeyboardEvent) {
               <span class="truncate">Context {{ detail?.contextUsage?.estimated ? '≈ ' : '' }}{{ context.percent }}%</span>
             </component>
             <NodeExecution
-              v-if="detail?.run && state.installationRole === 'owner'"
+              v-if="detail?.execution && state.installationRole === 'owner'"
               ref="nodeExecution"
-              :key="detail.run.id"
+              :key="detail.execution.chatId"
               variant="attention"
-              :run="detail.run"
+              :run="detail.execution"
               :fallback-focus="visibleMenuTrigger"
             />
           </div>
@@ -1683,7 +1915,7 @@ function key(event: KeyboardEvent) {
             @move-focus="moveSideQuestionFocus"
           />
           <button
-            v-if="detail?.run && fileCount"
+            v-if="detail?.execution && fileCount"
             :class="iconButton"
             class="w-auto! gap-1.5 px-2.5! text-xs font-semibold tabular-nums phone:hidden! pointer-coarse:h-10!"
             :aria-label="`Files: ${fileCount}`"
@@ -1693,7 +1925,7 @@ function key(event: KeyboardEvent) {
             <Icon :name="Layers" :size="18" /><span aria-hidden="true">{{ fileCount }}</span>
           </button>
           <button
-            v-if="detail?.run"
+            v-if="detail?.execution"
             :class="iconButton"
             class="relative hidden! phone:inline-flex!"
             :aria-label="`Files: ${fileCount}`"
@@ -1725,7 +1957,7 @@ function key(event: KeyboardEvent) {
                 :status="detail ? chatStatus : undefined"
                 :failed="headerState?.failed"
                 :working="working"
-                :context="detail?.run ? context : undefined"
+                :context="detail?.execution ? context : undefined"
               />
             </template>
             <template #default="{ select }">
@@ -1795,31 +2027,16 @@ function key(event: KeyboardEvent) {
           </div>
           <div v-else-if="inactive" class="m-auto w-full max-w-xl px-6 py-12 text-center">
             <h2 class="mb-3 text-xl">
-              {{ recoverable ? 'This conversation is in the trash.' : 'Permanently deleting conversation…' }}
+              Permanently deleting conversation…
             </h2>
-            <p v-if="recoverable && detail?.purgeAt" class="mb-5 text-sm text-muted">
-              Permanently deleted on {{ new Date(detail.purgeAt).toLocaleDateString() }}.
-            </p>
-            <p v-else class="mb-5 text-sm text-muted">
+            <p class="mb-5 text-sm text-muted">
               This conversation cannot be restored. Its messages and working files are being removed.
             </p>
             <UiAlert v-if="error || detail?.lifecycleError" class="mb-4">
               {{ error || detail?.lifecycleError }}
             </UiAlert>
-            <!-- Restoring, like deleting, needs access to the conversation's own agent. -->
-            <UiButton
-              v-if="recoverable && canUseAgent(state.usableAgents, detail?.agentId)"
-              :disabled="busy"
-              variant="primary"
-              @click="action('restore')"
-            >
-              Restore conversation
-            </UiButton>
-            <p v-else-if="recoverable" class="text-sm text-muted" role="note">
-              Only people with access to {{ detail?.agentName || 'its agent' }} can restore it.
-            </p>
           </div>
-          <div v-else-if="!detail?.run && !delivery.sending.length" class="flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
+          <div v-else-if="!detail?.execution && !timeline.length && !delivery.sending.length" class="flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
                 v-if="selectedAgent"
@@ -1831,6 +2048,11 @@ function key(event: KeyboardEvent) {
               <h2 class="mb-7 text-[30px] font-semibold tracking-tight phone:text-2xl">
                 What are we building?
               </h2>
+              <ResourceListStatus
+                v-if="!route.params.id && !targetReady && !noAgent"
+                kind="agents"
+                errors-only
+              />
               <div v-if="!route.params.id && agents.length" class="mb-6 grid w-full gap-4 text-left">
                 <fieldset :disabled="busy" class="min-w-0">
                   <legend class="mb-2 text-xs font-semibold text-muted">
@@ -1911,9 +2133,9 @@ function key(event: KeyboardEvent) {
             ref="activity"
             :key="streamPath"
             :cache-key="streamPath"
-            :position="live.position.value"
+            :position="live.position"
             :deliverables="deliverables"
-            :outcome="detail?.run?.status === 'succeeded' ? detail.run.outcome : null"
+            :outcome="detail?.execution?.status === 'succeeded' ? detail.execution.outcome : null"
             :sending="delivery.sending"
             :events="events"
             :timeline="timeline"
@@ -1924,7 +2146,10 @@ function key(event: KeyboardEvent) {
             :can-manage-accounts="state.installationRole === 'owner'"
             :busy="busy"
             :wakeup="liveWait"
-            :active="detail?.run?.status === 'running' && !quota"
+            :active="detail?.execution?.status === 'running' && !quota"
+            :awaiting="awaitingReply"
+            :queued="detail?.execution?.status === 'queued' && !waitNotice"
+            :working-action="!!sideQuestionIndicator"
             :suspended="suspended"
             :agent-id="detail?.agentId || selectedAgent?.id"
             :agent="detail?.agentName || selectedAgent?.name || 'Main agent'"
@@ -1937,10 +2162,12 @@ function key(event: KeyboardEvent) {
             :skills="skillNames"
             :subagent-bar="subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
+            :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
             compact-toolbar
             chat
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
             @resume-quota="resumeQuota"
@@ -1949,6 +2176,7 @@ function key(event: KeyboardEvent) {
             @position="live.savePosition"
             @implement="implementPlan"
             @pause-wait="busy || action('pause', { paused: true })"
+            @resume-wait="resumeWait"
           >
             <template #announcements>
               <p class="sr-only" role="status" data-testid="side-question-status">
@@ -1975,14 +2203,14 @@ function key(event: KeyboardEvent) {
           </ActivityFeed>
           <div v-if="!inactive" class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2">
             <UiNotice
-              v-if="detail?.environmentState"
+              v-if="detail?.environmentExpired"
               role="status"
               class="mb-3"
               tone="info"
               title="Working environment expired"
             >
               <p>
-                {{ detail.environmentState === 'cleaning' ? 'Removing the previous working environment. Please wait before sending another message.' : 'The working environment expired. Your next message starts a fresh environment using the conversation history.' }}
+                The working environment expired. Your next message starts a fresh environment using the conversation history.
                 History, uploaded attachments, published files and shared links are retained. Unpushed changes and other working files are no longer available.
               </p>
               <p v-if="detail.environmentError">
@@ -2077,9 +2305,9 @@ function key(event: KeyboardEvent) {
                 </UiButton>
               </div>
               <p v-if="!readOnly" class="mt-2.5 text-2xs text-muted">
-                To keep your current Privacy settings, <RouterLink :to="{ path: '/chats', query: { agent: detail?.agentId, project: detail?.projectId || undefined } }" class="font-medium text-accent underline">
+                To keep your current Privacy settings, <NewConversationLink :query="{ agent: detail?.agentId, project: detail?.projectId || undefined }" class="font-medium text-accent underline">
                   choose another model in a new conversation
-                </RouterLink>. This conversation and its files stay saved.
+                </NewConversationLink>. This conversation and its files stay saved.
               </p>
             </section>
             <UiNotice
@@ -2121,28 +2349,40 @@ function key(event: KeyboardEvent) {
                 Open Connections
               </RouterLink>
             </UiNotice>
-            <div v-if="detail?.canRequestNewSession && !readOnly" class="mb-3 rounded-lg border border-line p-3 text-sm">
-              <p>Start a fresh session using the preserved history and files.</p>
-              <UiButton :disabled="busy" @click="newSession = true">
-                Start a fresh agent session
-              </UiButton>
-            </div>
-            <p v-if="detail?.sessionRestartRequested && !readOnly" class="mb-3 text-sm text-muted">
-              Ready for a fresh session. {{ held ? 'Resume the queue to start it.' : 'Your next message starts it.' }}
-            </p>
-            <!-- Cancelled by a deletion and restored from the trash: returned messages go to their author's composer instead. -->
-            <details v-if="detail?.messages.some(message => message.status === 'cancelled' && !message.returnedTo)" class="mb-3 rounded-lg border border-line p-3 text-xs">
-              <summary class="cursor-pointer text-muted">
-                Cancelled messages
+            <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-lg border border-line p-3 text-xs">
+              <summary class="cursor-pointer font-semibold">
+                Delivery unconfirmed ({{ unconfirmed.length }})
               </summary>
-              <div v-for="message in detail.messages.filter(message => message.status === 'cancelled' && !message.returnedTo)" :key="message.id" class="mt-3">
-                <p class="whitespace-pre-wrap wrap-anywhere">
+              <p class="mt-2 text-muted">
+                The agent may already have read these messages. Resending queues another copy with its files. Dismiss hides the notice for everyone.
+              </p>
+              <div v-for="message in unconfirmed" :key="message.id" class="mt-3 border-t border-line pt-2">
+                <p v-if="message.text" class="whitespace-pre-wrap wrap-anywhere">
                   {{ message.text }}
                 </p>
                 <MessageAttachments v-if="message.attachments?.length" :attachments="message.attachments" class="mt-2 items-start!" />
-                <button v-if="!readOnly" class="mt-2 text-accent" @click="draft = message.text; textarea?.focus()">
-                  Copy to message
-                </button>
+                <p v-if="message.requiresPlanApproval" class="mt-2 text-muted">
+                  Review the current plan before approving it again.
+                </p>
+                <div v-if="!readOnly" class="mt-2 flex gap-4">
+                  <button
+                    v-if="!message.questionId && !message.requiresPlanApproval"
+                    type="button"
+                    class="text-accent"
+                    :disabled="busy"
+                    @click="resolveDelivery(message, true)"
+                  >
+                    Resend
+                  </button>
+                  <button
+                    type="button"
+                    class="text-muted"
+                    :disabled="busy"
+                    @click="resolveDelivery(message, false)"
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             </details>
             <PlanBar v-if="currentPlan" :plan="currentPlan" />
@@ -2154,7 +2394,8 @@ function key(event: KeyboardEvent) {
               @open="openSubagent"
             />
             <form
-              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-accent/50"
+              ref="composerForm"
+              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-focus-ring"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent
@@ -2230,6 +2471,7 @@ function key(event: KeyboardEvent) {
                       @files="addFiles"
                     />
                     <AssistantPicker
+                      ref="assistantPicker"
                       v-model:provider="chosenProvider"
                       v-model:model="model"
                       v-model:reasoning="reasoning"
@@ -2275,11 +2517,12 @@ function key(event: KeyboardEvent) {
                       <Icon :name="Clock" :size="16" />
                     </button>
                     <button
-                      v-if="(canStopRun(detail?.run) || detail?.wakeup) && !editing && (!hasDraft || readOnly)"
+                      v-if="(canStopRun(detail?.execution) || detail?.wakeup) && !editing && (!hasDraft || readOnly)"
                       type="button"
                       class="round-action border border-line text-coral"
                       :aria-label="scheduled ? 'Cancel scheduled wait' : 'Stop response'"
-                      :title="scheduled ? 'Cancel wakeup and pause queue' : 'Stop response'"
+                      aria-description="This also stops all active delegated tasks."
+                      :title="scheduled ? 'Cancel scheduled wait, pause the queue and stop all active delegated tasks' : 'Stop response and all active delegated tasks'"
                       :disabled="busy"
                       @click="action('stop')"
                     >

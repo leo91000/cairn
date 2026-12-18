@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
+import type { ArtifactResolver } from '../markdown-media'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import {
   computed,
-  defineAsyncComponent,
   onBeforeUnmount,
   ref,
 } from 'vue'
@@ -16,16 +16,19 @@ import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
 import { Check, Copy } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
+import { markdownMedia } from '../markdown-media'
+import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 
-const props = defineProps<{ content: string, compactLinks?: boolean }>()
-const ArtifactViewer = defineAsyncComponent(() => import('./ArtifactViewer.vue'))
-const DiagramViewer = defineAsyncComponent(() => import('./DiagramViewer.vue'))
+const props = defineProps<{ content: string, compactLinks?: boolean, resolveArtifact?: ArtifactResolver }>()
 const opening = ref<{ items: Deliverable[], id: string }>()
 const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
+const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
-const highlights = new HighlightCache()
-const diagrams = new DiagramCache()
+// Live snapshots may replace the file list without changing a failed media source.
+const failedPreviews = new Set<string>()
+let highlights: HighlightCache | undefined
+let diagrams: DiagramCache | undefined
 // Sources whose figure shows its code; re-renders while streaming keep the reader's choice.
 const sourceViews = new Set<string>()
 let request: AbortController | undefined
@@ -64,6 +67,7 @@ function diagramAction(event: MouseEvent) {
   }
   else if (kind === 'expand') {
     error.value = ''
+    unavailable.value = false
     viewing.value = { source, returnFocus: button }
   }
 
@@ -87,13 +91,18 @@ async function openLink(event: MouseEvent) {
   const controller = new AbortController()
   request = controller
   loading.value = true
+  unavailable.value = false
   error.value = ''
   try {
-    const items = await api<Deliverable[]>(`/runs/${target.runId}/artifacts`, { signal: controller.signal })
-    if (!items.some(item => item.id === target.id && item.runId === target.runId))
-      throw new Error('This file is no longer available.')
-    if (!controller.signal.aborted)
-      opening.value = { items, id: target.id }
+    const items = await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
+    if (controller.signal.aborted)
+      return
+    if (!items.some(item => item.id === target.id && item.chatId === target.chatId)) {
+      unavailable.value = true
+      return
+    }
+
+    opening.value = { items, id: target.id }
   }
   catch (e) {
     if (!controller.signal.aborted)
@@ -135,6 +144,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   let rawHtml = false
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
+  const renderMedia = markdownMedia(codeRenderer, failedPreviews)
   const closedFenceAttribute = `data-diagram-${crypto.randomUUID()}`
   let hasDiagrams = false
   const renderCode = codeRenderer.code.bind(codeRenderer)
@@ -157,30 +167,44 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
       return []
     },
   }) as string
-  const container = document.createElement('div')
+  // Keep image sources inert until URLs are checked and error handlers installed.
+  const inert = document.createElement('template').content.ownerDocument
+  const container = inert.createElement('div')
   container.innerHTML = DOMPurify.sanitize(parsed)
-  highlights.beginRender()
+  const blocks = container.querySelectorAll('pre code')
+  if (blocks.length) {
+    highlights ??= new HighlightCache()
+    highlights.beginRender()
+  }
+  else {
+    highlights = undefined
+  }
+
   if (hasDiagrams) {
     // Layouts measured before the web fonts loaded are redone once they arrive.
     void diagramFonts.value
+    diagrams ??= new DiagramCache()
     diagrams.beginRender()
+  }
+  else {
+    diagrams = undefined
   }
 
   const diagramFigures = new Set<Element>()
 
-  for (const code of container.querySelectorAll('pre code')) {
+  for (const code of blocks) {
     const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9)
     const source = (code.textContent || '').replace(/\n$/, '')
     const closed = code.parentElement!.hasAttribute(closedFenceAttribute)
     code.parentElement!.removeAttribute(closedFenceAttribute)
-    const figure = isDiagramLanguage(language) && closed && diagramFigure(source, diagrams, sourceViews.has(source))
+    const figure = isDiagramLanguage(language) && closed && diagramFigure(source, diagrams!, sourceViews.has(source))
     if (figure) {
       diagramFigures.add(figure)
       code.parentElement!.replaceWith(figure)
       continue
     }
 
-    code.innerHTML = highlights.render(code.textContent || '', language)
+    code.innerHTML = highlights!.render(code.textContent || '', language)
   }
 
   for (const table of container.querySelectorAll('table')) {
@@ -203,7 +227,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     }
 
     for (const node of nodes) {
-      const matches = [...node.data.matchAll(/(?<![\w/])\/api\/runs\/[\w-]+\/artifacts\/[\w-]+/g)]
+      const matches = [...node.data.matchAll(/(?<![\w/])\/api\/chats\/[\w-]+\/artifacts\/[\w-]+/g)]
       if (!matches.length)
         continue
       const fragment = document.createDocumentFragment()
@@ -249,17 +273,14 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     }
   }
 
-  for (const image of container.querySelectorAll('img[src]'))
-    image.setAttribute('src', apiResourceUrl(image.getAttribute('src')!))
-
   if (rawHtml) {
     // Existing link/table transformations can create nodes in parser-sensitive
     // contexts (SVG, textarea, etc.). Preserve their historical HTML round-trip.
-    const normalized = document.createElement('div')
-    normalized.innerHTML = container.innerHTML
-    return normalized
+    const transformed = container.innerHTML
+    container.innerHTML = transformed
   }
 
+  renderMedia(container, props.resolveArtifact)
   return container
 }))
 </script>
@@ -268,6 +289,9 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   <div v-markdown-html="html" class="markdown text-sm leading-[1.8] wrap-anywhere" @click="onClick" />
   <p v-if="loading" role="status" class="text-sm text-muted">
     Opening file…
+  </p>
+  <p v-if="unavailable" role="status" class="text-sm text-muted">
+    This file is no longer available. It may have been deleted.
   </p>
   <p v-if="error" role="alert" class="text-sm text-danger">
     {{ error }}
@@ -284,7 +308,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     :source="viewing.source"
     :return-focus="viewing.returnFocus"
     :opening-link="loading"
-    :link-error="error"
+    :link-error="unavailable ? 'This file is no longer available.' : error"
     @open-link="openLink"
     @close="viewing = undefined"
   />

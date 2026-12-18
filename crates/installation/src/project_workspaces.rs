@@ -50,17 +50,24 @@ pub fn authorize_in(db: &crate::store::Db<'_>, bearer: &str) -> Result<Value> {
 }
 
 pub async fn authorize(s: &Service, bearer: &str) -> Result<Value> {
+    Ok(authorize_with_proof(s, bearer).await?.0)
+}
+
+pub(crate) async fn authorize_with_proof(
+    s: &Service,
+    bearer: &str,
+) -> Result<(Value, crate::capabilities::plugin_packages::Authority)> {
     let token = bearer.to_owned();
     let bearer = bearer.to_owned();
     let run = s.store.read(move |db| authorize_in(db, &bearer)).await?;
     let authority = crate::capabilities::plugin_packages::Authority::for_execution(&run)
         .with_guard(move |db| authorize_in(db, &token).map(|_| ()));
-    crate::delegation::authorize_async_with(s, &run, authority).await?;
-    Ok(run)
+    let proof = crate::delegation::authorize_async_with(s, &run, authority).await?;
+    Ok((run, proof))
 }
 
 /// Whether the registered project still matches the one this run was granted.
-fn unchanged(current: &cairn_contracts::Project, granted: &Value) -> bool {
+pub(crate) fn unchanged(current: &cairn_contracts::Project, granted: &Value) -> bool {
     current.settings.path == granted["path"].as_str().unwrap_or("")
         && current.settings.base_branch == granted["baseBranch"].as_str().unwrap_or("")
         && (current.settings.source_mode == "local") == (granted["sourceMode"] == "local")
@@ -68,7 +75,7 @@ fn unchanged(current: &cairn_contracts::Project, granted: &Value) -> bool {
 
 impl Projects {
     /// One open at a time per run and project; entries are dropped once unused.
-    async fn lock(&self, key: String) -> Arc<Mutex<()>> {
+    pub(crate) async fn lock(&self, key: String) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = locks.get(&key).and_then(Weak::upgrade).unwrap_or_default();
@@ -80,11 +87,11 @@ impl Projects {
         uuid(project_id)?;
         let run = authorize(s, bearer).await?;
         let lock = self
-            .lock(format!("{}:{project_id}", text(&run, "id")))
+            .lock(format!("{}:{project_id}", text(&run, "chatId")))
             .await;
         let _guard = lock.lock().await;
         let run = authorize(s, bearer).await?;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         let project = catalog(&run)
             .into_iter()
             .find(|p| p["id"] == project_id)
@@ -144,8 +151,13 @@ impl Projects {
         .await?;
         let authorization =
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        let preparation_run = if run["delegatedProject"]["project"] == project_id {
+            crate::delegation::snapshot::preparation_run(&s.store, &run).await?
+        } else {
+            std::borrow::Cow::Borrowed(&run)
+        };
         let entry = crate::execution::project_seed_authorized(
-            &run,
+            &preparation_run,
             &project,
             &s.config,
             root,
@@ -178,9 +190,9 @@ async fn import(
     authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<Value> {
     let credential = crate::execution::secret(&s.config.data_dir, "runner-secret").await?;
-    let node = crate::nodes::transport::url(s, text(run, "id")).await?;
+    let node = crate::nodes::transport::url(s, text(run, "chatId")).await?;
     let body = json!({
-        "runId": run["id"],
+        "runId": run["chatId"],
         "source": entry["path"],
         "target": entry["path"]
     });
@@ -305,6 +317,21 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             crate::nodes::exclusive::renew(s, bearer, args).await,
             summary,
         ),
+        "live_session" => {
+            let result = crate::live_sessions::workspace(s, bearer, args).await;
+            if let Ok(frame) = &result
+                && let Some(data) = frame["jpeg"].as_str()
+            {
+                return Ok(json!({
+                    "content": [{
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "data": data,
+                    }],
+                }));
+            }
+            ToolResult::from_result(result, summary)
+        }
         "start_job" => ToolResult::from_result(
             crate::worker::held::start_job(s, bearer, args).await,
             summary,
@@ -359,11 +386,26 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             },
         ),
         "publish_artifact" => {
-            ToolResult::from_result(s.artifacts.publish(s, bearer, args).await, |result| {
+            let published = s.artifacts.publish(s, bearer, args).await.map(|mut file| {
+                // Keep model-controlled titles out of the copyable Markdown syntax.
+                let label = match text(&file, "kind") {
+                    "image" => "Image",
+                    "video" => "Video",
+                    _ => return file,
+                };
+                file["inlineMarkdown"] =
+                    format!("![{label}](artifact:{})", text(&file, "id")).into();
+                file
+            });
+            ToolResult::from_result(published, |result| {
                 let url = result["publicUrl"]
                     .as_str()
                     .unwrap_or_else(|| text(result, "url"));
-                format!("Published {}: {url}", text(result, "title"))
+                let mut summary = format!("Published {}: {url}", text(result, "title"));
+                if let Some(markdown) = result["inlineMarkdown"].as_str() {
+                    summary.push_str(&format!("\nEmbed in this conversation with `{markdown}`"));
+                }
+                summary
             })
         }
         "delegate_task" => ToolResult::from_result(
@@ -416,15 +458,19 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         return Err(Error::not_found("Unknown workspace operation."));
     }
     // Conditions of granted plugins; listing without a live run offers Cairn's own.
-    let (conditions, planning) = match authorize(s, bearer).await {
+    let (conditions, planning, live) = match authorize(s, bearer).await {
         Ok(run) => {
             let agent_id = text(&run["snapshot"]["agent"], "id");
             let conditions = crate::plugins::conditions::schemas(s, agent_id)
                 .await
                 .unwrap_or_default();
-            (conditions, crate::chats::planning(&run))
+            (
+                conditions,
+                crate::chats::planning(&run),
+                crate::live_sessions::offered(s, &run).await,
+            )
         }
-        Err(_) => (Vec::new(), false),
+        Err(_) => (Vec::new(), false, false),
     };
     let token = bearer.to_owned();
     let delegates = s
@@ -449,6 +495,9 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::nodes::exclusive::status_tool(),
         crate::nodes::exclusive::renew_tool(),
     ];
+    if live {
+        tools.push(crate::live_sessions::tool());
+    }
     if delegates {
         tools.extend(crate::delegation::tools());
     }

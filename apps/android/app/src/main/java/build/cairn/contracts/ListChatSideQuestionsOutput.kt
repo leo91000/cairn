@@ -10,7 +10,7 @@ data class ListChatSideQuestionsOutput(
     val hasMore: Boolean,
     val nextOffset: Long?,
     val sideQuestionReason: String?,
-    val sideQuestionUnavailable: String?,
+    val sideQuestionUnavailable: SideQuestionUnavailable?,
     val sideQuestions: List<ChatSideQuestion>,
 ) {
     init {

@@ -2,70 +2,15 @@
 use crate::*;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ConversationLifecycle {
-    #[default]
-    Active,
-    Trash,
-    Purging,
-}
-
-impl ConversationLifecycle {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Trash => "trash",
-            Self::Purging => "purging",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "active" => Self::Active,
-            "trash" => Self::Trash,
-            "purging" => Self::Purging,
-            _ => return None,
-        })
-    }
-}
-
-impl From<ConversationLifecycle> for serde_json::Value {
-    fn from(value: ConversationLifecycle) -> Self {
-        value.as_str().into()
-    }
-}
-
-impl PartialEq<ConversationLifecycle> for serde_json::Value {
-    fn eq(&self, value: &ConversationLifecycle) -> bool {
-        self.as_str() == Some(value.as_str())
-    }
-}
-
-/// Retirement of a working environment leaves its conversation and files retained.
-/// `cleaning` is only reported by installations that still remove the old environment
-/// before accepting the next message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ConversationEnvironmentState {
-    Cleaning,
-    Expired,
-}
-
-impl ConversationEnvironmentState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cleaning => "cleaning",
-            Self::Expired => "expired",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "cleaning" => Some(Self::Cleaning),
-            "expired" => Some(Self::Expired),
-            _ => None,
-        }
+wire_status! {
+    /// Deletion is immediate and irreversible (ADR-0096): a deleted conversation is
+    /// hidden until its cleanup claims it, then purging until its records are gone.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ConversationLifecycle {
+        #[default]
+        Active => "active",
+        Deleted => "deleted",
+        Purging => "purging",
     }
 }
 
@@ -76,7 +21,6 @@ pub enum EnvironmentExpirationCause {
     Inactivity,
     NodeChange,
     NodeRevocation,
-    StorageMigration,
 }
 
 impl EnvironmentExpirationCause {
@@ -85,7 +29,6 @@ impl EnvironmentExpirationCause {
             Self::Inactivity => "inactivity",
             Self::NodeChange => "node-change",
             Self::NodeRevocation => "node-revocation",
-            Self::StorageMigration => "storage-migration",
         }
     }
 
@@ -94,7 +37,6 @@ impl EnvironmentExpirationCause {
             "inactivity" => Some(Self::Inactivity),
             "node-change" => Some(Self::NodeChange),
             "node-revocation" => Some(Self::NodeRevocation),
-            "storage-migration" => Some(Self::StorageMigration),
             _ => None,
         }
     }
@@ -105,88 +47,27 @@ impl EnvironmentExpirationCause {
             Self::Inactivity => "after inactivity",
             Self::NodeChange => "when the conversation changed node",
             Self::NodeRevocation => "when its node was revoked",
-            Self::StorageMigration => "during the storage migration",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum MessageMode {
-    #[default]
-    Queue,
-    Steer,
-}
-
-impl MessageMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queue => "queue",
-            Self::Steer => "steer",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "queue" => Self::Queue,
-            "steer" => Self::Steer,
-            _ => return None,
-        })
+wire_status! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum MessageMode {
+        #[default]
+        Queue => "queue",
+        Steer => "steer",
     }
 }
 
-impl From<MessageMode> for serde_json::Value {
-    fn from(value: MessageMode) -> Self {
-        value.as_str().into()
-    }
-}
-
-impl PartialEq<MessageMode> for serde_json::Value {
-    fn eq(&self, value: &MessageMode) -> bool {
-        self.as_str() == Some(value.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum MessageStatus {
-    #[default]
-    Queued,
-    Sending,
-    Delivered,
-    Cancelled,
-}
-
-impl MessageStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Sending => "sending",
-            Self::Delivered => "delivered",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "queued" => Self::Queued,
-            "sending" => Self::Sending,
-            "delivered" => Self::Delivered,
-            "cancelled" => Self::Cancelled,
-            _ => return None,
-        })
-    }
-}
-
-impl From<MessageStatus> for serde_json::Value {
-    fn from(value: MessageStatus) -> Self {
-        value.as_str().into()
-    }
-}
-
-impl PartialEq<MessageStatus> for serde_json::Value {
-    fn eq(&self, value: &MessageStatus) -> bool {
-        self.as_str() == Some(value.as_str())
+wire_status! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum MessageStatus {
+        #[default]
+        Queued => "queued",
+        Sending => "sending",
+        Delivered => "delivered",
+        Cancelled => "cancelled",
     }
 }
 
@@ -259,6 +140,10 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub plan: bool,
+    /// Unconfirmed implementation approvals require a fresh review of the proposed plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub requires_plan_approval: bool,
     #[serde(default)]
     pub speed: String,
     #[serde(default)]
@@ -295,7 +180,6 @@ pub struct ChatRequester {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationRequester {
-    pub run_id: String,
     pub chat_id: String,
     #[serde(default)]
     pub request_id: Option<String>,
@@ -308,6 +192,44 @@ pub struct ChatCompaction {
     pub running: bool,
     pub available: bool,
     pub reason: Option<String>,
+}
+
+/// Where a scheduled wait whose result or deadline arrived stands while the turn that
+/// scheduled it has not ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWaitResumeState {
+    /// The turn showed progress recently, runs a tool, a managed job of the run still runs,
+    /// or the turn holds input it claimed: it may still end by itself, or needs Stop.
+    WaitingForTurn,
+    /// The turn showed no progress for the bounded delay since `idleSince`: it blocks the
+    /// continuation, which a person can resume explicitly.
+    Blocked,
+    /// A resume was requested: Cairn stops that turn, then continues with the wait's result
+    /// once the turn has stopped and the conversation is not paused.
+    Stopping,
+    /// The turn's environment was retired before this wait could continue.
+    /// The result is retained for the conversation.
+    EnvironmentLost,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatWaitResume {
+    /// The pending wakeup this state belongs to.
+    pub wakeup_id: String,
+    #[schemars(
+        with = "String",
+        pattern("^(waiting_for_turn|blocked|stopping|environment_lost)$")
+    )]
+    pub state: ChatWaitResumeState,
+    /// The latest progress Cairn observed from the turn, or the wait's registration.
+    #[ts(type = "number")]
+    pub idle_since: i64,
+    /// When a person asked to resume, while Cairn stops the turn.
+    #[serde(default)]
+    #[ts(optional = nullable, type = "number | null")]
+    pub requested_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -368,11 +290,9 @@ pub struct Chat {
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
-    pub run_id: Option<String>,
-    #[serde(default)]
     pub paused: bool,
     #[serde(default)]
-    #[schemars(with = "String", pattern("^(active|trash|purging)$"))]
+    #[schemars(with = "String", pattern("^(active|deleted|purging)$"))]
     pub lifecycle: ConversationLifecycle,
     #[serde(default)]
     #[ts(type = "number")]
@@ -393,21 +313,6 @@ pub struct Chat {
     #[ts(optional = nullable, type = "number | null")]
     #[serde(deserialize_with = "nullable_wire")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
-    pub trashed_at: Option<i64>,
-    #[serde(default)]
-    #[ts(optional = nullable, type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
-    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
-    pub purge_at: Option<i64>,
-    #[serde(default)]
-    #[ts(optional = nullable, type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
-    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
-    pub restored_at: Option<i64>,
-    #[serde(default)]
-    #[ts(optional = nullable, type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
-    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub finished_at: Option<i64>,
     /// Latest visible question or finished turn to acknowledge, independently of its status.
     #[serde(default)]
@@ -415,10 +320,6 @@ pub struct Chat {
     #[serde(deserialize_with = "nullable_wire")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub read_at: Option<i64>,
-    #[serde(default)]
-    pub session_restart_requested: bool,
-    #[serde(default)]
-    pub can_request_new_session: bool,
     /// The last turn's own message went back to its author: that turn cannot be resumed,
     /// and sending the message again continues the conversation (ADR-0091).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -429,10 +330,10 @@ pub struct Chat {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub lifecycle_error: Option<String>,
+    /// The working environment expired; history and published files remain, and the
+    /// next message starts a fresh environment.
     #[serde(default)]
-    #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^(cleaning|expired)$"))]
-    pub environment_state: Option<ConversationEnvironmentState>,
+    pub environment_expired: bool,
     #[serde(default, deserialize_with = "nullable_wire")]
     #[ts(optional = nullable, type = "number | null")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
@@ -441,7 +342,7 @@ pub struct Chat {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(inactivity|node-change|node-revocation|storage-migration)$")
+        pattern("^(inactivity|node-change|node-revocation)$")
     )]
     pub environment_expiration_cause: Option<EnvironmentExpirationCause>,
     #[serde(default)]
@@ -522,8 +423,6 @@ pub struct Chat {
     /// The case `side_question_reason` explains, for clients that word it themselves.
     #[serde(default)]
     #[ts(optional = nullable)]
-    // An open string, so older clients keep decoding when a code is added.
-    #[schemars(with = "Option<String>")]
     pub side_question_unavailable: Option<SideQuestionUnavailable>,
     #[serde(default)]
     pub agent_name: String,
@@ -541,16 +440,24 @@ pub struct Chat {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub wakeup: Option<ChatWakeup>,
+    /// A wakeup whose result or deadline arrived while the turn that scheduled it still runs.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wait_resume: Option<ChatWaitResume>,
     #[serde(default)]
     pub questions: Vec<ChatQuestion>,
     /// Explanations asked beside the running reply, oldest first.
     #[serde(default)]
     pub side_questions: Vec<ChatSideQuestion>,
     #[serde(default)]
-    #[ts(type = "import('../../contracts').Run | null")]
-    pub run: Option<Run>,
+    #[ts(type = "import('../../contracts').ConversationExecution | null")]
+    pub execution: Option<ConversationExecution>,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
+    /// Retire local sends even when a client missed the whole unconfirmed delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_delivery_ids: Option<Vec<String>>,
 }
 
 fn idle() -> ConversationStatus {
@@ -622,11 +529,14 @@ pub struct PlanApproval {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CancelChatOutput {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResumeChatInput {
     pub chat_id: ConversationId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub run_id: Option<crate::RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 200))]
     #[ts(optional = nullable)]
@@ -634,6 +544,15 @@ pub struct ResumeChatInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub selection: Option<crate::ResumeExecutionSelection>,
+}
+
+/// Resume a ready scheduled wait whose previous turn blocks it, guarded by the wakeup.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResumeChatWaitInput {
+    pub chat_id: ConversationId,
+    #[schemars(length(min = 1, max = 200))]
+    pub wakeup_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -732,6 +651,20 @@ pub struct SendChatMessageInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkChatInput {
+    pub chat_id: ConversationId,
+    #[serde(deserialize_with = "uuid_string")]
+    #[schemars(with = "uuid::Uuid")]
+    pub request_id: String,
+    /// Inclusive source event of a delivered user or finished assistant timeline card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number | null")]
+    pub event_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenameChatInput {
     pub chat_id: ConversationId,
     pub revision: String,
@@ -752,6 +685,23 @@ pub struct ConfirmChatInput {
     pub chat_id: ConversationId,
     #[serde(default)]
     pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolveChatDeliveryInput {
+    pub chat_id: ConversationId,
+    #[serde(deserialize_with = "uuid_string")]
+    #[schemars(with = "uuid::Uuid")]
+    pub message_id: String,
+    /// Queue a new copy, or dismiss the unresolved delivery without replay.
+    pub resend: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatDeliveryResolution {
+    pub resent_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -818,10 +768,6 @@ fn page_limit() -> u8 {
     50
 }
 
-fn active_view() -> String {
-    "active".into()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListChatsInput {
@@ -830,9 +776,6 @@ pub struct ListChatsInput {
     #[serde(default = "page_limit")]
     #[schemars(range(min = 1, max = 100))]
     pub limit: u8,
-    #[serde(default = "active_view")]
-    #[schemars(pattern("^(active|trash)$"))]
-    pub view: String,
     #[serde(default)]
     pub agent_id: Option<AgentId>,
     #[serde(default)]
@@ -854,6 +797,17 @@ pub struct GetChatInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadChatContentInput {
     pub chat_id: ConversationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number | null")]
+    pub event_id: Option<i64>,
+    /// Read a complete interpreted timeline card instead of a raw event or chat document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1024))]
+    pub entry_id: Option<String>,
+    /// Immutable card reference returned with a truncated timeline preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_snapshot: Option<Box<crate::TimelineEntry>>,
     #[serde(default, deserialize_with = "wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     #[ts(type = "number")]
@@ -867,6 +821,11 @@ pub struct ReadChatContentInput {
 #[serde(rename_all = "camelCase")]
 pub struct ChatContentOutput {
     pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
     pub encoding: String,
     pub format: String,
     #[ts(type = "number")]
@@ -927,6 +886,10 @@ pub struct ChatMessagePreview {
 pub struct GetChatOutput {
     pub chat: Chat,
     pub messages: Vec<ChatMessagePage>,
+    /// Retained-history revision for read_chat_history windows when execution history exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub history: Option<String>,
     pub next_offset: Option<u32>,
     pub has_more: bool,
 }
@@ -994,8 +957,6 @@ pub struct CodingAgentChoice {
 #[serde(rename_all = "camelCase")]
 pub struct CodingAgentOptions {
     #[serde(default)]
-    pub run_id: Option<String>,
-    #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
     #[schemars(
@@ -1013,7 +974,6 @@ pub struct CodingAgentOptions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwitchChatCodingAgentInput {
     pub chat_id: ConversationId,
-    pub run_id: RunId,
     #[serde(deserialize_with = "uuid_string")]
     #[schemars(with = "uuid::Uuid")]
     pub request_id: String,
@@ -1113,11 +1073,39 @@ mod tests {
 pub struct ConversationRetention {
     #[schemars(range(min = 0, max = 36500))]
     pub inactivity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4))]
+    pub native_start_reserve: Option<u8>,
 }
 
 impl Default for ConversationRetention {
     fn default() -> Self {
-        Self { inactivity_days: 7 }
+        Self {
+            inactivity_days: 7,
+            native_start_reserve: Some(2),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetConversationRetentionInput {
+    #[schemars(range(min = 0, max = 36500))]
+    pub inactivity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4))]
+    pub native_start_reserve: Option<u8>,
+}
+
+impl SetConversationRetentionInput {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.inactivity_days > 36500 {
+            return Err("Choose a whole number of days from 0 to 36500.");
+        }
+        if self.native_start_reserve.is_some_and(|starts| starts > 4) {
+            return Err("Choose a whole number of reserved starts from 0 to 4.");
+        }
+        Ok(())
     }
 }
 

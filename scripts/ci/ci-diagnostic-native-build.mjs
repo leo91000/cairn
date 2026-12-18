@@ -34,7 +34,7 @@ for (const role of ['reference', 'candidate']) {
   const metadata = {
     headSha: sha,
     profile: 'development, debug=0, incremental=0',
-    features: 'default (ublk required)',
+    features: 'default',
     rust: '1.97.1',
     image: process.env.ImageVersion,
     buildRun: process.env.GITHUB_RUN_ID,

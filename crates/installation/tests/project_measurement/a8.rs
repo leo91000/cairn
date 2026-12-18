@@ -149,7 +149,7 @@ impl StorageEntity for MeasuredQuestion {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE question_options; DROP TABLE question_fields; DROP TABLE question_import_metadata; DROP TABLE chat_questions; DROP TABLE kv;
+        db.execute_batch("DROP TABLE question_options; DROP TABLE question_fields; DROP TABLE chat_questions; DROP TABLE kv;
 CREATE TABLE kv(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'run-checkpoint:%' AND key NOT LIKE 'chat-coding-agent:%' AND key NOT LIKE 'chat-coding-agent-request:%' AND key!='conversation-expiration'),data TEXT NOT NULL,expires INTEGER);").unwrap();
     }
 
@@ -286,7 +286,7 @@ impl StorageEntity for Continuation {
         let reader = Db(&tx);
         Self {
             id: id.into(),
-            wakeup: WakeupSample::Current(reader.wakeup(true, id).unwrap().unwrap()),
+            wakeup: WakeupSample::Current(reader.wakeup(id).unwrap().unwrap()),
             requester: reader.lineage(id).unwrap().unwrap(),
         }
     }
@@ -296,7 +296,7 @@ impl StorageEntity for Continuation {
             rusqlite::Transaction::new_unchecked(db.0, rusqlite::TransactionBehavior::Deferred)
                 .unwrap();
         let reader = Db(&tx);
-        let wakeups = reader.wakeups(true, None).unwrap();
+        let wakeups = reader.wakeups(None).unwrap();
         let lineage = reader.lineages().unwrap();
         assert_eq!(wakeups.len(), lineage.len());
         wakeups.len()
@@ -396,8 +396,8 @@ async fn a8_continuation_storage_layouts() {
         .map(|n| {
             let id = owner(n);
             let conditions = vec![
-                WaitCondition::RunFinished {
-                    run_id: format!("run-{n}"),
+                WaitCondition::TaskFinished {
+                    chat_id: format!("chat-{n}"),
                 },
                 WaitCondition::Plugin {
                     plugin_id: "github".into(),
@@ -437,7 +437,6 @@ async fn a8_continuation_storage_layouts() {
                 wakeup: WakeupSample::Prepared { current, previous },
                 requester: ConversationRequester {
                     chat_id: "requester".into(),
-                    run_id: "requester-run".into(),
                     request_id: Some(format!("request-{n}")),
                 },
             }
@@ -556,6 +555,7 @@ fn previous_answers(db: &Db<'_>, message: Option<&str>) -> Vec<PrivateAnswer> {
                     attachments: vec![],
                     plan: false,
                     returned_to: None,
+                    requires_plan_approval: false,
                 };
                 let raw: String = r.get(12)?;
                 Ok(PrivateAnswer {
@@ -631,6 +631,7 @@ impl StorageEntity for PrivateAnswer {
                 question_id: Some("question".into()),
                 plan: false,
                 returned_to: None,
+                requires_plan_approval: false,
             },
             answers: Some(answers.clone()),
         };
@@ -639,7 +640,7 @@ impl StorageEntity for PrivateAnswer {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE question_legacy_answer_items; DROP TABLE question_answer_choices; DROP TABLE question_answers; DROP TABLE question_answer_deliveries; ALTER TABLE chat_messages ADD COLUMN answers TEXT CHECK(answers IS NULL OR json_valid(answers));").unwrap();
+        db.execute_batch("DROP TABLE question_answer_choices; DROP TABLE question_answers; DROP TABLE question_answer_deliveries; ALTER TABLE chat_messages ADD COLUMN answers TEXT CHECK(answers IS NULL OR json_valid(answers));").unwrap();
     }
 
     fn reference_read(db: &Db<'_>, id: &str) -> Self {
@@ -676,23 +677,9 @@ async fn a8_private_answer_storage_layouts() {
                 .map(|f| {
                     (
                         format!("field-{f}"),
-                        if n % 4 == 0 && f < 2 {
-                            cairn_installation::chats::MessageAnswer::Legacy(if f == 0 {
-                                vec![
-                                    "Synthetic historical free text. ".repeat(8),
-                                    "Second choice".into(),
-                                    "Synthetic historical free text. ".repeat(8),
-                                ]
-                            } else {
-                                vec![]
-                            })
-                        } else {
-                            cairn_installation::chats::MessageAnswer::Current(
-                                cairn_contracts::QuestionAnswer {
-                                    selected: vec!["second".into(), "first".into()],
-                                    comment: "Synthetic private questionnaire answer. ".repeat(12),
-                                },
-                            )
+                        cairn_contracts::QuestionAnswer {
+                            selected: vec!["second".into(), "first".into()],
+                            comment: "Synthetic private questionnaire answer. ".repeat(12),
                         },
                     )
                 })

@@ -23,7 +23,7 @@ function episodeIdentity(value) {
 }
 
 function scope(run) {
-  const values = [run.attemptId, run.activeMessageId, run.missionTurnId]
+  const values = [run.attemptId, run.activeMessageId]
   if (values.some(value => value != null && !identity(value)) || !values.some(identity))
     return null
   return JSON.stringify(values.map(value => value ?? null))
@@ -34,7 +34,7 @@ function validScope(value) {
     return false
   try {
     const values = JSON.parse(value)
-    return Array.isArray(values) && values.length === 3 && values.some(identity)
+    return Array.isArray(values) && values.length === 2 && values.some(identity)
       && values.every(value => value === null || identity(value)) && JSON.stringify(values) === value
   }
   catch {

@@ -15,12 +15,14 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub(crate) mod columns;
+
 mod performance;
 
 type Job = Box<dyn FnOnce(&mut Connection) -> performance::Completed + Send>;
 
+pub use cairn_contracts::ChatEvent as Event;
 use cairn_contracts::EventKind;
-pub use cairn_contracts::RunEvent as Event;
 
 #[derive(Clone)]
 pub struct Store(Arc<Pool>);
@@ -36,9 +38,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-const PRE_COMPACTION_DATABASE_VERSION: i64 = 37;
-const PRE_MISSION_SUNSET_DATABASE_VERSION: i64 = crate::migrations::PRE_MISSION_SUNSET_VERSION;
-pub(crate) const DATABASE_VERSION: i64 = crate::migrations::TARGET_VERSION;
+pub(crate) const DATABASE_VERSION: i64 = 47;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -101,88 +101,6 @@ fn enable_wal(connection: &Connection, timeout: Duration) -> rusqlite::Result<()
     connection.busy_timeout(timeout)
 }
 
-fn upgrade_compact_schema(writer: &mut Connection, directory: &Path) -> Result<()> {
-    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if matches!(
-        version,
-        PRE_MISSION_SUNSET_DATABASE_VERSION | DATABASE_VERSION
-    ) {
-        return Ok(());
-    }
-    if version != PRE_COMPACTION_DATABASE_VERSION {
-        return Err(Error::bad(
-            "Unexpected database version during storage compaction.",
-        ));
-    }
-
-    let retired = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kv WHERE key='migration:local-conversation-disks:v1')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !retired {
-        return Err(Error::bad(
-            "Local-disk retirement is incomplete; start a compatible schema-37 manager before upgrading.",
-        ));
-    }
-
-    // The earlier startup marker only covers database detachment. Private
-    // conversion copies may still be waiting for its background cleanup.
-    let staging = directory.join("backend-migration-staging");
-    let staging_error = |operation: &str, error: std::io::Error| {
-        Error::new(
-            500,
-            format!(
-                "Could not {operation} backend-migration-staging or its parent in the manager data directory ({error}). Check the path, permissions and storage before upgrading."
-            ),
-        )
-    };
-    let directory_to_sync = match std::fs::symlink_metadata(&staging) {
-        Ok(metadata) if metadata.is_dir() => {
-            let empty = std::fs::read_dir(&staging)
-                .and_then(|mut entries| entries.next().transpose())
-                .map_err(|error| staging_error("read", error))?
-                .is_none();
-            empty.then_some(staging.as_path())
-        }
-        Ok(_) => {
-            return Err(Error::bad(
-                "Legacy backend conversion staging path must be a real directory. Repair it before upgrading.",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(directory),
-        Err(error) => return Err(staging_error("inspect", error)),
-    }
-    .ok_or_else(|| {
-        Error::bad(
-            "Legacy backend conversion cleanup is pending; complete it with a schema-37 manager before upgrading.",
-        )
-    })?;
-    // The previous manager could have stopped after unlinking the last copy
-    // but before syncing the directory. Make that cleanup durable first.
-    std::fs::File::open(directory_to_sync)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| staging_error("sync", error))?;
-
-    // Drop the retired dependants before their referenced tables. The earlier
-    // manager already detached S3 environments and queued local retirement.
-    tx.execute_batch(
-        "DROP TABLE IF EXISTS direct_journal_acknowledgements;
-         DROP TABLE IF EXISTS direct_storage_grants;
-         DROP TABLE IF EXISTS direct_read_authorizations;
-         DROP TABLE IF EXISTS direct_object_quarantines;
-         DROP TABLE IF EXISTS shared_references;
-         DROP TABLE IF EXISTS shared_publications;
-         DROP TABLE IF EXISTS shared_objects;
-         DROP TABLE IF EXISTS remote_deletions;",
-    )?;
-    Db(&tx).remove("manager-staging-retirements", "backend-conversion")?;
-    tx.pragma_update(None, "user_version", PRE_MISSION_SUNSET_DATABASE_VERSION)?;
-    tx.commit()?;
-    Ok(())
-}
-
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
@@ -190,81 +108,124 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !fresh
-            && !matches!(
-                version,
-                PRE_COMPACTION_DATABASE_VERSION
-                    | PRE_MISSION_SUNSET_DATABASE_VERSION
-                    | DATABASE_VERSION
-            )
-        {
-            return Err(Error::bad(
-                "Unsupported installation database version; use a compatible release or an explicit migration.",
-            ));
+        if !matches!(version, 39..=DATABASE_VERSION) && !(fresh && version == 0) {
+            return Err(Error::bad("Unsupported installation database version."));
         }
         writer.set_prepared_statement_cache_capacity(128);
         enable_wal(&writer, Duration::from_secs(5))?;
         // Allow durable writes on a slow disk to finish under contention.
         writer.busy_timeout(Duration::from_secs(30))?;
-        writer.execute_batch("PRAGMA foreign_keys=ON;")?;
-        if version == PRE_COMPACTION_DATABASE_VERSION {
-            upgrade_compact_schema(&mut writer, directory)?;
-            crate::migrations::upgrade_to_v39(&mut writer)?;
-        } else if version == PRE_MISSION_SUNSET_DATABASE_VERSION {
-            crate::migrations::upgrade_to_v39(&mut writer)?;
-        } else if fresh {
-            let tx = writer.transaction()?;
-            tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
+        if version != DATABASE_VERSION {
+            // Rebuilding tables requires foreign keys to be off on this connection.
+            // Check the resulting database before committing the upgrade.
+            writer.pragma_update(None, "foreign_keys", !matches!(version, 39..=44))?;
+            let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let empty = fresh
+                && version == 0
+                && !tx
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
+                    .exists([])?;
+            if empty {
+                tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
-CREATE INDEX IF NOT EXISTS records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
-CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
-CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
-CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
-CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'run-checkpoint:%' AND key NOT LIKE 'chat-coding-agent:%' AND key NOT LIKE 'chat-coding-agent-request:%' AND key NOT LIKE 'chat-question:%' AND key NOT LIKE 'chat-attachment:%' AND key!='conversation-expiration' AND key NOT LIKE 'read-since:%' AND key NOT LIKE 'read:%' AND key NOT LIKE 'dismissed:%' AND key NOT GLOB 'artifact:*' AND key NOT GLOB 'artifact-share:*' AND key NOT GLOB 'skill-source:*'),data TEXT NOT NULL,expires INTEGER);
+CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at INTEGER NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL);",
-        )?;
+            )?;
+                tx.execute_batch(crate::accounts::sql::SCHEMA)?;
+                tx.execute_batch(crate::projects::SCHEMA)?;
+                tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
+                tx.execute_batch(crate::agents::SCHEMA)?;
+                tx.execute_batch(crate::agent_access::SCHEMA)?;
+                tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
+                tx.execute_batch(crate::mcps::sql::SCHEMA)?;
+                tx.execute_batch(crate::plugins::instances::SCHEMA)?;
+                tx.execute_batch(crate::plugins::state::SCHEMA)?;
+                tx.execute_batch(crate::plugins::queues::SCHEMA)?;
+                tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
+                crate::plugins::registry::initialize(&Db(&tx))?;
+                tx.execute_batch(crate::agent_grants::SCHEMA)?;
+                tx.execute_batch(crate::plugins::grants::SCHEMA)?;
+                tx.execute_batch(crate::rules::SCHEMA)?;
+                tx.execute_batch(crate::rules::engine::SCHEMA)?;
+                tx.execute_batch(crate::chats::storage::SCHEMA)?;
+                tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
+CREATE TABLE conversation_checkpoints(chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
+CREATE INDEX IF NOT EXISTS events_chat ON events(chat_id,id);
+CREATE INDEX IF NOT EXISTS events_turns ON events(chat_id,id) WHERE type='turn.started';
+CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(chat_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
+CREATE INDEX IF NOT EXISTS events_user_input ON events(chat_id,id) WHERE type='chat.user';
+CREATE INDEX IF NOT EXISTS events_messages ON events(chat_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';
+CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'$.item.parent_id'),id) WHERE json_extract(payload,'$.item.parent_id') IS NOT NULL;",
+            )?;
+                tx.execute_batch(crate::runs::SCHEMA)?;
+                tx.execute_batch(crate::worker::progress::SCHEMA)?;
+                tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
+                tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
+                tx.execute_batch(crate::conversation_writers::SCHEMA)?;
+                tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
+                tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
+                tx.execute_batch(crate::attachments::sql::SCHEMA)?;
+                tx.execute_batch(crate::reads::sql::SCHEMA)?;
+                tx.execute_batch(crate::artifacts::sql::SCHEMA)?;
+                tx.execute_batch(crate::skills::sql::SCHEMA)?;
+                tx.execute_batch(crate::waits::sql::SCHEMA)?;
+                tx.execute_batch(crate::worker::jobs::SCHEMA)?;
+                tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
+                tx.execute_batch(crate::timeline::SCHEMA)?;
+                tx.execute_batch(crate::chats::wait_activity::SCHEMA)?;
+            } else if matches!(version, 39..=44) {
+                if version == 39 {
+                    tx.execute_batch(include_str!("schema_v40.sql"))?;
+                }
+                if version <= 40 {
+                    tx.execute_batch(include_str!("schema_v41.sql"))?;
+                }
+                if version <= 41 {
+                    tx.execute_batch(include_str!("schema_v42.sql"))?;
+                }
+                if version <= 42 {
+                    tx.execute_batch(include_str!("schema_v43.sql"))?;
+                }
+                if version <= 43 {
+                    tx.execute_batch(include_str!("schema_v44.sql"))?;
+                }
+                crate::store_v45::prepare(&Db(&tx))?;
+                tx.execute_batch(include_str!("schema_v45.sql"))?;
+                crate::store_v45::release_unpublished(&Db(&tx))?;
+                if version <= 42 {
+                    crate::chats::wait_activity::backfill(&Db(&tx))?;
+                }
+                if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                    return Err(Error::bad(
+                        "Installation database upgrade failed its foreign key check.",
+                    ));
+                }
+            } else if version == 45 {
+                crate::store_v45::repair(&Db(&tx))?;
+                crate::store_v45::release_unpublished(&Db(&tx))?;
+            } else if !matches!(version, 46..=DATABASE_VERSION) {
+                return Err(Error::bad("Unsupported installation database version."));
+            }
+
+            if (39..=46).contains(&version) {
+                // v40 imported finished conversations without an interpreter checkpoint.
+                let cursor = crate::rules::interpreter::Cursor::default();
+                tx.execute(
+                    "UPDATE hook_rule_triggerings SET cursor=? \
+                     WHERE status IN ('completed','failed','stopped') AND cursor='{}'",
+                    [serde_json::to_string(&cursor)?],
+                )?;
+            }
+
             tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
-            // Backwards history excludes superseded text snapshots. These small keys
-            // bound both the next-turn lookup and the same-message revision lookup.
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS events_turns ON events(run_id,id) WHERE type='turn.started';
-CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(run_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
-CREATE INDEX IF NOT EXISTS events_user_input ON events(run_id,id) WHERE type='chat.user';
-CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';")?;
-            tx.execute_batch(crate::runs::SCHEMA)?;
-            tx.execute_batch(crate::worker::progress::SCHEMA)?;
-            tx.execute_batch(crate::accounts::sql::SCHEMA)?;
-            tx.execute_batch(crate::projects::SCHEMA)?;
-            tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
-            tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
-            tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
-            tx.execute_batch(crate::agents::SCHEMA)?;
-            tx.execute_batch(crate::agent_access::SCHEMA)?;
-            tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
-            tx.execute_batch(crate::mcps::sql::SCHEMA)?;
-            tx.execute_batch(crate::plugins::instances::SCHEMA)?;
-            tx.execute_batch(crate::plugins::state::SCHEMA)?;
-            tx.execute_batch(crate::plugins::queues::SCHEMA)?;
-            tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
-            crate::plugins::registry::initialize(&Db(&tx))?;
-            tx.execute_batch(crate::agent_grants::SCHEMA)?;
-            tx.execute_batch(crate::plugins::grants::SCHEMA)?;
-            tx.execute_batch(crate::rules::SCHEMA)?;
-            tx.execute_batch(crate::rules::engine::SCHEMA)?;
-            tx.execute_batch(crate::conversation_writers::SCHEMA)?;
-            tx.execute_batch(crate::chats::storage::SCHEMA)?;
-            tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
-            tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
-            tx.execute_batch(crate::attachments::sql::SCHEMA)?;
-            tx.execute_batch(crate::reads::sql::SCHEMA)?;
-            tx.execute_batch(crate::artifacts::sql::SCHEMA)?;
-            tx.execute_batch(crate::skills::sql::SCHEMA)?;
-            tx.execute_batch(crate::waits::sql::SCHEMA)?;
-            tx.execute_batch(crate::worker::jobs::SCHEMA)?;
-            tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
-            tx.execute_batch(crate::timeline::SCHEMA)?;
+            tx.execute_batch(include_str!("wait_history_authority.sql"))?;
             tx.commit()?;
         }
+        writer.pragma_update(None, "foreign_keys", true)?;
+
         // total_changes also counts rows undone by a transition savepoint. Keep
         // their count on this writer connection so committed work alone wakes readers.
         let discarded_changes = Arc::new(AtomicU64::new(0));
@@ -333,28 +294,66 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
         self.call(&self.0.readers, performance::caller(&f), f).await
     }
 
-    pub async fn write<T: Send + 'static>(
+    pub(crate) async fn read_snapshot<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Db<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call(&self.0.readers, performance::caller(&read), move |db| {
+            db.snapshot(read)
+        })
+        .await
+    }
+
+    pub fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Db<'_>) -> Result<T> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> + Send {
+        self.submit_write(f, false)
+    }
+
+    pub fn transaction<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Db<'_>) -> Result<T> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> + Send {
+        self.submit_write(f, true)
+    }
+
+    async fn submit_write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Db<'_>) -> Result<T> + Send + 'static,
+        transactional: bool,
     ) -> Result<T> {
         let changes = self.0.changes.clone();
         let discarded = self.0.discarded_changes.clone();
         let preparation = crate::plugins::operations::publication_cancellation();
         let caller = performance::caller(&f);
+
         self.call(&self.0.writer, caller, move |db| {
             if preparation.is_some_and(|token| token.is_cancelled()) {
                 return Err(Error::conflict("Preparation was cancelled."));
             }
             let before = db.0.total_changes();
             let discarded_before = discarded.load(Ordering::Relaxed);
-            let result = f(db);
-            // Notify on the database actor, after commit, even if the caller was cancelled.
-            // Empty scheduler transactions must not wake every live UI subscriber.
-            if db.0.total_changes() - before
-                > discarded
-                    .load(Ordering::Relaxed)
-                    .wrapping_sub(discarded_before)
-            {
+            // A failed transaction rolls back. A plain write can fail after a
+            // successful commit and must still wake readers in that case.
+            let result = if transactional {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db.0,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let value = f(&mut Db(&tx))?;
+                crate::waits::record_changed_dependencies(&Db(&tx))?;
+                tx.commit()?;
+                Ok(value)
+            } else {
+                f(db)
+            };
+
+            // Notify on the database actor even if the caller was cancelled.
+            let rolled_back = discarded
+                .load(Ordering::Relaxed)
+                .wrapping_sub(discarded_before);
+            if db.0.total_changes() - before > rolled_back {
                 changes.send_modify(|revision| *revision = revision.wrapping_add(1));
             }
             result
@@ -369,39 +368,6 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
     /// Counts the commits that changed something, as notified to subscribers.
     pub fn revision(&self) -> u64 {
         *self.0.changes.borrow()
-    }
-
-    pub async fn transaction<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut Db<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let changes = self.0.changes.clone();
-        let discarded = self.0.discarded_changes.clone();
-        let preparation = crate::plugins::operations::publication_cancellation();
-        let caller = performance::caller(&f);
-        self.call(&self.0.writer, caller, move |db| {
-            if preparation.is_some_and(|token| token.is_cancelled()) {
-                return Err(Error::conflict("Preparation was cancelled."));
-            }
-            let before = db.0.total_changes();
-            let discarded_before = discarded.load(Ordering::Relaxed);
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let value = f(&mut Db(&tx))?;
-            tx.commit()?;
-            // Notify only after commit, excluding rows undone at run savepoints.
-            if db.0.total_changes() - before
-                > discarded
-                    .load(Ordering::Relaxed)
-                    .wrapping_sub(discarded_before)
-            {
-                changes.send_modify(|revision| *revision = revision.wrapping_add(1));
-            }
-            Ok(value)
-        })
-        .await
     }
 
     pub async fn get(&self, kind: &str, id: &str) -> Result<Option<Value>> {
@@ -421,11 +387,6 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
     pub async fn list(&self, kind: &str) -> Result<Vec<Value>> {
         let kind = kind.to_owned();
         self.read(move |db| db.list(&kind)).await
-    }
-
-    pub async fn node_backups_for_run(&self, run: &str) -> Result<Vec<Value>> {
-        let run = run.to_owned();
-        self.read(move |db| db.node_backups_for_run(&run)).await
     }
 
     pub async fn kv(&self, key: &str) -> Result<Option<Value>> {
@@ -514,45 +475,99 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
     }
 }
 
-/// Run list projection: drops the heavy snapshot and summary, keeps display names and the
-/// explicit coding agent saved in the snapshot.
-pub const RUN_SUMMARY: &str = "summary_data";
-
 // Database transactions and statement caches stay on their owning database thread.
 pub struct Db<'a>(pub &'a Connection);
 
 impl Db<'_> {
-    pub(crate) fn discarded_change_count(&self) -> Result<u64> {
-        let registered: bool = self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')",
-            [], |row| row.get(0),
-        )?;
-        if !registered {
-            return Ok(0);
+    /// Reuse an outer transaction. Standalone reads on the reader pool drop
+    /// the snapshot without committing, just like Store::read_snapshot.
+    pub(crate) fn snapshot<T>(&self, read: impl FnOnce(&Db<'_>) -> Result<T>) -> Result<T> {
+        if !self.0.is_autocommit() {
+            return read(self);
         }
-        Ok(self
-            .0
-            .query_row("SELECT cairn_discarded_changes(0)", [], |row| {
-                row.get::<_, i64>(0)
-            })? as u64)
+        let tx =
+            rusqlite::Transaction::new_unchecked(self.0, rusqlite::TransactionBehavior::Deferred)?;
+        read(&Db(&tx))
     }
 
-    pub(crate) fn discard_savepoint_changes(
-        &self,
-        before: u64,
-        discarded_before: u64,
-    ) -> Result<()> {
-        let already_discarded = self
-            .discarded_change_count()?
-            .saturating_sub(discarded_before);
-        let discarded = (self.0.total_changes() - before).saturating_sub(already_discarded);
-        if discarded > 0 && self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')",
-            [], |row| row.get::<_, bool>(0),
-        )? {
-            self.0.query_row("SELECT cairn_discarded_changes(?)", [i64::try_from(discarded).unwrap_or(i64::MAX)], |_| Ok(()))?;
+    pub(crate) fn read_consistent<T>(&self, read: impl FnOnce(&Db<'_>) -> Result<T>) -> Result<T> {
+        self.in_transaction(rusqlite::TransactionBehavior::Deferred, read)
+    }
+
+    pub(crate) fn write_atomic<T>(&self, write: impl FnOnce(&Db<'_>) -> Result<T>) -> Result<T> {
+        self.in_transaction(rusqlite::TransactionBehavior::Immediate, write)
+    }
+
+    /// The outer writer publishes wait dependencies once, immediately before commit.
+    pub(crate) fn write_tracked<T>(&self, write: impl FnOnce(&Db<'_>) -> Result<T>) -> Result<T> {
+        if !self.0.is_autocommit() {
+            return write(self);
         }
-        Ok(())
+        self.write_atomic(|db| {
+            let value = write(db)?;
+            crate::waits::record_changed_dependencies(db)?;
+            Ok(value)
+        })
+    }
+
+    fn in_transaction<T>(
+        &self,
+        behavior: rusqlite::TransactionBehavior,
+        operation: impl FnOnce(&Db<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if !self.0.is_autocommit() {
+            return operation(self);
+        }
+        let tx = rusqlite::Transaction::new_unchecked(self.0, behavior)?;
+        let result = operation(&Db(&tx))?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// SQLite resolves RELEASE and ROLLBACK TO against the innermost matching
+    /// savepoint. Reusing the name lets nested commands unwind independently.
+    pub(crate) fn savepoint<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        let before = self.0.total_changes();
+        let discarded_before = self.discarded_changes(0)?;
+        self.0.execute_batch("SAVEPOINT cairn_write")?;
+        match write() {
+            Ok(value) => {
+                self.0.execute_batch("RELEASE cairn_write")?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.0
+                    .execute_batch("ROLLBACK TO cairn_write; RELEASE cairn_write")?;
+                // total_changes includes undone writes. An inner rollback may
+                // already have accounted for a subset of these rows.
+                let nested = self.discarded_changes(0)?.saturating_sub(discarded_before);
+                let undone = (self.0.total_changes() - before).saturating_sub(nested);
+                if undone > 0 {
+                    self.discarded_changes(undone)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn discarded_changes(&self, rows: u64) -> Result<u64> {
+        // Only the writer actor registers the counter. Standalone connections
+        // used by migrations and fixtures have no subscribers.
+        let mut statement = match self.0.prepare_cached("SELECT cairn_discarded_changes(?)") {
+            Ok(statement) => statement,
+            Err(error) => {
+                let registered: bool = self.0.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                return if registered { Err(error.into()) } else { Ok(0) };
+            }
+        };
+        let count = statement.query_row([i64::try_from(rows).unwrap_or(i64::MAX)], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        Ok(count as u64)
     }
 
     /// First column of at most one row, decoded from its JSON text.
@@ -590,13 +605,6 @@ impl Db<'_> {
             [kind],
         )?;
         Ok(values)
-    }
-
-    pub fn node_backups_for_run(&self, run: &str) -> Result<Vec<Value>> {
-        self.json_rows(
-            "SELECT data FROM records WHERE kind='node-backups' AND json_extract(data,'$.runId')=?",
-            [run],
-        )
     }
 
     pub fn get(&self, kind: &str, id: &str) -> Result<Option<Value>> {
@@ -723,126 +731,44 @@ impl Db<'_> {
             .transpose()
     }
 
-    pub(crate) fn hydrate_run_wakeups(&self, rows: &mut [Value]) -> Result<()> {
-        let mut wakeups = self.wakeups(false, None)?;
-        for row in rows {
-            row["wakeup"] =
-                serde_json::to_value(wakeups.remove(crate::validation::text(row, "id")))?;
-        }
-        Ok(())
-    }
-
     pub fn active(&self) -> Result<Vec<Value>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).active()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut rows=self.json_rows(
-            "SELECT data FROM run_views AS runs WHERE status IN ('queued','running','waiting') ORDER BY created_at",
-            [],
-        )?;
-        self.hydrate_run_wakeups(&mut rows)?;
-        Ok(rows)
+        self.read_consistent(|db| {
+            let ids: Vec<String> = db
+                .0
+                .prepare_cached(
+                    "SELECT chat_id FROM conversation_executions WHERE status IN ('queued','running','waiting') ORDER BY created_at",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut rows = Vec::with_capacity(ids.len());
+            for chat_id in ids {
+                if let Some(run) = db.run(&chat_id)? {
+                    rows.push(run);
+                }
+            }
+            Ok(rows)
+        })
     }
 
-    pub fn runs(
-        &self,
-        status: Option<&str>,
-        task: Option<&str>,
-        limit: i64,
-        offset: i64,
-        full: bool,
-    ) -> Result<Vec<Value>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).runs(status, task, limit, offset, full)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let (query, values) = Self::run_query(status, task, limit, offset, full);
-        let mut rows = self.json_rows(&query, rusqlite::params_from_iter(values))?;
-        self.hydrate_run_wakeups(&mut rows)?;
-        Ok(rows)
-    }
-
-    pub fn run_page(
-        &self,
-        status: Option<&str>,
-        task: Option<&str>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).run_page(status, task, limit, offset)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let (query, values) = Self::run_query(status, task, limit, offset, false);
-        let query = query.replacen("SELECT ", "SELECT runs.id,", 1);
-        let mut wakeups = self.wakeups(false, None)?;
-        let mut statement = self.0.prepare_cached(&query)?;
-        statement
-            .query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .map(|row| {
-                let (id, mut data) = row?;
-                // The SQL projection is an object. Append its typed continuation
-                // without decoding/re-encoding the unrelated run boundary.
-                data.pop();
-                data.push_str(",\"wakeup\":");
-                data.push_str(&serde_json::to_string(&wakeups.remove(&id))?);
-                data.push('}');
-                Ok(serde_json::value::RawValue::from_string(data)?)
-            })
-            .collect()
-    }
-
-    fn run_query(
-        status: Option<&str>,
-        task: Option<&str>,
-        limit: i64,
-        offset: i64,
-        full: bool,
-    ) -> (String, Vec<rusqlite::types::Value>) {
-        let fields = if full { "data" } else { RUN_SUMMARY };
-        let mut filters = vec![
-            "NOT EXISTS (
-               SELECT 1 FROM conversations c WHERE c.run_id=runs.id AND c.lifecycle<>'active'
-             )",
-        ];
-        let mut values: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(status) = status {
-            filters.push("status=?");
-            values.push(status.to_owned().into());
-        }
-        if let Some(task) = task {
-            filters.push("task_id=?");
-            values.push(task.to_owned().into());
-        }
-        values.push(limit.into());
-        values.push(offset.into());
-        let clause = filters.join(" AND ");
-        // Pagination values are already i64. An explicit integer expression
-        // prevents SQLite from reparsing the projection for each LIMIT binding.
-        (
-            format!(
-                "SELECT {fields} FROM run_views AS runs WHERE {clause} ORDER BY created_at DESC,id DESC LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)"
-            ),
-            values,
-        )
+    pub fn all_executions(&self) -> Result<Vec<Value>> {
+        self.read_consistent(|db| {
+            let ids: Vec<String> =
+                db.0.prepare_cached(
+                    "SELECT e.chat_id FROM conversation_executions e
+                     JOIN conversations c ON c.id=e.chat_id
+                     WHERE c.lifecycle='active'
+                     ORDER BY e.created_at DESC, e.chat_id DESC",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut rows = Vec::with_capacity(ids.len());
+            for chat_id in ids {
+                if let Some(run) = db.run(&chat_id)? {
+                    rows.push(run);
+                }
+            }
+            Ok(rows)
+        })
     }
 
     pub fn event(
@@ -866,12 +792,30 @@ impl Db<'_> {
         created_at: i64,
     ) -> Result<()> {
         let text = text.chars().take(16000).collect::<String>();
-        self.0.execute_batch("SAVEPOINT event_record")?;
-        let before = self.0.total_changes();
-        let result = (|| {
+        self.savepoint(|| {
+            let provider_end = matches!(kind, EventKind::TurnCompleted | EventKind::TurnFailed);
+            let cancelled = *kind == EventKind::Status && text == "cancelled";
+            let stopped = if provider_end || cancelled {
+                self.run_record(run)?
+                    .filter(|record| record.state.cancel_requested_at.is_some())
+            } else {
+                None
+            };
+            let stopped_turn = stopped
+                .as_ref()
+                .filter(|_| cancelled)
+                .and_then(|record| record.boundary["chatExecution"]["messageId"].as_str());
+            let stop_payload = stopped.as_ref().filter(|_| provider_end).map(|_| {
+                let mut payload = payload.cloned().unwrap_or_else(|| json!({}));
+                if payload.is_object() {
+                    payload["afterStop"] = true.into();
+                }
+                payload
+            });
+            let payload = stop_payload.as_ref().or(payload);
             self.0
                 .prepare_cached(
-                    "INSERT INTO events(run_id,created_at,type,text,payload) VALUES(?,?,?,?,?)",
+                    "INSERT INTO events(chat_id,created_at,type,text,payload) VALUES(?,?,?,?,?)",
                 )?
                 .execute(params![
                     run,
@@ -881,6 +825,13 @@ impl Db<'_> {
                     payload.map(Value::to_string)
                 ])?;
             let id = self.0.last_insert_rowid();
+            if let Some(turn) = stopped_turn {
+                self.0
+                    .prepare_cached(
+                        "INSERT INTO stopped_turn_events(event_id,turn_id) VALUES(?,?)",
+                    )?
+                    .execute(params![id, turn])?;
+            }
             crate::timeline::record(
                 self,
                 run,
@@ -892,48 +843,9 @@ impl Db<'_> {
                     payload,
                 },
             )?;
-            // Prune in batches instead of executing a delete for every streamed delta.
-            if id % 256 == 0 {
-                let pruned = self
-                    .0
-                    .prepare_cached(
-                        "DELETE FROM events
-                     WHERE run_id=?1
-                       AND id<(SELECT COALESCE(MAX(id),0)-10000 FROM events WHERE run_id=?1)
-                       AND run_id IN (SELECT id FROM runs WHERE trigger!='chat')",
-                    )?
-                    .execute([run])?;
-                if pruned > 0 {
-                    crate::timeline::prune(self, run)?;
-                }
-            }
+            crate::chats::wait_activity::record(self, run, kind, payload, created_at, id)?;
             Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                self.0.execute_batch("RELEASE event_record")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO event_record; RELEASE event_record")?;
-                let discarded = self.0.total_changes() - before;
-                if discarded > 0
-                    && self.0.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')",
-                        [],
-                        |r| r.get::<_, bool>(0),
-                    )?
-                {
-                    self.0.query_row(
-                        "SELECT cairn_discarded_changes(?)",
-                        [i64::try_from(discarded).unwrap_or(i64::MAX)],
-                        |_| Ok(()),
-                    )?;
-                }
-                Err(error)
-            }
-        }
+        })
     }
 
     /// Repair completed chats whose answer survived only in the run summary.
@@ -947,16 +859,15 @@ impl Db<'_> {
             finished_at: Option<i64>,
         }
         let mut query = self.0.prepare_cached(
-            "SELECT r.id,r.summary,r.finished_at FROM runs r
-             WHERE r.status='succeeded' AND r.trigger='chat'
-               AND (?1 IS NULL OR r.id=?1)
-               AND NOT EXISTS (
-                 SELECT 1 FROM conversations c WHERE c.run_id=r.id AND c.lifecycle!='active'
-               )
+            "SELECT r.chat_id,r.summary,r.finished_at FROM conversation_executions r
+             JOIN conversations c ON c.id=r.chat_id
+             WHERE r.status='succeeded'
+               AND (?1 IS NULL OR r.chat_id=?1)
+               AND c.lifecycle='active'
                AND length(trim(COALESCE(r.summary,''),char(9)||char(10)||char(13)||' '))>0
                AND NOT EXISTS (
-                 SELECT 1 FROM events e WHERE e.run_id=r.id
-                   AND e.id>COALESCE((SELECT MAX(u.id) FROM events u WHERE u.run_id=r.id AND u.type='chat.user'),0)
+                 SELECT 1 FROM events e WHERE e.chat_id=r.chat_id
+                   AND e.id>COALESCE((SELECT MAX(u.id) FROM events u WHERE u.chat_id=r.chat_id AND u.type='chat.user'),0)
                    AND (json_extract(e.payload,'$.item.type')='agent_message'
                      OR (e.type='item.completed' AND json_extract(e.payload,'$.item.type') IS NULL))
                    AND trim(substr(COALESCE(json_extract(e.payload,'$.item.text'),e.text),1,100000),char(9)||char(10)||char(13)||' ')
@@ -1013,12 +924,120 @@ impl Db<'_> {
         limit: i64,
         max_bytes: usize,
     ) -> Result<Vec<Event>> {
-        let sql = "SELECT id,run_id,created_at,type,text,payload,NULL FROM events WHERE run_id=? \
+        // Read the event and all of its current source grants in one snapshot.
+        self.snapshot(|db| {
+            let sql = "SELECT id,chat_id,created_at,type,text,payload,NULL,NULL,NULL FROM events WHERE chat_id=? \
             AND id>? ORDER BY id LIMIT ?";
+            let mut stmt = db.0.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![run, after, limit], event_row)?;
+            let mut events =
+                within_budget(rows, limit, EventBudget::Raw(max_bytes), false, Reader::RAW)?.0;
+            crate::waits::revalidate_wait_events(db, run, &mut events)?;
+            Ok(events)
+        })
+    }
+
+    /// A conversation reader's next live page, with calls summarized. Subagent steps
+    /// read here do not count toward the limit; the page keeps each one's latest.
+    pub fn ui_event_batch(
+        &self,
+        run: &str,
+        after: i64,
+        limit: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<Event>> {
+        let sql = "SELECT id,chat_id,created_at,type,text,payload,NULL,json_extract(payload,'$.item.parent_id'),json_extract(payload,'$.item.type') \
+            FROM events WHERE chat_id=? AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
-        let rows = stmt.query_map(params![run, after, limit], event_row)?;
-        let events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
+        let rows = stmt.query_map(params![run, after, limit * READ_FACTOR], event_row)?;
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
+        let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false, reader)?.0;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok(events)
+    }
+
+    /// Activity a reader opens: the steps of subagents, or the agent's own events
+    /// strictly between two IDs, summarized and in order. Returns the last event
+    /// read, which may be a skipped one, and whether more remain.
+    pub fn activity_events(
+        &self,
+        run: &str,
+        after: i64,
+        before: i64,
+        parents: &[String],
+    ) -> Result<(Vec<Event>, i64, bool)> {
+        let mut parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let sql = activity_sql(parents.len());
+        let mut stmt = self.0.prepare_cached(&sql)?;
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&run, &after, &before];
+        let limit = ACTIVITY_EVENTS + 1;
+        values.push(&limit);
+        for parent in &parents {
+            values.push(parent);
+        }
+        let mut last = after;
+        let mut rows = stmt
+            .query_map(values.as_slice(), event_row)?
+            .inspect(|row| {
+                if let Ok(row) = row {
+                    last = row.0;
+                }
+            });
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
+        let (events, trimmed) = within_budget(
+            &mut rows,
+            ACTIVITY_EVENTS,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            false,
+            reader,
+        )?;
+        let next = rows.next().transpose()?;
+        drop(rows);
+        let more = trimmed || next.is_some();
+        // The cursor continues after the last delivered event.
+        let last = if more {
+            events.last().map_or(after, |event| event.id)
+        } else {
+            last.max(after)
+        };
+        let mut events = events;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
+        Ok((events, last, more))
+    }
+
+    /// When each of the agent's own calls first appeared in the turn of `first`, up to
+    /// `upto`: an opened folded run, whose pages may split a call's snapshots. Item IDs are
+    /// unique within a turn.
+    pub fn call_starts(
+        &self,
+        run: &str,
+        first: i64,
+        upto: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT json_extract(payload,'$.item.id'),MIN(created_at) FROM events
+             WHERE chat_id=?1 AND id<=?3 AND type IN ('item.started','item.updated')
+               AND id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.chat_id=?1 AND t.id<?2
+                 AND (t.type IN ('turn.started','turn.completed','turn.failed')
+                   OR (t.type='status' AND json_type(t.payload,'$.attempt')='true'))),0)
+               AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
+               AND json_extract(payload,'$.item.id') IS NOT NULL
+             GROUP BY 1",
+        )?;
+        let starts = stmt
+            .query_map(params![run, first, upto], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(starts)
     }
 
     pub fn events_before(&self, run: &str, before: i64) -> Result<(Vec<Event>, bool)> {
@@ -1029,28 +1048,82 @@ impl Db<'_> {
     /// text snapshots a later snapshot of the same message replaced within its turn.
     /// Also reports whether earlier such events remain above `after`.
     pub fn events_between(&self, run: &str, after: i64, before: i64) -> Result<(Vec<Event>, bool)> {
-        self.history_events(
+        let window = self.history_events(
             run,
             after,
             before,
             HISTORY_PAGE_EVENTS,
             EventBudget::Gzip(HISTORY_PAGE_BYTES),
+            Reader::RAW,
+        )?;
+        Ok((window.events, window.more))
+    }
+
+    /// A conversation reader's older page, with calls summarized.
+    pub fn ui_events_before(&self, run: &str, before: i64) -> Result<SummarizedWindow> {
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
+        self.history_events(
+            run,
+            0,
+            before,
+            HISTORY_PAGE_EVENTS,
+            EventBudget::Gzip(HISTORY_PAGE_BYTES),
+            reader,
         )
     }
 
-    /// SSE is intentionally uncompressed; preserve its small initial/replay window.
+    /// SSE is intentionally uncompressed; preserve its small replay window.
     pub fn live_events_between(
         &self,
         run: &str,
         after: i64,
         before: i64,
-    ) -> Result<(Vec<Event>, bool)> {
+    ) -> Result<SummarizedWindow> {
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
         self.history_events(
             run,
             after,
             before,
             100,
             EventBudget::Raw(HISTORY_PAGE_BYTES),
+            reader,
+        )
+    }
+
+    /// The opening window before summarized activity: the newest 100 events whole.
+    #[cfg(test)]
+    pub(crate) fn raw_live_window(&self, run: &str) -> Result<(Vec<Event>, bool)> {
+        let window = self.history_events(
+            run,
+            0,
+            i64::MAX,
+            100,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            Reader::RAW,
+        )?;
+        Ok((window.events, window.more))
+    }
+
+    /// The window a conversation opens on: its latest user turns, within the
+    /// uncompressed SSE budget. Summarized calls let it reach further back.
+    pub fn live_window(&self, run: &str) -> Result<SummarizedWindow> {
+        let reader = Reader {
+            summarize: true,
+            user_turns: Some(OPENING_USER_TURNS),
+        };
+        self.history_events(
+            run,
+            0,
+            i64::MAX,
+            OPENING_EVENTS,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            reader,
         )
     }
 
@@ -1061,42 +1134,83 @@ impl Db<'_> {
         before: i64,
         limit: i64,
         budget: EventBudget,
-    ) -> Result<(Vec<Event>, bool)> {
-        let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
+        reader: Reader,
+    ) -> Result<SummarizedWindow> {
+        self.snapshot(|db| {
+            let sql = "SELECT e.id,e.chat_id,e.created_at,e.type,e.text,e.payload,
 CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
  AND COALESCE(json_extract(e.payload,'$.item.id'),'')!='' THEN (
- SELECT MIN(a.id) FROM events a WHERE a.run_id=e.run_id AND a.id<=e.id
-  AND a.id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0)
+ SELECT MIN(a.id) FROM events a WHERE a.chat_id=e.chat_id AND a.id<=e.id
+  AND a.id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.chat_id=e.chat_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0)
   AND json_extract(a.payload,'$.item.type')='agent_message'
   AND json_extract(a.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
-) ELSE NULL END FROM events e
-WHERE e.run_id=? AND e.id>? AND e.id<? AND (
+) ELSE NULL END,CASE WHEN ? THEN json_extract(e.payload,'$.item.parent_id') END,
+CASE WHEN ? THEN json_extract(e.payload,'$.item.type') END FROM events e
+WHERE e.chat_id=? AND e.id>? AND e.id<? AND (
  json_extract(e.payload,'$.item.type') IS NOT 'agent_message'
  OR COALESCE(json_extract(e.payload,'$.item.id'),'')=''
  OR NOT EXISTS (
-  SELECT 1 FROM events n WHERE n.run_id=e.run_id
+  SELECT 1 FROM events n WHERE n.chat_id=e.chat_id
    AND json_extract(n.payload,'$.item.type')='agent_message'
    AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
-   AND n.id>e.id AND n.id<COALESCE((SELECT t.id FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>e.id ORDER BY t.id LIMIT 1),9223372036854775807)
+   AND n.id>e.id AND n.id<COALESCE((SELECT t.id FROM events t WHERE t.chat_id=e.chat_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>e.id ORDER BY t.id LIMIT 1),9223372036854775807)
  )) ORDER BY e.id DESC LIMIT ?";
-        let mut stmt = self.0.prepare_cached(sql)?;
-        let mut rows = stmt.query_map(params![run, after, before, limit + 1], event_row)?;
-        let (mut events, trimmed) = within_budget(&mut rows, limit, budget, true)?;
-        let more = trimmed || rows.next().transpose()?.is_some();
-        events.reverse();
-        Ok((events, more))
+            let mut stmt = db.0.prepare_cached(sql)?;
+            let rows_limit = if reader.summarize {
+                limit * READ_FACTOR
+            } else {
+                limit
+            };
+            let mut rows = stmt.query_map(
+                params![
+                    reader.summarize,
+                    reader.summarize,
+                    run,
+                    after,
+                    before,
+                    rows_limit + 1
+                ],
+                event_row,
+            )?;
+            let mut read = 0_i64;
+            let mut oldest = before;
+            let mut counted = (&mut rows).take(rows_limit as usize).inspect(|row| {
+                read += 1;
+                if let Ok(row) = row {
+                    oldest = row.0;
+                }
+            });
+            let (mut events, trimmed) = within_budget(&mut counted, limit, budget, true, reader)?;
+            drop(counted);
+            // A page cut to its budget continues at its oldest delivered event; only skipped
+            // subagent steps let the boundary go below it.
+            if trimmed {
+                oldest = events.last().map_or(before, |event| event.id);
+            }
+            // Rows of skipped subagent steps may exhaust the read before the page fills.
+            let more = trimmed
+                || (reader.summarize && read >= rows_limit)
+                || rows.next().transpose()?.is_some();
+            events.reverse();
+            crate::waits::revalidate_wait_events(db, run, &mut events)?;
+            Ok(SummarizedWindow {
+                events,
+                more,
+                oldest,
+            })
+        })
     }
 
     pub fn has_run(&self, id: &str) -> Result<bool> {
         Ok(self
             .0
-            .prepare_cached("SELECT 1 FROM runs WHERE id=?")?
+            .prepare_cached("SELECT 1 FROM conversation_executions WHERE chat_id=?")?
             .exists([id])?)
     }
 
     pub fn require_run(&self, id: &str) -> Result<()> {
         if !self.has_run(id)? {
-            return Err(Error::not_found("Run not found."));
+            return Err(Error::not_found("Conversation execution not found."));
         }
         Ok(())
     }
@@ -1108,6 +1222,69 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
         Ok(())
     }
 }
+
+/// A backwards page and where its read stopped. Skipped subagent steps leave
+/// `oldest` below the page's first event: the next page continues from there.
+pub struct SummarizedWindow {
+    pub events: Vec<Event>,
+    pub more: bool,
+    /// The oldest row read, or the upper bound when none was.
+    pub oldest: i64,
+}
+
+/// The read of opened activity. A subagent's steps are found one parent at a time by the
+/// `events_steps` index, which SQLite does not use for an `IN` over the parents and might not
+/// choose with table statistics; only their IDs are merged, so a page reads no more rows than
+/// it returns.
+pub(crate) fn activity_sql(parents: usize) -> String {
+    const COLUMNS: &str = "id,chat_id,created_at,type,text,payload,NULL,NULL,NULL";
+    if parents == 0 {
+        return format!(
+            "SELECT {COLUMNS} FROM events WHERE chat_id=?1 AND id>?2 AND id<?3
+               AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
+             ORDER BY id LIMIT ?4"
+        );
+    }
+    let branches: Vec<String> = (0..parents)
+        .map(|index| {
+            format!(
+                "SELECT * FROM (SELECT id FROM events INDEXED BY events_steps WHERE chat_id=?1
+                   AND json_extract(payload,'$.item.parent_id')=?{} AND id>?2 AND id<?3
+                 ORDER BY id LIMIT ?4)",
+                index + 5
+            )
+        })
+        .collect();
+    format!(
+        "SELECT {COLUMNS} FROM events WHERE id IN ({} ORDER BY 1 LIMIT ?4) ORDER BY id",
+        branches.join(" UNION ALL ")
+    )
+}
+
+/// How a reader receives events. A conversation reader gets calls summarized and,
+/// reading backwards, only the latest step of each subagent.
+#[derive(Clone, Copy)]
+struct Reader {
+    summarize: bool,
+    /// Stop after this many of the person's messages, reading backwards.
+    user_turns: Option<usize>,
+}
+
+impl Reader {
+    const RAW: Self = Self {
+        summarize: false,
+        user_turns: None,
+    };
+}
+
+/// Skipped subagent steps do not count toward a summarized page's limit; at most
+/// this many rows per counted event are read.
+const READ_FACTOR: i64 = 4;
+/// The window a conversation opens on.
+const OPENING_EVENTS: i64 = 300;
+const OPENING_USER_TURNS: usize = 5;
+/// A page of activity a reader opens.
+const ACTIVITY_EVENTS: i64 = 500;
 
 /// Gzip-budgeted history windows, with a separate decoded memory ceiling.
 const HISTORY_PAGE_EVENTS: i64 = 1000;
@@ -1122,6 +1299,8 @@ type EventRow = (
     String,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
 );
 
 #[derive(Clone, Copy)]
@@ -1139,6 +1318,8 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         r.get(4)?,
         r.get(5)?,
         r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
     ))
 }
 
@@ -1151,7 +1332,12 @@ fn within_budget(
     limit: i64,
     budget: EventBudget,
     backwards: bool,
+    reader: Reader,
 ) -> Result<(Vec<Event>, bool)> {
+    // Subagents whose latest step or message a backwards page already holds.
+    let mut steps = std::collections::HashSet::new();
+    let mut counted = 0_i64;
+    let mut user_turns = 0_usize;
     let mut events = Vec::new();
     let (max_bytes, compressed) = match budget {
         EventBudget::Raw(bytes) => (bytes, false),
@@ -1163,13 +1349,20 @@ fn within_budget(
     let mut next_bytes = max_bytes.saturating_mul(2);
     let mut compressed_bytes = None;
     for row in rows {
-        let (id, run, created, kind, text, payload, display_id) = row?;
-        if !compressed {
-            bytes += text.len() + payload.as_ref().map_or(0, String::len) + 256;
+        let (id, run, created, kind, text, payload, display_id, parent, item_type) = row?;
+        let step = parent.filter(|parent| !parent.is_empty());
+        if let Some(parent) = &step
+            && backwards
+            && reader.summarize
+        {
+            let message = item_type.as_deref() == Some("subagent_message");
+            if !steps.insert((parent.clone(), message)) {
+                continue;
+            }
         }
-        let event = Event {
+        let mut event = Event {
             id,
-            run_id: run,
+            chat_id: run,
             created_at: created,
             kind: EventKind::from_adapter(&kind),
             text,
@@ -1179,6 +1372,12 @@ fn within_budget(
                 .map(serde_json::value::RawValue::from_string)
                 .transpose()?,
         };
+        if reader.summarize {
+            crate::live::wire::summarize(&mut event);
+        }
+        if !compressed {
+            bytes += event.text.len() + event.payload.as_ref().map_or(0, |p| p.get().len()) + 256;
+        }
         if compressed {
             let json = serde_json::to_vec(&event)?;
             let encoded_bytes = json.len() + usize::from(!events.is_empty());
@@ -1189,9 +1388,21 @@ fn within_budget(
             bytes += encoded_bytes;
             encoded.push(json);
         }
+        let user = event.kind == EventKind::ChatUser;
         events.push(event);
         compressed_bytes = None;
-        if events.len() >= limit as usize || !compressed && bytes >= max_bytes {
+        if step.is_none() || !reader.summarize {
+            counted += 1;
+        }
+        if user {
+            user_turns += 1;
+        }
+        if counted >= limit
+            || !compressed && bytes >= max_bytes
+            || reader
+                .user_turns
+                .is_some_and(|turns| backwards && user_turns >= turns)
+        {
             break;
         }
         if compressed && bytes >= next_bytes {
@@ -1290,6 +1501,50 @@ pub fn merge(value: &mut Value, patch: &Value) {
 mod schema_tests {
     use super::*;
     use crate::agent_fixture::StoreAgentFixture;
+
+    #[tokio::test]
+    async fn nested_rollbacks_count_each_row_once_and_preserve_the_outer_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let revision = store.revision();
+
+        store
+            .transaction(|db| {
+                db.set("kept", &json!(1), None)?;
+                let outer = db.savepoint(|| {
+                    db.set("outer", &json!(2), None)?;
+                    db.savepoint(|| {
+                        db.set("inner", &json!(3), None)?;
+                        Err::<(), _>(Error::bad("abort inner"))
+                    })
+                });
+                assert!(outer.is_err());
+                assert_eq!(db.discarded_changes(0)?, 2);
+                assert_eq!(db.kv("kept")?, Some(json!(1)));
+                assert_eq!(db.kv("outer")?, None);
+                assert_eq!(db.kv("inner")?, None);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.revision(), revision + 1);
+    }
+
+    #[tokio::test]
+    async fn committed_changes_notify_even_if_a_later_statement_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let revision = store.revision();
+        let fail = |db: &mut Db<'_>| {
+            db.set("changed", &json!(true), None)?;
+            Err::<(), _>(Error::bad("later failure"))
+        };
+
+        assert!(store.transaction(fail).await.is_err());
+        assert_eq!(store.revision(), revision);
+        assert!(store.write(fail).await.is_err());
+        assert_eq!(store.revision(), revision + 1);
+    }
 
     #[test]
     fn wal_contention_has_one_timeout_budget_and_can_be_retried_after_release() {
@@ -1428,168 +1683,6 @@ mod schema_tests {
     }
 
     #[test]
-    fn compaction_accepts_a_concurrent_upgrade_to_schema_38() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut writer = Connection::open(directory.path().join("manager.db")).unwrap();
-        writer
-            .pragma_update(None, "user_version", PRE_MISSION_SUNSET_DATABASE_VERSION)
-            .unwrap();
-
-        upgrade_compact_schema(&mut writer, directory.path()).unwrap();
-    }
-
-    #[tokio::test]
-    async fn compaction_requires_completed_retirement_and_preserves_live_v37_data() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .set("retained", json!({ "value": 42 }), None)
-            .await
-            .unwrap();
-        drop(store);
-
-        let file = root.path().join("manager.db");
-        let mut db = Connection::open(&file).unwrap();
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON;
-             CREATE TABLE shared_objects(id TEXT PRIMARY KEY);
-             CREATE TABLE shared_publications(id TEXT PRIMARY KEY);
-             CREATE TABLE shared_references(publication TEXT REFERENCES shared_publications(id),object TEXT REFERENCES shared_objects(id));
-             CREATE TABLE direct_journal_acknowledgements(publication TEXT REFERENCES shared_publications(id));
-             CREATE TABLE direct_storage_grants(object TEXT REFERENCES shared_objects(id));
-             CREATE TABLE direct_read_authorizations(id TEXT PRIMARY KEY);
-             CREATE TABLE direct_object_quarantines(id TEXT PRIMARY KEY);
-             CREATE TABLE remote_deletions(id TEXT PRIMARY KEY);
-             INSERT INTO shared_objects VALUES('object');
-             INSERT INTO shared_publications VALUES('publication');
-             INSERT INTO shared_references VALUES('publication','object');
-             INSERT INTO direct_journal_acknowledgements VALUES('publication');
-             INSERT INTO direct_storage_grants VALUES('object');",
-        )
-        .unwrap();
-        db.execute_batch("DROP TABLE account_snoozes; ALTER TABLE account_reads ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'; ALTER TABLE account_reads RENAME COLUMN chat_id TO item_id; ALTER TABLE durable_wakeups ADD COLUMN mission_run_id TEXT;")
-            .unwrap();
-        db.pragma_update(None, "user_version", PRE_COMPACTION_DATABASE_VERSION)
-            .unwrap();
-
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(error.message.contains("retirement is incomplete"));
-        assert!(db.table_exists(None, "shared_references").unwrap());
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            PRE_COMPACTION_DATABASE_VERSION
-        );
-        Db(&db)
-            .set(
-                "migration:local-conversation-disks:v1",
-                &json!({ "completedAt": 1 }),
-                None,
-            )
-            .unwrap();
-        Db(&db)
-            .put(
-                "manager-staging-retirements",
-                &json!({ "id": "backend-conversion" }),
-            )
-            .unwrap();
-
-        let staging = root.path().join("backend-migration-staging");
-        std::fs::create_dir(&staging).unwrap();
-        let image = staging.join("source.ext4");
-        std::fs::write(&image, b"private conversion copy").unwrap();
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(error.message.contains("conversion cleanup is pending"));
-        assert!(image.is_file());
-        assert!(db.table_exists(None, "shared_publications").unwrap());
-        std::fs::remove_file(image).unwrap();
-        std::fs::remove_dir(&staging).unwrap();
-
-        let target = root.path().join("other-directory");
-        std::fs::create_dir(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &staging).unwrap();
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(
-            error
-                .message
-                .contains("staging path must be a real directory")
-        );
-        assert_eq!(std::fs::read_link(&staging).unwrap(), target);
-        std::fs::remove_file(&staging).unwrap();
-
-        std::fs::write(&staging, b"not a directory").unwrap();
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(
-            error
-                .message
-                .contains("staging path must be a real directory")
-        );
-        assert_eq!(std::fs::read(&staging).unwrap(), b"not a directory");
-        assert!(db.table_exists(None, "shared_publications").unwrap());
-        let error = upgrade_compact_schema(&mut db, &file).unwrap_err();
-        assert_eq!(error.status, 500);
-        assert!(
-            error
-                .message
-                .contains("Could not inspect backend-migration-staging")
-        );
-        let missing = root.path().join("missing-data-directory");
-        let error = upgrade_compact_schema(&mut db, &missing).unwrap_err();
-        assert_eq!(error.status, 500);
-        assert!(
-            error
-                .message
-                .contains("Could not sync backend-migration-staging")
-        );
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            PRE_COMPACTION_DATABASE_VERSION
-        );
-        std::fs::remove_file(&staging).unwrap();
-        std::fs::create_dir(&staging).unwrap();
-        drop(db);
-
-        let compacted = Store::open(root.path()).unwrap();
-        assert_eq!(
-            compacted.kv("retained").await.unwrap(),
-            Some(json!({ "value": 42 }))
-        );
-        let db = Connection::open(&file).unwrap();
-        assert!(staging.is_dir());
-        assert!(
-            Db(&db)
-                .get("manager-staging-retirements", "backend-conversion")
-                .unwrap()
-                .is_none()
-        );
-        for table in [
-            "shared_objects",
-            "shared_publications",
-            "shared_references",
-            "direct_journal_acknowledgements",
-            "direct_storage_grants",
-            "direct_read_authorizations",
-            "direct_object_quarantines",
-            "remote_deletions",
-        ] {
-            assert!(!db.table_exists(None, table).unwrap(), "{table}");
-        }
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            DATABASE_VERSION
-        );
-        assert!(
-            !db.prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-        assert!(Store::open(root.path()).is_ok());
-    }
-
-    #[test]
     fn fresh_databases_index_all_history_turn_boundaries() {
         let root = tempfile::tempdir().unwrap();
         drop(Store::open(root.path()).unwrap());
@@ -1601,7 +1694,7 @@ mod schema_tests {
         );
         for direction in ["id>? ORDER BY id", "id<? ORDER BY id DESC"] {
             let sql = format!(
-                "EXPLAIN QUERY PLAN SELECT id FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true')) AND {direction} LIMIT 1"
+                "EXPLAIN QUERY PLAN SELECT id FROM events WHERE chat_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true')) AND {direction} LIMIT 1"
             );
             let plan: String = db
                 .query_row(&sql, params!["run", 10], |row| row.get(3))
@@ -1610,66 +1703,69 @@ mod schema_tests {
         }
     }
 
-    #[test]
-    fn run_pagination_reuses_its_plan_and_preserves_integer_boundaries() {
+    #[tokio::test]
+    async fn v42_upgrade_preserves_waits_and_indexes_their_open_tools() {
         let root = tempfile::tempdir().unwrap();
-        drop(Store::open(root.path()).unwrap());
-        let connection = Connection::open(root.path().join("manager.db")).unwrap();
-        let db = Db(&connection);
-        for (id, created_at) in [("run-a", 1), ("run-b", 2), ("run-c", 3)] {
-            let state = serde_json::from_value(json!({
-                "id": id, "taskId": "task", "status": "succeeded", "createdAt": created_at,
-            }))
+        let path = root.path().join("manager.db");
+        {
+            let mut db = Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("../tests/fixtures/v39-schema.sql"))
+                .unwrap();
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(include_str!("schema_v40.sql")).unwrap();
+            tx.execute_batch(include_str!("schema_v41.sql")).unwrap();
+            tx.execute_batch(include_str!("schema_v42.sql")).unwrap();
+            tx.execute_batch(
+                r#"
+                INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary)
+                VALUES ('chat','chat','running',1,0,0,0,'{"chatExecution":{"messageId":"turn","text":"Finish"}}'),
+                       ('masked-chat','masked-chat','running',1,0,0,0,'{"chatExecution":{"messageId":"turn","text":"Finish"}}');
+                INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at)
+                VALUES ('chat','chat','Chat','agent','chat',0,'active',1,1,'r1',0,0,1),
+                       ('masked-chat','masked-chat','Masked','agent','masked-chat',0,'active',1,1,'r1',0,0,1);
+                INSERT INTO events(run_id,created_at,type,text,payload)
+                VALUES ('chat',1,'item.started','','{"item":{"id":"tool","type":"command_execution"}}'),
+                       ('masked-chat',1,'item.started','','{"item":{"id":"tool","type":"[redacted]"}}');
+                INSERT INTO durable_wakeups(chat_id,id,message_id,reason,seconds,created_at,wake_at)
+                VALUES ('chat','wait','turn','Wait',1,1,1001),
+                       ('masked-chat','masked-wait','turn','Wait',1,1,1001);
+                "#,
+            )
             .unwrap();
-            db.admit_run(&state, None, &json!({}), None).unwrap();
+            tx.commit().unwrap();
         }
-        for full in [false, true] {
-            for (status, task) in [
-                (None, None),
-                (Some("succeeded"), None),
-                (None, Some("task")),
-            ] {
-                for (limit, offset, expected) in [
-                    (10, 0, "run-c,run-b,run-a"),
-                    (-1, 0, "run-c,run-b,run-a"),
-                    (0, 0, ""),
-                    (1, 1, "run-b"),
-                    (i64::MAX, 2, "run-a"),
-                    (2, -1, "run-c,run-b"),
-                ] {
-                    let (query, values) = Db::run_query(status, task, limit, offset, full);
-                    let mut statement = connection.prepare_cached(&query).unwrap();
-                    let ids = statement
-                        .query_map(rusqlite::params_from_iter(values), |row| {
-                            row.get::<_, String>(0)
-                        })
-                        .unwrap()
-                        .map(|row| {
-                            let row: Value = serde_json::from_str(&row.unwrap()).unwrap();
-                            row["id"].as_str().unwrap().to_owned()
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(ids.join(","), expected);
-                    assert_eq!(
-                        statement.reset_status(rusqlite::StatementStatus::RePrepare),
-                        0,
-                        "Integer pagination must not recompile the wire projection"
-                    );
-                }
-            }
-        }
+        let upgraded = Store::open(root.path()).unwrap();
+        upgraded
+            .read(|db| {
+                assert_eq!(db.wakeup("chat")?.unwrap().id, "wait");
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM wait_turn_items WHERE chat_id='chat' AND item_id='tool' AND open=1",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM wait_turn_activity WHERE chat_id='masked-chat' AND tool_structure_lost=1",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_changes'",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='wait_history_plugin_instances_update'",
+                )?.exists([])?);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
     fn existing_other_versions_fail_without_changing_the_database() {
-        let unsupported_versions =
-            (0..PRE_COMPACTION_DATABASE_VERSION).chain([DATABASE_VERSION + 1, 99]);
+        let unsupported_versions = (0..39).chain([DATABASE_VERSION + 1, 99]);
         for version in unsupported_versions {
             let root = tempfile::tempdir().unwrap();
             let db = Connection::open(root.path().join("manager.db")).unwrap();
             db.pragma_update(None, "user_version", version).unwrap();
             let error = Store::open(root.path()).err().unwrap();
-            assert!(error.message.contains("compatible release"));
+            assert_eq!(error.message, "Unsupported installation database version.");
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
@@ -1677,5 +1773,138 @@ mod schema_tests {
             );
             assert!(!db.table_exists(None, "records").unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_snapshot_cannot_combine_grants_across_a_writer_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.set("fixture-first-grant", &json!(true), None)?;
+                db.set("fixture-second-grant", &json!(false), None)
+            })
+            .await
+            .unwrap();
+
+        let (first_seen, first_checked) = tokio::sync::oneshot::channel();
+        let (writer_finished, resume_read) = std::sync::mpsc::channel();
+        let reading_store = store.clone();
+        let reading = tokio::spawn(async move {
+            reading_store
+                .read_snapshot(move |db| {
+                    let first = db.kv("fixture-first-grant")?;
+                    first_seen.send(()).unwrap();
+                    resume_read
+                        .recv_timeout(std::time::Duration::from_secs(15))
+                        .unwrap();
+                    let second = db.kv("fixture-second-grant")?;
+                    Ok((first, second))
+                })
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), first_checked)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .transaction(|db| {
+                db.set("fixture-first-grant", &json!(false), None)?;
+                db.set("fixture-second-grant", &json!(true), None)
+            })
+            .await
+            .unwrap();
+        writer_finished.send(()).unwrap();
+
+        assert_eq!(
+            reading.await.unwrap().unwrap(),
+            (Some(json!(true)), Some(json!(false)))
+        );
+    }
+}
+
+#[cfg(test)]
+mod activity_plan_tests {
+    use super::*;
+
+    /// Opened subagent steps are found by the index rather than by scanning the run.
+    #[test]
+    fn subagent_steps_are_read_by_their_index() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Store::open(root.path()).unwrap());
+        let db = Connection::open(root.path().join("manager.db")).unwrap();
+        for parents in 1..=3 {
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", activity_sql(parents)))
+                .unwrap()
+                .query_map(
+                    rusqlite::params_from_iter(
+                        ["run", "0", "9", "100"]
+                            .into_iter()
+                            .chain(std::iter::repeat_n("agent", parents)),
+                    ),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            // Each parent's IDs come from the index; rows are then read by ID only.
+            let steps = plan
+                .iter()
+                .filter(|step| step.contains("events_steps"))
+                .count();
+            assert_eq!(steps, parents, "{plan:?}");
+            assert!(
+                plan.iter()
+                    .filter(|step| step.contains("SCAN") || step.contains("SEARCH"))
+                    .all(|step| step.contains("events_steps")
+                        || step.contains("INTEGER PRIMARY KEY")
+                        || !step.contains("events")),
+                "{plan:?}"
+            );
+        }
+    }
+
+    /// Steps of several parents come back merged in event order, page after page.
+    #[test]
+    fn steps_of_several_parents_page_in_event_order() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Store::open(root.path()).unwrap());
+        let db = Connection::open(root.path().join("manager.db")).unwrap();
+        let chat: crate::chats::Conversation = serde_json::from_value(json!({
+            "id": "chat", "slug": "chat", "title": "Chat", "agentId": "agent",
+            "createdAt": 1, "updatedAt": 1, "revision": "r1",
+        }))
+        .unwrap();
+        Db(&db).save_conversation(&chat).unwrap();
+        let state =
+            serde_json::from_value(json!({"id": "chat", "chatId": "chat", "status": "running"}))
+                .unwrap();
+        Db(&db).admit_run(&state, None, &json!({})).unwrap();
+        for step in 0..1_200 {
+            let parent = ["a", "b", "other"][step % 3];
+            let event = json!({"type": "item.completed", "item": {
+                "id": format!("s{step}"), "parent_id": parent, "type": "command_execution",
+            }});
+            Db(&db)
+                .event("chat", &EventKind::ItemCompleted, "", Some(&event))
+                .unwrap();
+        }
+        let parents = ["b".to_owned(), "a".to_owned(), "a".to_owned()];
+        let mut after = 0;
+        let mut read = Vec::new();
+        loop {
+            let (events, next, more) = Db(&db)
+                .activity_events("chat", after, i64::MAX, &parents)
+                .unwrap();
+            read.extend(events.iter().map(|event| event.id));
+            if !more {
+                break;
+            }
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(read.len(), 800);
+        assert!(read.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

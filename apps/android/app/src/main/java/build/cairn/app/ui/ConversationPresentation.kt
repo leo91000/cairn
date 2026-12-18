@@ -24,7 +24,12 @@ import kotlinx.serialization.json.*
 
 internal val LocalFocusMode = compositionLocalOf<(Boolean) -> Unit> { {} }
 
-internal data class SendingMessage(val message: ChatMessage, val label: String)
+/** A pending send, with an explicit label for steering and account waits. */
+internal data class SendingMessage(
+    val message: ChatMessage,
+    val label: String,
+    val held: Boolean = false,
+)
 
 internal data class ChatDelivery(val sending: List<SendingMessage>, val queued: List<ChatMessage>)
 
@@ -34,17 +39,35 @@ internal data class ChatWaitNotice(val message: String, val account: String? = n
 /** The wait a finished turn scheduled; the header counts it down, as [waitStatus] words it. */
 internal fun scheduledWakeup(chat: Chat?): ChatWakeup? {
     val wakeup = chat?.wakeup ?: return null
-    if (chat.paused || chat.lifecycle != "active" || chat.run?.status != "succeeded") return null
+    if (chat.paused || chat.lifecycle != "active" || chat.execution?.status != "succeeded")
+        return null
     return wakeup
 }
 
-internal fun chatWaitNotice(run: Run?, now: Long = System.currentTimeMillis()): ChatWaitNotice? {
-    if (run?.status != "queued") return null
-    retryNotice(run, now)?.let {
+internal fun chatWaitNotice(
+    execution: ConversationExecution?,
+    now: Long = System.currentTimeMillis(),
+): ChatWaitNotice? {
+    if (execution?.status != "queued") return null
+    if (execution.cancelRequestedAt != null)
+        return ChatWaitNotice("Arrêt demandé. En attente de la fin de l’exécution.")
+    retryNotice(execution, now)?.let {
         return ChatWaitNotice(it)
     }
-    val reason = run.accountWaitReason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val provider = run.accountRequired ?: return ChatWaitNotice(reason)
+    if (
+        execution.nodeState == "waiting-for-node" &&
+            (execution.accountWaitReason.isNullOrBlank() ||
+                (execution.recoveryPending && execution.accountRequired == null))
+    ) {
+        val next =
+            execution.accountWaitReason?.trim()?.takeUnless {
+                it.isBlank() || it == "Waiting for the previous VM to stop."
+            }
+                ?: "Cairn réessaiera automatiquement au retour de la machine si le délai et l’état du message le permettent."
+        return ChatWaitNotice("Machine indisponible. $next")
+    }
+    val reason = execution.accountWaitReason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val provider = execution.accountRequired ?: return ChatWaitNotice(reason)
     return ChatWaitNotice(
         "Connectez ou réactivez un compte ${providerLabel(provider)} dans Connexions. Votre message est conservé et sera envoyé ensuite.",
         providerLabel(provider),
@@ -76,9 +99,10 @@ internal fun conversationState(
     val place = project?.takeIf { it.isNotBlank() } ?: agentName
     if (chat == null) return ConversationState(if (newChat) place else "", false)
 
-    val run = chat.run?.status.orEmpty()
-    val quota = chatQuota(chat.run, emptyList())
-    val working = run == "running" && !chat.paused && !chat.exclusiveSuspended && quota == null
+    val execution = chat.execution?.status.orEmpty()
+    val quota = chatQuota(chat.execution, emptyList())
+    val working =
+        execution == "running" && !chat.paused && !chat.exclusiveSuspended && quota == null
     val tasks = wait?.tasks?.size ?: 0
     val status =
         when {
@@ -86,10 +110,13 @@ internal fun conversationState(
             chat.exclusiveSuspended -> "Suspendue (exclusivité)"
             quota != null && quota.refusalTitle == null && !quota.requiresFollowUp ->
                 "En attente de quota"
-            run == "queued" -> "En attente"
+            // A turn waiting to start is the conversation's own business: its indicator explains a
+            // lasting wait.
             scheduledWakeup(chat) != null -> waitStatus(chat.wakeup!!, now)
-            run in listOf("failed", "interrupted") ->
-                return ConversationState(statusLabel(run), working = false, failed = true)
+            // The turn that scheduled a ready wait shows no progress: it blocks the resume.
+            execution == "running" && chat.waitResume?.state == "blocked" -> "Attente bloquée"
+            execution in listOf("failed", "interrupted") ->
+                return ConversationState(statusLabel(execution), working = false, failed = true)
             // The agent waits rather than works: say so.
             working && tasks == 1 -> "Tâche en arrière-plan"
             working && tasks > 1 -> "$tasks tâches en arrière-plan"
@@ -103,10 +130,10 @@ internal fun conversationError(chat: Chat?, readOnly: Boolean = false): String? 
     val own = chat?.error?.takeIf { it.isNotBlank() }
     if (own != null) return own
 
-    val run = chat?.run?.takeIf { it.status == "failed" } ?: return null
+    val execution = chat?.execution?.takeIf { it.status == "failed" } ?: return null
     // Someone without access to the agent cannot continue: they are told nothing to do.
     val reason =
-        run.error?.trim()?.ifEmpty { null }
+        execution.error?.trim()?.ifEmpty { null }
             ?: if (readOnly) "La réponse s’est arrêtée avant la fin."
             else "La réponse s’est arrêtée avant la fin. Envoyez un message pour continuer."
     // A held queue is resumed: a message written now would wait behind it (ADR-0091).
@@ -116,15 +143,15 @@ internal fun conversationError(chat: Chat?, readOnly: Boolean = false): String? 
         " Reprenez la file pour continuer."
 }
 
-/** The conversation already shows a failed run's reason as its failure notice. */
+/** The conversation already shows a failed turn's reason as its failure notice. */
 internal fun failureShown(chat: Chat?, cards: List<TimelineCard>): Boolean {
     if (!chat?.error.isNullOrBlank()) return false
-    val run = chat?.run?.takeIf { it.status == "failed" } ?: return false
-    val error = run.error?.takeIf { it.isNotBlank() } ?: return false
+    val execution = chat?.execution?.takeIf { it.status == "failed" } ?: return false
+    val error = execution.error?.takeIf { it.isNotBlank() } ?: return false
     // The server hides usage-limit bookkeeping and the adapter's stop echoes: they show nothing.
     return cards.any { card ->
         val notice = (card.content as? build.cairn.contracts.TimelineContent.C)?.notice
-        card.runId == run.id &&
+        card.chatId == execution.chatId &&
             notice?.code == "failure" &&
             notice.prominent &&
             sameReason(notice.detail.orEmpty(), error)
@@ -153,11 +180,28 @@ internal fun ChatWaitingNotice(
     )
 }
 
+/**
+ * A second device can resolve a message while we miss its cancellation. Once the server owns it,
+ * never restore it from an optimistic local copy.
+ */
+internal fun optimisticMessage(
+    outgoing: ChatMessage?,
+    chat: Chat?,
+    cards: List<TimelineCard> = emptyList(),
+): ChatMessage? = outgoing?.takeUnless { pending ->
+    pending.id in chat?.resolvedDeliveryIds.orEmpty() ||
+        chat?.messages.orEmpty().any { it.id == pending.id } ||
+        cards.any {
+            (it.content as? build.cairn.contracts.TimelineContent.A)?.messageId == pending.id
+        }
+}
+
 /** The server's durable dispatch queue is not necessarily a waiting user message. */
 internal fun chatDelivery(
     chat: Chat?,
     cards: List<TimelineCard>,
     outgoing: ChatMessage? = null,
+    foregroundSubagent: Boolean = false,
 ): ChatDelivery {
     val acknowledged =
         cards
@@ -165,39 +209,56 @@ internal fun chatDelivery(
             .toSet()
     val messages =
         chat?.messages.orEmpty().filter { it.status in setOf("queued", "sending") }.toMutableList()
-    if (outgoing != null && messages.none { it.id == outgoing.id }) messages.add(outgoing)
-    val active = chat?.run?.active == true
-    // A scheduled wait resumes the task before queued follow-ups start. After a turn that failed
+    optimisticMessage(outgoing, chat)?.let { messages.add(it) }
+    val active = chat?.execution?.active == true
+    // A scheduled wait resumes the task before queued follow-ups start, unless a person queued one:
+    // that one replaces the wait once the turn ends. After a turn that failed
     // or stopped, the next message starts a new one: what it never delivered came back unsent.
-    val canStart = chat?.paused != true && !active && scheduledWakeup(chat) == null
+    val wakeup = chat?.wakeup
+    val resume = chat?.waitResume
+    val heldByWait =
+        wakeup != null &&
+            resume != null &&
+            resume.wakeupId == wakeup.id &&
+            (resume.state == "stopping" || resume.state == "environment_lost")
+    val canStart = chat?.paused != true && !active && scheduledWakeup(chat) == null && !heldByWait
     val sending = mutableListOf<SendingMessage>()
     val queued = mutableListOf<ChatMessage>()
     messages.forEachIndexed { index, message ->
         if (message.id in acknowledged) return@forEachIndexed
         val local =
             message.id == outgoing?.id && chat?.messages.orEmpty().none { it.id == message.id }
-        val starting = active && chat?.run?.chatExecution?.messageId == message.id
+        val starting = active && chat?.execution?.chatExecution?.messageId == message.id
         val steering =
             active &&
                 message.mode == "steer" &&
                 (chat?.paused != true || message.questionId != null)
         if (local || starting || steering || (canStart && index == 0)) {
             // Private/question responses are rendered only from the server transcript.
-            if (message.questionId == null)
+            if (message.questionId == null) {
+                val notice =
+                    if (chat?.execution?.status == "queued") chatWaitNotice(chat.execution)
+                    else null
+                val provider =
+                    chat?.execution?.provider
+                        ?: message.provider.ifBlank { chat?.provider.orEmpty() }
+                val label =
+                    when {
+                        notice?.account != null -> "En attente d’un compte ${notice.account}"
+                        notice != null || local || message.mode != "steer" -> ""
+                        foregroundSubagent && provider == "claude" && !starting ->
+                            "En attente de Claude Code · un sous-agent travaille encore"
+                        provider.isBlank() -> "En attente de l’agent"
+                        else -> "En attente de ${providerLabel(provider)}"
+                    }
                 sending.add(
                     SendingMessage(
                         message,
-                        when {
-                            chat?.run?.status == "queued" ->
-                                chatWaitNotice(chat.run)?.account?.let {
-                                    "En attente d’un compte $it"
-                                } ?: "En attente de l’agent…"
-                            starting -> "Démarrage de l’agent…"
-                            steering -> "Transmission à l’agent…"
-                            else -> "Envoi en cours…"
-                        },
+                        label,
+                        held = notice != null,
                     )
                 )
+            }
         } else queued.add(message)
     }
     return ChatDelivery(sending, queued)
@@ -465,11 +526,11 @@ internal fun restoredComposer(returned: List<ChatMessage>, draft: String): Resto
  */
 internal fun resumesOnSend(chat: Chat?, queued: Int): Boolean {
     val stopped =
-        chat?.run?.status in setOf("failed", "interrupted", "cancelled") ||
-            chat?.run?.cancelRequestedAt != null
+        chat?.execution?.status in setOf("failed", "interrupted", "cancelled") ||
+            chat?.execution?.cancelRequestedAt != null
     // A turn message still unacknowledged when it stopped, or steering already claimed by it,
     // may be held for a replay first.
-    val turn = chat?.run?.chatExecution?.messageId
+    val turn = chat?.execution?.chatExecution?.messageId
     val starting =
         chat?.messages.orEmpty().any {
             it.status == "sending" || (it.id == turn && it.status == "queued")

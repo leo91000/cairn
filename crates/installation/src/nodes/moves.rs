@@ -18,7 +18,7 @@ use std::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MOVE_DESCRIPTION: &str = "Change this conversation to another authorized node, including a node of the other execution backend. The working environment expires: its files, unpushed changes, installed tools and engine session are deleted; the conversation history, attachments and artifacts are kept. Requires discardWorkingFiles: true. Your turn stops, then the conversation continues automatically on the destination in a fresh environment with a warning. Call list_nodes first to see ids, tags, shared budgets and free slots. The new environment waits for capacity on the destination while that node stays authorized.";
+const MOVE_DESCRIPTION: &str = "Change this conversation to another authorized node, including a node of the other execution backend. The working environment expires: its files, unpushed changes, installed tools and engine session are deleted; the conversation history, attachments and artifacts are kept. Requires discardWorkingFiles: true. Your turn stops. A scheduled wait of an already completed turn can resume on the destination. When a turn stops with a pending wait, Cairn keeps the wait, recorded results and queued messages until the next message. Call list_nodes first to see ids, tags, shared budgets and free slots. The new environment waits for capacity on the destination while that node stays authorized.";
 const LIST_NODES_DESCRIPTION: &str = "List authorized execution nodes with their tags, shared CPU/RAM/disk budgets, slot availability and current resource pressure. Use a returned node id with move_to_node. Resources are shared automatically; agents do not request allocations.";
 pub(crate) const CANCELLED_CAPACITY_WAIT: &str = "Movement capacity wait was cancelled.";
 
@@ -26,11 +26,14 @@ pub fn tool() -> Value {
     let mut input = cairn_contracts::schema_for::<cairn_contracts::MoveToNodeInput>(
         cairn_contracts::Contract::Deserialize,
     );
-    input["properties"].as_object_mut().unwrap().remove("runId");
+    input["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chatId");
     input["required"]
         .as_array_mut()
         .unwrap()
-        .retain(|field| field != "runId");
+        .retain(|field| field != "chatId");
     json!({
         "name": "move_to_node",
         "description": MOVE_DESCRIPTION,
@@ -68,7 +71,6 @@ struct NodeSummary<'a> {
     limits: &'a Value,
     current: bool,
     exclusive_allowed: bool,
-    exclusive_reservations: bool,
     exclusive_in_use: bool,
     exclusive_until: &'a Value,
 }
@@ -106,7 +108,6 @@ pub async fn list(s: &Service, run: &Value) -> Result<Value> {
                 exclusive_allowed: node["exclusiveAgents"].as_array().is_some_and(|agents| {
                     agents.iter().any(|agent| agent == super::run_agent(run))
                 }),
-                exclusive_reservations: node["exclusiveReservations"] == true,
                 exclusive_in_use: node["exclusiveReservation"].is_object(),
                 exclusive_until: &node["exclusiveReservation"]["expiresAt"],
             })
@@ -166,12 +167,14 @@ impl Authorization {
 
     pub(crate) fn workspace(bearer: &str, run: &Value) -> Self {
         let bearer = bearer.to_owned();
-        let run_id = text(run, "id").to_owned();
+        let run_id = text(run, "chatId").to_owned();
         let turn = crate::waits::execution_id(run).clone();
         Self::new(
             move |db| {
                 let current = crate::project_workspaces::authorize_in(db, &bearer)?;
-                if text(&current, "id") != run_id || *crate::waits::execution_id(&current) != turn {
+                if text(&current, "chatId") != run_id
+                    || *crate::waits::execution_id(&current) != turn
+                {
                     return Err(Error::unauthorized(
                         "Workspace access expired or was revoked.",
                     ));
@@ -327,14 +330,12 @@ async fn requested(
     authorize: Authorization,
 ) -> Result<Value> {
     authorize.recheck(s).await?;
-    let expired = run["environmentState"] == "expired";
+    let expired = run["environmentExpired"] == true;
     if ["cpu", "memoryMiB", "diskMiB"]
         .iter()
         .any(|key| args.get(key).is_some())
     {
-        return Err(Error::bad(
-            "Choose a node; resource requests are no longer supported.",
-        ));
+        return Err(Error::bad("Choose a node without resource overrides."));
     }
     validate_destination(args)?;
     if !expired {
@@ -344,7 +345,7 @@ async fn requested(
         )?;
     }
 
-    let run_id = text(run, "id").to_owned();
+    let run_id = text(run, "chatId").to_owned();
     let node = text(args, "nodeId").to_owned();
     let checkpoint = super::checkpoint(s, &run_id).await?;
     let current = checkpoint["nodeId"].as_str().or(run["nodeId"].as_str());
@@ -390,7 +391,7 @@ async fn requested(
         let mut current = db
             .run(&owner)?
             .ok_or_else(|| Error::not_found("Conversation removed."))?;
-        if (current["environmentState"] == "expired") != expired {
+        if (current["environmentExpired"] == true) != expired {
             return Err(Error::conflict(
                 "The working environment changed. Review the node change again.",
             ));
@@ -482,7 +483,7 @@ const WAITING_TITLE: &str = "Conversation waiting for its node";
 /// elsewhere: an unavailable node, or a node its agent lost, keeps it waiting.
 pub async fn node_ready(s: &Service, run: &Value) -> Result<bool> {
     let checkpoint =
-        crate::worker::checkpoint::RunCheckpoint::load(&s.store, text(run, "id")).await?;
+        crate::worker::checkpoint::RunCheckpoint::load(&s.store, text(run, "chatId")).await?;
     node_ready_for_attempt(s, run, checkpoint.as_ref()).await
 }
 
@@ -491,7 +492,7 @@ pub(crate) async fn node_ready_for_attempt(
     run: &Value,
     expected_attempt: Option<&crate::worker::checkpoint::RunCheckpoint>,
 ) -> Result<bool> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let current_checkpoint =
         crate::worker::checkpoint::RunCheckpoint::load(&s.store, run_id).await?;
     if !crate::recovery::same_execution(current_checkpoint.as_ref(), expected_attempt) {
@@ -550,55 +551,4 @@ pub(crate) async fn node_ready_for_attempt(
     };
     super::alerts::raise(s, run_id, "waiting", WAITING_TITLE, body).await?;
     Ok(false)
-}
-
-/// Moves and conversions of an earlier version cannot finish: the environment stays
-/// on its source and the destination's capacity is returned.
-pub(crate) fn abandon_legacy_moves(db: &Db<'_>) -> Result<()> {
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs
-         WHERE placement_move_request IS NOT NULL OR placement_move_reservation IS NOT NULL",
-        [],
-    )?;
-    for run in runs {
-        let id = text(&run, "id");
-        let placement = db.run_placement(id)?;
-        for reservation in [
-            placement
-                .move_request
-                .as_ref()
-                .map(|movement| movement.reservation.clone()),
-            placement.move_reservation.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            super::placement::release_in(db, &reservation)?;
-        }
-        let mut changes = crate::runs::RunChanges {
-            placement: Some(Box::new(super::run_placement::PlacementChanges {
-                move_request: Some(None),
-                move_reservation: Some(None),
-                node_state: Some(None),
-                movement_error: Some(Some(
-                    "This move was stopped by an update. Changing node now discards the working files; confirm a new node change to continue elsewhere.".into(),
-                )),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        // An idle move had queued the stopped conversation only to transfer it.
-        if let Some(movement) = placement.move_request.as_ref()
-            && movement.idle == Some(true)
-        {
-            changes.status = Some(
-                movement
-                    .idle_status
-                    .unwrap_or(crate::run_status::RunStatus::Succeeded),
-            );
-            changes.recovery_pending = Some(false);
-        }
-        db.change_run(id, changes)?;
-    }
-    Ok(())
 }

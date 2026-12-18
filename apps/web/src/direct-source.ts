@@ -75,7 +75,7 @@ export class DirectSource extends EventTarget {
         if (error instanceof TransportNotSent && this.fallback) {
           this.transportRoute = 'relay'
           const relay = this.relay = this.fallback()
-          for (const type of ['batch', 'ping', 'message']) {
+          for (const type of ['batch', 'list-page', 'ping', 'message']) {
             relay.addEventListener(type, (event) => {
               if (!this.abort.signal.aborted)
                 this.dispatchEvent(new MessageEvent(type, { data: event.data, lastEventId: event.lastEventId }))

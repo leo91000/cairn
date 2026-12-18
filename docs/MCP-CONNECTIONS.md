@@ -114,6 +114,19 @@ Public clients and `client_secret_post` confidential clients are supported.
 Providers requiring another client authentication method need an adapter or
 additional implementation. Legacy HTTP+SSE endpoints are not supported.
 
+For the official [Slack MCP server](https://docs.slack.dev/ai/slack-mcp-server/),
+use `https://mcp.slack.com/mcp`. Prepare an internal or Marketplace-published
+Slack app that allows S256 PKCE before signing in. Cairn sends PKCE parameters
+on every sign-in. Enabling PKCE marks the Slack app as a public OAuth client
+and requires Slack Support to undo. Check the impact on an existing app before
+changing this setting. [Slack PKCE setup](https://docs.slack.dev/authentication/using-pkce/#enabling-pkce)
+
+In the Slack app, turn on **Slack Model Context Protocol (MCP) Server** under
+**Agents**. Under **OAuth & Permissions**, add the user scopes you need and
+register Cairn's callback URL. Obtain workspace approval if required. Enter
+the app's Client ID and the same user scopes in Cairn. If Slack requires a
+Client Secret for that PKCE-enabled app, enter it as well.
+
 OAuth uses PKCE, a ten-minute, single-use state bound to the signed-in Cairn account, issuer validation, and refresh tokens when supplied by the provider.
 Concurrent calls share serialized refresh handling. Reconnect starts fresh
 consent; cancelling it leaves the connection requiring sign-in.
@@ -169,6 +182,14 @@ supports ordinary request/response tool calls, not persistent subscriptions,
 server-initiated sampling/elicitation, or resumable background MCP tasks. Tool
 calls and other forwarded operations open an upstream session with bounded
 requests and an 8 MB response limit. Calls time out after 60 seconds.
+That session negotiates its own protocol version, so the gateway drops the
+agent's `io.modelcontextprotocol/protocolVersion`, `clientInfo` and
+`clientCapabilities` request metadata, sends those of its own session when that
+session uses the modern protocol, and keeps other `_meta` fields. A modern
+agent can therefore call a server that supports only the session-based
+protocol. Once the upstream session is open, a failed request leaves the
+connection state unchanged unless the server rejects its credentials or refuses
+access; failing to connect still marks the connection as failed.
 
 The gateway can serve `tools/list` from a validated catalogue held in manager
 memory for up to five minutes, capped by the recorded OAuth access token

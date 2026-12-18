@@ -70,7 +70,6 @@ fn command_help_never_starts_services_or_requires_a_control_socket() {
         "toolkit-env",
         "runner-broker",
         "runner-client",
-        "runner-entry",
         "codex-service",
         "supervise",
         "plugin-worker",

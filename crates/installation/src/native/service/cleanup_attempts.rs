@@ -7,50 +7,27 @@ pub(super) async fn remove_environment_sockets(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A completed retirement reaps only its captured old attempts, never the new
-/// environment's canonical disk, bootstrap state or manager namespace.
-pub(super) async fn erase_native_attempts(
-    controller: &Controller,
-    run: &str,
-    known: &[String],
-    only_known: bool,
-) -> Result<()> {
-    if only_known && known.is_empty() {
-        return Ok(());
-    }
-    {
-        let active = controller.active.lock().await;
-        if known.iter().any(|id| active.contains_key(id)) {
-            return Err(Error::conflict("A retired native attempt is still active."));
-        }
-    }
-    crate::storage::retirement::seed_attempts(&controller.state, &controller.data, run, known)
-        .await?;
+/// Erase attempt data attributed to this conversation on the controller.
+pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) -> Result<()> {
     let mut identities = Vec::new();
     let mut entries = tokio::fs::read_dir(&controller.state).await?;
     while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .path()
-            .extension()
-            .is_none_or(|extension| extension != "run")
-        {
+        let path = entry.path();
+        let kind = path.extension().and_then(|extension| extension.to_str());
+        if !matches!(kind, Some("run" | NATIVE_START_REFUSAL_FILE)) {
             continue;
         }
-        let id = entry
-            .path()
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        if only_known && !known.contains(&id) {
-            continue;
-        }
-        let owner = match tokio::fs::read_to_string(entry.path()).await {
-            Ok(owner) => owner,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let owner = if kind == Some(NATIVE_START_REFUSAL_FILE) {
+            controller.native_start_refusal_owner(&id).await?
+        } else {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(owner) => Some(owner),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
         };
-        if owner != run {
+        if owner.as_deref() != Some(run) {
             continue;
         }
         uuid(&id)?;
@@ -58,10 +35,6 @@ pub(super) async fn erase_native_attempts(
             return Err(Error::conflict("A native attempt is still active."));
         }
         atomic_write(&controller.file(&id, "stopped"), b"1").await?;
-        let environment = controller.environments.lock().await.remove(&id);
-        if let Some(environment) = environment {
-            environment.discard_retired_guarded_receipt().await;
-        }
         for extension in [
             "active",
             "vm.json",
@@ -69,12 +42,13 @@ pub(super) async fn erase_native_attempts(
             "lease",
             "terminal",
             "cleanup-result",
-            RETAINED_SOURCE_FILE,
             crate::background_jobs::controller::UNSTARTED_TURN_FILE,
             crate::background_jobs::controller::STOPPED_TURN_RECEIPT_FILE,
+            crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE,
         ] {
             require_removed(tokio::fs::remove_file(controller.file(&id, extension)).await)?;
         }
+        controller.log_lock.lock().await.budget_starts.remove(&id);
         require_removed(
             tokio::fs::remove_file(
                 controller
@@ -85,7 +59,7 @@ pub(super) async fn erase_native_attempts(
             )
             .await,
         )?;
-        identities.push(entry.path());
+        identities.push(path);
         require_removed(tokio::fs::remove_dir_all(controller.state.join("roots").join(&id)).await)?;
         remove_environment_sockets(&controller.state.join("roots").join(&id)).await?;
         require_removed(
@@ -129,6 +103,8 @@ pub(super) fn require_removed(result: std::io::Result<()>) -> Result<()> {
 
 pub(super) const MAX_PLAN: u64 = 8_000_000;
 pub(super) const MAX_LOG: u64 = 64 * 1024 * 1024;
+/// Bounds one attempt's journal on the controller filesystem across all turns.
+pub(super) const MAX_ATTEMPT_LOG: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_TERMINAL_METADATA: u64 = 128;
 
 #[cfg(test)]

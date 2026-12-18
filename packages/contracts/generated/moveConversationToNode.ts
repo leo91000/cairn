@@ -3,5 +3,5 @@ import type { MoveToNodeInput } from './typescript/MoveToNodeInput'
 import type { MoveToNodeOutput } from './typescript/MoveToNodeOutput'
 
 export function moveConversationToNode(request: <T>(path: string, options: RequestInit) => Promise<T>, input: MoveToNodeInput): Promise<MoveToNodeOutput> {
-  return request<MoveToNodeOutput>(`/nodes/placement/${encodeURIComponent(input.runId)}/move`, { method: 'POST', body: JSON.stringify(input) })
+  return request<MoveToNodeOutput>(`/nodes/placement/${encodeURIComponent(input.chatId)}/move`, { method: 'POST', body: JSON.stringify(input) })
 }

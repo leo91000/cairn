@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{Fixture, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -19,12 +21,8 @@ async fn installation_slugs_are_unique_stable_and_only_listed_for_authorized_acc
                 "/api/installations/claim-code",
             )
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let identity: Value = app
             .post(
                 "/api/relay/claim",
@@ -42,28 +40,21 @@ async fn installation_slugs_are_unique_stable_and_only_listed_for_authorized_acc
     }
     let installations: Value = app
         .authenticated(&cookie, &session, Method::GET, "/api/installations")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let slug = installations[0]["slug"].as_str().unwrap().to_owned();
     assert_ne!(installations[0]["slug"], installations[1]["slug"]);
     assert_eq!(slug.split('-').count(), 3);
 
-    let response = app
-        .authenticated(
-            &cookie,
-            &session,
-            Method::PATCH,
-            &format!("/api/installations/{}", ids[0]),
-        )
-        .json(&json!({ "name": "Renamed installation" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    app.authenticated(
+        &cookie,
+        &session,
+        Method::PATCH,
+        &format!("/api/installations/{}", ids[0]),
+    )
+    .json(&json!({ "name": "Renamed installation" }))
+    .expect_status(StatusCode::OK)
+    .await;
     let (stored,): (String,) =
         sqlx_core::query_as::query_as("SELECT slug FROM installations WHERE id=$1")
             .bind(&ids[0])
@@ -88,12 +79,8 @@ async fn installation_slugs_are_unique_stable_and_only_listed_for_authorized_acc
             Method::GET,
             "/api/installations",
         )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(other, json!([]));
     app.close().await;
 }

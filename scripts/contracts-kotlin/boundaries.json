@@ -4,7 +4,8 @@
       "x-kotlin-type": {
         "TaskOutcome": "build.cairn.boundary.TaskOutcome",
         "RunStorage": "build.cairn.boundary.RunStorage",
-        "RunUsage": "kotlinx.serialization.json.JsonObject"
+        "RunUsage": "kotlinx.serialization.json.JsonObject",
+        "SideQuestionUnavailable": "build.cairn.contracts.SideQuestionUnavailable"
       }
     }
   }

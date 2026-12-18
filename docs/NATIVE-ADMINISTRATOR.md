@@ -91,7 +91,7 @@ Pending or failed privilege confirmation does not trigger automatic capacity
 relocation or recovery to another node. Ordinary recovery remains available after
 confirmation. Explicit node revocation expires its environments after confirmation
 of working-file loss. The owner preview includes incoming
-move requests and active destination reservations; changes invalidate confirmation.
+node changes and active reservations on the node; changes invalidate confirmation.
 No new placements on a transitioning node overtake its stop. Existing work keeps
 files and thread history; an interrupted engine resumes under the confirmed mode
 with an explicit effective-mode notice. The node and conversation details show

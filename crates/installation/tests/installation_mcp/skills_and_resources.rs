@@ -9,18 +9,8 @@ async fn skill_lifecycle_matches_http_public_and_installation_without_granting_a
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let manager = s.agent_fixture(json!({"name": "Resource manager", "access": {"installation": true, "projects": [], "skills": []}}), None).await.unwrap();
-        let (_, configuration) = active_run(&s, &manager).await;
-        let invoke = |name: &'static str, input: Value| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            async move {
-                if internal {
-                    call(&s, &configuration, name, input).await
-                } else {
-                    public_call(&s, &["read", "manage"], name, input).await
-                }
-            }
-        };
+        let (_, client) = active_run(&s, &manager).await;
+        let invoke = client.caller(internal, &["read", "manage"]);
         let manifest = b"---\nname: review\ndescription: Review changes\n---\nReview.";
         let archive = zip::write(&[zip::File {
             path: "review/SKILL.md",
@@ -100,7 +90,7 @@ async fn resource_sources_require_the_calling_agents_existing_instance_grant() {
     let main = enabled_main(&s).await;
     let instance = github::instance(&s, "Private account", "synthetic-resource-secret", &[]).await;
     github.clear_calls();
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     for (name, input) in [
         (
             "list_source_projects",
@@ -115,7 +105,7 @@ async fn resource_sources_require_the_calling_agents_existing_instance_grant() {
             json!({"source":"plugin", "scope":"global", "pluginId":"github", "skillSource":"repository", "instance":instance, "location":{"repository":"fixture/skills"}}),
         ),
     ] {
-        let response = call(&s, &configuration, name, input).await;
+        let response = client.call(name, input).await;
         assert_eq!(response["result"]["isError"], true, "{name}: {response}");
         assert!(!response.to_string().contains("synthetic-resource-secret"));
     }
@@ -226,20 +216,19 @@ async fn skill_source_without_instance_uses_an_instance_granted_for_that_source(
         }),
     );
 
-    let (_, configuration) = active_run(&s, &main).await;
-    let imported = call(
-        &s,
-        &configuration,
-        "import_skill",
-        json!({
-            "source": "plugin",
-            "scope": "global",
-            "pluginId": "github",
-            "skillSource": "repository",
-            "location": { "repository": "fixture/skills", "ref": "main" },
-        }),
-    )
-    .await;
+    let (_, client) = active_run(&s, &main).await;
+    let imported = client
+        .call(
+            "import_skill",
+            json!({
+                "source": "plugin",
+                "scope": "global",
+                "pluginId": "github",
+                "skillSource": "repository",
+                "location": { "repository": "fixture/skills", "ref": "main" },
+            }),
+        )
+        .await;
 
     assert_ne!(imported["result"]["isError"], true, "{imported}");
     assert_eq!(result(&imported)["imported"]["name"], "review");
@@ -264,18 +253,8 @@ async fn source_tools_share_status_updates_and_fence_instance_revocation_during_
         )
         .await;
         let main = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
-        let (_, configuration) = active_run(&s, &main).await;
-        let invoke = |name: &'static str, input: Value| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            Box::pin(async move {
-                if internal {
-                    call(&s, &configuration, name, input).await
-                } else {
-                    public_call(&s, &["read", "manage"], name, input).await
-                }
-            })
-        };
+        let (_, client) = active_run(&s, &main).await;
+        let invoke = client.caller(internal, &["read", "manage"]);
         let first = "1".repeat(40);
         let second = "2".repeat(40);
         let manifest = "---\nname: review\ndescription: Review source\n---\nReview.";
@@ -393,15 +372,9 @@ async fn slow_resource_imports_complete_through_both_tools_without_extending_cod
         let instance =
             github::instance(&s, "Slow source", "synthetic-slow-source", &[MAIN_AGENT_ID]).await;
         let main = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
-        let (_, configuration) = active_run(&s, &main).await;
+        let (_, client) = active_run(&s, &main).await;
         let public = common::relay_fixture::grant(&s, &["read", "manage"]).await;
-        let token = if internal {
-            configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-                .as_str()
-                .unwrap()
-        } else {
-            &public
-        };
+        let token = if internal { client.token() } else { &public };
         let endpoint = if internal {
             "/mcp-installation"
         } else {
@@ -447,17 +420,17 @@ async fn slow_resource_imports_complete_through_both_tools_without_extending_cod
         // Seven individually valid 17 s downloads exceed 30 s with six workers.
         github.state(&json!({"blobDelay":17000}));
         let app = common::relay_fixture::router(s.clone()).await.unwrap();
-        let (_, started) = tokio::time::timeout(std::time::Duration::from_secs(10), node_management_call(&app, endpoint, token, "import_skill", json!({"source":"plugin","scope":"global","pluginId":"github","skillSource":"repository","instance":instance,"location":{"repository":"fixture/skills","ref":"main"}}))).await.unwrap();
+        let rpc = McpEndpoint {
+            app: &app,
+            path: endpoint,
+            token,
+        };
+        let (_, started) = tokio::time::timeout(std::time::Duration::from_secs(10), rpc.call("import_skill", json!({"source":"plugin","scope":"global","pluginId":"github","skillSource":"repository","instance":instance,"location":{"repository":"fixture/skills","ref":"main"}}))).await.unwrap();
         let id = result(&started)["operation"].as_str().unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(31)).await;
-        let (_, pending) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "get_plugin_operation",
-            json!({"operationId":id}),
-        )
-        .await;
+        let (_, pending) = rpc
+            .call("get_plugin_operation", json!({"operationId":id}))
+            .await;
         assert_eq!(result(&pending)["state"], "running", "{pending}");
         let imported = finish_resource_call(&s, endpoint, token, "import_skill", started).await;
         assert_eq!(
@@ -476,20 +449,8 @@ async fn slow_resource_imports_complete_through_both_tools_without_extending_cod
 async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        let main = enabled_main(&s).await;
-        let (_, configuration) = active_run(&s, &main).await;
-        let invoke = |name, args| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            async move {
-                if internal {
-                    call(&s, &configuration, name, args).await
-                } else {
-                    public_call(&s, &["read", "manage", "run"], name, args).await
-                }
-            }
-        };
+        let (s, client) = main_client(&root).await;
+        let invoke = client.caller(internal, &["read", "manage", "run"]);
         for proposal in ["original", "replacement"] {
             for phase in [
                 EventKind::ItemStarted,
@@ -499,32 +460,28 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                 let created = invoke("create_chat", json!({})).await;
                 let chat = result(&created).clone();
                 let chat_id = text(&chat, "id").to_owned();
-                let run = uuid::Uuid::new_v4().to_string();
-                let (c, r) = (chat_id.clone(), run.clone());
+                let c = chat_id.clone();
                 let original = s.store.transaction(move |db| {
                     db.add_run_fixture(&json!({
-                        "id": r, "taskId": r, "createdAt": 0, "status": "cancelled",
+                        "chatId": c, "createdAt": 0, "status": "cancelled",
                         "nativeProvenanceUnknown": true, "nativePrincipals": [], "nativeAuthorityNodes": [],
                         "snapshot": { "agent": { "provider": "codex" } }
-                    }), None)?;
-                    let mut chat = db.conversation_boundary(&c)?.unwrap();
-                    chat["runId"] = r.clone().into();
-                    db.save_conversation_boundary(&chat)?;
-                    db.event(&r, &EventKind::ChatUser, "Plan request", Some(&json!({ "messageId": "request-a" })))?;
-                    db.event(&r, &EventKind::ItemCompleted, "Reviewed plan", Some(&json!({
+                    }))?;
+                    db.event(&c, &EventKind::ChatUser, "Plan request", Some(&json!({ "messageId": "request-a" })))?;
+                    db.event(&c, &EventKind::ItemCompleted, "Reviewed plan", Some(&json!({
                         "item": {
                             "id": "original", "type": "proposed_plan",
                             "text": "Reviewed plan", "request_id": "request-a",
                         }
                     })))?;
-                    let original: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [&r], |row| row.get(0))?;
-                    db.event(&r, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
+                    let original: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [&c], |row| row.get(0))?;
+                    db.event(&c, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
                     let replaying = matches!(phase, EventKind::ItemCompleted);
-                    db.event(&r, &phase, "", Some(&json!({
+                    db.event(&c, &phase, "", Some(&json!({
                         "item": { "id": proposal, "type": "proposed_plan", "text": if replaying { "Reviewed plan" } else { "" }, "request_id": "request-a" }
                     })))?;
                     if replaying {
-                        Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [&r], |row| row.get::<_, i64>(0))?)
+                        Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [&c], |row| row.get::<_, i64>(0))?)
                     } else {
                         Ok(original)
                     }
@@ -534,7 +491,7 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                     "chatId": chat_id,
                     "message": {
                         "id": uuid::Uuid::new_v4(), "text": "Implement the plan you proposed.",
-                        "planApproval": { "sourceId": format!("{run}:{original}"), "revision": current["revision"] }
+                        "planApproval": { "sourceId": format!("{chat_id}:{original}"), "revision": current["revision"] }
                     }
                 })).await;
                 assert_eq!(
@@ -547,17 +504,17 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                         .unwrap()
                         .is_empty()
                 );
-                let r = run.clone();
+                let c = chat_id.clone();
                 let completed = s
                     .store
                     .transaction(move |db| {
-                        db.event(&r, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
-                        db.event(&r, &EventKind::ItemCompleted, "Final plan", Some(&json!({
+                        db.event(&c, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
+                        db.event(&c, &EventKind::ItemCompleted, "Final plan", Some(&json!({
                         "item": { "id": proposal, "type": "proposed_plan", "text": "Final plan", "request_id": "request-b" }
                     })))?;
                         Ok(db.0.query_row(
-                            "SELECT MAX(id) FROM events WHERE run_id=?",
-                            [r],
+                            "SELECT MAX(id) FROM events WHERE chat_id=?",
+                            [c],
                             |row| row.get::<_, i64>(0),
                         )?)
                     })
@@ -568,7 +525,7 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                     "chatId": chat_id,
                     "message": {
                         "id": uuid::Uuid::new_v4(), "text": "Implement the plan you proposed.",
-                        "planApproval": { "sourceId": format!("{run}:{completed}"), "revision": current["revision"] }
+                        "planApproval": { "sourceId": format!("{chat_id}:{completed}"), "revision": current["revision"] }
                     }
                 });
                 let accepted = invoke("send_chat_message", request.clone()).await;
@@ -623,7 +580,7 @@ async fn resource_reads_match_http_public_mcp_and_installation_with_live_grants(
         ("list_plugin_resources", list_args.clone()),
         ("resolve_plugin_resource", resolve_args.clone()),
     ] {
-        let refused = call(&s, &ungranted, name, args.clone()).await;
+        let refused = ungranted.call(name, args.clone()).await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         let refused = public_call(&s, &["manage"], name, args).await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
@@ -632,7 +589,7 @@ async fn resource_reads_match_http_public_mcp_and_installation_with_live_grants(
         .agent_fixture(json!({"plugins":[instance]}), Some(MAIN_AGENT_ID))
         .await
         .unwrap();
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let app = cairn_installation::http::router(s.clone()).await.unwrap();
     let mut completed = Vec::new();
     let mut public_operations = Vec::new();
@@ -668,16 +625,17 @@ async fn resource_reads_match_http_public_mcp_and_installation_with_live_grants(
         let expected = poll_resource_http(&app, text(&started, "operation")).await;
         let public_token = common::relay_fixture::grant(&s, &["read"]).await;
         let public_app = common::relay_fixture::router(s.clone()).await.unwrap();
-        let (_, started) =
-            node_management_call(&public_app, "/mcp", &public_token, name, args.clone()).await;
+        let (_, started) = McpEndpoint::public(&public_app, &public_token)
+            .call(name, args.clone())
+            .await;
         public_operations.push((
             public_token.clone(),
             text(result(&started), "operation").to_owned(),
         ));
         let public = finish_plugin_resource_call(&s, "/mcp", &public_token, started).await;
-        let started = call(&s, &configuration, name, args.clone()).await;
+        let started = client.call(name, args.clone()).await;
         completed.push(text(result(&started), "operation").to_owned());
-        let token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+        let token = client.token();
         let internal = finish_plugin_resource_call(&s, "/mcp-installation", token, started).await;
         assert_eq!(result(&public), &expected);
         assert_eq!(result(&internal), &expected);
@@ -801,17 +759,16 @@ async fn resource_reads_match_http_public_mcp_and_installation_with_live_grants(
             "get_plugin_operation",
             "cancel_plugin_operation",
         ] {
-            let refused = call(&s, &configuration, tool, json!({"operationId":id})).await;
+            let refused = client.call(tool, json!({"operationId":id})).await;
             assert_eq!(refused["result"]["isError"], true, "{refused}");
         }
     }
-    let refused = call(
-        &s,
-        &configuration,
-        "list_plugin_resources",
-        json!({"pluginId":"resource-probe","instanceId":instance,"resourceType":"repository"}),
-    )
-    .await;
+    let refused = client
+        .call(
+            "list_plugin_resources",
+            json!({"pluginId":"resource-probe","instanceId":instance,"resourceType":"repository"}),
+        )
+        .await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");
 }
 
@@ -998,7 +955,7 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
         s.plugins
             .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
         let main = enabled_main(&s).await;
-        let (run, configuration) = active_run(&s, &main).await;
+        let (run, client) = active_run(&s, &main).await;
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let second_calls = Arc::new(AtomicUsize::new(0));
@@ -1065,14 +1022,8 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
         });
         let invoke = async {
             if internal {
-                let started = call(&s, &configuration, "list_plugin_resources", args).await;
-                finish_plugin_resource_call(
-                    &s,
-                    "/mcp-installation",
-                    text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN"),
-                    started,
-                )
-                .await
+                let started = client.call("list_plugin_resources", args).await;
+                finish_plugin_resource_call(&s, "/mcp-installation", client.token(), started).await
             } else {
                 let response = common::send(
                     &app,
@@ -1096,7 +1047,7 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
         let revoke = async {
             started.notified().await;
             if internal {
-                s.mcps.revoke_run(&s, text(&run, "id")).await.unwrap();
+                s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
             } else {
                 s.store
                     .delete(&format!(
@@ -1143,7 +1094,7 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
         s.plugins
             .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
         let main = enabled_main(&s).await;
-        let (run, configuration) = active_run(&s, &main).await;
+        let (run, client) = active_run(&s, &main).await;
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let service_calls = Arc::new(AtomicUsize::new(0));
@@ -1348,17 +1299,11 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
                 .await;
                 return json!({ "result": { "isError": result.is_err() } });
             }
-            let started = call(&s, &configuration, operation, args).await;
+            let started = client.call(operation, args).await;
             let response = if operation == "import_project" {
                 started
             } else {
-                finish_plugin_resource_call(
-                    &s,
-                    "/mcp-installation",
-                    text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN"),
-                    started,
-                )
-                .await
+                finish_plugin_resource_call(&s, "/mcp-installation", client.token(), started).await
             };
             assert!(
                 refresh_calls.load(Ordering::SeqCst) > 0,
@@ -1369,7 +1314,7 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
         let revoke = async {
             started.notified().await;
             if operation == "run_credentials_fetch" {
-                s.worker.cancel(&s, text(&run, "id")).await.unwrap();
+                s.worker.cancel(&s, text(&run, "chatId")).await.unwrap();
             } else if operation == "import_project" {
                 let mut current = common::owner_api_route(
                     &s,
@@ -1398,7 +1343,7 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
             assert_eq!(current.revision, saved["revision"].as_str().unwrap());
             // Plugin grants are independent of the run's installation access.
             if operation != "run_credentials_fetch" {
-                let still_authorized = call(&s, &configuration, "list_plugins", json!({})).await;
+                let still_authorized = client.call("list_plugins", json!({})).await;
                 assert_ne!(
                     still_authorized["result"]["isError"], true,
                     "{still_authorized}"
@@ -1432,7 +1377,7 @@ async fn resource_reads_return_pollable_operations_before_the_service_replies() 
         s.plugins
             .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
         let main = enabled_main(&s).await;
-        let (_, configuration) = active_run(&s, &main).await;
+        let (_, client) = active_run(&s, &main).await;
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let upstream = Router::new().route(
@@ -1489,10 +1434,7 @@ async fn resource_reads_return_pollable_operations_before_the_service_replies() 
         if operation == "resolve_plugin_resource" {
             args["id"] = json!("repo");
         }
-        let mut pending = tokio::spawn({
-            let s = s.clone();
-            async move { call(&s, &configuration, operation, args).await }
-        });
+        let mut pending = tokio::spawn(async move { client.call(operation, args).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
             .await
             .unwrap();
@@ -1570,7 +1512,7 @@ async fn resource_ancestry_completes_through_read_only_mcp_beyond_the_relay_dead
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let beginning = std::time::Instant::now();
     let (_, started) = tokio::time::timeout(std::time::Duration::from_secs(10),
-        node_management_call(&app, "/mcp", &token, "resolve_plugin_resource",
+        McpEndpoint::public(&app, &token).call("resolve_plugin_resource",
             json!({"pluginId":"resource-tree","instanceId":saved["id"],"resourceType":"repository","id":"repo"})))
         .await.unwrap();
     let response = finish_plugin_resource_call(&s, "/mcp", &token, started).await;
@@ -1612,11 +1554,7 @@ async fn resource_poll_rechecks_its_requester_after_the_originating_authority() 
     let origin_token = common::relay_fixture::grant(&s, &["read"]).await;
     let origin_digest = cairn_installation::auth::digest(&origin_token);
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    let (_, started) = node_management_call(
-        &app,
-        "/mcp",
-        &origin_token,
-        "list_plugin_resources",
+    let (_, started) = McpEndpoint::public(&app, &origin_token).call("list_plugin_resources",
         json!({"pluginId":"resource-poll","instanceId":saved["id"],"resourceType":"repository"}),
     )
     .await;
@@ -1684,7 +1622,9 @@ async fn resource_poll_rechecks_its_requester_after_the_originating_authority() 
             let token = token.clone();
             let id = id.clone();
             async move {
-                node_management_call(&app, "/mcp", &token, tool, json!({"operationId":id})).await
+                McpEndpoint::public(&app, &token)
+                    .call(tool, json!({"operationId":id}))
+                    .await
             }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
@@ -1752,11 +1692,7 @@ async fn resource_poll_fences_package_activation_during_remote_authorization() {
     let origin_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let origin_digest = cairn_installation::auth::digest(&origin_token);
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    let (_, started) = node_management_call(
-        &app,
-        "/mcp",
-        &origin_token,
-        "list_plugin_resources",
+    let (_, started) = McpEndpoint::public(&app, &origin_token).call("list_plugin_resources",
         json!({"pluginId":"resource-package","instanceId":saved["id"],"resourceType":"repository"}),
     )
     .await;
@@ -1821,7 +1757,9 @@ async fn resource_poll_fences_package_activation_during_remote_authorization() {
             let token = origin_token.clone();
             let id = id.clone();
             async move {
-                node_management_call(&app, "/mcp", &token, tool, json!({"operationId":id})).await
+                McpEndpoint::public(&app, &token)
+                    .call(tool, json!({"operationId":id}))
+                    .await
             }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
@@ -1857,10 +1795,8 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (run, client) = active_run(&s, &main).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage", "run"]).await;
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
@@ -1870,18 +1806,13 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
         )
         .await
         .unwrap();
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
-        let (_, refused) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "move_to_node",
-            json!({ "runId": run["id"], "nodeId": cairn_installation::nodes::LOCAL_NODE_ID }),
-        )
-        .await;
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+        let (_, refused) = rpc
+            .call(
+                "move_to_node",
+                json!({ "chatId": run["chatId"], "nodeId": cairn_installation::nodes::LOCAL_NODE_ID }),
+            )
+            .await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert!(
             refused
@@ -1893,14 +1824,12 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
             refused.to_string().contains("discardWorkingFiles: true"),
             "{refused}"
         );
-        let (_, view) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "get_conversation_placement",
-            json!({"runId":run["id"]}),
-        )
-        .await;
+        let (_, view) = rpc
+            .call(
+                "get_conversation_placement",
+                json!({"chatId":run["chatId"]}),
+            )
+            .await;
         assert!(
             result(&view)["nodes"]
                 .as_array()
@@ -1908,36 +1837,41 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
                 .iter()
                 .any(|node| node["id"] == cairn_installation::nodes::LOCAL_NODE_ID)
         );
-        let (_,saved)=node_management_call(&app,endpoint,token,"configure_conversation_placement",json!({"runId":run["id"],"selection":{"pinnedNodeId":null,"preferredNodeId":cairn_installation::nodes::LOCAL_NODE_ID}})).await;
+        let (_, saved) = rpc
+            .call(
+                "configure_conversation_placement",
+                json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":cairn_installation::nodes::LOCAL_NODE_ID}}),
+            )
+            .await;
         assert_eq!(
             result(&saved)["preferredNodeId"],
             cairn_installation::nodes::LOCAL_NODE_ID
         );
-        let (_, missing) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "release_node_reservation",
-            json!({"reservationId":uuid::Uuid::new_v4()}),
-        )
-        .await;
+        let (_, missing) = rpc
+            .call(
+                "release_node_reservation",
+                json!({"reservationId":uuid::Uuid::new_v4()}),
+            )
+            .await;
         assert_eq!(missing["result"]["isError"], true);
     }
     for (name, args) in [
         (
             "configure_conversation_placement",
-            json!({"runId":run["id"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
+            json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
         ),
         (
             "move_to_node",
-            json!({"runId":run["id"],"nodeId":cairn_installation::nodes::LOCAL_NODE_ID}),
+            json!({"chatId":run["chatId"],"nodeId":cairn_installation::nodes::LOCAL_NODE_ID}),
         ),
         (
             "release_node_reservation",
             json!({"reservationId":uuid::Uuid::new_v4()}),
         ),
     ] {
-        let (_, denied) = node_management_call(&app, "/mcp", &read_token, name, args).await;
+        let (_, denied) = McpEndpoint::public(&app, &read_token)
+            .call(name, args)
+            .await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
     }
     s.agent_fixture(
@@ -1946,18 +1880,16 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
     )
     .await
     .unwrap();
-    let (status, denied) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "configure_conversation_placement",
-        json!({"runId":run["id"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
-    )
-    .await;
+    let (status, denied) = McpEndpoint::installation(&app, agent_token)
+        .call(
+            "configure_conversation_placement",
+            json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
+        )
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert!(denied["error"].is_string());
     assert_eq!(
-        s.store.run(run["id"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
+        s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
         cairn_installation::nodes::LOCAL_NODE_ID
     );
 }
@@ -1968,11 +1900,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let main = enabled_main(&s).await;
-        let (caller, configuration) = active_run(&s, &main).await;
+        let (caller, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
-        let run = text(&target, "id");
-        let chat_id = text(&target, "taskId");
-        assert_eq!(s.chat_detail(chat_id).await.unwrap()["runId"], run);
+        let chat_id = text(&target, "chatId");
         let id = uuid::Uuid::new_v4().to_string();
         let bytes = (0..220_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let digest = {
@@ -1980,7 +1910,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
             hex::encode(sha2::Sha256::digest(&bytes))
         };
         let item = common::deliverable(
-            run,
+            chat_id,
             &id,
             &json!({
                 "size": bytes.len(),
@@ -1989,7 +1919,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         );
         let second_id = uuid::Uuid::new_v4().to_string();
         let second = common::deliverable(
-            run,
+            chat_id,
             &second_id,
             &json!({
                 "version": 2,
@@ -2012,15 +1942,15 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
             .unwrap();
         let invoke = async |name: &str, args: Value| {
             if internal {
-                call(&s, &configuration, name, args).await
+                client.call(name, args).await
             } else {
                 public_call(&s, &["read", "manage"], name, args).await
             }
         };
         let first = invoke(
-            "list_run_artifacts",
+            "list_chat_artifacts",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "limit": 1,
             }),
         )
@@ -2028,9 +1958,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         assert_eq!(result(&first)["artifacts"].as_array().unwrap().len(), 1);
         assert_eq!(result(&first)["hasMore"], true);
         let second = invoke(
-            "list_run_artifacts",
+            "list_chat_artifacts",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "limit": 1,
                 "offset": result(&first)["nextOffset"],
             }),
@@ -2043,21 +1973,21 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         );
         for invalid in [
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "limit": 0,
             }),
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "offset": 9007199254740992_u64,
             }),
         ] {
-            let denied = invoke("list_run_artifacts", invalid).await;
+            let denied = invoke("list_chat_artifacts", invalid).await;
             assert_eq!(denied["result"]["isError"], true);
         }
         let wrong = invoke(
-            "read_run_artifact",
+            "read_chat_artifact",
             json!({
-                "runId": caller["id"],
+                "chatId": caller["chatId"],
                 "artifactId": id,
             }),
         )
@@ -2067,9 +1997,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let mut offset = 0;
         loop {
             let response = invoke(
-                "read_run_artifact",
+                "read_chat_artifact",
                 json!({
-                    "runId": run,
+                    "chatId": chat_id,
                     "artifactId": id,
                     "offset": offset,
                 }),
@@ -2093,9 +2023,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let denied = public_call(
             &s,
             &["read"],
-            "set_run_artifact_visibility",
+            "set_chat_artifact_visibility",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "artifactId": id,
                 "visibility": "public",
             }),
@@ -2103,9 +2033,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         .await;
         assert_eq!(denied["result"]["isError"], true);
         let shared = invoke(
-            "set_run_artifact_visibility",
+            "set_chat_artifact_visibility",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "artifactId": id,
                 "visibility": "public",
             }),
@@ -2119,9 +2049,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
                 .contains(&token)
         );
         let private = invoke(
-            "set_run_artifact_visibility",
+            "set_chat_artifact_visibility",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "artifactId": id,
                 "visibility": "private",
             }),
@@ -2135,21 +2065,42 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(s.chat_detail(chat_id).await.unwrap()["runId"], run);
+        let selection = json!({
+            "chatId": chat_id,
+            "latestArtifactIds": [second_id],
+        });
+        let denied = public_call(&s, &["read"], "delete_chat_artifacts", selection.clone()).await;
+        assert_eq!(denied["result"]["isError"], true);
+        let wrong_chat = invoke(
+            "delete_chat_artifacts",
+            json!({
+                "chatId": caller["chatId"],
+                "latestArtifactIds": [second_id],
+            }),
+        )
+        .await;
+        assert_eq!(wrong_chat["result"]["isError"], true);
+        let deleted = invoke("delete_chat_artifacts", selection).await;
+        assert_eq!(result(&deleted)["deletedVersions"], 2);
+        assert_eq!(result(&deleted)["deletedBytes"], bytes.len() * 2);
+        assert!(s.store.artifacts(Some(chat_id)).await.unwrap().is_empty());
+        assert!(!s.config.data_dir.join("artifacts").join(&id).exists());
+
         // Revoking the execution's grant removes access to another conversation's files.
         if internal {
-            s.mcps.revoke_run(&s, text(&caller, "id")).await.unwrap();
-            let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-                .as_str()
+            s.mcps
+                .revoke_run(&s, text(&caller, "chatId"))
+                .await
                 .unwrap();
+            let token = client.token();
             let (status, _) = request(
                 &s,
                 token,
                 "tools/call",
                 common::mcp_arguments(
-                    "list_run_artifacts",
+                    "list_chat_artifacts",
                     &json!({
-                        "runId": run,
+                        "chatId": chat_id,
                     }),
                 ),
             )
@@ -2162,12 +2113,8 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
 #[tokio::test]
 async fn chat_plan_settings_have_http_and_both_mcp_parity_with_live_authorization() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let manage_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
@@ -2194,26 +2141,17 @@ async fn chat_plan_settings_have_http_and_both_mcp_parity_with_live_authorizatio
     assert_eq!(response.status(), StatusCode::OK);
     let mut current = common::read_json(response).await;
     assert_eq!(current, json!({ "enabled": false, "revision": "default" }));
-    for (endpoint, token, enabled) in [
-        ("/mcp", manage_token.as_str(), true),
-        ("/mcp-installation", agent_token, false),
+    for (rpc, enabled) in [
+        (McpEndpoint::public(&app, &manage_token), true),
+        (McpEndpoint::installation(&app, agent_token), false),
     ] {
-        let (_, view) =
-            node_management_call(&app, endpoint, token, "get_chat_plan_settings", json!({})).await;
+        let (_, view) = rpc.call("get_chat_plan_settings", json!({})).await;
         assert_eq!(result(&view), &current);
         let command = json!({ "enabled": enabled, "revision": current["revision"] });
-        let (_, saved) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "save_chat_plan_settings",
-            command.clone(),
-        )
-        .await;
+        let (_, saved) = rpc.call("save_chat_plan_settings", command.clone()).await;
         current = result(&saved).clone();
         assert_eq!(current["enabled"], enabled);
-        let (_, stale) =
-            node_management_call(&app, endpoint, token, "save_chat_plan_settings", command).await;
+        let (_, stale) = rpc.call("save_chat_plan_settings", command).await;
         assert_eq!(stale["result"]["isError"], true);
     }
     let write = owner
@@ -2225,23 +2163,16 @@ async fn chat_plan_settings_have_http_and_both_mcp_parity_with_live_authorizatio
     let response = common::send(&app, write).await;
     assert_eq!(response.status(), StatusCode::OK);
     current = common::read_json(response).await;
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp",
-        &read_token,
-        "save_chat_plan_settings",
-        json!({ "enabled": false, "revision": current["revision"] }),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::public(&app, &read_token)
+        .call(
+            "save_chat_plan_settings",
+            json!({ "enabled": false, "revision": current["revision"] }),
+        )
+        .await;
     assert_eq!(denied["result"]["isError"], true);
-    let (_, unchanged) = node_management_call(
-        &app,
-        "/mcp",
-        &manage_token,
-        "get_chat_plan_settings",
-        json!({}),
-    )
-    .await;
+    let (_, unchanged) = McpEndpoint::public(&app, &manage_token)
+        .call("get_chat_plan_settings", json!({}))
+        .await;
     assert_eq!(result(&unchanged), &current);
     s.agent_fixture(
         json!({ "access": { "installation": false } }),
@@ -2249,26 +2180,19 @@ async fn chat_plan_settings_have_http_and_both_mcp_parity_with_live_authorizatio
     )
     .await
     .unwrap();
-    let (status, _) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "get_chat_plan_settings",
-        json!({}),
-    )
-    .await;
+    let (status, _) = McpEndpoint::installation(&app, agent_token)
+        .call("get_chat_plan_settings", json!({}))
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn installation_tools_manage_expiring_conversation_links() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let chat = s.chat_create(json!({})).await.unwrap();
     let input = json!({ "chatId": chat["id"] });
-    let created = call(&s, &configuration, "set_chat_share", input.clone()).await;
+    let created = client.call("set_chat_share", input.clone()).await;
     assert!(created["result"]["isError"] != true, "{created}");
     let share = result(&created);
     assert!(
@@ -2277,10 +2201,131 @@ async fn installation_tools_manage_expiring_conversation_links() {
             .unwrap()
             .contains("/conversations/")
     );
-    let read = call(&s, &configuration, "get_chat_share", input.clone()).await;
+    let read = client.call("get_chat_share", input.clone()).await;
     assert_eq!(result(&read)["token"], share["token"]);
-    let revoked = call(&s, &configuration, "revoke_chat_share", input.clone()).await;
+    let revoked = client.call("revoke_chat_share", input.clone()).await;
     assert!(result(&revoked)["publicUrl"].is_null());
-    let read = call(&s, &configuration, "get_chat_share", input).await;
+    let read = client.call("get_chat_share", input).await;
     assert!(result(&read)["publicUrl"].is_null());
+}
+
+#[tokio::test]
+async fn live_sessions_require_the_owner_or_management_authority_on_both_tools() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rand::{RngCore, SeedableRng};
+
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let input = json!({
+        "chatId": chat,
+        "action": "list",
+    });
+    let expected = json!({
+        "sessions": [],
+        "disabled": true,
+    });
+    let name = "manage_live_session";
+    let denied = public_call(&s, &["read"], name, input.clone()).await;
+    assert_eq!(denied["result"]["isError"], true);
+    let public = public_call(&s, &["read", "manage"], name, input.clone()).await;
+    assert_eq!(result(&public), &expected);
+    assert_eq!(result(&client.call(name, input.clone()).await), &expected);
+
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let member =
+        common::RelayContext::new(&common::relay_fixture::member_context(&s, "live-member").await);
+    let request = |caller: &common::RelayContext, body: &Value| {
+        caller
+            .authorize(common::request("POST", &format!("/api/chats/{chat}/live")))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = common::send(&app, request(&owner, &input)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(common::read_json(response).await, expected);
+    let denied = common::send(&app, request(&member, &input)).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    s.store
+        .set("test-live-chat", json!(chat), None)
+        .await
+        .unwrap();
+    for action in ["list", "open", "share", "revoke", "stop"] {
+        let mut command = json!({
+            "chatId": chat,
+            "action": action,
+        });
+        if action != "list" {
+            command["id"] = json!("a".repeat(32));
+        }
+        let http = common::send(&app, request(&owner, &command)).await;
+        assert_eq!(http.status(), StatusCode::OK);
+        let expected = common::read_json(http).await;
+        if action == "list" {
+            assert_eq!(expected["sessions"][0]["kind"], "web");
+        }
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        assert_eq!(result(&public), &expected);
+        assert_eq!(result(&client.call(name, command).await), &expected);
+    }
+
+    // Exercise both representations of a real JPEG near the relay frame budget.
+    // Code mode returns both JSON text and structuredContent within one MiB.
+    let mut pixels = vec![0; 512 * 512 * 3];
+    rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut pixels);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode(&pixels, 512, 512, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    assert!(
+        (200_000..=360_000).contains(&jpeg.len()),
+        "Unexpected fixture size: {}",
+        jpeg.len()
+    );
+    s.store
+        .set("test-live-jpeg", json!(STANDARD.encode(&jpeg)), None)
+        .await
+        .unwrap();
+    for action in ["frame", "input"] {
+        let mut command = json!({
+            "chatId": chat,
+            "action": action,
+            "id": "b".repeat(32),
+        });
+        if action == "input" {
+            command["event"] = json!({ "action": "key", "key": "Home" });
+        }
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        let internal = client.call(name, command).await;
+        for response in [public, internal] {
+            let frame = STANDARD
+                .decode(result(&response)["jpeg"].as_str().unwrap())
+                .unwrap();
+            assert!(frame == jpeg);
+            let image = image::load_from_memory(&frame).unwrap();
+            assert_eq!((image.width(), image.height()), (512, 512));
+        }
+    }
+
+    let interactive = json!({
+        "action": "open",
+        "chatId": chat,
+        "id": "b".repeat(32),
+    });
+    let display = common::send(&app, request(&owner, &interactive)).await;
+    assert_eq!(display.status(), StatusCode::OK);
+    let public = public_call(&s, &["manage"], name, interactive.clone()).await;
+    assert_eq!(public["result"]["isError"], true);
+    assert_eq!(
+        client.call(name, interactive).await["result"]["isError"],
+        true
+    );
+
+    let mut mismatch = input;
+    mismatch["chatId"] = json!(uuid::Uuid::new_v4());
+    let refused = common::send(&app, request(&owner, &mismatch)).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 }

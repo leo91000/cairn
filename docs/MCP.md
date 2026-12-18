@@ -1,5 +1,15 @@
 # MCP, OAuth, and connector setup
 
+## Fork a conversation
+
+Both MCP surfaces expose `fork_chat` with `manage`. Supply `chatId` and a fresh UUID
+`requestId`. Optionally pass the numeric `entry.source` from `read_chat_timeline` as
+`eventId` to include that delivered user message or completed reply and stop there.
+Omit it for the latest committed messages. Retry with the identical request to get
+the same conversation even if more messages have arrived. Reusing the UUID with
+different arguments fails. The returned chat starts idle. Use `send_chat_message`
+to continue. See [what is copied](chats.md#fork-a-conversation).
+
 ## Endpoint and protocol
 
 Use `https://agents.example.com/mcp`. The Rust endpoint implements the
@@ -152,12 +162,75 @@ Disabling the option, ending or cancelling the execution, or changing its chat
 turn invalidates the access. See [the installation-access decision](adr/0064-opt-in-installation-tools-for-agents.md).
 
 An agent with **Task delegation** also finds `task_models`, `delegate_task`, `task_status` and
-`task_cancel` on `cairn_workspace` in conversations it did not receive as a
-delegated task. `delegate_task` takes the task text and optionally a title, an
+`task_cancel` on `cairn_workspace` at any depth. Only the original conversation may set
+`maxConcurrentTasks` (1–32, default 5) on its first delegation. Each agent
+manages only its direct children. Give each a distinct subtask, then use
+`wait_for` with `task_finished` to free the execution slot for queued children.
+Cancelling a child also stops its working descendants. `delegate_task` takes the task text and optionally a title, an
 agent the caller covers, a project, a coding agent (`codex`, `claude`,
 `opencode`), a model, a reasoning effort and a retry `requestId`. It returns the
 delegated conversation; `task_status` with its `chatId` returns its state, outcome,
 pending questions and final report. See [delegated tasks](adr/0059-delegated-tasks.md).
+
+Omit `workspace` to use the project's normal checkout. To delegate an unpushed
+commit or working changes, select a Git project already open in the current
+workspace, or inherit it from the conversation. For example:
+
+```json
+{
+  "task": "Review the local commit and run the changed tests",
+  "project": {
+    "type": "selected",
+    "projectId": "00000000-0000-4000-8000-000000000001"
+  },
+  "workspace": {
+    "type": "parent_project",
+    "includeUntracked": ["tests/fixtures/new-case.json"]
+  }
+}
+```
+
+The child starts at the parent's exact Git commit in a detached checkout. It
+gets the commit's reachable history, staged Git contents and the current
+working copies of tracked files, including changes in file mode and deletions.
+Optional `includeUntracked` lists individual untracked files by exact
+repository-relative path. Cairn applies repository-local ignore rules.
+Each conversation gets a separate checkout with its own sandbox permissions.
+The capture uses no remote Git push, and the child's edits stay with the
+child. The requester and target must both be authorized for the project.
+The snapshot is private to the delegated task and follows its deletion
+lifecycle. Reuse the same `requestId` when retrying after an uncertain reply.
+
+This option uses managed, writable Linux parent environments with Git and
+Python 3, and a managed Linux target. The configured project directories must
+remain accessible to the manager for the child's normal skill discovery and
+workspace admission. The captured Git revision and files come from the open
+parent checkout. The capture accepts complete SHA-1 and SHA-256
+checkouts with locally available objects and a resolved index. Shallow or sparse
+checkouts, linked worktrees, submodules and intent-to-add index entries
+(`git add -N`) are refused. The capture and its cleanup reserve two managed job
+slots in the parent. The capture accepts up to 64 extra paths, 20,000 files,
+20,000 directories including the project root, and 128 MiB of encoded data.
+Each path is at most 1,024 UTF-8 bytes, and Git
+index and diff listings are limited to 4 MiB each. The local capture has a
+50-second limit. An installation
+retains up to 128 snapshots and 2 GiB across delegated conversations.
+
+The capture selects repository files and Git objects. It excludes the parent
+home, Git refs and config, agent state, private directories, and known
+credential and cache paths. Environment templates named `.env.example`,
+`.env.sample` or `.env.template` are project files. Ignore rules apply to the
+selected untracked files. Tracked files follow Git's index.
+
+The Git objects reachable from the selected commit include the repository's
+committed contents. A reserved path already tracked at the starting commit
+retains that committed index entry. Its working copy and local edits stay in
+the parent. Regular files
+and relative symbolic links are supported. Links with parent traversal or
+private targets, hardlinks and special files are refused.
+Pause edits during capture. Cairn reports detected concurrent changes, capture
+errors and unsupported environments. If the child cannot prepare the saved
+checkout, its task status shows the startup error.
 
 Before choosing a model, call `task_models` with the coding agent's `provider`.
 It returns the same catalog as public MCP and `cairn_installation`'s `list_models`,
@@ -174,16 +247,48 @@ Public MCP clients and agents with installation access share the same chat opera
 discovered with `search` and invoked through `execute` as `await cairn.<name>(args)`.
 `create_chat` defaults to Main for external clients and to the calling agent for
 `cairn_installation`. Its optional `projectId` must be allowed by the selected
-agent. Creating an empty chat does not start execution. `send_chat_message` accepts
-the same provider, model, reasoning, plan, attachments and queue/steer settings as the
-apps. `plan: true` requests a [plan turn](chats.md#plan-turns); during such a turn,
-`cairn_installation` only lists and runs `read` operations. Supply a UUID in `message.id` and reuse it with identical content on retries.
-A message starts work with the target agent's permissions.
+agent. Creating an empty chat does not start execution. A message starts work with
+the target agent's permissions. Supply a UUID in `message.id` and reuse it with
+identical content on retries. Retrying preserves the saved delivery mode.
 
-To approve a reviewed approach with the same freshness check as the apps, supply
-`message.planApproval: {sourceId: "<runId>:<completed-event-id>", revision: "<chat-revision>"}`.
+`send_chat_message` defaults to `message.mode: "steer"` on both MCP endpoints.
+It sends guidance to the running reply even when other messages are waiting.
+To wait for the next turn, set `message.mode` to `"queue"` explicitly.
+
+```ts
+const response = await client.callTool({
+  name: 'execute',
+  arguments: {
+    input: { chatId, messageId },
+    code: `
+      const sent = await cairn.send_chat_message({
+        chatId: input.chatId,
+        message: { id: input.messageId, text: "Wait for my review before merging." },
+      });
+      return { mode: sent.mode, steeringFallback: sent.steeringFallback, status: sent.status };
+    `,
+  },
+})
+```
+
+Read the returned `mode` to see which route Cairn chose. A `steer` targets the
+current reply. A `queue` waits for the next available turn, which can start
+immediately in an idle chat. `steeringFallback: true` means Cairn queued a
+requested or default steer. This happens when no reply can receive it, including
+during preparation, a pause, a stop or compaction, when the provider lacks
+steering, or when the message would change the running provider, model, reasoning,
+speed or require a read-only plan on a working turn.
+
+Delivery is asynchronous. Both routes initially report `status: "queued"`.
+If the reply ends before the agent accepts a steer, the pending message can
+carry over to a later turn. Check the message in `get_chat` for delivery progress.
+`message.plan: true` requests a [plan turn](chats.md#plan-turns). During such a
+turn, `cairn_installation` only lists and runs `read` operations.
+
+Plan approvals use queue mode. To approve a reviewed approach with the same freshness check as the apps, supply
+`message.planApproval: {sourceId: "<chatId>:<completed-event-id>", revision: "<chat-revision>"}`.
 Use the raw event ID of the latest completed root `proposed_plan` event from
-`get_run` or `read_run_content`. Its `payload.item.request_id` must identify the
+`read_chat_history`, `read_chat_timeline` or `read_chat_content`. Its `payload.item.request_id` must identify the
 latest authored request. If a historical proposal has no request ID, request a
 fresh Plan proposal before approving. The manager checks the identity and
 revision atomically with queue insertion and refuses stale approvals. Retried
@@ -192,21 +297,34 @@ freely composed ordinary messages.
 
 | Scope | Conversation operations |
 | --- | --- |
-| `read` | `list_chats`, `get_chat`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `rename_chat`, `delete_chat`, `restore_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `restart_chat_session`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
+| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
+| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
-`list_chats` supports agent/project filters and active/trash views. Lists and
+`list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
 until `hasMore` is false. Reading does not mark a conversation read or extend its
 retention. Pages of user messages, questions and files are also bounded by
-serialized bytes. Oversized message or question records return `truncated: true`; use
+serialized bytes. Oversized message, question, event or timeline records return `truncated: true`; use
 `read_chat_content` to recover their complete fields as JSON text chunks, passing
-`nextOffset` and `sha256` as with `read_run_content`. This snapshot includes chat
-metadata, user messages and questions; saved private answers are redacted.
-`get_chat` includes `chat.runId`: use `get_run` and `read_run_content` for assistant
+`nextOffset` and `sha256`. This snapshot includes chat
+metadata, execution state, user messages and questions; saved private answers are redacted.
+Use `read_chat_history`, `read_chat_timeline` and `read_chat_content` for assistant
 replies and execution activity. Snapshot checksums detect concurrent changes;
 ordinary list offsets should be restarted when records change while paging.
+
+A pending steer can wait for a foreground tool or subagent. Its timeline card
+includes `receivedBy` when the coding agent acknowledges delivery. A cancelled
+message with no `returnedTo` has unconfirmed delivery. Never retry that message
+with a new ID. Check `get_chat` first. The original IDs in `resolvedDeliveryIds`
+already have a decision, even if the client missed the notice. Both tools expose
+`resolve_chat_delivery({chatId, messageId, resend})` with run access. Use only
+on explicit instruction. The decision applies to everyone in the conversation.
+`false` dismisses the notice. `true` queues a fresh copy including the files and
+agent choices, leaving a paused queue paused. Questionnaire answers and plan
+approvals (`requiresPlanApproval`) can only be dismissed. Review the current plan
+and obtain fresh approval before submitting a new implementation request. Repeating the same decision returns the original `resentMessageId`
+(null for dismissal). A conflicting decision is refused.
 
 `edit_chat_message` replaces a queued message, and `delete_chat_message` withdraws
 one, or a message a failed or stopped turn returned to the caller (`returnedTo`);
@@ -219,11 +337,24 @@ while that turn still holds a message: one from before it ended, or steering or 
 answer it claimed after Stop. `resume_chat` resumes a
 stopped/failed execution under the existing recovery rules, and is refused once the
 turn's message was returned (`turnReturned`)
-([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)).
-When `canRequestNewSession` is true, `restart_chat_session` with `confirm: true`
-prepares a fresh native session with the retained history and files. The offer
-covers failed restored sessions and failed Codex lookups on enrolled native nodes
-when the controller verifies retained directory storage and no provider session was saved. Chat summaries report
+([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). When a scheduled wait's
+result arrives while the turn that registered it never ends, `waitResume` reports it;
+once that turn shows no progress for 10 minutes (60 after its engine announced
+background tasks), has no open tool or claimed input and no managed job still runs
+(`blocked`), `resume_chat_wait` stops
+it like Stop, keeps the wait's result, session and workspace, and continues with that
+result without pausing the conversation. If the saved environment is retired
+before the continuation can start, `environment_lost` reports the loss and retains
+the recorded observation. Chat tools show bounded outcome previews. Read the
+complete authorized observation through `get_chat` or `read_chat_content` when it
+requires chunking. Those conversation reads include the authorized managed-job receipt.
+They retain the wait's deadline outcome alongside any receipt recorded later.
+When a new message replaces a retired wait, the conversation history records a
+`Saved receipts for a retired wait` event. Use its event ID with
+`read_chat_content` to read the receipts under current permissions.
+[Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
+
+Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as
@@ -266,11 +397,11 @@ a UUID in `question.id`; identical retries return the retained question. After i
 none, appears in `list_chat_side_questions`. `cancel_chat_side_question` withdraws
 one that is still pending. Neither steers the reply or changes the queue. Claude denies attempted tools, but an operator’s managed-policy hooks may run before denial and can have side effects; withdrawal cannot undo effects already performed. Codex fails a question whose answer attempts a tool, but a web search enabled for the agent can still run, read-only, on OpenAI’s servers.
 
-`delete_chat` uses the apps' deletion lifecycle. Busy chats require `confirm: true`
-to stop execution and cancel messages/questions. Existing cleanup rules may
-permanently remove the workspace, history and files immediately; `restore_chat`
-works only while the retained conversation is still eligible. Deleted chats
-cannot accept messages or expose file contents through these tools.
+`delete_chat` uses the apps' deletion lifecycle: deletion is immediate and
+irreversible. Busy chats require `confirm: true` to stop execution and cancel
+messages/questions. Cleanup then permanently removes the workspace, history and
+files. Deleted chats cannot accept messages or expose file contents through these
+tools.
 
 Artifacts retain all versions, keys and groups. `list_chat_artifacts` lists their
 metadata; `read_chat_artifact` reads original bytes, including private artifacts.
@@ -284,11 +415,29 @@ it. File IDs are checked against the specified chat. These tools accept no host
 filesystem paths. Agents publish new deliverables from their current workspace
 using the existing `cairn_workspace.publish_artifact` tool.
 
+For images and videos, paste the successful publication’s `inlineMarkdown` into
+the agent reply. The syntax is `![description](artifact:<id>)`. Use the exact
+version ID in that conversation. Never embed GitHub `user-attachments` or
+private URLs. The reference grants no access. Readers of chat history through
+public MCP and `cairn_installation` can match the ID in `list_chat_artifacts`
+for the same chat and use `read_chat_artifact` with that chat and version ID
+under their existing grants. See [inline media](DELIVERABLES.md#embedding-media-in-an-agent-reply).
+
 `set_chat_artifact_visibility` shares or revokes one artifact version. Files stay
 private unless public sharing is requested explicitly. This management tool works
 across the installation; the workspace tool remains limited to its current run.
 Installation grants are rechecked with database reads and mutations, and again
 following asynchronous file reads/uploads and public-link preparation.
+
+`delete_chat_artifacts` requires `manage` on public MCP or a current installation
+grant through `cairn_installation`. Only delete files on explicit request. Pass
+`chatId` and `latestArtifactIds`, an array of 1–500 distinct UUIDs. Read every
+page of `list_chat_artifacts` and use the ID with the highest `version` for each
+selected `key`. To clear the conversation, supply every such ID. The operation
+deletes all versions of those files and revokes their public links. It returns
+`deletedArtifacts`, `deletedVersions` and `deletedBytes` (original file sizes).
+An unknown, cross-chat or superseded ID rejects the entire selection. Refresh
+the list before trying again. A new key published after selection is kept.
 
 ## Authorization
 
@@ -333,9 +482,9 @@ consent from the owner.
 
 | Scope | Operations |
 | --- | --- |
-| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `list_runs`, `preview_schedule`, `get_run`, `read_run_content`, `list_skills`, `read_skill`, `list_mcps` |
+| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
 | `manage` | `save_agent`, `update_agent`, `save_project`, `create_chat`, `create_hook_rule`, `replace_hook_rule`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
-| `run` | `send_chat_message`, `run_hook_rule`, `cancel_run` |
+| `run` | `send_chat_message`, `run_hook_rule`, `stop_chat`, `resume_chat` |
 
 `list_models` returns a coding agent's catalog as the app's picker shows it, including `connected` (also returned by `task_models`), which is false when runs need an account to be connected or resumed. Codex can also use an existing legacy host login. The apps direct owners to Connections and retain the conversation's or saved agent's selection. The catalog also includes each Codex model's `serviceTiers` (speed id, Codex's name and usage description, `limited` when some signed-in account able to run the model lacks it or cannot confirm it) and Codex's catalog `defaultServiceTier`, which Cairn does not apply. Agents (`save_agent`, `replace_agent`) and messages (`send_chat_message`, `edit_chat_message`) accept `speed`: a tier id, `standard`, or empty to inherit the agent's or conversation's speed, otherwise Standard. A message naming the coding agent of the conversation's latest turn keeps that turn's speed, as the apps show it, while an omitted model and reasoning come from the agent; an edit that omits `speed` keeps the queued one. Before each Codex turn with a faster speed, the run checks it against the model list of the Codex process running the turn; `get_run` events then include a `status` event when its outcome changes for the message: `payload.speed.applied` is `standard` when the turn runs at Standard, `payload.speed.confirmed` is `true` when both the Codex process and the account's recent catalog list the tier for the model and the turn asks for it (a request: the account's plan decides), and `payload.speed.unconfirmed` is `true` when the speed cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes), as the apps show it. Use a `serviceTiers` id from `list_models` or `standard`; Cairn sends Standard for another id, such as Codex's own `fast` alias, since Codex's list does not name it for the model, and the notice says so. A speed is rejected when the turn runs with Claude Code or OpenCode, named by the message or inherited from the queue or conversation. `replace_agent` replaces every setting: send the agent's `speed` to keep it, since an omitted or empty one runs at Standard, and a speed is rejected for a Claude Code or OpenCode agent.
 
@@ -347,6 +496,48 @@ binds each grant to that membership, so a later invitation does not inherit earl
 access. Giving or removing that access is owner-only from the web and Android apps,
 never through MCP or `cairn_installation`
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
+
+To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
+`validate_hook_rule` with `definition` including `handler: {tools: []}`, empty `steps`,
+settings and the async event body in `definition.code`. Include `ruleId` when editing. Check
+`problems` first. Only a valid program returns a `definition`. Inspect it and pass it unchanged to
+`create_hook_rule` or `replace_hook_rule`. Saving verifies syntax and targets.
+Handlers can await `cairn.ruleConversationWorking()` to skip overlaps and
+`cairn.valueEquals(name, expected)` to check a rule value after a tool call.
+Top-level `code` alone selects the legacy definition builder.
+`list_hook_rule_versions` returns source and compiled steps in pages, newest first.
+Pass `nextCursor` as `cursor` until the response omits `nextCursor`. A single
+large version can exceed the 1 MiB tool result limit because MCP returns both
+text and structured JSON. Project the page inside `execute` to retain the cursor
+and request only what you need. This function body returns names and versions.
+
+```text
+const { versions, nextCursor } = await cairn.call("list_hook_rule_versions", input)
+return { nextCursor, versions: versions.map(({ version, definition }) => ({
+  version, name: definition.name,
+})) }
+```
+
+For a large version, use `execute.input` to pass `ruleId`, the page’s starting
+`cursor` (omit on page one), `version` and an initial `offset` of zero. Return
+bounded slices so even escape-heavy strings fit. Keep the page and version
+fixed and pass each `nextOffset` back until it is null. A new version may move
+the first page. If that happens, locate the requested version again.
+
+```text
+const { ruleId, cursor, version, offset } = input
+const page = await cairn.call("list_hook_rule_versions", { ruleId, cursor })
+const saved = page.versions.find(entry => entry.version === version)
+if (!saved) throw new Error("Locate the version again")
+const text = saved.definition.code ?? JSON.stringify(saved.definition.steps)
+let end = Math.min(offset + 16000, text.length)
+if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--
+const part = text.slice(offset, end)
+return { version, offset, part, nextOffset: end < text.length ? end : null }
+```
+
+For large writes, pass source or definitions as data in `execute.input`.
+Keep the function body short and return only the fields you need.
 
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,
@@ -373,11 +564,9 @@ without changing its next scheduled occurrence. The same operations are
 available through the apps and `cairn_installation`.
 
 `get_installation_settings`, `get_installation_overview` and `list_audit` use the
-read scope. S3 storage settings and probes are no longer exposed on HTTP, public
-MCP or `cairn_installation`. Task storage limits remain available through
-`get_task_storage_limits` and `save_task_storage_limits`. Node storage policies
-retain the shared memory cache and disk reserve, without S3 cache/synchronization
-fields. `get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
+read scope. Task storage limits are available through `get_task_storage_limits`
+and `save_task_storage_limits`. Node storage policies hold the free disk reserve.
+`get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
 read or save only the installation's disconnection and shutdown deadlines.
 `mark_read` and `snooze_chat` use manage and apply to the account that
 authorized the connection. `snooze_chat` accepts
@@ -389,15 +578,15 @@ from `readAt` to `finishedAt` and then `updatedAt` when necessary.
 Execution grants without an account delegation receive a refusal for personal
 writes.
 
-A run or event too large for a page is returned as a preview with `truncated: true`
-and `totalBytes`. The stored content is unchanged. Use `read_run_content` with
-`runId` and `offset: 0` to read the full run record; also pass `eventId` to read one
+A conversation or event too large for a page is returned as a preview with `truncated: true`
+and `totalBytes`. The stored content is unchanged. Use `read_chat_content` with
+`chatId` and `offset: 0` to read the full conversation record; also pass `eventId` to read one
 event. Concatenate the returned `data` strings as JSON text. Continue with
 `nextOffset` and the first response's `sha256` until `nextOffset` is null. Offsets
 count UTF-8 bytes, and chunks never split a Unicode character. A checksum mismatch
 means the record changed; discard the accumulated chunks and restart at zero.
 This also lets clients read an individual event larger than the gateway's 8 MiB
-response ceiling without discarding its payload. Use `cairn.read_run_content` within `execute` for this fallback.
+response ceiling without discarding its payload. Use `cairn.read_chat_content` within `execute` for this fallback.
 
 Calls return text and a structured `{ result }` object for compatibility with both
 older and newer clients; the page budget allows for both copies and JSON escaping.
@@ -507,9 +696,9 @@ Automatic capacity relocation and recovery on another node are removed: existing
 environments wait for their current node or a confirmed change. See
 [environment expiration](CONVERSATION-RETENTION.md) and ADR-0083 (local conversation disks).
 
-Native nodes can report `exclusiveReservations: true` after a runtime update.
-Both public management MCP and `cairn_installation` expose the same native node
-capability and agent `exclusiveNodes` grants. Only the owner can add those grants;
+Every node, VM or native, supports exclusive reservations. Both public
+management MCP and `cairn_installation` expose the same agent `exclusiveNodes`
+grants. Only the owner can add those grants;
 installation agents retain the existing refusal for sensitive permission expansion.
 Run-scoped workspace tools (`acquire_exclusive`, `exclusive_status`,
 `renew_exclusive`, `release_exclusive`) now support matching native executions too.
@@ -520,3 +709,14 @@ and structured result share this envelope for legacy and current MCP versions.
 
 Native reservations freeze other Cairn workload cgroups and preserve storage
 suspensions. They do not release GPU allocations or stop external host applications.
+
+## Live sessions
+
+Use `manage_live_session` with the `manage` scope to list, open or stop
+sessions, issue or revoke temporary web preview links, and interact with a
+browser or disposable Android emulator outside human control. The `frame` and
+`input` operations return a bounded base64 JPEG. Beacon scopes each session to the connected
+installation. The workspace tool `live_session` appears when Beacon offers
+Live to an eligible agent. Use `browser` for the private browser and
+`nodeBrowser` only for test data on the execution node.
+See [Live permissions and inputs](LIVE.md#agents).

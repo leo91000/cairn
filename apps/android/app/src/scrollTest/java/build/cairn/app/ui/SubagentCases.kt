@@ -41,6 +41,10 @@ abstract class SubagentCases {
         compose.waitUntil(5000) {
             compose.onAllNodesWithTag("subagent-sheet").fetchSemanticsNodes().isNotEmpty()
         }
+        // The history carries the subagent's latest step only: its steps load as it opens.
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithTag("subagent-steps").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("Rechercher dans les fichiers").assertIsDisplayed()
         compose.onNodeWithText("Dernier message").assertIsDisplayed()
         capture("subagent-sheet")
@@ -90,11 +94,11 @@ abstract class SubagentCases {
     fun workingIndicatorFollowsStatusOnlyUpdates() =
         conversation(withSubagents = false) { current ->
             compose.onNodeWithTag("agent-working").assertIsDisplayed()
-            current.updateAndGet { it.copy(run = it.run!!.copy(status = "queued")) }
+            current.updateAndGet { it.copy(execution = it.execution!!.copy(status = "queued")) }
             compose.waitUntil(10000) {
                 compose.onAllNodesWithTag("agent-working").fetchSemanticsNodes().isEmpty()
             }
-            current.updateAndGet { it.copy(run = it.run!!.copy(status = "running")) }
+            current.updateAndGet { it.copy(execution = it.execution!!.copy(status = "running")) }
             compose.waitUntil(10000) {
                 compose.onAllNodesWithTag("agent-working").fetchSemanticsNodes().isNotEmpty()
             }
@@ -112,24 +116,22 @@ abstract class SubagentCases {
                     title = "Audit des webhooks",
                     agentId = MAIN_AGENT_ID,
                     agentName = "Agent principal",
-                    runId = "run",
-                    run =
-                        Run(
-                            id = "run",
+                    execution =
+                        ConversationExecution(
+                            chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             status = "running",
                             startedAt = now - 90_000,
-                            taskId = "",
                         ),
                 )
             var serial = 0L
             fun event(type: String, at: Long, payload: JsonObject) =
-                RunEvent(
+                ChatEvent(
                     id = ++serial,
                     createdAt = now - at,
                     type = type,
                     text = "",
                     payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
-                    runId = "run",
+                    chatId = chat.id,
                 )
             fun item(type: String, at: Long, body: JsonObjectBuilder.() -> Unit) =
                 event(type, at, buildJsonObject { put("item", buildJsonObject(body)) })
@@ -174,6 +176,19 @@ abstract class SubagentCases {
                     },
                 )
             val events = if (withSubagents) subagentEvents else emptyList()
+            // A subagent's steps, read when the person opens it.
+            fun steps(input: build.cairn.contracts.ReadChatActivityInput): List<ChatEvent> =
+                events.filter { event ->
+                    val parent =
+                        (event.payload?.get("item") as? JsonObject)
+                            ?.get("parent_id")
+                            ?.jsonPrimitive
+                            ?.contentOrNull
+                    event.id > input.after &&
+                        event.id < input.before &&
+                        parent != null &&
+                        parent in input.parentIds.orEmpty()
+                }
             val current = AtomicReference(chat)
             val initial = AtomicBoolean(true)
             server.dispatcher =
@@ -201,6 +216,22 @@ abstract class SubagentCases {
 
                         val body =
                             when (path) {
+                                "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/activity" -> {
+                                    val input =
+                                        wireJson.decodeFromString<
+                                            build.cairn.contracts.ReadChatActivityInput
+                                        >(
+                                            request.body.readUtf8()
+                                        )
+                                    val opened = steps(input)
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ChatActivityPage(
+                                            events = opened,
+                                            hasMore = false,
+                                            nextAfter = opened.lastOrNull()?.id ?: input.after,
+                                        )
+                                    )
+                                }
                                 "/api/account/session" -> beaconAccountFixture()
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/installations/fixture/api/agents" ->
@@ -245,11 +276,6 @@ abstract class SubagentCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -281,7 +307,6 @@ abstract class SubagentCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                             back = {},
                         )
                 }

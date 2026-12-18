@@ -9,7 +9,7 @@ import { setTimeout } from 'node:timers/promises'
 import { storageProbeCommand } from './storage-probe-command.mjs'
 
 export async function prepareLocalStorage({ api }) {
-  const policy = { memoryCacheMiB: 8, reserveMiB: 64, reservePercent: 1 }
+  const policy = { reserveMiB: 64, reservePercent: 1 }
   const storage = { owner: randomUUID(), policy }
   let generation = 0
 
@@ -23,10 +23,9 @@ export async function prepareLocalStorage({ api }) {
 
 export async function inspectLocalDisk(api, runId) {
   const status = await (await api(`/disks/${runId}/storage-status`, 'POST', {})).json()
-  assert.equal(status.mode, 'on-demand')
+  assert.equal(status.mode, 'vm-image')
   assert.ok(status.localBytes > 0, 'The environment retains its local backing')
   assert.equal(status.grantId, undefined, 'Local disks expose no remote read grant')
-  assert.equal(status.storage, 'local-ext4-v1')
   assert.equal(status.availability, 'available')
   return status
 }
@@ -108,7 +107,7 @@ export async function storageSmoke({
     try {
       await until(async () => {
         sample = await status()
-        return sample.storage === 'local-ext4-v1' && sample.availability === 'available' && !sample.paused
+        return sample.mode === 'vm-image' && sample.availability === 'available' && !sample.paused
       })
     }
     catch (error) {
@@ -127,7 +126,6 @@ export async function storageSmoke({
   await status()
   docker('exec', name, 'test', '-f', `/runner-state/disks/${runId}/data.ext4`)
   docker('exec', name, 'test', '!', '-e', `/runner-state/disks/${runId}/lazy`)
-  docker('exec', name, 'test', '!', '-e', '/dev/ublk-control')
   await finish(first)
 
   const exhausted = await start(false)

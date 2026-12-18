@@ -76,7 +76,7 @@ pub async fn report(s: &Service, bearer: &str, input: &Value) -> Result<Value> {
             let run = crate::project_workspaces::authorize_in(db, &bearer)?;
             outcome["messageId"] = crate::waits::execution_id(&run).clone();
             db.update_run_boundary(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 &json!({
                     "outcome": outcome
                 }),

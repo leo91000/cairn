@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -39,26 +41,17 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(format!("{}/api/installations/{id}/detach", relay.app.url))
-            .header("origin", &relay.app.url)
-            .header("cookie", &relay.cookie)
-            .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+        .response_json()
+        .await;
+    relay
+        .app
+        .client
+        .post(format!("{}/api/installations/{id}/detach", relay.app.url))
+        .header("origin", &relay.app.url)
+        .header("cookie", &relay.cookie)
+        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     (&mut relay.connector).await.unwrap().unwrap();
     let started = start().await;
     assert_eq!(started.status(), StatusCode::CREATED);
@@ -79,9 +72,8 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         .header("cookie", &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .json(&json!({ "code": device["userCode"] }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(
         blind_approval.status(),
         StatusCode::BAD_REQUEST,
@@ -98,10 +90,8 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         .header("cookie", &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .json(&json!({ "code": device["userCode"] }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reviewed.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let reviewed: Value = reviewed.json().await.unwrap();
     assert_eq!(reviewed["name"], "Real installation");
     assert_eq!(reviewed["fingerprint"], device["fingerprint"]);
@@ -123,9 +113,8 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
             "code": device["userCode"],
             "confirmation": reviewed["confirmation"],
         }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(
         foreign_approval.status(),
         StatusCode::NOT_FOUND,
@@ -145,26 +134,13 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
                 "confirmation": reviewed["confirmation"],
             }))
     };
-    assert_eq!(
-        approve("").send().await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        approve(session["csrf"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        approve(session["csrf"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    approve("").expect_status(StatusCode::FORBIDDEN).await;
+    approve(session["csrf"].as_str().unwrap())
+        .expect_status(StatusCode::OK)
+        .await;
+    approve(session["csrf"].as_str().unwrap())
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     let response = poll().await;
     assert_eq!(response.status(), StatusCode::OK);
     let claimed: Value = response.json().await.unwrap();
@@ -176,20 +152,15 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
     assert_eq!(poll().await.status(), StatusCode::UNAUTHORIZED);
     // A successful response can be lost before the private file is replaced.
     // After detaching, the machine must still recover with the file it owns.
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(format!("{}/api/installations/{id}/detach", relay.app.url))
-            .header("origin", &relay.app.url)
-            .header("cookie", &cookie)
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    relay
+        .app
+        .client
+        .post(format!("{}/api/installations/{id}/detach", relay.app.url))
+        .header("origin", &relay.app.url)
+        .header("cookie", &cookie)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let recovery = start().await;
     assert_eq!(
         recovery.status(),
@@ -208,30 +179,21 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         .header("cookie", &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .json(&json!({ "code": recovery["userCode"] }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(format!("{}/api/installations/device-claim", relay.app.url))
-            .header("origin", &relay.app.url)
-            .header("cookie", &cookie)
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
-            .json(&json!({
-                "code": recovery["userCode"],
-                "confirmation": reviewed["confirmation"],
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+        .response_json()
+        .await;
+    relay
+        .app
+        .client
+        .post(format!("{}/api/installations/device-claim", relay.app.url))
+        .header("origin", &relay.app.url)
+        .header("cookie", &cookie)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .json(&json!({
+            "code": recovery["userCode"],
+            "confirmation": reviewed["confirmation"],
+        }))
+        .expect_status(StatusCode::OK)
+        .await;
     let response = relay
         .app
         .post(
@@ -276,7 +238,7 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let response = relay.get("/chats").send().await.unwrap();
+            let response = relay.get("/chats").response().await;
             if response.status() == StatusCode::OK {
                 assert_eq!(response.json::<Value>().await.unwrap()[0]["id"], chat["id"]);
                 break;

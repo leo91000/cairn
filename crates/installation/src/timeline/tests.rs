@@ -16,8 +16,16 @@ async fn seeded_store(root: &std::path::Path) -> Store {
     store
         .transaction(move |db| {
             for run in seed["runs"].as_array().unwrap() {
-                let state: cairn_contracts::RunState = serde_json::from_value(run.clone())?;
-                db.admit_run(&state, None, &serde_json::json!({}), None)?;
+                let mut run = run.clone();
+                let chat_id = run["id"].as_str().unwrap().to_owned();
+                if let Some(map) = run.as_object_mut() {
+                    map.remove("id");
+                    map.remove("taskId");
+                    map.insert("chatId".into(), serde_json::Value::String(chat_id.clone()));
+                }
+                db.save_conversation_boundary(&serde_json::json!({ "id": chat_id }))?;
+                let state: cairn_contracts::ExecutionState = serde_json::from_value(run)?;
+                db.admit_run(&state, None, &serde_json::json!({}))?;
             }
             for event in seed["events"].as_array().unwrap() {
                 let run = event["runId"].as_str().unwrap();
@@ -98,7 +106,7 @@ async fn ending_many_replies_does_not_amplify_a_small_live_batch() {
     let db = Connection::open(root.path().join("manager.db")).unwrap();
     let before: i64 = db
         .query_row(
-            "SELECT max(id) FROM events WHERE run_id=?",
+            "SELECT max(id) FROM events WHERE chat_id=?",
             [CODEX],
             |row| row.get(0),
         )
@@ -109,7 +117,7 @@ async fn ending_many_replies_does_not_amplify_a_small_live_batch() {
         .unwrap();
     let after: i64 = db
         .query_row(
-            "SELECT max(id) FROM events WHERE run_id=?",
+            "SELECT max(id) FROM events WHERE chat_id=?",
             [CODEX],
             |row| row.get(0),
         )
@@ -159,8 +167,8 @@ async fn private_answer_marker_hides_live_payload_text() {
 
 #[test]
 fn unicode_change_cursor_accepts_the_same_card_id_limit_as_storage() {
-    let mut input: cairn_contracts::ReadRunTimelineInput = serde_json::from_value(
-        serde_json::json!({"runId": CODEX, "changes": {"revision": 1, "id": "é".repeat(1024), "history": "v2:test"}}),
+    let mut input: cairn_contracts::ReadChatTimelineInput = serde_json::from_value(
+        serde_json::json!({"chatId": CODEX, "changes": {"revision": 1, "id": "é".repeat(1024), "history": "v2:test"}}),
     )
     .unwrap();
     assert!(input.validate().is_ok());
@@ -243,14 +251,14 @@ async fn checkpoint_keeps_no_failure_text_and_still_folds_truncated_reasons() {
         .unwrap();
     let latest: i64 = db
         .query_row(
-            "SELECT max(id) FROM events WHERE run_id=?",
+            "SELECT max(id) FROM events WHERE chat_id=?",
             [CODEX],
             |row| row.get(0),
         )
         .unwrap();
     let state: String = db
         .query_row(
-            "SELECT state FROM timeline_state WHERE run_id=?",
+            "SELECT state FROM timeline_state WHERE chat_id=?",
             [CODEX],
             |row| row.get(0),
         )
@@ -275,7 +283,7 @@ async fn checkpoint_keeps_no_failure_text_and_still_folds_truncated_reasons() {
         .unwrap();
     let checkpoint: String = db
         .query_row(
-            "SELECT state FROM timeline_state WHERE run_id=?",
+            "SELECT state FROM timeline_state WHERE chat_id=?",
             [CODEX],
             |row| row.get(0),
         )
@@ -482,7 +490,7 @@ fn notice_code(card: &TimelineEntry) -> Option<NoticeCode> {
 
 /// The projection as stored, with the run identity normalized.
 fn stored(db: &Connection, run: &str) -> Vec<(String, i64, i64, i64, String)> {
-    db.prepare("SELECT id,position,revision,source,content FROM timeline_entries WHERE run_id=? ORDER BY position,id")
+    db.prepare("SELECT id,position,revision,source,content FROM timeline_entries WHERE chat_id=? ORDER BY position,id")
         .unwrap()
         .query_map([run], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
@@ -514,7 +522,7 @@ async fn live_batches_full_replay_and_checkpoint_restart_build_the_same_timeline
     let store = seeded_store(root.path()).await;
     let db = Connection::open(root.path().join("manager.db")).unwrap();
     let corpus = db
-        .prepare("SELECT run_id,created_at,type,text,payload FROM events ORDER BY id")
+        .prepare("SELECT chat_id,created_at,type,text,payload FROM events ORDER BY id")
         .unwrap()
         .query_map([], |row| {
             Ok((
@@ -584,12 +592,12 @@ async fn live_batches_full_replay_and_checkpoint_restart_build_the_same_timeline
     let db = Connection::open(root.path().join("manager.db")).unwrap();
     for run in [CODEX, CLAUDE, OPENCODE] {
         let events = db
-            .prepare("SELECT id,run_id,created_at,type,text,payload FROM events WHERE run_id=? ORDER BY id")
+            .prepare("SELECT id,chat_id,created_at,type,text,payload FROM events WHERE chat_id=? ORDER BY id")
             .unwrap()
             .query_map([run], |row| {
                 Ok(StoredEvent {
                     id: row.get(0)?,
-                    run_id: row.get(1)?,
+                    chat_id: row.get(1)?,
                     created_at: row.get(2)?,
                     kind: EventKind::from_adapter(&row.get::<_, String>(3)?),
                     text: row.get(4)?,
@@ -612,7 +620,7 @@ async fn live_batches_full_replay_and_checkpoint_restart_build_the_same_timeline
         assert_eq!(stored(&db, run), normalize(cards.clone()), "{run}");
         let checkpoint: String = db
             .query_row(
-                "SELECT state FROM timeline_state WHERE run_id=?",
+                "SELECT state FROM timeline_state WHERE chat_id=?",
                 [run],
                 |r| r.get(0),
             )
@@ -657,17 +665,19 @@ async fn shared_client_corpus_matches_the_server_timeline() {
     .unwrap();
     store
         .transaction(move |db| {
+            db.save_conversation_boundary(&serde_json::json!({ "id": ACTIVITY }))?;
             let mut state = db.run_state(OPENCODE)?.unwrap();
-            state.id = ACTIVITY.into();
+            state.chat_id = ACTIVITY.into();
             db.admit_run(
                 &state,
                 db.run_snapshot(OPENCODE)?.as_ref(),
                 &serde_json::json!({}),
-                None,
             )?;
             for (index, payload) in sample.into_iter().enumerate() {
                 let kind = EventKind::from_adapter(payload["type"].as_str().unwrap());
-                db.event_at(ACTIVITY, &kind, "", Some(&payload), index as i64)?;
+                let text = crate::validation::text(&payload, "text");
+                let data = payload.get("payload").unwrap_or(&payload);
+                db.event_at(ACTIVITY, &kind, text, Some(data), index as i64)?;
             }
             Ok(())
         })
@@ -678,7 +688,10 @@ async fn shared_client_corpus_matches_the_server_timeline() {
         let id = run.to_owned();
         let (events, entries) = store
             .read(move |db| {
-                let events = crate::live::ui_events(db.event_page(&id, 0, 1000)?);
+                let events = crate::live::ui_events(
+                    db.event_page(&id, 0, 1000)?,
+                    crate::live::wire::Shape::Live,
+                );
                 Ok((events, window(db, &id, 0)?))
             })
             .await
@@ -702,7 +715,7 @@ fn replay(events: &[(EventKind, &str, Value)]) -> Vec<TimelineEntry> {
         .enumerate()
         .map(|(index, (kind, text, payload))| StoredEvent {
             id: index as i64 + 1,
-            run_id: "run".into(),
+            chat_id: "run".into(),
             created_at: index as i64,
             kind: kind.clone(),
             text: (*text).to_owned(),
@@ -870,6 +883,40 @@ fn usage_limits_and_replies_repeating_a_failure_stay_in_the_run_log() {
         .find(|card| notice_code(card) == Some(NoticeCode::EngineRetry))
         .unwrap();
     assert!(!notice(retry).recovered && !notice(retry).prominent);
+}
+
+#[test]
+fn worker_and_timeline_agree_on_terminal_quota_failures() {
+    use serde_json::json;
+    let message = "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+    let error = json!({ "message": message, "codexErrorInfo": "usageLimitExceeded" });
+    for (event, expected) in [
+        (json!({ "type": "turn.failed", "error": error }), true),
+        (
+            json!({ "type": "turn.failed", "error": error, "willRetry": true }),
+            false,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": error, "runtimeDiskFailure": true }),
+            false,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": { "message": "  Usage limit reached." } }),
+            true,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": { "message": "Rate limit exceeded" } }),
+            false,
+        ),
+    ] {
+        let cards = replay(&[(EventKind::TurnFailed, "", event.clone())]);
+        let quota = cards.iter().find_map(|card| match &card.content {
+            TimelineContent::Notice { notice } => notice.quota.as_ref(),
+            _ => None,
+        });
+        assert_eq!(quota.is_some(), expected, "{event}");
+        assert_eq!(crate::run_output::exhausted(&event), expected, "{event}");
+    }
 }
 
 #[test]
@@ -1138,7 +1185,7 @@ async fn plan_delivery_flag_is_hydrated_without_changing_the_stored_card_or_priv
     assert_eq!(
         store
             .read(move |db| Ok(db.0.query_row(
-                "SELECT content FROM timeline_entries WHERE run_id=? AND source=?",
+                "SELECT content FROM timeline_entries WHERE chat_id=? AND source=?",
                 rusqlite::params![CODEX, source],
                 |row| row.get::<_, String>(0)
             )?))

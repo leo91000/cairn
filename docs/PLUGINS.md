@@ -49,7 +49,7 @@ supplies the callback that turns an approved capability call into an effect.
 ## Packages and the registry
 
 Bundled packages are embedded in the binary and always active. Installed packages
-live in `<data>/plugins/<id>/<version>/`, either uploaded from Atelier → Plugins
+live in `<data>/plugins/<id>/<version>/`, either uploaded from **Settings → Integrations → Plugins** on web or **Réglages → Plugins** on Android
 (“Install package”: the files, or the whole folder) or copied there by the owner. A
 version runs only after the owner approves it. Approval records a digest of the exact
 manifest and every Luau file, so any later edit on disk, an added module or a link
@@ -701,7 +701,7 @@ required = [ "sha" ]
 properties.sha = { type = "string", pattern = "^[0-9a-f]{40}$" }
 ```
 
-`wait_for` provides native `delay`, `at` and `run_finished` conditions. Plugins add
+`wait_for` provides native `delay`, `at`, `job_finished` and `task_finished` conditions. Plugins add
 service-specific conditions through the same `condition` handler; no host-side
 service-specific dispatch is needed. Temporal waits take no `timeoutSeconds`;
 plugin conditions require it. Agents can group a plugin condition with other
@@ -965,7 +965,7 @@ which the package does not hold. Rules can still call its tool.
 The bundled GitHub package (`plugins/github/`) is an ordinary package built on the
 [integrations](#integrations) above. An instance is a GitHub account:
 
-- **Sign-in.** Atelier → Plugins → GitHub → add an account, then “Sign in with GitHub”
+- **Sign-in.** **Settings → Integrations → Plugins → GitHub** on web or **Réglages → Plugins → GitHub** on Android → add an account, then “Sign in with GitHub”
   (the OAuth App “Cairn installations”, scopes `repo`, `workflow`, `read:org`), or
   paste a token: a fine-grained token limits agents to the repositories and
   permissions chosen on GitHub. The form checks the account, warns when an OAuth
@@ -989,59 +989,174 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   address. Large repositories need the folder: a recursive listing over 1 MB is
   reported as partial.
 
-- **Hooks for rules.** “Repositories rules watch” (chosen among the account's most
-  recently pushed repositories, at most 40 are polled) and “Notifications for rules”
-  turn GitHub activity into [hooks](HOOK-RULES.md). GitHub pushes only to webhooks
-  Cairn cannot receive, so one durable timer per account polls each repository's Events
-  API and its latest workflow runs, and the notifications, each on its own schedule:
-  a refused or slowed run listing only delays itself. A tick polls what is due, earliest
-  first, and leaves the rest for a second later: no poll starts after 10 seconds into the
-  handler and delivery stops after 15, or after 80 of the
-  99 host calls a handler may make, so a large backlog is delivered over several ticks
-  rather than cutting a handler short. GitHub lists runs by creation, so a run still
-  going when newer ones push it off the page of 20 is remembered and asked for alone,
-  five a minute in turn, until it ends; the notifications timer reads `/notifications`,
-  read ones included, so a review request read on a phone within the minute still fires;
-  it reads the 50 latest threads, so beyond 50 updated between two polls (after a long
-  back-off, say) the older ones are not delivered.
-  Each polls every minute or as `X-Poll-Interval` asks. Requests carry the previous `ETag` or `Last-Modified`, so a quiet repository
-  answers 304 and spends no rate limit; 403 and 429 back off. The first poll only
-  records where to start: nothing before the watch began becomes a hook. A repository
-  removed from the watch, or notifications turned off, forgets its position, so watching
-  again does not replay what happened meanwhile. A worker restart cancels and replaces
-  its timer. When more than a page (30) of new events
-  arrived since the last poll, it reads up to two more pages. When Cairn cannot take an
-  event (a full hook queue, a store error), a poller stops at the first event not
-  delivered and reads from there again 15 seconds later; an invalid payload is skipped.
-  Extra event pages are all read before any event is delivered: a page that fails, or
-  paging past ten seconds, leaves the position unchanged for the next poll. The next tick
-  is scheduled before any poll runs, so an error never ends the chain, and a refused
-  timer fails the handler visibly. 401 and 404 answers wait an hour; a rate-limited 403
-  waits for `retry-after` or `x-ratelimit-reset`, and with fewer than 1000 requests left
-  in the token's hour every poll waits for the reset, keeping the rest for agents' `git`,
-  `gh` and CI waits. `pull-request-closed` asks GitHub for
-  the pull request when the event omits whether it was merged, and leaves `merged` out
-  when GitHub cannot say. Only the first 40 watched repositories
-  are polled. The Events API reports with a delay of 30 seconds to several hours and
-  keeps 300 events; rules see what it shows, and an event that appears only after a newer
-  one was read is not delivered.
+- **Hooks for rules.** Select up to 40 repositories in “Repositories rules watch”.
+  Open the GitHub account dashboard in Cairn and retrieve each repository's webhook
+  URL and signing secret. A repository admin adds the URL with JSON content, the
+  secret, and the individual events in GitHub settings. The dashboard confirms
+  that Cairn received a signed delivery. Select each event relevant to your rules
+  from the table. To also accelerate CI waits, subscribe to `workflow_run`,
+  `check_run`, `check_suite`, `status`, and `pull_request`.
+  These names match [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads).
 
-  | Hook | From |
+  “Notifications for rules” separately reads the 50 newest `/notifications` threads,
+  including read threads. Conditional requests run each minute or as `X-Poll-Interval`
+  requests. The first read establishes the starting point. The 50-thread window bounds
+  catch-up between polls. A stopped watch forgets its cursor.
+
+  Beacon acknowledges an authenticated event after saving its encrypted, bounded
+  payload. It forwards through the authenticated installation tunnel and deletes the
+  payload after the installation accepts it. Deliveries pending more than 24 hours
+  expire. GitHub records deliveries that failed to reach Beacon. A repository admin
+  can replay them from the webhook's Recent Deliveries page. Cairn deduplicates replayed
+  delivery IDs and workflow runs by run and attempt. A completed-workflow hook
+  requires the connected GitHub account to be able to read that workflow run.
+
+  | Hook | GitHub event |
   | --- | --- |
-  | `pushed` | `PushEvent`: ref, branch or tag, before/head, up to 20 commits |
-  | `branch-created`, `branch-deleted`, `tag-created`, `tag-deleted` | `CreateEvent`, `DeleteEvent` |
-  | `pull-request-opened`, `pull-request-closed` (`merged`), `pull-request-reopened` | `PullRequestEvent` |
-  | `pull-request-reviewed`, `pull-request-review-comment` | review and review comment events |
-  | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled`, `issue-commented` | `IssuesEvent`, `IssueCommentEvent` (`isPullRequest`) |
-  | `commit-commented`, `release-published`, `starred`, `forked` | the matching events |
-  | `workflow-run-completed` | completed runs: conclusion, branch, head SHA, pull requests |
-  | `notification` | every notification: review requests, mentions, assignments, CI and followed threads (`reason` says which; `type`, `number`, `url`) |
+  | `pushed` | `push` |
+  | `branch-created`, `tag-created` | `create` |
+  | `branch-deleted`, `tag-deleted` | `delete` |
+  | `pull-request-opened`, `pull-request-closed`, `pull-request-reopened` | `pull_request` |
+  | `pull-request-synchronized` | `pull_request`, action `synchronize` |
+  | `pull-request-base-changed` | `pull_request`, action `edited` with a new base branch |
+  | `pull-request-reviewed`, `pull-request-review-comment` | `pull_request_review`, `pull_request_review_comment` |
+  | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled` | `issues` |
+  | `issue-commented` | `issue_comment` |
+  | `commit-commented`, `release-published`, `starred`, `forked` | `commit_comment`, `release`, `star`, `fork` |
+  | `workflow-run-completed` | `workflow_run`, action `completed` |
+  | `notification` | Personal notifications from `/notifications` |
 
   Every payload names `repository` (`owner/name`) and, but for notifications and a
   workflow run whose actor GitHub omits, the `actorLogin`. Resources are `repository` (listed from the account, resolved with
   GET `/repos`) and `person` (a login, searched and resolved through GitHub), so a
   hook can be restricted to repositories and `authorIn` can name people. Bodies are
   cut at 4000 bytes, on a character boundary.
+
+  Pull request payloads carry `headSha` and `baseSha` as GitHub sent them. GitHub
+  does not update a pull request's recorded base commit when only its target branch
+  moves; read the pull request for the current pair. Beacon keeps no description for
+  a branch update or retargeting, and forwards other edits only as CI hints.
+
+- **Pull request reads.** `github_pull_request` (`repository`, `number`) and
+  `github_open_pull_requests` (`repository`, optional `base`/`head` branch names and
+  `limit`, default 50, at most 100, read by pages of 50 and newest updated first, with
+  `truncated` when more exist and `unreadable` counting pull requests GitHub withheld,
+  such as a SAML-protected one) read through GitHub's GraphQL API with the instance's
+  token. Each pull request has `repository`, `number`, `title`, `url`, `state`
+  (`open`, `closed` or `merged`), `draft`, `authorLogin`, `base`, `head`, `baseSha`
+  (the base branch's current commit), `headSha`, `headRepository`, `mergeable`
+  (`mergeable`, `conflicting`, or `unknown` while GitHub compares) and `conflicting`,
+  true only for an open pull request GitHub reports in conflict. Their `repository`
+  input is a `repository` resource: a grant restricted to repositories refuses other
+  ones before GitHub is asked. A rate limit or an unavailable GitHub answers
+  `retryAfter`, which rules retry; a missing or unreadable repository or pull request
+  fails.
+
+### Resolving pull request conflicts
+
+GitHub reports no event when a pull request becomes conflicting. Rules detect it
+from the native events instead, without AI and without polling. The GitHub package
+ships this configuration as the rule template **Resolve pull request conflicts**
+(`pull-request-conflicts`): install it from the rules list on web or Android, or with
+`install_hook_rule_template` through the public MCP or `cairn_installation`. Its
+parameters are the agent, the people whose pull requests are resolved and the seconds
+to wait while GitHub compares (default 10). The agent needs, on the instance, the
+hooks `pull-request-opened`, `pull-request-reopened`, `pull-request-synchronized`,
+`pull-request-base-changed` and `pushed` and both pull request reads, restricted to
+the repositories concerned. Those repositories are watched, and their webhooks send
+`pull_request` and `push`. It creates five ordinary rules:
+
+- One per pull request hook, for pull requests whose event names a chosen author,
+  reads the pull request, reads it once more after the wait while it is `unknown`,
+  and acts on a confirmed conflict only.
+- A `pushed` rule lists up to 100 open pull requests whose `base` is the pushed
+  `branch`, so a push on the target branch finds them even if their own branch did not
+  move. A loop cannot wait: the rule lists again once after the wait when one of them
+  is `unknown`, then loops. Beyond 100 open pull requests on one branch, the least
+  recently updated ones are left to their own next event (`truncated` in its history).
+  It runs for every branch push, so its triggering cap is the maximum, 600 an hour; a
+  busier repository suspends it until its creator or the owner lifts the budget.
+- Each action starts or steers the conversation keyed by pull request, once per pair
+  of commits ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)), when
+  the pull request is open, conflicting and opened by one of the chosen people:
+
+```json
+{
+  "type": "startAgent",
+  "agentId": "<agent>",
+  "prompt": { "type": "template", "text": "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Seen at head {{pr.headSha}}, base {{pr.baseSha}}: check the current state first, as a later message may already supersede these commits." },
+  "key": { "type": "template", "text": "github:{{pr.repository}}#{{pr.number}}" },
+  "author": { "type": "formula", "expression": "pr.authorLogin" },
+  "ifBound": "steer",
+  "deduplicationKey": { "type": "template", "text": "{{pr.headSha}}:{{pr.baseSha}}" }
+}
+```
+
+Here `pr` is the pull request read (`steps.read`), or the loop's item over
+`steps.list.pullRequests`. `crates/installation/tests/github_pr_conflicts.rs` installs
+the template and replays representative GitHub deliveries
+(`crates/beacon/tests/fixtures/github/pull-request-conflicts.json`) through it. A
+merged, closed, mergeable or still unknown pull request starts nothing. A paused
+conversation, or one whose last turn failed, is held: it receives nothing and the loop
+goes on, and the same pair reaches it with a later event once a person resumes it.
+Each new pair of a conflicting pull request counts against the hourly conversation
+cap (30 in the template, at most 100): raise it for repositories where more pull
+requests stay in conflict across pushes. GitHub may keep comparing longer than the
+wait; the pull request is then left alone until its next event. The decision
+trusts the state GitHub reports when it is read: should GitHub still report the
+previous comparison just after a push to the target branch, a new conflict waits for
+the pull request's next event or the next push. Each waiting
+triggering counts against the 20 a rule keeps waiting: when more than 20 pull
+requests are updated within one wait, the next ones fail and are checked again on
+their next event or push to their target branch. Conversation keys belong to the
+person who installs the template, as for every rule: two people who install it each
+have their own conversation per pull request. A pull request from a fork the agent
+cannot push to reaches it like any other: add a condition on `headRepository` to
+keep only those of the repository itself. Overlapping triggerings deliver each pair
+once but not necessarily in commit order, so the prompt asks the agent to check the
+current state first. The webhook template adds no periodic scan: it detects existing
+conflicts on the next push to the target branch or event on the pull request itself.
+
+#### Scan the connected account's pull requests on a schedule
+
+Use a Clock rule when repository webhooks are unavailable. Grant both
+`github_my_pull_request_conflicts` and `github_confirm_pull_request_conflict` to the
+execution agent. Both tools require account-level grants and are limited to the
+connected account's own pull requests. The scan takes
+`owners`, a list of the organizations or users whose repositories to include. It
+reads pages of the account's own open pull requests and returns candidates with
+both branch commits. Closed pull requests, archived repositories, and missing branches cannot
+dispatch work. The result also reports the effective `viewer` login, how many active
+pull requests were `checked`, an `unknown` count while GitHub computes mergeability,
+and `unreadable` for pull requests with incomplete data. A changed head or a test
+merge whose parents differ from the live tips contributes to `unknown`. These
+pull requests are included as candidates for direct confirmation. Each batch stops
+between complete pages at its candidate, page or time limit. When `truncated` is true, `nextCursor` continues
+from that point, including when a later page was deferred by GitHub.
+
+For a half-hourly scan, use `*/30 * * * *`, call the tool with an explicit `limit`,
+check `viewer`, and inspect completeness (`truncated` and `unreadable`). With
+two ticks per hour and a limit of 20, allow at least 40 conversation actions an
+hour for two complete batches. For each returned pull request,
+call `github_confirm_pull_request_conflict` with the repository, number, author and
+both commits. It reads the pull request directly from GitHub and returns `confirmed`
+only for an open pull request reported in conflict with both refs at the expected
+commits before and after the direct request. GitHub compares asynchronously, and
+the repair agent verifies the actual conflict before mutating the branch.
+Pending comparisons and deferred
+confirmations stay in rule history and remain eligible on the next scan of that
+page. Account-wide GitHub throttling uses the rule engine's backoff, holds the
+remaining batch, and persists the cooldown for subsequent scheduled reads on the
+same connection. Repeated limits without a provider deadline increase the
+fallback cooldown up to one hour. Start or steer the keyed conversation only on
+confirmation.
+Remember `event.id` as the active scan before reading. Store `nextCursor`
+after processing the batch only if that event is still the active scan. A retried
+triggering that resumes after a later tick then cannot overwrite newer progress.
+Pass the stored cursor as `cursor` on the next run. An empty cursor starts a new
+scan. The agent should re-read the pull request before updating
+the branch. To verify coverage without starting an agent, use a Clock rule with
+only the scan tool call and select **Run now**.
 
 Plugin HTTP follows no redirects: a repository renamed or transferred on GitHub answers
 with a redirect, which the package reports as unavailable. Register the project again
@@ -1052,7 +1167,7 @@ with its new name.
 The bundled Discord package (`plugins/discord/`) is an ordinary package: a bot is
 an instance with a credential, its Gateway session is Luau over `socket` and
 `inbound`, and its setup, panel and test are its `form`, `view` and `test` handlers.
-Atelier → Plugins → Discord shows each bot like any delegating instance: status and
+**Settings → Integrations → Plugins → Discord** on web or **Réglages → Plugins → Discord** on Android shows each bot like any delegating instance: status and
 who it is signed in as, allowed people and requests, answering agent, hourly usage,
 recent activity, what its agent can do, and its panel (server, channel, mode).
 
@@ -1435,7 +1550,7 @@ contributions do not filter the listing.
   refused, whatever the conversation; it never reads through the grants of the agent
   it would write a rule for.
 
-Transport (`socket`) and durable `timer` handlers can emit declared hooks:
+Transport (`socket`) and durable `timer` handlers can emit declared hooks. The bundled GitHub `provider-webhook` handler can also emit its declared hooks after Beacon verification:
 
 ```luau
 local queued = cairn.hooks.emit({
