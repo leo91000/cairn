@@ -1,11 +1,17 @@
 package build.cairn.app.ui
 
+import android.graphics.BitmapFactory
 import android.util.Base64
+import android.util.Xml
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
@@ -15,14 +21,28 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.center
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
+import org.xmlpull.v1.XmlPullParser
 
 internal data class TablePreview(
     val rows: List<List<String>>,
@@ -113,54 +133,166 @@ internal fun DelimitedTable(table: TablePreview) {
         )
 }
 
+// A WebView fills the viewport, but its centered image may be much smaller.
+// GIFs retain their intrinsic CSS size. SVGs scale to fit and need only a ratio.
+internal data class EmbeddedImage(val html: String, val aspect: Float?, val cssWidth: Float? = null)
+
+internal fun embeddedImage(bytes: ByteArray, mediaType: String): EmbeddedImage {
+    val html = imageDocument(bytes, mediaType)
+    if (mediaType == "image/gif") {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return EmbeddedImage(html, null)
+        val width = bounds.outWidth.toFloat()
+        return EmbeddedImage(html, width / bounds.outHeight, width)
+    }
+
+    return EmbeddedImage(html, svgAspect(bytes))
+}
+
+private fun svgAspect(bytes: ByteArray): Float? {
+    // Read only root geometry. The WebView still receives the original bytes as an image.
+    val root = Xml.newPullParser()
+    try {
+        root.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        root.setInput(bytes.inputStream(), null)
+        if (root.nextTag() != XmlPullParser.START_TAG || root.name != "svg") return null
+    } catch (_: org.xmlpull.v1.XmlPullParserException) {
+        return null
+    } catch (_: java.io.IOException) {
+        return null
+    }
+
+    // SVG absolute lengths use CSS pixels, independent of the screen density.
+    fun dimension(name: String): Float? {
+        val value = root.getAttributeValue(null, name)?.trim() ?: return null
+        val unit = value.takeLastWhile { it.isLetter() }
+        val pixelsPerUnit =
+            when (unit.lowercase()) {
+                "",
+                "px" -> 1f
+                "in" -> 96f
+                "cm" -> 96f / 2.54f
+                "mm" -> 96f / 25.4f
+                "q" -> 96f / 101.6f
+                "pt" -> 96f / 72f
+                "pc" -> 16f
+                else -> return null
+            }
+        val length = value.dropLast(unit.length).toFloatOrNull() ?: return null
+        return length * pixelsPerUnit
+    }
+
+    fun ratio(width: Float?, height: Float?): Float? {
+        if (width == null || height == null || width <= 0 || height <= 0) return null
+        return (width / height).takeIf { it.isFinite() && it > 0 }
+    }
+    ratio(dimension("width"), dimension("height"))?.let {
+        return it
+    }
+    // A responsive SVG with no preserved aspect stretches to the viewport.
+    val preserve = root.getAttributeValue(null, "preserveAspectRatio")
+    if (preserve?.trim()?.split(Regex("\\s+"))?.contains("none") == true) return null
+
+    val viewBox =
+        root.getAttributeValue(null, "viewBox")?.trim()?.split(Regex("[,\\s]+"), limit = 5)
+    if (viewBox?.size != 4) return null
+    return ratio(viewBox[2].toFloatOrNull(), viewBox[3].toFloatOrNull())
+}
+
 /** Displays SVG or animated GIF bytes as an image, without interpreting them as HTML. */
 internal fun imageDocument(bytes: ByteArray, mediaType: String): String {
     require(mediaType in listOf("image/svg+xml", "image/gif"))
     val data = Base64.encodeToString(bytes, Base64.NO_WRAP)
+    val fit =
+        if (mediaType == "image/svg+xml") "width:100%;height:100vh;object-fit:contain"
+        else "max-width:100%;max-height:100vh"
     return "<!doctype html><meta name=\"viewport\" content=\"width=device-width\">" +
         "<body style=\"margin:0;display:grid;place-items:center;min-height:100vh\">" +
-        "<img alt=\"\" style=\"max-width:100%;max-height:100vh\" src=\"data:$mediaType;base64,$data\">"
+        "<img alt=\"\" style=\"$fit\" src=\"data:$mediaType;base64,$data\">"
+}
+
+// Keep each text layout small, including when a minifier emits a single long line.
+internal fun htmlSourceChunks(text: String): List<String> = buildList {
+    var start = 0
+    while (start < text.length) {
+        var end = minOf(start + 4096, text.length)
+        if (end < text.length && text[end - 1].isHighSurrogate()) end--
+        add(text.substring(start, end))
+        start = end
+    }
 }
 
 /** Renders untrusted HTML without JavaScript, network, file or content access. */
 @Composable
-internal fun InertWebPage(html: String, description: String, modifier: Modifier = Modifier) {
+internal fun InertWebPage(
+    html: String,
+    description: String,
+    onInterrupted: () -> Unit = {},
+    layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
+) {
     key(html) {
-        AndroidView(
-            factory = { context ->
-                WebView(context).apply {
-                    // WRAP_CONTENT makes WebView use a zero CSS viewport height, collapsing
-                    // vh-sized images.
-                    layoutParams =
-                        ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                    contentDescription = description
-                    settings.javaScriptEnabled = false
-                    settings.blockNetworkLoads = true
-                    settings.allowFileAccess = false
-                    settings.allowContentAccess = false
-                    webViewClient =
-                        object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView,
-                                request: WebResourceRequest,
-                            ) = true
+        val notifyInterruption by rememberUpdatedState(onInterrupted)
+        var interrupted by remember { mutableStateOf(false) }
+        if (interrupted) {
+            Column(
+                Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text("Aperçu interrompu", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = { interrupted = false }) { Text("Réessayer") }
+            }
+        } else
+            layout { modifier ->
+                AndroidView(
+                    factory = { context ->
+                        WebView(context).apply {
+                            // WRAP_CONTENT makes WebView use a zero CSS viewport height, collapsing
+                            // vh-sized images.
+                            layoutParams =
+                                ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                            contentDescription = description
+                            settings.javaScriptEnabled = false
+                            settings.blockNetworkLoads = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            webViewClient =
+                                object : WebViewClient() {
+                                    // Every WebView sharing the dead renderer must acknowledge the
+                                    // loss. Removing AndroidView triggers onRelease, never reuse
+                                    // it.
+                                    override fun onRenderProcessGone(
+                                        view: WebView,
+                                        detail: RenderProcessGoneDetail,
+                                    ): Boolean {
+                                        interrupted = true
+                                        notifyInterruption()
+                                        return true
+                                    }
 
-                            override fun shouldInterceptRequest(
-                                view: WebView,
-                                request: WebResourceRequest,
-                            ): WebResourceResponse? =
-                                if (request.url.scheme == "data") null
-                                else WebResourceResponse("text/plain", "utf-8", null)
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView,
+                                        request: WebResourceRequest,
+                                    ) = true
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView,
+                                        request: WebResourceRequest,
+                                    ): WebResourceResponse? =
+                                        if (request.url.scheme == "data") null
+                                        else WebResourceResponse("text/plain", "utf-8", null)
+                                }
+                            loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                         }
-                    loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
-                }
-            },
-            onRelease = { it.destroy() },
-            modifier = modifier.fillMaxSize(),
-        )
+                    },
+                    onRelease = { it.destroy() },
+                    modifier = modifier.fillMaxSize(),
+                )
+            }
     }
 }
 
@@ -169,36 +301,117 @@ internal fun InertWebPage(html: String, description: String, modifier: Modifier 
 internal fun ZoomableImage(
     active: Boolean,
     zoomChanged: (Boolean) -> Unit,
+    aspect: Float? = null,
+    actions: ImageActions? = null,
+    cssWidth: Float? = null,
     content: @Composable (Modifier) -> Unit,
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
-    val transform = rememberTransformableState { zoom, pan, _ ->
-        scale = (scale * zoom).coerceIn(1f, 6f)
-        offset = if (scale == 1f) Offset.Zero else offset + pan
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current.density
+
+    fun fittedSize(size: Size): Size {
+        // With no intrinsic ratio, object-fit: contain uses the entire viewport.
+        if (aspect == null) return size
+        val width = minOf(size.width, size.height * aspect, cssWidth?.times(density) ?: size.width)
+        return Size(width, width / aspect)
+    }
+
+    fun adjust(target: Float, focus: Offset = Offset.Unspecified, pan: Offset = Offset.Zero) {
+        val next = target.coerceIn(1f, 8f)
+        val size = viewport.toSize()
+        val anchor = if (focus.isSpecified) focus - size.center else Offset.Zero
+        val shifted = anchor + (offset - anchor) * (next / scale) + pan
+        val fitted = fittedSize(size)
+        val maxX = ((fitted.width * next - size.width) / 2).coerceAtLeast(0f)
+        val maxY = ((fitted.height * next - size.height) / 2).coerceAtLeast(0f)
+        offset = Offset(shifted.x.coerceIn(-maxX, maxX), shifted.y.coerceIn(-maxY, maxY))
+        scale = next
+    }
+
+    val transform = rememberTransformableState { centroid, zoom, pan, _ ->
+        adjust(scale * zoom, centroid, pan)
     }
     LaunchedEffect(active, scale) { if (active) zoomChanged(scale > 1f) }
-    LaunchedEffect(active) {
-        if (!active) {
-            scale = 1f
-            offset = Offset.Zero
-        }
-    }
+    LaunchedEffect(active) { if (!active) adjust(1f) }
     DisposableEffect(Unit) { onDispose { zoomChanged(false) } }
-    Box(Modifier.fillMaxSize()) {
-        content(
-            Modifier.fillMaxSize().graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-                translationX = offset.x
-                translationY = offset.y
-            }
-        )
-        // An overlay receives gestures before the embedded WebView can consume them.
+
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
-            Modifier.matchParentSize()
-                .testTag("artifact-image-gestures")
-                .transformable(transform, canPan = { scale > 1f })
-        )
+            Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged {
+                if (it.width == 0 || it.height == 0) return@onSizeChanged
+                val before = fittedSize(viewport.toSize())
+                val after = fittedSize(it.toSize())
+                if (before.width > 0 && before.height > 0) {
+                    offset =
+                        Offset(
+                            offset.x * after.width / before.width,
+                            offset.y * after.height / before.height,
+                        )
+                }
+                viewport = it
+                adjust(scale)
+            }
+        ) {
+            content(
+                Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                }
+            )
+            // Keep gestures above embedded image WebViews. Never dismiss mid-pinch.
+            val tap by rememberUpdatedState(actions?.toggle)
+            val close by rememberUpdatedState(actions?.dismiss)
+            Box(
+                Modifier.matchParentSize()
+                    .testTag("artifact-image-gestures")
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { tap?.invoke() },
+                            onDoubleTap = { adjust(if (scale > 1f) 1f else 2.5f, it) },
+                        )
+                    }
+                    .transformable(transform, canPan = { scale > 1f })
+                    .pointerInput(scale == 1f && actions != null) {
+                        if (scale != 1f || close == null) return@pointerInput
+                        // Observe a single downward swipe without stealing vertical pinches.
+                        awaitEachGesture {
+                            val down =
+                                awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Final,
+                                )
+                            var drag = Offset.Zero
+                            do {
+                                // The pager moves this page while dragging. Observe its decision
+                                // and measure physical movement in each event's coordinate space.
+                                val event = awaitPointerEvent(PointerEventPass.Final)
+                                val finger = event.changes.singleOrNull() ?: break
+                                if (finger.id != down.id || (finger.pressed && finger.isConsumed))
+                                    break
+                                drag += finger.position - finger.previousPosition
+                                if (!finger.pressed) {
+                                    if (
+                                        drag.y > 96.dp.toPx() &&
+                                            drag.y > kotlin.math.abs(drag.x) * 1.4f
+                                    )
+                                        close?.invoke()
+                                    break
+                                }
+                            } while (true)
+                        }
+                    }
+            )
+        }
+        if (actions?.immersive != true)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ActionIcon("Réduire", CairnIcons.ZoomOut, scale > 1f) { adjust(scale / 1.5f) }
+                Text("${(scale * 100).roundToInt()} %", style = MaterialTheme.typography.labelLarge)
+                ActionIcon("Agrandir", CairnIcons.ZoomIn, scale < 8f) { adjust(scale * 1.5f) }
+                ActionIcon("Ajuster à l’écran", CairnIcons.Fit) { adjust(1f) }
+            }
     }
 }

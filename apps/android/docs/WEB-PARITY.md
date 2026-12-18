@@ -1,5 +1,33 @@
 # Android 0.6.0 / web parity
 
+## Lecteur des fichiers de conversation
+
+Une image, une vidéo, un enregistrement audio, un PDF, une page HTML, un
+tableau, un document Markdown, du code ou un fichier à télécharger s’ouvre
+au centre de l’écran. La grille permet de retrouver un fichier et le bandeau
+inférieur de changer de fichier sans retourner dans la conversation. La grille
+Android du lecteur suit la sélection et l’ordre du panneau de départ. Le web
+regroupe les dernières versions et garde le sélecteur de versions dans le lecteur.
+
+Sur une image, pincer ou toucher deux fois agrandit la zone visée. Un doigt
+déplace ensuite l’image. À l’échelle initiale, le balayage horizontal change de
+fichier et le balayage vers le bas ferme le lecteur. Un toucher masque ou
+rétablit les commandes. Le web propose aussi la molette, les flèches du clavier,
++ et −, et la touche 0 pour ajuster. Android utilise les mêmes gestes de zoom
+pour la page PDF. Le web garde les commandes de zoom de PDF.js.
+
+Les aperçus HTML restent sans script ni accès au réseau. Sur Android, si le
+processus de rendu est arrêté, le lecteur propose de réessayer et laisse
+la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
+sur Android ou de 512 Ko sur le web se téléchargent pour une lecture complète.
+La vue source HTML permet de copier le texte original. Sur Android, au-delà
+de 320 000 unités UTF-16, le lecteur propose d’enregistrer le fichier pour
+éviter de dépasser les limites du presse-papiers.
+
+Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
+déjà les versions et les octets via `list_chat_artifacts` et
+`read_chat_artifact`. Le partage et la suppression conservent leurs droits.
+
 ## Fork de conversation
 
 Sous chaque message, **Copier le message** copie le texte et **Forker à
@@ -930,11 +958,15 @@ diagnostics list keeps its reasons, gains the stale-runner one and dates offline
 machines with the same server-time reference when one exists (an online machine,
 or a runner contact that changed while watched), and with the device clock
 otherwise. Free slots and slot totals follow the runtime pool, as placement does.
-Platform difference: web lists machines as compact rows and opens a side panel
-(Overview, Access, Storage, Settings) whose existing editors and confirmations are
-unchanged; Android uses compact Material cards with the health pill, reason and
-slot availability, and expands each card to show capacity, access, diagnostics
-and settings. The existing editors and confirmations are unchanged. Health is derived from the existing `list_nodes` inventory,
+Both lists show the runtime, agent identities and the reported RAM and disk
+usage as percentages with meters, including on phones. Offline machines and
+silent runners show their last measurements only in the details, marked as
+historical. Web rows reflow below the table heading breakpoint and open a side
+panel (Overview, Access, Storage, Settings). On Android, tapping a machine card
+expands it in place. Configure and Storage come first, followed by shared
+budgets, access and diagnostics, with revocation in Administration. The fleet
+summary switches to one metric per line when text needs more room.
+Health is derived from the existing `list_nodes` inventory,
 already returned by public MCP and `cairn_installation`; no capability, grant or
 command changes.
 

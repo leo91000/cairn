@@ -460,7 +460,7 @@ pub(super) fn describe(state: &Path) -> Result<serde_json::Value> {
 
 /// This node owns project IDs on its dedicated state filesystem. No automatic
 /// remount, quota activation or filesystem conversion is performed here.
-pub(super) fn require(state: &Path) -> Result<()> {
+pub(super) fn require(state: &Path) -> Result<File> {
     let pool = super::workspace::data_root(state);
     let file = open(&pool)?;
     let metadata = file.metadata()?;
@@ -514,7 +514,7 @@ pub(super) fn require(state: &Path) -> Result<()> {
             "Mount the native-data filesystem with enforced project quotas (-o prjquota) before starting this node; see docs/NATIVE-NODES.md.",
         ));
     }
-    Ok(())
+    Ok(file)
 }
 
 fn open(path: &Path) -> Result<File> {

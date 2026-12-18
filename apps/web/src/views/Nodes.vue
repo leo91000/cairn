@@ -43,7 +43,10 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
 import {
+  CircleAlert,
+  Layers,
   Plus,
+  Server,
   Settings2,
 } from '../icons'
 
@@ -465,9 +468,9 @@ function revoke() {
 </script>
 
 <template>
-  <div class="@container mx-auto max-w-240 px-8 py-8 phone:px-4">
+  <div class="@container mx-auto max-w-240 px-8 py-8 phone:px-1 phone:py-4">
     <header class="page-heading mb-6 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
-      <div class="min-w-0">
+      <div class="min-w-0 phone:flex-1!">
         <h1>Nodes</h1>
         <p class="mt-2 text-[13px] text-muted phone:hidden">
           Machines that run your agents’ conversations.
@@ -484,29 +487,37 @@ function revoke() {
     </header>
     <section v-if="loaded" aria-label="Fleet summary">
       <dl class="mb-5 grid grid-cols-3 gap-3 phone:gap-2">
-        <div class="rounded-xl border border-line bg-surface flex flex-col-reverse px-4 py-3 phone:px-3">
+        <div class="rounded-xl border border-line bg-surface flex flex-col-reverse justify-end px-4 py-3 phone:px-2.5">
           <dt class="text-xs text-muted">
             connected
           </dt>
-          <dd class="font-heading text-xl font-bold tabular-nums">
+          <dd class="font-heading text-2xl font-bold tabular-nums phone:text-xl">
             {{ summary.connected }}<span class="text-sm font-normal text-muted"> / {{ summary.machines }}</span>
           </dd>
+          <Icon :name="Server" :size="17" class="mb-1.5 text-accent" />
         </div>
-        <div class="rounded-xl border border-line bg-surface flex flex-col-reverse px-4 py-3 phone:px-3">
+        <div class="rounded-xl border border-line bg-surface flex flex-col-reverse justify-end px-4 py-3 phone:px-2.5">
           <dt class="text-xs text-muted">
             slots in use
           </dt>
-          <dd class="font-heading text-xl font-bold tabular-nums">
+          <dd class="font-heading text-2xl font-bold tabular-nums phone:text-xl">
             {{ summary.usedSlots }}<span class="text-sm font-normal text-muted"> / {{ summary.totalSlots }}</span>
           </dd>
+          <Icon :name="Layers" :size="17" class="mb-1.5 text-accent" />
         </div>
-        <div class="rounded-xl border bg-surface flex flex-col-reverse px-4 py-3 phone:px-3" :class="summary.attention ? 'border-coral/40' : 'border-line'">
+        <div class="rounded-xl border bg-surface flex flex-col-reverse justify-end px-4 py-3 phone:px-2.5" :class="summary.attention ? 'border-coral/40' : 'border-line'">
           <dt class="text-xs text-muted">
             {{ summary.attention === 1 ? 'needs attention' : 'need attention' }}
           </dt>
-          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-danger': summary.attention }">
+          <dd class="font-heading text-2xl font-bold tabular-nums phone:text-xl" :class="{ 'text-danger': summary.attention }">
             {{ summary.attention }}
           </dd>
+          <Icon
+            :name="CircleAlert"
+            :size="17"
+            class="mb-1.5"
+            :class="summary.attention ? 'text-danger' : 'text-muted'"
+          />
         </div>
       </dl>
     </section>

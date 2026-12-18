@@ -201,6 +201,34 @@ def fixture_pool_pressure(state, api, run, *, timeout=60):
             api('/node-budget', budget)
 
 
+class FixturePool:
+    """Save each mount's writeback share, even across a forced controller stop."""
+
+    def __init__(self, path, devices=Path('/sys/dev/block')):
+        self.path = path
+        self.devices = devices
+        self.mounted = False
+        self.settings = {}
+
+    def mount(self, image):
+        command('mount', '-o', 'loop,prjquota', str(image), str(self.path))
+        self.mounted = True
+        device = self.path.stat().st_dev
+        assert os.major(device) == 7 and self.path.is_mount()
+        bdi = self.devices / f'7:{os.minor(device)}' / 'bdi'
+        self.settings = {path: path.read_text().strip() for path in
+                         (bdi / 'strict_limit', bdi / 'max_ratio_fine') if path.exists()}
+
+    def unmount(self):
+        if self.mounted:
+            for path, value in self.settings.items():
+                if path.read_text().strip() != value:
+                    path.write_text(value)
+            command('umount', str(self.path))
+            self.mounted = False
+            self.settings.clear()
+
+
 @contextmanager
 def native_fixture(filesystem='ext4'):
     # A single quota filesystem for ordinary environment directories. Control
@@ -210,7 +238,7 @@ def native_fixture(filesystem='ext4'):
     pool = root / 'state/native-data'
     pool.mkdir(parents=True, mode=0o700)
     image = root / f'native-data.{filesystem}'
-    mounted = False
+    fixture = FixturePool(pool)
     try:
         with image.open('wb') as stream:
             stream.truncate(12 * 1024**3)
@@ -218,14 +246,11 @@ def native_fixture(filesystem='ext4'):
             command('mkfs.xfs', '-q', '-f', '-m', 'crc=1,reflink=1', '-i', 'projid32bit=1', str(image))
         else:
             command('mkfs.ext4', '-q', '-F', '-O', 'project,quota', '-E', 'quotatype=prjquota', str(image))
-        command('mount', '-o', 'loop,prjquota', str(image), str(pool))
-        mounted = True
-        yield root
+        fixture.mount(image)
+        yield root, fixture
     finally:
         # Never recursively erase a fixture with an uncertain live consumer.
-        # Failure retains the owned backing image and an explicit non-green result.
-        if mounted:
-            command('umount', str(pool))
+        fixture.unmount()
         mounts = Path('/proc/self/mountinfo').read_text()
         assert not any(line.split()[4].startswith(str(root) + '/') for line in mounts.splitlines()), 'Fixture still owns mounts; retained for diagnosis.'
         shutil.rmtree(root)
@@ -459,7 +484,7 @@ def main():
 
     progress('start')
     host.require_docker_host()
-    with native_fixture('xfs' if xfs_smoke else 'ext4') as root:
+    with native_fixture('xfs' if xfs_smoke else 'ext4') as (root, fixture):
         root.chmod(0o700)
         previous_install = host.INSTALL
         host.INSTALL = root / 'managed-tools'
@@ -954,6 +979,16 @@ def main():
                     device = (state / 'native-data').stat().st_dev
                     line = next(value for value in io.splitlines() if value.startswith(f'{os.major(device)}:{os.minor(device)} '))
                     assert 'rbps=67108864' in line and 'wbps=67108864' in line, 'Missing native IO rate caps.'
+                    # The candidate controller bounds the pool's dirty pages so a
+                    # whole-pool syncfs never waits for gigabytes of other attempts'
+                    # writes. The connector reference runs the reference binary.
+                    if not connector_reference:
+                        bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
+                        bound = {name: (bdi / name).read_text().strip() for name in ('strict_limit', 'max_ratio_fine', 'max_bytes')}
+                        metrics.setdefault('poolWritebackBound', []).append(bound)
+                        assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
+                        assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
+                        assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']
@@ -1325,10 +1360,10 @@ fi
             # finalization failure is authenticated independently of the work log.
             fenced(readonly_run, readonly_attempt, expect_flush_failure=True)
             command('systemctl', 'stop', supervisor)
-            command('umount', str(readonly_mount))
+            fixture.unmount()
             repaired = subprocess.run(['e2fsck', '-f', '-y', str(root / 'native-data.ext4')], capture_output=True, text=True, timeout=120)
             assert repaired.returncode in (0, 1), 'Owned pool filesystem repair failed.'
-            command('mount', '-o', 'loop,prjquota', str(root / 'native-data.ext4'), str(readonly_mount))
+            fixture.mount(root / 'native-data.ext4')
             start_controller()
             # Opening retained files can return EIO while the journal is
             # aborted. Inspect the recovered contents before another turn.
