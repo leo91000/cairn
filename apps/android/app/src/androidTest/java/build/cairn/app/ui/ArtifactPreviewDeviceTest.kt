@@ -4,6 +4,9 @@ import android.app.Application
 import android.app.Instrumentation
 import android.content.Intent
 import android.graphics.Color
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.geometry.Offset
@@ -21,6 +24,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.CairnViewModel
@@ -235,6 +239,72 @@ class ArtifactPreviewDeviceTest {
             compose.waitUntil(15000) {
                 screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2
             }
+            compose.onNodeWithContentDescription("Ajuster à l’écran").performClick()
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput {
+                pinch(
+                    start0 = Offset(centerX, height * .4f),
+                    end0 = Offset(centerX, height * .2f),
+                    start1 = Offset(centerX, height * .6f),
+                    end1 = Offset(centerX, height * .8f),
+                    durationMillis = 500,
+                )
+            }
+            compose.waitUntil(15000) {
+                screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun htmlRendererLossKeepsTheViewerOpen() {
+        compose.setContent {
+            InertWebPage("<body style='background:lime'>Document</body>", "document.html")
+        }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+
+        fun findWebView(view: View): WebView? {
+            if (view is WebView) return view
+            if (view is ViewGroup)
+                for (i in 0 until view.childCount) {
+                    findWebView(view.getChildAt(i))?.let {
+                        return it
+                    }
+                }
+            return null
+        }
+        compose.runOnIdle {
+            val view = checkNotNull(findWebView(compose.activity.window.decorView))
+            assertTrue(checkNotNull(view.webViewRenderProcess).terminate())
+        }
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithText("Aperçu interrompu").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Réessayer").performClick()
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+    }
+
+    @Test
+    fun largeHtmlCanSwitchBetweenSourceAndPreview() {
+        val file = File(compose.activity.cacheDir, "large-preview.html")
+        file.writeText(
+            "<body style='background:lime'>Large document<!--" + "x".repeat(450000) + "--></body>"
+        )
+        try {
+            compose.setContent {
+                CairnTheme("light") {
+                    FileContent(file, file.name, "text/html", "code", true, {})
+                }
+            }
+            repeat(2) {
+                compose.waitUntil(15000) { screenContains(Color.GREEN) }
+                compose.onNodeWithText("Source").performClick()
+                compose.onNodeWithText("Large document", substring = true).assertExists()
+                compose.onNodeWithText("Source").performClick()
+            }
+            compose.waitUntil(15000) { screenContains(Color.GREEN) }
         } finally {
             file.delete()
         }

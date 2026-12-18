@@ -16,12 +16,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +42,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -113,7 +116,7 @@ fun ArtifactsPanel(
                 }
             }
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(144.dp),
+                columns = GridCells.Adaptive(150.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
@@ -321,7 +324,7 @@ private fun ArtifactTile(
     ) {
         Box(
             Modifier.fillMaxWidth()
-                .height(104.dp)
+                .aspectRatio(1.6f)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center,
         ) {
@@ -400,10 +403,43 @@ internal fun ArtifactGallery(
             }
         val scope = rememberCoroutineScope()
         var zoomedId by remember { mutableStateOf<String?>(null) }
+        var overview by rememberSaveable { mutableStateOf(false) }
+        fun select(index: Int) {
+            overview = false
+            scope.launch { pager.scrollToPage(index) }
+        }
+
         Dialog(
-            onDismissRequest = close,
+            onDismissRequest = { if (overview) overview = false else close() },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            if (overview) {
+                Scaffold(
+                    topBar = {
+                        TopAppBar(
+                            title = { Text("Fichiers (${pages.size})") },
+                            navigationIcon = {
+                                ActionIcon("Retour au fichier", CairnIcons.Left) {
+                                    overview = false
+                                }
+                            },
+                        )
+                    }
+                ) { padding ->
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(150.dp),
+                        modifier = Modifier.fillMaxSize().padding(padding),
+                        contentPadding = PaddingValues(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        items(pages.size, key = { pages[it].id }) { index ->
+                            ArtifactTile(vm, pages[index], null) { select(index) }
+                        }
+                    }
+                }
+                return@Dialog
+            }
             HorizontalPager(
                 state = pager,
                 modifier =
@@ -451,6 +487,11 @@ internal fun ArtifactGallery(
                                     })
                                 else null,
                             position = "${page + 1} / ${pages.size}",
+                            browse = { overview = true },
+                            thumbnails = {
+                                if (active && pages.size > 1)
+                                    PreviewStrip(vm, pages, page, ::select)
+                            },
                             zoomChanged = { zoomed ->
                                 if (zoomed) zoomedId = item.id
                                 else if (zoomedId == item.id) zoomedId = null
@@ -458,6 +499,50 @@ internal fun ArtifactGallery(
                             close = close,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewStrip(
+    vm: CairnViewModel,
+    pages: List<Deliverable>,
+    page: Int,
+    select: (Int) -> Unit,
+) {
+    val state = rememberLazyListState((page - 1).coerceAtLeast(0))
+    LazyRow(
+        state = state,
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        items(pages.size, key = { pages[it].id }) { index ->
+            val file = pages[index]
+            Surface(
+                onClick = { select(index) },
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border =
+                    if (index == page) BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                    else null,
+                modifier =
+                    Modifier.size(52.dp, 48.dp).semantics {
+                        contentDescription = "Afficher ${file.title.ifBlank { file.name }}"
+                        selected = index == page
+                    },
+            ) {
+                Box(Modifier.padding(4.dp), contentAlignment = Alignment.Center) {
+                    if (file.previewStatus == "ready") ArtifactThumbnail(vm, file)
+                    else
+                        Text(
+                            file.name.substringAfterLast('.', file.kind).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                 }
             }
         }
@@ -496,6 +581,8 @@ private fun FilePreviewPage(
     artifact: Deliverable? = null,
     active: Boolean = true,
     position: String? = null,
+    browse: (() -> Unit)? = null,
+    thumbnails: @Composable () -> Unit = {},
     zoomChanged: (Boolean) -> Unit = {},
     close: () -> Unit,
 ) {
@@ -556,111 +643,133 @@ private fun FilePreviewPage(
     // Read once at this scope so the toolbar and body receive the same loading state,
     // including when the pager precomposes a page before its download finishes.
     val currentFile = file
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            name,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        if (version != null)
-                            Text(
-                                "Version $version",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                    }
-                },
-                actions = {
-                    if (artifact != null)
-                        ActionIcon("Lien public", Icons.Default.Share) { sharing = true }
-                    ActionIcon("Enregistrer", CairnIcons.Download, currentFile != null) {
-                        save.launch(name)
-                    }
-                    Box {
-                        var menu by remember { mutableStateOf(false) }
-                        ActionIcon("Options du fichier", Icons.Default.MoreVert) { menu = true }
-                        DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Partager") },
-                                enabled = currentFile != null,
-                                onClick = {
-                                    menu = false
-                                    launch(Intent.ACTION_SEND)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (name.endsWith(".apk", ignoreCase = true))
-                                            "Installer l’APK"
-                                        else "Ouvrir avec"
-                                    )
-                                },
-                                enabled = currentFile != null,
-                                onClick = {
-                                    menu = false
-                                    launch(Intent.ACTION_VIEW)
-                                },
-                            )
+    var immersive by remember(path, active) { mutableStateOf(false) }
+    val media = kind in listOf("image", "video", "audio")
+    MaterialTheme(colorScheme = if (media) CairnDarkColors else MaterialTheme.colorScheme) {
+        Scaffold(
+            bottomBar = {
+                if (!immersive && (previous != null || next != null))
+                    Row(
+                        Modifier.fillMaxWidth().navigationBarsPadding(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ActionIcon("Précédent", CairnIcons.Left, previous != null) {
+                            previous?.invoke()
                         }
+                        Box(Modifier.weight(1f)) { thumbnails() }
+                        ActionIcon("Suivant", CairnIcons.Right, next != null) { next?.invoke() }
                     }
-                },
-                navigationIcon = {
-                    IconButton(onClick = close) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Fermer le fichier")
-                    }
-                },
-            )
-        }
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            if (previous != null || next != null)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ActionIcon(
-                        "Précédent",
-                        CairnIcons.Left,
-                        previous != null,
-                    ) {
-                        previous?.invoke()
-                    }
-                    Text(
-                        position ?: "Parcourir les fichiers",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+            },
+            topBar = {
+                if (!immersive)
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text(
+                                    name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (position != null)
+                                        Text(position, style = MaterialTheme.typography.labelSmall)
+                                    if (version != null)
+                                        Text(
+                                            "Version $version",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                }
+                            }
+                        },
+                        actions = {
+                            if (browse != null)
+                                ActionIcon("Tous les fichiers", CairnIcons.Grid, onClick = browse)
+                            if (artifact != null)
+                                ActionIcon("Lien public", Icons.Default.Share) { sharing = true }
+                            ActionIcon("Enregistrer", CairnIcons.Download, currentFile != null) {
+                                save.launch(name)
+                            }
+                            Box {
+                                var menu by remember { mutableStateOf(false) }
+                                ActionIcon("Options du fichier", Icons.Default.MoreVert) {
+                                    menu = true
+                                }
+                                DropdownMenu(menu, { menu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Partager") },
+                                        enabled = currentFile != null,
+                                        onClick = {
+                                            menu = false
+                                            launch(Intent.ACTION_SEND)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (name.endsWith(".apk", ignoreCase = true))
+                                                    "Installer l’APK"
+                                                else "Ouvrir avec"
+                                            )
+                                        },
+                                        enabled = currentFile != null,
+                                        onClick = {
+                                            menu = false
+                                            launch(Intent.ACTION_VIEW)
+                                        },
+                                    )
+                                }
+                            }
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = close) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Fermer le fichier")
+                            }
+                        },
                     )
-                    ActionIcon("Suivant", CairnIcons.Right, next != null) { next?.invoke() }
+            },
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                error?.let { message ->
+                    Text(message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { retry++ }) { Text("Réessayer") }
                 }
-            error?.let { message ->
-                Text(message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = { retry++ }) { Text("Réessayer") }
+                currentFile?.let { current ->
+                    FileContent(
+                        current,
+                        name,
+                        mime,
+                        kind,
+                        active,
+                        zoomChanged,
+                        ImageActions(immersive, { immersive = !immersive }, close),
+                    )
+                }
+                    ?: if (error == null)
+                        Box(
+                            Modifier.fillMaxSize(),
+                            contentAlignment = androidx.compose.ui.Alignment.Center,
+                        ) {
+                            if (load) CircularProgressIndicator()
+                            else
+                                Text(
+                                    "Aperçu au relâchement",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                        }
+                    else Unit
             }
-            currentFile?.let { current ->
-                FileContent(current, name, mime, kind, active, zoomChanged)
-            }
-                ?: if (error == null)
-                    Box(
-                        Modifier.fillMaxSize(),
-                        contentAlignment = androidx.compose.ui.Alignment.Center,
-                    ) {
-                        if (load) CircularProgressIndicator()
-                        else
-                            Text(
-                                "Aperçu au relâchement",
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                    }
-                else Unit
         }
     }
 }
+
+internal data class ImageActions(
+    val immersive: Boolean,
+    val toggle: () -> Unit,
+    val dismiss: () -> Unit,
+)
 
 /** The body of a downloaded file: native image, PDF and media views, text, tables and pages. */
 @Composable
@@ -671,6 +780,7 @@ internal fun FileContent(
     kind: String,
     active: Boolean,
     zoomChanged: (Boolean) -> Unit,
+    actions: ImageActions? = null,
 ) {
     val extension = name.substringAfterLast('.', "").lowercase()
     when {
@@ -689,7 +799,7 @@ internal fun FileContent(
                 if (it.isEmpty() && mime == "image/gif")
                     Column(Modifier.fillMaxSize()) {
                         Box(Modifier.weight(1f)) {
-                            NativeImage(current, name, active, zoomChanged)
+                            NativeImage(current, name, active, zoomChanged, actions)
                         }
                         Text(
                             "Aperçu fixe : l’animation est limitée aux GIF de 20 Mo maximum.",
@@ -703,23 +813,28 @@ internal fun FileContent(
                         Text("Image trop volumineuse pour un aperçu. Enregistrez-la pour l’ouvrir.")
                     }
                 else
-                    ZoomableImage(active, zoomChanged) { modifier ->
+                    ZoomableImage(active, zoomChanged, actions = actions) { modifier ->
                         InertWebPage(it, name, modifier)
                     }
             }
         }
         kind == "image" || mime.startsWith("image/") ->
-            NativeImage(current, name, active, zoomChanged)
-        kind == "pdf" || mime == "application/pdf" -> NativePdf(current)
+            NativeImage(current, name, active, zoomChanged, actions)
+        kind == "pdf" || mime == "application/pdf" -> NativePdf(current, active, zoomChanged)
         kind in listOf("video", "audio") ||
             mime.startsWith("video/") ||
-            mime.startsWith("audio/") -> NativeMedia(current, active)
+            mime.startsWith("audio/") ->
+            NativeMedia(
+                current,
+                active,
+                if (kind == "audio" || mime.startsWith("audio/")) name else null,
+            )
         kind in listOf("markdown", "code") ||
             mime.startsWith("text/") ||
             mime == "application/json" -> {
-            var text by remember(current) { mutableStateOf("") }
+            var loaded by remember(current) { mutableStateOf<String?>(null) }
             LaunchedEffect(current) {
-                text =
+                loaded =
                     withContext(Dispatchers.IO) {
                         current.inputStream().bufferedReader().use { reader ->
                             val chars = CharArray(1024 * 1024)
@@ -728,8 +843,10 @@ internal fun FileContent(
                         }
                     }
             }
-            // Markup and tables have a rendered view; their source stays one tap away.
+            val text = loaded ?: return
+            // Do not create a renderer for an empty placeholder or an adjacent page.
             val page = kind == "code" && extension in listOf("html", "htm")
+            if (page && !active) return
             val table = kind == "code" && extension in listOf("csv", "tsv")
             var source by remember(current) { mutableStateOf(false) }
             Column(Modifier.fillMaxSize()) {
@@ -740,8 +857,26 @@ internal fun FileContent(
                         label = { Text("Source") },
                         modifier = Modifier.padding(horizontal = 20.dp),
                     )
-                if (page && !source) InertWebPage(text, name)
-                else
+                if (page && !source) {
+                    if (current.length() > 1024 * 1024)
+                        Text(
+                            "Page trop volumineuse. Consultez la source ou enregistrez le fichier.",
+                            Modifier.padding(20.dp),
+                        )
+                    else InertWebPage(text, name)
+                } else if (page) {
+                    // A minified HTML file can otherwise become a single enormous text layout.
+                    val chunks = remember(text) { text.chunked(4096) }
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) {
+                        items(chunks) { Code(it) }
+                        if (current.length() > 1024 * 1024)
+                            item {
+                                Text(
+                                    "Aperçu limité à 1 Mo. Enregistrez le fichier pour lire la suite."
+                                )
+                            }
+                    }
+                } else
                     Page {
                         if (table && !source)
                             DelimitedTable(
@@ -780,6 +915,7 @@ private fun NativeImage(
     description: String,
     active: Boolean,
     zoomChanged: (Boolean) -> Unit,
+    actions: ImageActions? = null,
 ) {
     var bitmap by remember(file) { mutableStateOf<Bitmap?>(null) }
     var failed by remember(file) { mutableStateOf(false) }
@@ -788,7 +924,7 @@ private fun NativeImage(
         failed = bitmap == null
     }
     bitmap?.let {
-        ZoomableImage(active, zoomChanged) { modifier ->
+        ZoomableImage(active, zoomChanged, it.width.toFloat() / it.height, actions) { modifier ->
             Image(it.asImageBitmap(), description, modifier)
         }
     }
@@ -800,7 +936,7 @@ private fun NativeImage(
 }
 
 @Composable
-private fun NativePdf(file: File) {
+private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Unit) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var total by remember { mutableIntStateOf(0) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -848,33 +984,72 @@ private fun NativePdf(file: File) {
             Text("${page + 1} / $total", Modifier.padding(12.dp))
             TextButton(onClick = { page++ }, enabled = page + 1 < total) { Text("Suivante") }
         }
-        bitmap?.let { Image(it.asImageBitmap(), "Page ${page + 1}", Modifier.fillMaxSize()) }
+        bitmap?.let {
+            key(it) {
+                ZoomableImage(active, zoomChanged, it.width.toFloat() / it.height) { modifier ->
+                    Image(it.asImageBitmap(), "Page ${page + 1}", modifier)
+                }
+            }
+        }
         error?.let { Text("Aperçu PDF indisponible : $it", Modifier.padding(16.dp)) }
     }
 }
 
 @Composable
-private fun NativeMedia(file: File, active: Boolean) {
+private fun NativeMedia(file: File, active: Boolean, audioTitle: String?) {
     var video by remember { mutableStateOf<VideoView?>(null) }
+    var controller by remember { mutableStateOf<MediaController?>(null) }
     if (!active) {
         Box(Modifier.fillMaxWidth().height(320.dp), contentAlignment = Alignment.Center) {
             Icon(Icons.Default.PlayArrow, "Aperçu multimédia", Modifier.size(48.dp))
         }
         return
     }
-    AndroidView(
-        factory = { context ->
-            VideoView(context).apply {
-                video = this
-                setVideoPath(file.path)
-                val player = this
-                setMediaController(MediaController(context).apply { setAnchorView(player) })
-                setOnPreparedListener { seekTo(1) }
+    Column(
+        Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        if (audioTitle != null) {
+            Icon(
+                CairnIcons.Play,
+                null,
+                Modifier.size(56.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                audioTitle,
+                Modifier.padding(16.dp),
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(fileSize(file.length()), style = MaterialTheme.typography.labelMedium)
+        }
+        AndroidView(
+            factory = { context ->
+                VideoView(context).apply {
+                    video = this
+                    setVideoPath(file.path)
+                    val player = this
+                    controller = MediaController(context).apply { setAnchorView(player) }
+                    setMediaController(controller)
+                    setOnPreparedListener { seekTo(1) }
+                }
+            },
+            modifier =
+                if (audioTitle == null) Modifier.fillMaxWidth().weight(1f)
+                else Modifier.fillMaxWidth().height(1.dp),
+        )
+        TextButton(
+            onClick = {
+                video?.start()
+                controller?.show()
             }
-        },
-        modifier = Modifier.fillMaxWidth().height(320.dp),
-    )
-    TextButton(onClick = { video?.start() }) { Text("Lire") }
+        ) {
+            Text("Lire")
+        }
+    }
     DisposableEffect(file) { onDispose { video?.stopPlayback() } }
 }
 

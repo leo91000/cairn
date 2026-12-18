@@ -228,7 +228,7 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   expect(download.headers()['content-disposition']).toContain('attachment;')
 })
 
-test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace }) => {
+test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
   const encode = (text: string) => new TextEncoder().encode(text)
@@ -255,6 +255,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('button', { name: 'Open Quarterly figures', exact: true }).click()
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer).toHaveCSS('width', '1440px')
   const table = viewer.getByRole('table', { name: 'Quarterly figures' })
   await expect(table.getByRole('columnheader')).toHaveText(['Region', 'Revenue', 'Notes'])
   await expect(table.getByRole('row').nth(1).getByRole('cell')).toHaveText(['North', '1,200', 'Steady, "strong"'])
@@ -290,8 +291,35 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await expect.poll(() => vector.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(320)
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-svg.png') })
 
-  await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
-  await viewer.getByRole('button', { name: 'Open Animated walkthrough', exact: true }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  const zoom = viewer.getByLabel('Image zoom')
+  if (browserName === 'chromium') {
+    const session = await page.context().newCDPSession(page)
+    const points = (distance: number) => [
+      { x: 195 - distance, y: 360, id: 1 },
+      { x: 195 + distance, y: 360, id: 2 },
+    ]
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(40) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(100) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(zoom).toHaveText('250%')
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 295, y: 360 }] })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 95, y: 360 }] })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(vector).toBeVisible()
+    await expect.poll(async () => (await vector.boundingBox())?.x).toBeLessThan(-250)
+    await viewer.getByRole('button', { name: 'Fit image' }).click()
+    await session.detach()
+  }
+
+  await vector.dblclick()
+  await expect(zoom).toHaveText('250%')
+  await viewer.getByRole('button', { name: 'Fit image' }).click()
+  await expect(zoom).toHaveText('100%')
+  await viewer.getByRole('button', { name: 'Zoom in' }).click()
+  await expect(zoom).toHaveText('150%')
+  await viewer.getByRole('button', { name: 'View Animated walkthrough', exact: true }).click()
+  await expect(zoom).toHaveText('100%')
   const animation = viewer.getByRole('img', { name: 'Animated walkthrough', exact: true })
   await expect.poll(() => animation.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(64)
   const firstFrame = await animation.screenshot()

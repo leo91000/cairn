@@ -174,6 +174,24 @@ class ArtifactSwipeTest {
         }
 
     @Test
+    fun doubleTapResetsAndTheContactSheetOpensAnotherFile(): Unit = withFiles { vm ->
+        ArtifactGallery(vm, files.take(2), files[0]) {}
+    }
+        .run {
+            waitForImage(1)
+            val image = compose.onNodeWithTag("artifact-image-gestures")
+            image.performTouchInput { doubleClick() }
+            compose.onNodeWithText("250 %").assertExists()
+            compose.onNodeWithContentDescription("Ajuster à l’écran").performClick()
+            compose.onNodeWithText("100 %").assertExists()
+            compose.onNodeWithContentDescription("Tous les fichiers").performClick()
+            compose.onNodeWithText(files[1].name).performClick()
+            waitForImage(2)
+            compose.onNodeWithContentDescription("Afficher ${files[0].name}").performClick()
+            waitForImage(1)
+        }
+
+    @Test
     fun zoomedImagePansInsteadOfSwitchingFilesUntilZoomIsReset(): Unit = withFiles { vm ->
         ArtifactGallery(vm, files.take(2), files[0]) {}
     }

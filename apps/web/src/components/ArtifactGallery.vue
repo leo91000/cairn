@@ -22,12 +22,12 @@ const groups = computed(() => {
 </script>
 
 <template>
-  <div class="grid gap-5">
+  <div class="mx-auto grid max-w-6xl gap-8">
     <section v-for="group in groups" :key="group.title">
       <p v-if="groups.length > 1 && group.title" class="mb-2 text-xs text-muted">
         {{ group.title }}
       </p>
-      <ul class="m-0! grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,150px),1fr))] gap-3 p-0!" aria-label="Deliverables">
+      <ul class="m-0! grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-5 phone:grid-cols-2 phone:gap-3 p-0!" aria-label="Deliverables">
         <li v-for="item in group.items" :key="item.id" class="relative min-w-0">
           <label v-if="selecting" class="absolute inset-0 z-10 cursor-pointer rounded-xl ring-accent has-checked:ring-2">
             <input
@@ -44,7 +44,7 @@ const groups = computed(() => {
             :aria-label="`Open ${item.title}`"
             @click="$emit('open', item)"
           >
-            <div class="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-soft">
+            <div class="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-inset">
               <img
                 v-if="item.previewStatus === 'ready' || item.kind === 'image'"
                 :src="artifactUrl(item, item.previewStatus === 'ready' ? 'preview' : undefined)"
@@ -66,7 +66,7 @@ const groups = computed(() => {
               <span v-if="item.version > 1" class="absolute top-2 right-2 rounded-md bg-surface/95 px-1.5 py-0.5 text-[10px] font-medium text-muted">v{{ item.version }}</span>
             </div>
             <div class="w-full min-w-0 px-3 py-2.5">
-              <p class="m-0! truncate text-xs font-semibold text-ink" :title="item.title">
+              <p class="m-0! truncate text-sm font-semibold text-ink" :title="item.title">
                 {{ item.title }}
                 <span v-if="item.visibility === 'public'" class="ml-1 text-[10px] font-normal text-accent">Public</span>
               </p>
