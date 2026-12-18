@@ -3063,7 +3063,12 @@ async fn opus_windows_limit_every_model_that_runs_opus() {
     });
     std::fs::write(home.join("fixture-usage.json"), payload.to_string()).unwrap();
     s.accounts.refresh(&s, &id).await.unwrap();
-    for model in ["opus", "default"] {
+
+    // Connections summarizes global windows even when the CLI default is out of quota.
+    let summary = view(&s, &id).await;
+    assert_eq!(summary["status"], "next");
+    assert_eq!(summary["remainingPercent"], 80.0);
+    for model in ["opus", "default", ""] {
         assert!(
             acquire(&s, FIRST_RUN, model)
                 .await
@@ -3075,6 +3080,54 @@ async fn opus_windows_limit_every_model_that_runs_opus() {
     }
     let lease = acquire(&s, FIRST_RUN, "sonnet").await.unwrap().unwrap();
     s.accounts.release(&s, &lease).await.unwrap();
+}
+
+#[tokio::test]
+async fn implicit_default_uses_its_family_for_account_ranking_and_recovery() {
+    let root = TempDir::new().unwrap();
+    let s = Service::new(config(&root)).await.unwrap();
+    s.store
+        .set(
+            claude::CATALOG,
+            json!({
+                "models": [{ "model": "default", "resolvedModel": "claude-sonnet-fixture" }],
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let read = async |id: &str, global: u32, sonnet: u32| {
+        let home = accounts::claude::account_home(&s.config, id);
+        let payload = json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": { "utilization": global },
+                "seven_day_sonnet": { "utilization": sonnet },
+            },
+        });
+        std::fs::write(home.join("fixture-usage.json"), payload.to_string()).unwrap();
+        s.accounts.refresh(&s, id).await.unwrap();
+    };
+
+    let most_global = connected(&s).await;
+    let most_sonnet = connected(&s).await;
+    read(&most_global, 10, 90).await;
+    read(&most_sonnet, 40, 50).await;
+    assert_eq!(view(&s, &most_global).await["status"], "next");
+    let lease = acquire(&s, FIRST_RUN, "").await.unwrap().unwrap();
+    assert_eq!(lease.account_id, most_sonnet);
+    assert!(lease.model.is_empty());
+    s.accounts.release(&s, &lease).await.unwrap();
+
+    // The worker records the empty model from the run snapshot. A global reset
+    // cannot lift the refusal while the default's weekly window is still full.
+    s.accounts.exhausted(&s, &most_sonnet, "").await.unwrap();
+    reset_usage_backoff(&s, &most_sonnet).await;
+    read(&most_sonnet, 0, 100).await;
+    assert_eq!(view(&s, &most_sonnet).await["status"], "waiting");
+    reset_usage_backoff(&s, &most_sonnet).await;
+    read(&most_sonnet, 0, 20).await;
+    assert_eq!(view(&s, &most_sonnet).await["status"], "next");
 }
 
 #[tokio::test]
