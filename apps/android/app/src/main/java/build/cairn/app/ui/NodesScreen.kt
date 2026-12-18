@@ -36,6 +36,7 @@ fun NodesScreen(
     openAgents: () -> Unit = {},
 ) {
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
     // When the built-in runner's contact last changed, as seen by this device: an unchanged
     // contact means it went stale.
     var runner by remember { mutableStateOf<RunnerObservation?>(null) }
@@ -84,6 +85,7 @@ fun NodesScreen(
         val listed: List<ExecutionNode> = vm.api.get("/nodes")
         if (applied.accumulateAndGet(request) { last, next -> maxOf(last, next) } != request) return
         nodes = listed
+        loaded = true
         runner = observeRunner(nodes, runner)
         unready = observeUnready(nodes, unready, clock = fleetClock(nodes, runner), runner = runner)
         // Trusted people load separately: their failure is reported without blocking enrollment
@@ -127,250 +129,213 @@ fun NodesScreen(
     }
     val revoked = nodes.filter { it.revoked }
     Page {
-        Heading(
-            "Nodes",
-            "Gérez vos machines et leur capacité. L’accès des agents se règle sur leur fiche.",
-        )
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Nodes",
+                Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
+                style = MaterialTheme.typography.headlineLarge,
+            )
+            Button(
+                onClick = {
+                    replacing = null
+                    adding = true
+                }
+            ) {
+                Icon(CairnIcons.Plus, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Ajouter une machine")
+            }
+        }
+
         val clock = fleetClock(nodes, runner)
         val summary = fleetSummary(nodes, clock = clock, runner = runner, unready = unready)
-        Text(
-            "${summary.connected}/${summary.machines} connectée${if (summary.connected > 1) "s" else ""} · " +
-                "${summary.usedSlots}/${summary.totalSlots} slots utilisés" +
-                if (summary.attention > 0) " · ${summary.attention} à vérifier" else "",
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        FilledTonalButton(
-            onClick = {
-                replacing = null
-                adding = true
-            }
-        ) {
-            Text("Ajouter une machine")
-        }
+        if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
+        else if (summary.machines == 0 && !showRevoked)
+            Empty("Aucune machine active", "Ajoutez une machine pour y exécuter vos agents.")
+        else FleetOverview(summary)
+
         nodes
             .filter { showRevoked || !it.revoked }
             .forEach { node ->
                 key(node.id) {
-                    Panel {
-                        val health =
-                            nodeHealth(node, clock = clock, runner = runner, unready = unready)
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                node.name,
-                                Modifier.weight(1f, fill = false),
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            NodeHealthPill(health)
+                    val health = nodeHealth(node, clock = clock, runner = runner, unready = unready)
+                    val live =
+                        !node.revoked &&
+                            health.state != NodeHealthState.OFFLINE &&
+                            !runnerStale(node, clock, runner)
+                    MachineCard(node, health, live) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { editing = node }) { Text("Configurer") }
+                            OutlinedButton(onClick = { storage = node }) { Text("Stockage") }
                         }
-                        Text(
-                            (if (node.local) "Runner du master · " else "") +
-                                if (node.capabilities.backend == "native")
-                                    "Processus natif · GPU partagé · personnes de confiance"
-                                else "VM Firecracker",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        if (!node.revoked)
+
+                        Text("Capacité partagée", style = MaterialTheme.typography.titleSmall)
+                        if (!live) {
+                            // Active work can exceed the current runtime pool.
+                            CapacityLine("Slots occupés", node.occupiedSlots.toString())
                             Text(
-                                health.detail,
-                                color =
-                                    if (
-                                        health.state == NodeHealthState.OFFLINE ||
-                                            health.state == NodeHealthState.ATTENTION
+                                "Dernier rapport connu. Cette machine ne répond plus.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            CapacityLine(
+                                "Slots libres",
+                                "${freeSlots(node)} / ${slotCapacity(node)}",
+                            )
+                        }
+
+                        val limits = node.limits
+                        CapacityLine("CPU", limits.cpu.toString())
+                        CapacityLine(
+                            "RAM",
+                            (node.usage?.let { "${formatMiB(it.memoryMiB)} / " } ?: "") +
+                                formatMiB(limits.memoryMiB.toLong()),
+                        )
+                        CapacityLine(
+                            "Disque",
+                            (node.usage?.let { "${formatMiB(it.diskMiB)} / " } ?: "") +
+                                formatMiB(limits.diskMiB),
+                        )
+                        if (node.usage == null)
+                            Text(
+                                "Utilisation indisponible",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+
+                        node.diskAccounting?.let { disk ->
+                            Text("Capacité disque", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
+                            )
+                            Text("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
+                            Text(
+                                "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+
+                        HorizontalDivider()
+                        Text("Accès", style = MaterialTheme.typography.titleSmall)
+                        NodeAgents(node, state, openAgents)
+                        node.exclusiveReservation?.let { reservation ->
+                            Panel {
+                                Text(
+                                    "Réservation exclusive",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(exclusiveReservationState(reservation.state))
+                                Text(reservation.reason)
+                                Text(
+                                    "${reservation.pausedChatIds.size} conversation${if (reservation.pausedChatIds.size == 1) "" else "s"} suspendue${if (reservation.pausedChatIds.size == 1) "" else "s"}"
+                                )
+                                Text(
+                                    reservation.expiresAt?.let { "Expire le ${date(it)}" }
+                                        ?: "Attente jusqu’au ${date(reservation.waitUntil)}"
+                                )
+                                if (reservation.renewalPending) Text("Prolongation en attente")
+                                if (reservation.minimumAvailableMemoryMiB > 0)
+                                    Text(
+                                        "RAM disponible demandée : ${formatMiB(reservation.minimumAvailableMemoryMiB)}"
                                     )
-                                        signal.attention
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        if (node.revoked) {
-                            Text(
-                                "Cette machine n’a plus accès. Réinscrivez-la avec un nouveau code pour la reconnecter."
-                            )
-                            return@Panel
+                                reservation.error?.let {
+                                    Text(it, color = MaterialTheme.colorScheme.error)
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { openChat(reservation.ownerChatId) }) {
+                                        Text("Ouvrir la conversation")
+                                    }
+                                    OutlinedButton(
+                                        enabled =
+                                            !state.busy &&
+                                                reservation.state in
+                                                    listOf("queued", "acquiring", "acquired"),
+                                        onClick = {
+                                            vm.perform {
+                                                api.releaseNodeReservation(
+                                                    ReleaseExclusiveInput(reservation.id)
+                                                )
+                                                load()
+                                                notify("Libération de la réservation demandée")
+                                            }
+                                        },
+                                    ) {
+                                        Text("Libérer la réservation")
+                                    }
+                                }
+                            }
                         }
-                        if (
-                            health.state != NodeHealthState.READY &&
-                                (health.state != NodeHealthState.FULL ||
-                                    node.occupiedSlots != slotCapacity(node))
-                        )
-                            Text(
-                                "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés",
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        var expanded by remember(node.id) { mutableStateOf(false) }
-                        TextButton(onClick = { expanded = !expanded }) {
-                            Text(
-                                if (expanded) "Masquer les détails de ${node.name}"
-                                else "Voir les détails de ${node.name}"
-                            )
-                        }
-                        if (expanded) {
-                            Text("Capacité", style = MaterialTheme.typography.titleSmall)
-                            val available = node.limits
+                        if (node.staleDisks.count > 0)
                             Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                             ) {
-                                NodeCapacity(
-                                    "CPU partagés",
-                                    available.cpu.toString(),
-                                    "pour tous les slots",
+                                Text(
+                                    "Anciens disques : ${formatMiB(node.staleDisks.diskMiB)} (${node.staleDisks.count} conversation${if (node.staleDisks.count > 1) "s" else ""})",
                                     Modifier.weight(1f),
                                 )
-                                NodeCapacity(
-                                    "RAM partagée",
-                                    formatMiB(available.memoryMiB.toLong()),
-                                    node.usage?.let { "${formatMiB(it.memoryMiB)} utilisés" }
-                                        ?: "pour tous les slots",
-                                    Modifier.weight(1f),
-                                )
-                                NodeCapacity(
-                                    "Disque partagé",
-                                    formatMiB(available.diskMiB),
-                                    node.usage?.let { "${formatMiB(it.diskMiB)} utilisés" }
-                                        ?: "pour tous les slots",
-                                    Modifier.weight(1f),
-                                )
+                                TextButton(onClick = { cleaning = node }) { Text("Libérer") }
                             }
-                            node.diskAccounting?.let { disk ->
-                                Text("Capacité disque", style = MaterialTheme.typography.titleSmall)
+                        node.maintenance?.let {
+                            Text(
+                                if (it == "draining")
+                                    "Mise en pause et sauvegarde des conversations pour une mise à jour"
+                                else "Prête à redémarrer pour la mise à jour"
+                            )
+                            node.maintenanceError?.let { message ->
+                                Text(message, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        nodeDiagnostics(node, clock = clock, runner = runner).forEach {
+                            Text("• $it", color = MaterialTheme.colorScheme.error)
+                        }
+                        if (node.tags.isNotEmpty()) Text(node.tags.joinToString(" · "))
+                        var technical by remember(node.id) { mutableStateOf(false) }
+                        TextButton(onClick = { technical = !technical }) {
+                            Text(if (technical) "Masquer les détails" else "Détails techniques")
+                        }
+                        if (technical) {
+                            Text(
+                                "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.capabilities.backend == NATIVE_BACKEND) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (node.systemTags.isNotEmpty())
                                 Text(
-                                    "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
+                                    "Tags détectés : ${node.systemTags.joinToString(" · ")}",
+                                    style = MaterialTheme.typography.bodySmall,
                                 )
-                                Text("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
+                            node.lastSeen?.let {
                                 Text(
-                                    "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
+                                    "Dernier contact : ${Date(it)}",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
-                            Text("Accès", style = MaterialTheme.typography.titleSmall)
-                            NodeAgents(node, state, openAgents)
-                            node.exclusiveReservation?.let { reservation ->
-                                Panel {
-                                    Text(
-                                        "Réservation exclusive",
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                    Text(exclusiveReservationState(reservation.state))
-                                    Text(reservation.reason)
-                                    Text(
-                                        "${reservation.pausedChatIds.size} conversation${if (reservation.pausedChatIds.size == 1) "" else "s"} suspendue${if (reservation.pausedChatIds.size == 1) "" else "s"}"
-                                    )
-                                    Text(
-                                        reservation.expiresAt?.let { "Expire le ${date(it)}" }
-                                            ?: "Attente jusqu’au ${date(reservation.waitUntil)}"
-                                    )
-                                    if (reservation.renewalPending) Text("Prolongation en attente")
-                                    if (reservation.minimumAvailableMemoryMiB > 0)
-                                        Text(
-                                            "RAM disponible demandée : ${formatMiB(reservation.minimumAvailableMemoryMiB)}"
-                                        )
-                                    reservation.error?.let {
-                                        Text(it, color = MaterialTheme.colorScheme.error)
-                                    }
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TextButton(
-                                            onClick = { openChat(reservation.ownerChatId) }
-                                        ) {
-                                            Text("Ouvrir la conversation")
-                                        }
-                                        OutlinedButton(
-                                            enabled =
-                                                !state.busy &&
-                                                    reservation.state in
-                                                        listOf("queued", "acquiring", "acquired"),
-                                            onClick = {
-                                                vm.perform {
-                                                    api.releaseNodeReservation(
-                                                        ReleaseExclusiveInput(reservation.id)
-                                                    )
-                                                    load()
-                                                    notify("Libération de la réservation demandée")
-                                                }
-                                            },
-                                        ) {
-                                            Text("Libérer la réservation")
-                                        }
-                                    }
-                                }
-                            }
-                            if (node.staleDisks.count > 0)
-                                Row(
-                                    verticalAlignment =
-                                        androidx.compose.ui.Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        "Anciens disques : ${formatMiB(node.staleDisks.diskMiB)} (${node.staleDisks.count} conversation${if (node.staleDisks.count > 1) "s" else ""})",
-                                        Modifier.weight(1f),
-                                    )
-                                    TextButton(onClick = { cleaning = node }) { Text("Libérer") }
-                                }
-                            node.maintenance?.let {
+                            node.imageDigest?.let {
                                 Text(
-                                    if (it == "draining")
-                                        "Mise en pause et sauvegarde des conversations pour une mise à jour"
-                                    else "Prête à redémarrer pour la mise à jour"
-                                )
-                                node.maintenanceError?.let { message ->
-                                    Text(message, color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                            nodeDiagnostics(node, clock = clock, runner = runner).forEach {
-                                Text("• $it", color = MaterialTheme.colorScheme.error)
-                            }
-                            if (node.tags.isNotEmpty()) Text(node.tags.joinToString(" · "))
-                            var technical by remember(node.id) { mutableStateOf(false) }
-                            TextButton(onClick = { technical = !technical }) {
-                                Text(if (technical) "Masquer les détails" else "Détails techniques")
-                            }
-                            if (technical) {
-                                Text(
-                                    "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.capabilities.backend == NATIVE_BACKEND) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
+                                    "Version : $it",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
-                                node.usage?.let {
-                                    Text(
-                                        "Utilisé : ${formatMiB(it.memoryMiB)} RAM · ${formatMiB(it.diskMiB)} disque",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                                if (node.systemTags.isNotEmpty())
-                                    Text(
-                                        "Tags détectés : ${node.systemTags.joinToString(" · ")}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                node.lastSeen?.let {
-                                    Text(
-                                        "Dernier contact : ${Date(it)}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                                node.imageDigest?.let {
-                                    Text(
-                                        "Version : $it",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
                             }
-                            if (node.capabilities.backend == NATIVE_BACKEND)
-                                NativeNodeMode(vm, node) { load() }
+                        }
+                        if (node.capabilities.backend == NATIVE_BACKEND) {
                             HorizontalDivider()
-                            Text("Réglages", style = MaterialTheme.typography.titleSmall)
+                            NativeNodeMode(vm, node) { load() }
+                        }
+                        if (!node.local || node.nativeModeRequest?.mode == "administrator") {
+                            HorizontalDivider()
+                            Text("Administration", style = MaterialTheme.typography.titleSmall)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(onClick = { editing = node }) { Text("Configurer") }
                                 if (node.nativeModeRequest?.mode == "administrator")
                                     TextButton(onClick = { granting = node }) {
                                         Text("Examiner l’accès administrateur des agents")
                                     }
-                                TextButton(onClick = { storage = node }) { Text("Stockage") }
                                 if (!node.local)
                                     TextButton(
                                         onClick = {
-                                            // Another runtime enrolls as a new node, so its grants
-                                            // and
-                                            // checkpoints never mix with the old ones.
+                                            // A new enrollment keeps the two runtimes’ grants
+                                            // and checkpoints separate.
                                             replacing = node
                                             backend =
                                                 if (node.capabilities.backend == NATIVE_BACKEND)
@@ -388,7 +353,9 @@ fun NodesScreen(
                                         )
                                     }
                                 if (!node.local)
-                                    TextButton(onClick = { revoking = node }) { Text("Révoquer") }
+                                    TextButton(onClick = { revoking = node }) {
+                                        Text("Révoquer", color = MaterialTheme.colorScheme.error)
+                                    }
                             }
                         }
                     }
@@ -694,23 +661,6 @@ fun NodesScreen(
             }
         }
     }
-}
-
-/** A node's health: green when it takes work, amber when it waits, coral when it needs you. */
-@Composable
-private fun NodeHealthPill(health: NodeHealth) {
-    val (container, content) =
-        when (health.state) {
-            NodeHealthState.READY -> signal.success.copy(alpha = 0.14f) to signal.success
-            NodeHealthState.OFFLINE,
-            NodeHealthState.ATTENTION -> signal.attentionSoft to signal.attention
-            NodeHealthState.PAUSED,
-            NodeHealthState.REVOKED ->
-                MaterialTheme.colorScheme.surfaceVariant to
-                    MaterialTheme.colorScheme.onSurfaceVariant
-            else -> signal.warningSoft to signal.warning
-        }
-    Pill(health.label, container, content)
 }
 
 /** The last step of a guided backend switch: revoke the previous node, or keep both for now. */
@@ -1039,29 +989,6 @@ private fun RuntimeSettingsEditor(
                 shutdown,
                 { shutdown = it },
                 enabled = !state.busy,
-            )
-        }
-    }
-}
-
-@Composable
-private fun NodeCapacity(label: String, value: String, limit: String, modifier: Modifier) {
-    Surface(
-        modifier,
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(value, style = MaterialTheme.typography.titleMedium)
-            Text(
-                limit,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

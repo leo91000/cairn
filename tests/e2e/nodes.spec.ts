@@ -260,7 +260,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await page.screenshot({ path: 'test-results/nodes-desktop-panel.png' })
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: 'test-results/nodes-desktop-dark.png' })
-  // Laptop widths keep usage and agents; narrower windows drop them for the name.
+  // Compact rows keep runtime and agent identities below the name.
   await page.setViewportSize({ width: 1100, height: 844 })
   await expect(row.getByText('Usage unavailable')).toBeVisible()
   await expect(row.locator('.node-agents')).toBeVisible()
@@ -282,7 +282,8 @@ test('registers, configures and revokes a node through the owner interface', asy
   await expect(row.getByText('VM', { exact: true })).toBeVisible()
   await expect.poll(horizontalOverflow).toBe(false)
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(row.getByText('VM', { exact: true })).toBeHidden()
+  await expect(row.getByText('VM', { exact: true })).toBeVisible()
+  await expect(row.getByText('1 agent', { exact: true })).toBeVisible()
   await expect.poll(horizontalOverflow).toBe(false)
   await page.screenshot({ path: 'test-results/nodes-phone.png', fullPage: true })
   // On phones a row keeps the name and the free slots; the name gets the width.
@@ -1280,6 +1281,7 @@ test('a silent built-in runner needs attention, and rows open and return focus f
   const nodes = [
     {
       ...base,
+      usage: { memoryMiB: 1024, diskMiB: 28672 },
       id: '00000000-0000-4000-8000-000000000002',
       name: 'This server',
       local: true,
@@ -1288,6 +1290,7 @@ test('a silent built-in runner needs attention, and rows open and return focus f
     },
     {
       ...base,
+      usage: { memoryMiB: 1024, diskMiB: 28672 },
       id: randomUUID(),
       name: 'Online host',
       local: false,
@@ -1306,6 +1309,17 @@ test('a silent built-in runner needs attention, and rows open and return focus f
   await expect(summary.locator('div').filter({ hasText: 'connected' }).locator('dd')).toHaveText('1 / 2')
 
   const row = nodeRow(page, 'Online host')
+  for (const width of [1280, 800, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect(runner.locator('[role="progressbar"]')).toHaveCount(0)
+    await expect(row.getByText('25%')).toBeVisible()
+    await expect(row.getByText('88%')).toBeVisible()
+    await expect(row.getByText('VM', { exact: true })).toBeVisible()
+    expect(await row.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+    if (width === 390)
+      await page.screenshot({ path: 'test-results/node-fleet.png' })
+  }
+
   await row.focus()
   await page.keyboard.press('Enter')
   const panel = page.getByRole('dialog', { name: /^Online host/ })

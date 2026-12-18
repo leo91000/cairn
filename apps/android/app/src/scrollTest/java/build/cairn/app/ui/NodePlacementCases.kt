@@ -6,7 +6,11 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -127,7 +131,67 @@ abstract class NodePlacementCases {
     }
 
     @Test
+    fun fleetShowsLiveUsageAndKeepsOfflineValuesInTheLastReport() {
+        withFleet(
+            """
+                [
+                  {
+                    "id":"00000000-0000-4000-8000-000000000001",
+                    "name":"Bureau GPU","status":"online","executionReady":true,"accepting":true,
+                    "capabilities":{"backend":"native"},"nativeEnabled":true,"nativeAccounts":["owner"],
+                    "nativeModeObserved":{"mode":"administrator"},
+                    "occupiedSlots":1,"availableSlots":3,"usage":{"memoryMiB":2048,"diskMiB":25600},
+                    "agents":[{"id":"builder","name":"Builder"},{"id":"review","name":"Review"}]
+                  },
+                  {
+                    "id":"00000000-0000-4000-8000-000000000002",
+                    "name":"Serveur de compilation","status":"online","executionReady":true,"accepting":true,
+                    "occupiedSlots":2,"availableSlots":2,"usage":{"memoryMiB":7424,"diskMiB":16384},
+                    "agents":[{"id":"builder","name":"Builder"}]
+                  },
+                  {
+                    "id":"00000000-0000-4000-8000-000000000003",
+                    "name":"Atelier","status":"offline","usage":{"memoryMiB":6144,"diskMiB":32768},
+                    "slots":4,"runtimeSlots":2,"occupiedSlots":3,"availableSlots":1
+                  }
+                ]
+                """
+        ) {
+            compose.waitUntil(20000) {
+                compose.onAllNodesWithText("Bureau GPU").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            compose.onNodeWithText("Natif · admin").assertIsDisplayed()
+            compose.onNodeWithText("25 %").assertIsDisplayed()
+            compose.onNodeWithText("78 %").assertIsDisplayed()
+            compose.onNodeWithText("2 agents autorisés").assertIsDisplayed()
+            compose.onNodeWithText("75 %").assertDoesNotExist()
+            compose.onNodeWithText("100 %").assertDoesNotExist()
+            capture("node-fleet")
+            compose.onNodeWithText("Atelier").performScrollTo().performClick()
+            compose.onNode(hasText("Slots occupés") and hasText("3")).assertExists()
+            compose.onNode(hasText("Slots libres") and hasText("0 / 2")).assertExists()
+            compose.onNodeWithText("Dernier rapport connu", substring = true).assertExists()
+            compose.onNodeWithText("6 Gio / 8 Gio").assertExists()
+        }
+    }
+
+    @Test
     fun nativeSupervisorRecoveryIsVisibleWithoutOpeningDetails() {
+        withFleet(
+            """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+        ) {
+            val recovery =
+                hasText("superviseur natif", substring = true) and
+                    hasText("redémarrez cairn-native-node", substring = true)
+            compose.waitUntil(20000) {
+                compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(recovery).performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    private fun withFleet(nodes: String, assertions: () -> Unit) {
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -138,8 +202,7 @@ abstract class NodePlacementCases {
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+                                "/api/installations/fixture/api/nodes" -> nodes
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
                                 "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
@@ -156,15 +219,16 @@ abstract class NodePlacementCases {
                     vm.state.first { it.ready }
                     vm.connect(server.url("/").toString())
                 }
-                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
+                CairnTheme {
+                    Surface(
+                        Modifier.systemBarsPadding(),
+                        color = MaterialTheme.colorScheme.background,
+                    ) {
+                        if (state.session.authenticated) NodesScreen(vm, state)
+                    }
+                }
             }
-            val recovery =
-                hasText("superviseur natif", substring = true) and
-                    hasText("redémarrez cairn-native-node", substring = true)
-            compose.waitUntil(20000) {
-                compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNode(recovery).performScrollTo().assertIsDisplayed()
+            assertions()
         }
     }
 
@@ -257,15 +321,9 @@ abstract class NodePlacementCases {
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
-                compose
-                    .onAllNodesWithText("Voir les détails de Machine jetable")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+                compose.onAllNodesWithText("Machine jetable").fetchSemanticsNodes().isNotEmpty()
             }
-            compose
-                .onNodeWithText("Voir les détails de Machine jetable")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Machine jetable").performScrollTo().performClick()
             compose.waitUntil(20000) {
                 compose
                     .onAllNodes(hasText("Passer en Natif administrateur") and isEnabled())
@@ -644,7 +702,7 @@ abstract class NodePlacementCases {
             )
             assertEquals(JsonPrimitive(true), grant["add"])
             // The storage policy applies to native directories.
-            compose.onNodeWithText("Voir les détails de Desk").performScrollTo().performClick()
+            compose.onNodeWithText("Desk").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").performScrollTo().assertExists()
             compose.onNodeWithText("Détails techniques").performScrollTo().performClick()
             compose.onNodeWithText("Révoquer").performScrollTo().performClick()
@@ -850,15 +908,9 @@ abstract class NodePlacementCases {
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state, opened::add) }
             }
             compose.waitUntil(20000) {
-                compose
-                    .onAllNodesWithText("Voir les détails de Serveur réservé")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+                compose.onAllNodesWithText("Serveur réservé").fetchSemanticsNodes().isNotEmpty()
             }
-            compose
-                .onNodeWithText("Voir les détails de Serveur réservé")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Serveur réservé").performScrollTo().performClick()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Exclusivité acquise").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1580,17 +1632,11 @@ abstract class NodePlacementCases {
             }
             // The fleet stays compact until a machine is opened.
             compose.onNodeWithText("Stockage").assertDoesNotExist()
-            compose.onNodeWithText("Voir les détails de Serveur test").performClick()
+            compose.onNodeWithText("Serveur test").performClick()
             compose.onNodeWithText("Stockage").assertExists()
-            compose
-                .onNodeWithText("Masquer les détails de Serveur test")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Serveur test").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").assertDoesNotExist()
-            compose
-                .onNodeWithText("Voir les détails de Serveur test")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Serveur test").performScrollTo().performClick()
             compose
                 .onNodeWithText(
                     "Aucun agent ne peut encore utiliser cette machine.",
@@ -1598,7 +1644,8 @@ abstract class NodePlacementCases {
                 )
                 .assertExists()
             // The fleet summary counts connected machines and slots in use.
-            compose.onNodeWithText("1/1 connectée · ", substring = true).assertExists()
+            compose.onNode(hasText("Connectées") and hasText("1 / 1")).assertExists()
+            compose.onNode(hasText("Slots utilisés") and hasText("0 / 4")).assertExists()
             capture("nodes")
             compose.onNodeWithText("Stockage").performScrollTo().performClick()
             compose.onNodeWithText("Espace libre minimum (Mio)").performTextReplacement("2048")
