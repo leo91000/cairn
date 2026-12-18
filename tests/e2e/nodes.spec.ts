@@ -1309,17 +1309,20 @@ test('a silent built-in runner needs attention, and rows open and return focus f
   await expect(summary.locator('div').filter({ hasText: 'connected' }).locator('dd')).toHaveText('1 / 2')
 
   const row = nodeRow(page, 'Online host')
-  // A larger default font can collapse the name column even without horizontal overflow.
+  // Mixed pixel and rem sizes can overlap inside a row without causing horizontal overflow.
   await page.setViewportSize({ width: 1360, height: 844 })
   const machines = page.getByRole('region', { name: 'Machines', exact: true })
-  await machines.evaluate((element) => {
-    document.documentElement.style.fontSize = '20px'
-    element.style.maxWidth = '792px'
-  })
-  const badge = await runner.locator('.node-health').boundingBox()
-  const runtime = await runner.locator('.node-runtime').boundingBox()
-  expect(runtime!.y).toBeGreaterThanOrEqual(badge!.y + badge!.height)
-  await expect(runner.getByText('This server', { exact: true })).toBeVisible()
+  for (const [fontSize, width] of [[12, 517], [20, 790]] as const) {
+    await machines.evaluate((element, dimensions) => {
+      document.documentElement.style.fontSize = `${dimensions.fontSize}px`
+      element.style.maxWidth = `${dimensions.width + 2}px`
+    }, { fontSize, width })
+    const badge = await runner.locator('.node-health').boundingBox()
+    const runtime = await runner.locator('.node-runtime').boundingBox()
+    expect(runtime!.y).toBeGreaterThanOrEqual(badge!.y + badge!.height)
+    await expect(runner.getByText('This server', { exact: true })).toBeVisible()
+  }
+
   await machines.evaluate((element) => {
     document.documentElement.style.removeProperty('font-size')
     element.style.removeProperty('max-width')
