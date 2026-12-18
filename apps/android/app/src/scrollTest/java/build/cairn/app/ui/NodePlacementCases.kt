@@ -6,10 +6,19 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -127,7 +136,99 @@ abstract class NodePlacementCases {
     }
 
     @Test
+    fun largeTextKeepsTheRunnerLabelClearOfTheHealthBadge() {
+        val node =
+            wireJson.decodeFromString<ExecutionNode>(
+                nodeWireFixture(
+                    """{"id":"$LOCAL_NODE_ID","name":"Serveur local","status":"local","local":true,"executionReady":true}"""
+                )
+            )
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalDensity provides Density(LocalDensity.current.density, 2f)
+            ) {
+                CairnTheme {
+                    // A 320 dp phone with the page's 20 dp margins.
+                    Box(Modifier.width(280.dp)) {
+                        MachineCard(node, nodeHealth(node), live = true) {}
+                    }
+                }
+            }
+        }
+        val badge =
+            compose
+                .onNodeWithText("À configurer", useUnmergedTree = true)
+                .getUnclippedBoundsInRoot()
+        val runtime =
+            compose
+                .onNodeWithText("Runner du master · VM Firecracker", useUnmergedTree = true)
+                .getUnclippedBoundsInRoot()
+        assertTrue(runtime.top >= badge.bottom)
+        assertTrue(runtime.right - runtime.left >= 180.dp)
+    }
+
+    @Test
+    fun fleetShowsLiveUsageAndKeepsOfflineValuesInTheLastReport() {
+        withFleet(
+            """
+                [
+                  {
+                    "id":"00000000-0000-4000-8000-000000000001",
+                    "name":"Bureau GPU","status":"online","executionReady":true,"accepting":true,
+                    "capabilities":{"backend":"native"},"nativeEnabled":true,"nativeAccounts":["owner"],
+                    "nativeModeObserved":{"mode":"administrator"},
+                    "occupiedSlots":1,"availableSlots":3,"usage":{"memoryMiB":2048,"diskMiB":25600},
+                    "agents":[{"id":"builder","name":"Builder"},{"id":"review","name":"Review"}]
+                  },
+                  {
+                    "id":"00000000-0000-4000-8000-000000000002",
+                    "name":"Serveur de compilation","status":"online","executionReady":true,"accepting":true,
+                    "occupiedSlots":2,"availableSlots":2,"usage":{"memoryMiB":7424,"diskMiB":16384},
+                    "agents":[{"id":"builder","name":"Builder"}]
+                  },
+                  {
+                    "id":"00000000-0000-4000-8000-000000000003",
+                    "name":"Atelier","status":"offline","usage":{"memoryMiB":6144,"diskMiB":32768},
+                    "slots":4,"runtimeSlots":2,"occupiedSlots":3,"availableSlots":1
+                  }
+                ]
+                """
+        ) {
+            compose.waitUntil(20000) {
+                compose.onAllNodesWithText("Bureau GPU").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            compose.onNodeWithText("Natif · admin").assertIsDisplayed()
+            compose.onNodeWithText("25 %").assertIsDisplayed()
+            compose.onNodeWithText("78 %").assertIsDisplayed()
+            compose.onNodeWithText("2 agents autorisés").assertIsDisplayed()
+            compose.onNodeWithText("75 %").assertDoesNotExist()
+            compose.onNodeWithText("100 %").assertDoesNotExist()
+            capture("node-fleet")
+            compose.onNodeWithText("Atelier").performScrollTo().performClick()
+            compose.onNode(hasText("Slots occupés") and hasText("3")).assertExists()
+            compose.onNode(hasText("Slots libres") and hasText("0 / 2")).assertExists()
+            compose.onNodeWithText("Aucune mesure récente", substring = true).assertExists()
+            compose.onNodeWithText("6 Gio / 8 Gio").assertExists()
+        }
+    }
+
+    @Test
     fun nativeSupervisorRecoveryIsVisibleWithoutOpeningDetails() {
+        withFleet(
+            """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+        ) {
+            val recovery =
+                hasText("superviseur natif", substring = true) and
+                    hasText("redémarrez cairn-native-node", substring = true)
+            compose.waitUntil(20000) {
+                compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(recovery).performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    private fun withFleet(nodes: String, assertions: () -> Unit) {
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -138,8 +239,7 @@ abstract class NodePlacementCases {
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+                                "/api/installations/fixture/api/nodes" -> nodes
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
                                 "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
@@ -156,15 +256,16 @@ abstract class NodePlacementCases {
                     vm.state.first { it.ready }
                     vm.connect(server.url("/").toString())
                 }
-                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
+                CairnTheme {
+                    Surface(
+                        Modifier.systemBarsPadding(),
+                        color = MaterialTheme.colorScheme.background,
+                    ) {
+                        if (state.session.authenticated) NodesScreen(vm, state)
+                    }
+                }
             }
-            val recovery =
-                hasText("superviseur natif", substring = true) and
-                    hasText("redémarrez cairn-native-node", substring = true)
-            compose.waitUntil(20000) {
-                compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNode(recovery).performScrollTo().assertIsDisplayed()
+            assertions()
         }
     }
 
@@ -257,15 +358,9 @@ abstract class NodePlacementCases {
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
-                compose
-                    .onAllNodesWithText("Voir les détails de Machine jetable")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+                compose.onAllNodesWithText("Machine jetable").fetchSemanticsNodes().isNotEmpty()
             }
-            compose
-                .onNodeWithText("Voir les détails de Machine jetable")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Machine jetable").performScrollTo().performClick()
             compose.waitUntil(20000) {
                 compose
                     .onAllNodes(hasText("Passer en Natif administrateur") and isEnabled())
@@ -461,6 +556,25 @@ abstract class NodePlacementCases {
     @Test
     fun dismissingTheConfigurationOfANewNativeNodeCancelsTheLastStep() = nativeEnrollment(false)
 
+    private fun requestEnrollmentCode(code: String, enrolled: AtomicBoolean) {
+        // The page renders before connect() finishes refreshing the workspace.
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodes(hasText("Créer un code d’inscription") and isEnabled())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+        compose.onNodeWithText("Créer un code d’inscription").performScrollTo().performClick()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText(code).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // The machine can only connect after the owner has read the code. An inventory
+        // poll between the POST and the first rendered frame must not skip this step.
+        enrolled.set(true)
+    }
+
     private fun nativeEnrollment(save: Boolean) {
         MockWebServer().use { server ->
             val writes = CopyOnWriteArrayList<Pair<String, JsonObject>>()
@@ -493,7 +607,6 @@ abstract class NodePlacementCases {
                         val body =
                             when (path) {
                                 "/api/installations/fixture/api/nodes/enrollments" -> {
-                                    enrolled.set(true)
                                     """{"code":"native-enrollment","expiresAt":4102444800000,"installCommand":"curl https://fixture.invalid/native | bash","backend":"native","nodeId":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"}"""
                                 }
                                 "/api/installations/fixture/api/nodes/native-callers" ->
@@ -555,18 +668,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Nom de la machine").performTextInput("Desk")
             compose.onNodeWithText("Exécution native sur l’hôte").performClick()
 
-            // The page renders before connect() finishes refreshing the workspace.
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Créer un code d’inscription") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-
-            compose.onNodeWithText("Créer un code d’inscription").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithText("native-enrollment").fetchSemanticsNodes().isNotEmpty()
-            }
+            requestEnrollmentCode("native-enrollment", enrolled)
             // Once the machine connects, it is configured first: native execution and people.
             repeat(15) {
                 if (
@@ -644,7 +746,7 @@ abstract class NodePlacementCases {
             )
             assertEquals(JsonPrimitive(true), grant["add"])
             // The storage policy applies to native directories.
-            compose.onNodeWithText("Voir les détails de Desk").performScrollTo().performClick()
+            compose.onNodeWithText("Desk").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").performScrollTo().assertExists()
             compose.onNodeWithText("Détails techniques").performScrollTo().performClick()
             compose.onNodeWithText("Révoquer").performScrollTo().performClick()
@@ -850,15 +952,9 @@ abstract class NodePlacementCases {
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state, opened::add) }
             }
             compose.waitUntil(20000) {
-                compose
-                    .onAllNodesWithText("Voir les détails de Serveur réservé")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+                compose.onAllNodesWithText("Serveur réservé").fetchSemanticsNodes().isNotEmpty()
             }
-            compose
-                .onNodeWithText("Voir les détails de Serveur réservé")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Serveur réservé").performScrollTo().performClick()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Exclusivité acquise").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1461,7 +1557,7 @@ abstract class NodePlacementCases {
             var revoked = false
             var configured = false
             var granted = false
-            var enrolled = false
+            val enrolled = AtomicBoolean(false)
             var cleaned = false
             // Granted from its agent page in another window while the last step is open.
             var grantedElsewhere = false
@@ -1479,7 +1575,6 @@ abstract class NodePlacementCases {
                         val body =
                             when {
                                 path == "/api/installations/fixture/api/nodes/enrollments" -> {
-                                    enrolled = true
                                     """{"code":"fixture-enrollment","nodeId":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","expiresAt":4102444800000,"installCommand":"curl https://fixture.invalid/install | bash"}"""
                                 }
                                 path ==
@@ -1506,7 +1601,7 @@ abstract class NodePlacementCases {
                                     """{"freedMiB":2048,"failed":0}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"reserveMiB":4096},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"reserveMiB":4096},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled.get()) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
                                 path == "/api/installations/fixture/api/agents" ->
                                     """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","instructions":"","model":"","name":"Agent test","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["f65d5a2a-81d0-5580-bfa4-7ec33313e328"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","instructions":"","model":"","name":"Agent autorisé","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","instructions":"","model":"","name":"Agent tardif","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":null,"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","instructions":"","model":"","name":"Agent global","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"native","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":[],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"38235acc-317f-50db-b506-53809ad1c8a0","instructions":"","model":"","name":"Agent natif","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
@@ -1580,17 +1675,11 @@ abstract class NodePlacementCases {
             }
             // The fleet stays compact until a machine is opened.
             compose.onNodeWithText("Stockage").assertDoesNotExist()
-            compose.onNodeWithText("Voir les détails de Serveur test").performClick()
+            compose.onNodeWithText("Serveur test").performClick()
             compose.onNodeWithText("Stockage").assertExists()
-            compose
-                .onNodeWithText("Masquer les détails de Serveur test")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Serveur test").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").assertDoesNotExist()
-            compose
-                .onNodeWithText("Voir les détails de Serveur test")
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithText("Serveur test").performScrollTo().performClick()
             compose
                 .onNodeWithText(
                     "Aucun agent ne peut encore utiliser cette machine.",
@@ -1598,7 +1687,8 @@ abstract class NodePlacementCases {
                 )
                 .assertExists()
             // The fleet summary counts connected machines and slots in use.
-            compose.onNodeWithText("1/1 connectée · ", substring = true).assertExists()
+            compose.onNode(hasText("Connectées") and hasText("1 / 1")).assertExists()
+            compose.onNode(hasText("Slots utilisés") and hasText("0 / 4")).assertExists()
             capture("nodes")
             compose.onNodeWithText("Stockage").performScrollTo().performClick()
             compose.onNodeWithText("Espace libre minimum (Mio)").performTextReplacement("2048")
@@ -1760,10 +1850,7 @@ abstract class NodePlacementCases {
             )
             compose.onNodeWithText("Ajouter une machine").performScrollTo().performClick()
             compose.onNodeWithText("Nom de la machine").performTextInput("Nouvelle node")
-            compose.onNodeWithText("Créer un code d’inscription").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithText("fixture-enrollment").fetchSemanticsNodes().isNotEmpty()
-            }
+            requestEnrollmentCode("fixture-enrollment", enrolled)
             assertEquals(
                 "Nouvelle node",
                 writes
