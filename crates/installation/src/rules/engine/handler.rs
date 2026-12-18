@@ -1,9 +1,8 @@
 //! Rebuild JavaScript locals from the pinned event and journal. The worker exits
 //! at the first new call. Only the ordinary action executor may apply its effects.
 use super::*;
-use crate::mcp_server::code_mode::RuleReplay;
+use crate::mcp_server::code_mode::{RuleReplay, rule_value_equals};
 use cairn_contracts::{HookRuleDefinition, HookRuleTrigger, PluginInstanceId, RuleHandler};
-use std::collections::VecDeque;
 
 /// Missing options are distinct from explicit null, especially for keys
 /// that select the value scope or the delivery deduplication policy.
@@ -174,6 +173,98 @@ fn action(
     })
 }
 
+/// Reads use the same request hashes as actions, prefixed with the boolean
+/// answer. They do not consume step positions or record an effect. Old journals
+/// contain only unprefixed action hashes and remain replayable.
+struct Replay<'a> {
+    service: &'a Service,
+    triggering: &'a Triggering,
+    values: &'a Map<String, Json>,
+    calls: &'a mut Vec<String>,
+    index: usize,
+    completed: usize,
+    next: Option<(String, Json, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValueEquals {
+    name: String,
+    expected: Json,
+}
+
+#[async_trait::async_trait]
+impl RuleReplay for Replay<'_> {
+    async fn call(&mut self, name: String, args: Json) -> Result<Option<Json>> {
+        if self.index >= validation::MAX_STEPS as usize {
+            return Err(Error::bad("Handler call limit exceeded."));
+        }
+        let request = serde_json::to_vec(&(&name, &args))?;
+        let digest = blake3::hash(&request).to_hex().to_string();
+        let recorded = self.calls.get(self.index);
+        self.index += 1;
+        if let Some(entry) = recorded {
+            for (prefix, answer) in [('T', true), ('F', false)] {
+                if entry.strip_prefix(prefix) == Some(&digest) {
+                    return Ok(Some(Json::Bool(answer)));
+                }
+            }
+            if entry != &digest {
+                return Err(Error::bad("A handler call changed during replay."));
+            }
+            let id = format!("call{}", self.completed);
+            if self
+                .triggering
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.node_id == id)
+            {
+                self.next = Some((name, args, digest));
+                return Ok(None);
+            }
+            let result = required(
+                self.triggering.cursor.steps.get(&id),
+                "Missing handler result.",
+            )?;
+            self.completed += 1;
+            return Ok(Some(result.clone()));
+        }
+
+        // A retry must consume its own journal entry even when two adjacent
+        // requests are identical. Never infer it from the previous digest.
+        if self.triggering.pending.is_some() {
+            return Err(Error::bad("Incomplete handler journal."));
+        }
+
+        let answer = match name.as_str() {
+            "ruleConversationWorking" if args == json!({}) => {
+                let rule = self.triggering.rule_id.clone();
+                self.service
+                    .store
+                    .read(move |db| conversations::rule_has_working_conversation(db, &rule))
+                    .await?
+            }
+            "valueEquals" => {
+                let check: ValueEquals = serde_json::from_value(args)
+                    .map_err(|error| Error::bad(format!("Invalid value comparison: {error}")))?;
+                if !validation::name(&check.name, true) {
+                    return Err(Error::bad("Invalid remembered value name."));
+                }
+                self.values
+                    .get(&check.name)
+                    .is_some_and(|v| rule_value_equals(v, &check.expected))
+            }
+            _ => {
+                self.next = Some((name, args, digest));
+                return Ok(None);
+            }
+        };
+        let prefix = if answer { 'T' } else { 'F' };
+        self.calls.push(format!("{prefix}{digest}"));
+        Ok(Some(Json::Bool(answer)))
+    }
+}
+
 pub(super) async fn plan(
     service: &Service,
     definition: &HookRuleDefinition,
@@ -189,7 +280,7 @@ pub(super) async fn plan(
         include_str!("handler.js")
     );
     let mut cursor = triggering.cursor.clone();
-    let initial = cursor.initial_values.get_or_insert(values);
+    let initial = cursor.initial_values.get_or_insert_with(|| values.clone());
     let event = &triggering.event;
     let data = json!({
         "payload": event["payload"],
@@ -203,29 +294,25 @@ pub(super) async fn plan(
         "now": triggering.created_at,
     });
 
-    let mut history = VecDeque::new();
-    let completed = triggering
-        .pending
-        .as_ref()
-        .map_or(triggering.actions, |p| p.position) as usize;
-    if cursor.calls.len() != triggering.actions as usize || completed > cursor.calls.len() {
-        return Err(Error::bad("Incomplete handler journal."));
-    }
-    for (index, digest) in cursor.calls.iter().take(completed).enumerate() {
-        let result = required(
-            cursor.steps.get(&format!("call{index}")),
-            "Missing handler result.",
-        )?;
-        history.push_back((digest.as_str(), result));
-    }
-    let mut replay = RuleReplay {
-        history,
+    let mut replay = Replay {
+        service,
+        triggering,
+        values: &values,
+        calls: &mut cursor.calls,
+        index: 0,
+        completed: 0,
         next: None,
     };
     service
         .code_mode
         .plan_rule(&program, data, &mut replay)
         .await?;
+    let completed = replay.completed;
+    if replay.index < replay.calls.len()
+        || completed + usize::from(triggering.pending.is_some()) != triggering.actions as usize
+    {
+        return Err(Error::bad("Incomplete handler journal."));
+    }
     let Some((name, args, digest)) = replay.next else {
         if triggering.pending.is_some() {
             return Err(Error::bad("Missing pending tool call."));
@@ -244,15 +331,12 @@ pub(super) async fn plan(
     let id = format!("call{completed}");
     if let Some(pending) = &triggering.pending {
         if pending.node_id != id
-            || cursor.calls.get(completed) != Some(&digest)
+            || pending.position as usize != completed
             || !matches!(action, RuleAction::CallTool { .. })
         {
             return Err(Error::bad("The pending tool call changed during replay."));
         }
     } else {
-        if completed >= validation::MAX_STEPS as usize {
-            return Err(Error::bad("Handler action limit exceeded."));
-        }
         cursor.calls.push(digest);
     }
     if serde_json::to_vec(&cursor)?.len() > MAX_CURSOR_BYTES {

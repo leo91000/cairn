@@ -502,6 +502,8 @@ To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
 settings and the async event body in `definition.code`. Include `ruleId` when editing. Check
 `problems` first. Only a valid program returns a `definition`. Inspect it and pass it unchanged to
 `create_hook_rule` or `replace_hook_rule`. Saving verifies syntax and targets.
+Handlers can await `cairn.ruleConversationWorking()` to skip overlaps and
+`cairn.valueEquals(name, expected)` to check a rule value after a tool call.
 Top-level `code` alone selects the legacy definition builder.
 `list_hook_rule_versions` returns source and compiled steps in pages, newest first.
 Pass `nextCursor` as `cursor` until the response omits `nextCursor`. A single

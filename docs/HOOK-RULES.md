@@ -477,9 +477,22 @@ in order. Return values from the body are ignored. The available calls are:
   `cairn.answerQuestion(key, answer)`, `cairn.storeValue(name, value, key?)`
   and `cairn.wait(seconds)` use the action semantics above.
 
+Two awaited predicates return booleans. Use
+`if (await cairn.ruleConversationWorking()) return` to skip a scheduled run
+if a conversation started by this rule has work at the time of the check.
+Unlike the quick schedule, a JavaScript check does not reserve the next launch.
+`await cairn.valueEquals(name, expected)` compares a rule-scoped value with
+the expected JSON value at the start of the current planning pass. It compares
+numbers as the handler sees them, including large IDs as strings. A missing
+value never matches, even for null. The original `values` snapshot stays fixed.
+For example, after storing `event.id` as `activeScan`, check
+`if (!await cairn.valueEquals('activeScan', event.id)) return` after a tool call
+to skip stale results. A check does not lock the value for subsequent actions.
+
 The isolated worker starts afresh for each action. It receives completed results
 in order after Cairn matches the operation and arguments against the saved
-journal. A different call or a missing prior call fails the triggering. Waits and
+journal. Predicates count toward the call limit and replay their recorded answer
+without adding an action to the history. A different call or a missing prior call fails the triggering. Waits and
 safe retries use the existing scheduler. An action failure stops the handler.
 Use deterministic code and JSON data. Large 64-bit integers in event data,
 remembered values and results arrive as exact decimal strings. Large floating-point

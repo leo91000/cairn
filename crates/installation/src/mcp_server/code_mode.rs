@@ -61,6 +61,30 @@ impl Default for CodeMode {
     }
 }
 
+fn exceeds_safe_range(number: &serde_json::Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0)
+}
+
+/// Compare a stored value with a checked JS argument in the representation
+/// visible to the handler. Legacy rules can store 1.0 or a large numeric ID.
+pub(crate) fn rule_value_equals(stored: &Value, expected: &Value) -> bool {
+    match (stored, expected) {
+        (Value::Number(n), Value::String(s)) if exceeds_safe_range(n) => n.to_string() == *s,
+        (Value::Number(a), Value::Number(b)) => !exceeds_safe_range(a) && a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rule_value_equals(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| rule_value_equals(v, other)))
+        }
+        _ => stored == expected,
+    }
+}
+
 /// Keep exact large integer IDs across the JavaScript boundary. An unsafe
 /// number produced inside JS may already have rounded, so refuse that call.
 fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
@@ -75,11 +99,7 @@ fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
                 rule_numbers(field, incoming)?;
             }
         }
-        Value::Number(number)
-            if number
-                .as_f64()
-                .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0) =>
-        {
+        Value::Number(number) if exceeds_safe_range(number) => {
             if !incoming {
                 return Err(Error::bad(
                     "Use a string for numbers outside JavaScript’s safe range.",
@@ -92,11 +112,11 @@ fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
     Ok(())
 }
 
-/// A rule worker can only replay recorded calls or yield one proposed action.
-/// The manager never lends it an MCP authorization.
-pub(crate) struct RuleReplay<'a> {
-    pub history: std::collections::VecDeque<(&'a str, &'a Value)>,
-    pub next: Option<(String, Value, String)>,
+/// Reply to a replayed call or a read. None yields control to the action executor.
+/// The worker never receives an MCP authorization.
+#[async_trait::async_trait]
+pub(crate) trait RuleReplay: Send {
+    async fn call(&mut self, name: String, args: Value) -> Result<Option<Value>>;
 }
 
 impl CodeMode {
@@ -104,15 +124,10 @@ impl CodeMode {
         &self,
         code: &str,
         mut data: Value,
-        replay: &mut RuleReplay<'_>,
+        replay: &mut dyn RuleReplay,
     ) -> Result<()> {
         rule_numbers(&mut data, true)?;
         Box::pin(self.execute(None, code, data, &mut None, Some(replay))).await?;
-        if !replay.history.is_empty() {
-            return Err(Error::bad(
-                "The handler stopped before replaying its recorded calls.",
-            ));
-        }
         Ok(())
     }
 
@@ -137,7 +152,7 @@ impl CodeMode {
         code: &str,
         data: Value,
         denied_scope: &mut Option<String>,
-        mut replay: Option<&mut RuleReplay<'_>>,
+        mut replay: Option<&mut dyn RuleReplay>,
     ) -> Result<Completed> {
         // Admitted events must not fail just because editors or MCP callers
         // currently occupy the pool. At most PARALLEL handlers can queue here.
@@ -202,16 +217,9 @@ impl CodeMode {
                     Frame::Call { name, mut args } => {
                         if let Some(replay) = replay.as_mut() {
                             rule_numbers(&mut args, false)?;
-                            let request = serde_json::to_vec(&(&name, &args))?;
-                            let digest = blake3::hash(&request).to_hex().to_string();
-                            let Some((expected, result)) = replay.history.pop_front() else {
-                                replay.next = Some((name, args, digest));
+                            let Some(mut value) = replay.call(name, args).await? else {
                                 return Ok(Completed::Value(Value::Null));
                             };
-                            if digest != expected {
-                                return Err(Error::bad("A handler call changed during replay."));
-                            }
-                            let mut value = result.clone();
                             rule_numbers(&mut value, true)?;
                             write(&mut input, &Frame::Reply { value }).await?;
                             continue;
