@@ -2,9 +2,32 @@ import type { Deliverable } from '../../../packages/contracts/artifacts'
 import type { ActivityEntry } from './activity'
 import { artifactLink as sharedArtifactLink, artifactUrl as sharedArtifactUrl } from '../../../packages/contracts/artifacts'
 import { apiUrl, state } from './api'
+import {
+  FileCode,
+  FileImage,
+  FileText,
+  Play,
+} from './icons'
 
 export function artifactUrl(item: Deliverable, action?: 'preview' | 'download') {
   return apiUrl(sharedArtifactUrl(item, action).slice(4))
+}
+
+// A lazy image in a horizontal strip can still fetch many neighboring files.
+// Use the original only when it is small enough to stand in for a thumbnail.
+export function hasArtifactThumbnail(item: Deliverable) {
+  return item.previewStatus === 'ready'
+    || (item.kind === 'image' && item.size > 0 && item.size <= 128 * 1024)
+}
+
+export function artifactIcon(item: Deliverable) {
+  if (item.kind === 'image')
+    return FileImage
+  if (item.kind === 'code')
+    return FileCode
+  if (item.kind === 'video' || item.kind === 'audio')
+    return Play
+  return FileText
 }
 
 export function artifactLink(link: string, origin: string) {

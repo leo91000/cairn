@@ -2,7 +2,7 @@ import type { Deliverable } from '../../../packages/contracts/artifacts'
 import type { ActivityEntry } from '../src/activity'
 import { describe, expect, it } from 'vitest'
 import { artifactLink, artifactUrl, latestArtifacts } from '../../../packages/contracts/artifacts'
-import { deliveryEntries } from '../src/deliverables'
+import { deliveryEntries, hasArtifactThumbnail } from '../src/deliverables'
 
 function image(id: string, version: number, createdAt: number, messageId = 'turn1'): Deliverable {
   return {
@@ -24,6 +24,15 @@ function image(id: string, version: number, createdAt: number, messageId = 'turn
 }
 
 describe('published deliverables', () => {
+  it('uses small images or generated previews for thumbnails', () => {
+    const file = image('shot', 1, 0)
+    expect(hasArtifactThumbnail(file)).toBe(true)
+    expect(hasArtifactThumbnail({ ...file, size: 0 })).toBe(false)
+    expect(hasArtifactThumbnail({ ...file, size: 128 * 1024 + 1 })).toBe(false)
+    expect(hasArtifactThumbnail({ ...file, size: 64 * 1024 * 1024, previewStatus: 'ready' })).toBe(true)
+    expect(hasArtifactThumbnail({ ...file, kind: 'code' })).toBe(false)
+  })
+
   it('keeps versions with their answer while the library selects the latest revision', () => {
     const entries: ActivityEntry[] = [{
       kind: 'message',
