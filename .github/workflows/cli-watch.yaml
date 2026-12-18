@@ -1,0 +1,36 @@
+name: Daily engine watch
+
+on:
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Compare served engines, build channels and upstream notes
+        timeout-minutes: 3
+        run: |
+          status=0
+          node scripts/release/cli-watch.mjs > cli-watch.md || status=$?
+          cat cli-watch.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: cli-watch
+          path: cli-watch.md
+          if-no-files-found: error
+          retention-days: 30
