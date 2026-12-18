@@ -74,9 +74,9 @@ crate::capabilities::operations! {
     "read_chat_activity", "read", ReadChatActivityInput => ChatActivityPage,
         "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_chat_content.";
     "read_chat_timeline", "read", ReadChatTimelineInput => ChatTimelineOutput,
-        "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
+        "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use userMessage cards as question bookmarks and compare updated agentMessage text for new lines. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
     "read_chat_content", "read", ReadChatContentInput => ChatContentOutput,
-        "Read complete sanitized chat metadata/messages/questions, or a single raw event (eventId) or timeline card (entryId or timelineSnapshot), as bounded UTF-8 JSON text chunks. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
+        "Read complete sanitized chat metadata/messages/questions, or a single raw event (eventId) or timeline card (entryId or timelineSnapshot), as bounded UTF-8 JSON text chunks. With entryId of an assistant reply, supply tableIndex (zero-based) for spreadsheet-safe CSV instead. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
 }
 
 impl ChatOperation {
@@ -328,6 +328,7 @@ impl ChatOperation {
             "read_chat_content" => {
                 let input: ReadChatContentInput = decode(input)?;
                 if input.offset < 0
+                    || (input.table_index.is_some() && input.entry_id.is_none())
                     || input.event_id.is_some_and(|id| id < 1)
                     || input
                         .entry_id

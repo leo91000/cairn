@@ -310,7 +310,16 @@ serialized bytes. Oversized message, question, event or timeline records return 
 `nextOffset` and `sha256`. This snapshot includes chat
 metadata, execution state, user messages and questions; saved private answers are redacted.
 Use `read_chat_history`, `read_chat_timeline` and `read_chat_content` for assistant
-replies and execution activity. Snapshot checksums detect concurrent changes;
+replies and execution activity. To jump between prompts, use the positions of
+`userMessage` cards. To follow new lines, compare successive `agentMessage`
+revisions by card ID. Both MCP surfaces accept a zero-based `tableIndex` with
+`entryId` in `read_chat_content` to read one Markdown table as UTF-8 CSV.
+The response has `format: "csv"`. Keep the same table index and card reference
+while following `nextOffset` with `sha256`. Every field is quoted and a leading
+apostrophe protects formula-like fields. The original Markdown remains available
+by omitting `tableIndex`.
+
+Snapshot checksums detect concurrent changes;
 ordinary list offsets should be restarted when records change while paging.
 
 A pending steer can wait for a foreground tool or subagent. Its timeline card

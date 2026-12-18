@@ -117,6 +117,7 @@ jsonc-parser = { version = "0.34", features = [
   "cst",
   "serde"
 ] }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tracing-core = "0.1"

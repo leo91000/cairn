@@ -57,6 +57,7 @@ internal class MarkdownBlock(
     val signature: String,
     val text: Spanned,
     val tableColumns: Int = 0,
+    val grid: List<List<Spanned>>? = null,
     /** A closed Mermaid fence, drawn natively instead of its code. */
     val diagram: DiagramRender? = null,
     val artifact: ArtifactSpan? = null,
@@ -212,6 +213,7 @@ internal class MarkdownBlocks(
             return listOf(MarkdownBlock(signature, text))
 
         val columns = mutableListOf<Int>()
+        val gridNodes = mutableListOf<TableBlock>()
         // Markwon stores cell spans inside TableRowSpan. Keep the labels in the cells and
         // place their tappable previews immediately below the corresponding table.
         val tableMedia = mutableMapOf<Int, MutableList<MarkdownBlock>>()
@@ -248,6 +250,7 @@ internal class MarkdownBlocks(
                             cell = cell.next
                         }
                         columns.add(count)
+                        gridNodes.add(block)
                         insideTable = true
                     }
                     visitChildren(block)
@@ -274,7 +277,32 @@ internal class MarkdownBlocks(
         if (images.isEmpty() && tables.isEmpty() && drawings.isEmpty())
             return listOf(MarkdownBlock(signature, text))
 
+        // The normal Markwon render and media traversal are complete. Reuse its
+        // inline renderer for cells without reparsing Markdown or duplicating URLs.
+        fun grid(table: TableBlock): List<List<Spanned>> {
+            val result = mutableListOf<List<Spanned>>()
+            var section = table.firstChild
+            while (section != null) {
+                var row = section.firstChild
+                while (row != null) {
+                    var cell = row.firstChild
+                    val values = mutableListOf<Spanned>()
+                    while (cell != null) {
+                        val paragraph = Paragraph()
+                        while (cell.firstChild != null) paragraph.appendChild(cell.firstChild)
+                        values.add(markwon.render(paragraph))
+                        cell = cell.next
+                    }
+                    if (values.isNotEmpty()) result.add(values)
+                    row = row.next
+                }
+                section = section.next
+            }
+            return result
+        }
+
         val blocks = mutableListOf<MarkdownBlock>()
+        var tableIndex = 0
         fun append(
             from: Int,
             to: Int,
@@ -304,7 +332,16 @@ internal class MarkdownBlocks(
                 }
             }
             blocks.add(
-                MarkdownBlock("$signature#${blocks.size}", part, tableColumns, diagram, artifact)
+                MarkdownBlock(
+                    "$signature#${blocks.size}",
+                    part,
+                    tableColumns,
+                    if (reply && tableColumns > 0)
+                        grid(gridNodes[tableIndex]).takeIf { it.isNotEmpty() }
+                    else null,
+                    diagram,
+                    artifact,
+                )
             )
         }
         class Part(
@@ -326,7 +363,6 @@ internal class MarkdownBlocks(
                     })
                 .sortedBy { it.start }
         var start = 0
-        var tableIndex = 0
         for (part in parts) {
             if (part.start < start) continue
             append(start, part.start)

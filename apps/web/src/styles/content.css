@@ -441,3 +441,66 @@
 @keyframes diagram-in {
   from { opacity: 0; transform: translateY(3px); }
 }
+
+.reply-grid {
+  --grid-bg: var(--color-canvas);
+  --grid-pick: color-mix(in srgb, var(--color-accent) 15%, var(--grid-bg));
+  position: relative;
+  isolation: isolate;
+  margin-block: 1.15em;
+}
+
+.activity-message .reply-grid .markdown-table { margin: 0; }
+.activity-message .reply-grid table { border-collapse: separate; border-spacing: 0; }
+.activity-message .reply-grid th { background: var(--grid-bg); }
+.reply-grid thead { position: relative; z-index: 2; }
+.reply-grid :is(th,td):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--grid-bg);
+}
+.reply-grid.more-left :is(th,td):first-child {
+  box-shadow: 9px 0 12px -10px rgb(0 0 0 / 40%);
+}
+.reply-grid.more-right::after {
+  content: "";
+  position: absolute;
+  inset: 44px 0 0 auto;
+  width: 22px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--grid-bg));
+  z-index: 3;
+}
+.reply-grid tbody tr { cursor: pointer; }
+.activity-message .reply-grid .row-picked td { background: var(--grid-pick); }
+.grid-actions {
+  display: flex;
+  justify-content: flex-end;
+  height: 44px;
+  gap: 2px;
+  color: var(--color-muted);
+}
+.grid-actions button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  border-radius: 50%;
+}
+.grid-actions button:hover { color: var(--color-ink); background: var(--color-variant); }
+.grid-actions i { width: 17px; height: 17px; }
+.reply-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  border: none;
+  background: var(--color-canvas);
+  padding: max(12px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+}
+.reply-overlay .markdown, .reply-overlay .reply-grid { height: 100%; margin: 0; }
+.reply-overlay .markdown-table { height: calc(100% - 44px); overflow: auto; overscroll-behavior: contain; }
+.reply-overlay thead { position: sticky; top: 0; }
+.activity-fullscreen .reply-grid { --grid-bg: var(--color-raised); }

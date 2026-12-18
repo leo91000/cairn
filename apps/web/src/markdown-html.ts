@@ -1,4 +1,7 @@
 import type { ObjectDirective } from 'vue'
+import { ReplyTables } from './reply-tables'
+
+const tables = new WeakMap<HTMLElement, ReplyTables>()
 
 // A range changes paint only. Wrapping individual tokens would split words, selection
 // and shaping, and force the next Markdown comparison to replace those wrappers.
@@ -57,7 +60,7 @@ function patchGrowingNode(current: ChildNode, next: ChildNode, animate: boolean)
   }
 
   if (current instanceof HTMLElement && next instanceof HTMLElement
-    && current.matches('p,strong,em,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,div.markdown-table,table,thead,tbody,tr,th,td,pre.reply-code,pre.reply-code > code')
+    && current.matches('p,strong,em,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,div.reply-grid,div.markdown-table,table,thead,tbody,tr,th,td,pre.reply-code,pre.reply-code > code')
     && current.cloneNode(false).isEqualNode(next.cloneNode(false))) {
     updateHtml(current, next, animate)
     return true
@@ -114,8 +117,21 @@ export const markdownHtml: ObjectDirective<HTMLElement, HTMLElement> = {
     while (value.firstChild)
       element.append(value.firstChild)
   },
+  mounted(element) {
+    const reader = new ReplyTables()
+    tables.set(element, reader)
+    reader.refresh(element)
+  },
+  beforeUnmount(element) {
+    tables.get(element)?.destroy()
+    tables.delete(element)
+  },
   updated(element, { value, oldValue }) {
-    if (value !== oldValue)
+    if (value !== oldValue) {
+      const reader = tables.get(element)
+      reader?.reset()
       updateHtml(element, value, element.hasAttribute('data-streaming') && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+      reader?.refresh(element)
+    }
   },
 }

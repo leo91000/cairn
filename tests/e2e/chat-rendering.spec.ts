@@ -1282,3 +1282,51 @@ test('graph links and loops meet every supported shape outline in all directions
     }
   }
 })
+test('a live wide table pins both axes, retains a selection and exports the latest rows', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 740 })
+  const source = `| Train | Departure | Arrival | Via | Seats | Price |\n|---|---|---|---|---|---|\n${Array.from({ length: 28 }, (_, i) => `| T${i} | 10:00 | 12:00 | Paris | 36 | 21 € |`).join('\n')}`
+  await page.evaluate(async (source) => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.clip = value } },
+    })
+    window.chatRendering.startConversation('Trains')
+    await window.chatRendering.streamReply(source)
+  }, source)
+  const grid = page.locator('.reply-grid').first()
+  const pane = grid.locator('.markdown-table')
+  await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 320)
+  await pane.evaluate(el => el.scrollLeft = el.scrollWidth)
+  await expect(grid).toHaveClass(/more-left/)
+  const corner = grid.locator('th').first()
+  await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().top))).toBeLessThan(3)
+  await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().left))).toBeLessThan(25)
+  await grid.getByText('T10', { exact: true }).click()
+  await expect(grid.locator('tr.row-picked')).toContainText('T10')
+  await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 0)
+  await grid.getByRole('button', { name: 'Expand table' }).click()
+  const modal = page.getByRole('dialog', { name: 'Expanded table' })
+  await expect(modal).toBeVisible()
+  await modal.locator('.markdown-table').evaluate(el => el.scrollLeft = 120)
+  await page.evaluate(text => window.chatRendering.streamReply(text), `${source}\n| T28 | 12:00 | 13:30 | Lyon | 12 | =1 |`)
+  await expect(modal.locator('tbody tr')).toHaveCount(29)
+  expect(await modal.locator('.markdown-table').evaluate(el => el.scrollLeft)).toBe(120)
+  await modal.getByRole('button', { name: 'Copy CSV' }).click()
+  expect(await page.locator('body').getAttribute('data-clip')).toContain('"T28","12:00","13:30","Lyon","12","\'=1"')
+  await modal.getByRole('button', { name: 'Close table' }).click()
+  await expect(modal).toHaveCount(0)
+  await expect(grid.locator('.row-picked')).toContainText('T10')
+  expect(await pane.evaluate(el => el.scrollLeft)).toBeGreaterThan(0)
+})
+
+test('incomplete markup is provisional, without changing code or the final source', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Question'))
+  const reply = page.locator('.activity-message .markdown')
+  await page.evaluate(() => window.chatRendering.streamReply('See **bold'))
+  await expect(reply.locator('strong')).toHaveText('bold')
+  await page.evaluate(() => window.chatRendering.streamReply('See [the docs](https://exam'))
+  await expect(reply).toHaveText('See the docs')
+  await page.evaluate(() => window.chatRendering.streamReply('```js\nconst ids = [42'))
+  await expect(reply.locator('code')).toHaveText('const ids = [42')
+  await page.evaluate(() => window.chatRendering.streamReply('See **bold', true))
+  await expect(reply).toHaveText('See **bold')
+})

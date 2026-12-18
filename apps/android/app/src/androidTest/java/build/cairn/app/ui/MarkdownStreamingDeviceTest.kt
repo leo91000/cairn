@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -11,6 +12,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Rule
 import org.junit.Test
@@ -19,6 +21,44 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class MarkdownStreamingDeviceTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun wideReplyTableRetainsItsPositionAndExportsTheLatestVersion() {
+        var source by
+            mutableStateOf(
+                "| Trip | Departure | Arrival | Via | Seats | Price |\n|---|---|---|---|---|---|\n| T01 | 10:00 | 11:50 | Lyon | 12 | =1 |"
+            )
+        compose.setContent {
+            CairnTheme("dark") {
+                Surface(Modifier.width(320.dp)) { Markdown(source, streaming = true, reply = true) }
+            }
+        }
+        val table = compose.onNodeWithTag("markdown-table")
+        val key = androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange
+        table.performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        val left = table.fetchSemanticsNode().config[key].value()
+        org.junit.Assert.assertTrue(left > 0f)
+        compose.onNodeWithText("T01", useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnIdle { source += "\n| T02 | 11:00 | 12:00 | Nice | 13 | 20 |" }
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodesWithText("T02", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        org.junit.Assert.assertEquals(left, table.fetchSemanticsNode().config[key].value(), 1f)
+        compose.onNodeWithContentDescription("Agrandir le tableau").performClick()
+        compose.onNodeWithContentDescription("Fermer le tableau").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Copier CSV").performClick()
+        val app =
+            androidx.test.core.app.ApplicationProvider.getApplicationContext<
+                android.app.Application
+            >()
+        val clipboard = app.getSystemService(android.content.ClipboardManager::class.java)
+        val csv = clipboard.primaryClip!!.getItemAt(0).text.toString()
+        org.junit.Assert.assertTrue(csv.contains("\"'=1\"") && csv.contains("\"T02\""))
+    }
 
     @Test
     fun clipboardContainsOnlyTheLatestCode() {

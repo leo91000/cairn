@@ -796,6 +796,10 @@ pub struct GetChatInput {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadChatContentInput {
+    /// Export the zero-based Markdown table in an assistant timeline card as CSV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub table_index: Option<u32>,
     pub chat_id: ConversationId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]

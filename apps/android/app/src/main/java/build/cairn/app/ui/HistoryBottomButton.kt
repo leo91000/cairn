@@ -25,6 +25,7 @@ internal fun BoxScope.HistoryBottomButton(
     following: Boolean,
     label: String,
     streaming: Boolean = false,
+    unseen: Int = 0,
     onClick: () -> Unit,
 ) {
     val visible by
@@ -51,7 +52,14 @@ internal fun BoxScope.HistoryBottomButton(
                         Icon(CairnIcons.Bottom, label, Modifier.size(20.dp))
                     }
                 }
-                if (streaming)
+                if (unseen > 0) {
+                    Badge(
+                        Modifier.align(Alignment.TopEnd).offset(x = 10.dp, y = (-3).dp),
+                        containerColor = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Text("+$unseen")
+                    }
+                } else if (streaming)
                     Spacer(
                         Modifier.align(Alignment.TopEnd)
                             .size(11.dp)
@@ -62,4 +70,66 @@ internal fun BoxScope.HistoryBottomButton(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BoxScope.PromptNavigator(
+    timeline: List<TimelineEntry>,
+    more: Boolean,
+    loading: Boolean,
+    load: () -> Unit,
+    jump: (String) -> Unit,
+) {
+    val prompts =
+        remember(timeline) {
+            timeline.asReversed().mapNotNull { item ->
+                val prompt = item.card?.content as? build.cairn.contracts.TimelineContent.A
+                prompt?.let { item.key to it.text.trim().take(160).ifEmpty { "Pièce jointe" } }
+            }
+        }
+    if (!more && prompts.size < 2) return
+    var open by remember { mutableStateOf(false) }
+    Surface(
+        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp).size(44.dp),
+        onClick = { open = true },
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 3.dp,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(CairnIcons.Layers, "Accéder à une question", Modifier.size(19.dp))
+        }
+    }
+    if (open)
+        ModalBottomSheet(onDismissRequest = { open = false }) {
+            Text(
+                "Questions",
+                Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.titleLarge,
+            )
+            androidx.compose.foundation.lazy.LazyColumn {
+                items(prompts.size, key = { prompts[it].first }) { index ->
+                    val (key, title) = prompts[index]
+                    Surface(
+                        onClick = {
+                            open = false
+                            jump(key)
+                        },
+                        color = androidx.compose.ui.graphics.Color.Transparent,
+                    ) {
+                        Text(
+                            title,
+                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        )
+                    }
+                }
+                if (more)
+                    item {
+                        TextButton(onClick = load, enabled = !loading) {
+                            Text("Charger les questions précédentes")
+                        }
+                    }
+            }
+        }
 }

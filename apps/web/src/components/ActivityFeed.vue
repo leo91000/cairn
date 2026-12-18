@@ -29,10 +29,12 @@ import { RISE_MS, riseOf } from '../first-send'
 import {
   ArrowDown,
   Hammer,
+  ListFilter,
   Maximize2,
   MessageSquareQuote,
   Minimize2,
   NotebookPen,
+  X,
 } from '../icons'
 import { messageTimeContext } from '../message-times'
 import { questionAnswerText } from '../question-answer'
@@ -361,6 +363,71 @@ const idle = window.requestIdleCallback ?? ((callback: () => void) => setTimeout
 const cancelIdle = window.cancelIdleCallback ?? clearTimeout
 const settling = idle(() => settled.value = true, { timeout: 1000 })
 
+const prompts = computed(() => activity.value.flatMap((entry) => {
+  if (entry.kind !== 'message' || entry.role !== 'user')
+    return []
+  return [{ key: entryKey(entry), label: entry.text.trim().slice(0, 160) || 'Attachment' }]
+}))
+const jumpMenu = ref<HTMLDialogElement>()
+const pauseCard = shallowRef<TimelineEntry>()
+watch([follow, () => props.cacheKey], () => {
+  pauseCard.value = follow.value ? undefined : props.timeline.at(-1)
+}, { immediate: true, flush: 'sync' })
+const unseen = computed(() => {
+  const marker = pauseCard.value
+  if (!marker)
+    return 0
+  let count = 0
+  for (let i = props.timeline.length - 1; i >= 0; i--) {
+    const card = props.timeline[i]!
+    if (card.position < marker.position)
+      break
+    if (card.content.kind === 'agentMessage') {
+      count += card.content.text.split('\n').filter(line => line.trim()).length
+      if (card.id === marker.id && marker.content.kind === 'agentMessage')
+        count -= marker.content.text.split('\n').filter(line => line.trim()).length
+    }
+  }
+
+  return Math.max(0, count)
+})
+
+async function jumpToPrompt(key: string) {
+  jumpMenu.value?.close()
+  follow.value = false
+  pausePending.value = false
+  await nextTick()
+  const item = conversation.value?.querySelector<HTMLElement>(`[data-prompt="${CSS.escape(key)}"]`)
+  if (item) {
+    item.focus({ preventScroll: true })
+    item.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+  }
+}
+
+// Chase only small increments of a live reply. Opening a conversation, resizing
+// the keyboard and explicitly returning to the tail still pin it immediately.
+let motion = 0
+
+function easeTail(el: HTMLElement) {
+  cancelAnimationFrame(motion)
+  const from = el.scrollTop
+  const to = el.scrollHeight - el.clientHeight
+  const start = performance.now()
+
+  function frame(now: number) {
+    if (!follow.value || scroller.value !== el || el.scrollTop < lastTop - 1)
+      return
+    const t = Math.max(0, Math.min(1, (now - start) / 160))
+    setScroll(el, from + (to - from) * (1 - (1 - t) ** 3))
+    if (t < 1)
+      motion = requestAnimationFrame(frame)
+  }
+
+  motion = requestAnimationFrame(frame)
+}
+
+onBeforeUnmount(() => cancelAnimationFrame(motion))
+
 function setScroll(el: HTMLElement, top: number) {
   // The pause timer can fire between frames or as the next scroll starts.
   // Even writing the current position cancels a keyboard scroll in WebKit.
@@ -383,14 +450,20 @@ function measureScrollExtent(el: HTMLElement) {
 }
 
 // Runs after layout and before paint, so following never shows an intermediate frame.
-function stick() {
+function stick(ease = false) {
   const el = scroller.value
   if (!el)
     return
 
+  cancelAnimationFrame(motion)
   measureScrollExtent(el)
-  if (follow.value)
-    setScroll(el, el.scrollHeight)
+  if (follow.value) {
+    const growth = el.scrollHeight - el.clientHeight - el.scrollTop
+    if (ease && streaming.value && growth > 2 && growth < 160 && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+      easeTail(el)
+    else
+      setScroll(el, el.scrollHeight)
+  }
 }
 
 watch([scroller, conversation], ([element, content]) => {
@@ -404,12 +477,12 @@ watch([scroller, conversation], ([element, content]) => {
 
   // A reader who left older messages open keeps reading there.
   reading.value = !follow.value
-  resizeObserver = new ResizeObserver(() => {
+  resizeObserver = new ResizeObserver((changes) => {
     // Layout can change after the reader moves but before the scroll event.
     // Check both a move away from the end and a return to the previous end
     // before recording the new scroll range.
     updateFollowing(element)
-    stick()
+    stick(changes.every(change => change.target === content))
     measureEnd()
     schedulePaging()
   })
@@ -1184,7 +1257,13 @@ defineExpose({
                   </div>
                   <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
                   <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
-                  <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5" :data-message-id="entry.messageId">
+                  <article
+                    v-else-if="entry.kind === 'message' && entry.role === 'user'"
+                    class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5"
+                    :data-message-id="entry.messageId"
+                    :data-prompt="entryKey(entry)"
+                    tabindex="-1"
+                  >
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
                     <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
@@ -1346,6 +1425,48 @@ defineExpose({
               </div>
             </div>
           </div>
+          <template v-if="chat && (prompts.length > 1 || more)">
+            <button
+              type="button"
+              class="absolute bottom-2 right-3 z-10 grid size-11 place-items-center rounded-full border border-line bg-raised/95 text-muted shadow-sm hover:text-ink"
+              aria-label="Jump to question"
+              title="Jump to question"
+              @click="jumpMenu?.showModal()"
+            >
+              <Icon :name="ListFilter" :size="18" />
+            </button>
+            <dialog ref="jumpMenu" class="m-auto w-[min(90vw,440px)] max-h-[75dvh] rounded-3xl bg-raised p-3 text-ink shadow-xl backdrop:bg-black/40" aria-label="Questions in this conversation">
+              <div class="flex items-center justify-between pl-3">
+                <strong>Questions</strong>
+                <button
+                  type="button"
+                  class="grid size-11 place-items-center"
+                  aria-label="Close questions"
+                  @click="jumpMenu?.close()"
+                >
+                  <Icon :name="X" :size="18" />
+                </button>
+              </div>
+              <button
+                v-for="prompt in prompts.toReversed()"
+                :key="prompt.key"
+                type="button"
+                class="block w-full rounded-xl p-3 text-left hover:bg-hover wrap-anywhere"
+                @click="jumpToPrompt(prompt.key)"
+              >
+                {{ prompt.label }}
+              </button>
+              <button
+                v-if="more"
+                class="p-3 text-accent"
+                type="button"
+                :disabled="loadingOlder"
+                @click="loadOlder"
+              >
+                Load older questions
+              </button>
+            </dialog>
+          </template>
           <!-- An overlay keeps the reading position and the composer still while following is paused. -->
           <Transition
             enter-active-class="transition-opacity duration-180 delay-120"
@@ -1364,7 +1485,8 @@ defineExpose({
               @blur="latestFocused = false"
             >
               <Icon :name="ArrowDown" :size="18" />
-              <span v-if="chat && streaming" aria-hidden="true" class="absolute top-0 right-0 size-3 rounded-full border-2 border-raised bg-accent" />
+              <span v-if="chat && unseen" class="absolute left-[75%] -top-1 rounded-full bg-accent px-1.5 text-xs font-medium tabular-nums text-on-brand">+{{ unseen }}</span>
+              <span v-else-if="chat && streaming" aria-hidden="true" class="absolute top-0 right-0 size-3 rounded-full border-2 border-raised bg-accent" />
             </button>
           </Transition>
           <button

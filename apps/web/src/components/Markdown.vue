@@ -18,6 +18,8 @@ import { Check, Copy, ExternalLink } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
+import { prepareReplyTables } from '../reply-tables'
+import { streamingText } from '../stream-text'
 import { iconBase } from '../ui'
 
 const props = defineProps<{
@@ -170,7 +172,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     return rendered.replace('<pre>', `<pre ${closedFenceAttribute}>`)
   }
 
-  const parsed = marked.parse(props.content, {
+  const parsed = marked.parse(props.streaming ? streamingText(props.content) : props.content, {
     async: false,
     renderer: codeRenderer,
     walkTokens(token) {
@@ -346,6 +348,8 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     }
   }
 
+  if (props.reply)
+    prepareReplyTables(container)
   renderMedia(container, props.resolveArtifact)
   return container
 }))

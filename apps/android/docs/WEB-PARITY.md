@@ -8,11 +8,26 @@ apparaît en fondu, sans rejouer l’animation du texte déjà lu. Le web respec
 la préférence de réduction des animations et Android le réglage des animations
 système. L’historique chargé s’affiche directement.
 
-Le web utilise des plages de texte sur les navigateurs compatibles avec CSS
-Highlights et anime aussi les nouveaux blocs. Dans les tableaux à deux colonnes,
-il réserve davantage de place à la description. Android utilise des spans natifs
-et des colonnes de même largeur. Les deux lecteurs séparent les lignes par des
-filets horizontaux. La mesure des cellules précède le premier affichage.
+Les tableaux des réponses gardent leurs en-têtes et leur première colonne
+pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
+La largeur de départ tient compte des titres et de la première ligne disponible.
+On peut surligner une ligne, agrandir le tableau en portrait ou en paysage et
+copier les données courantes au format CSV. Le MCP public et `cairn_installation`
+acceptent le même index de tableau dans `read_chat_content` avec le droit de lecture.
+La copie protège les champs qui pourraient être lus comme des formules.
+
+Le bouton de navigation ouvre les questions déjà chargées, de la plus récente
+à la plus ancienne, et permet de charger la suite. Les agents accèdent aux
+mêmes messages avec les cartes `userMessage` de `read_chat_timeline`.
+Après une remontée dans le fil, la flèche indique le nombre de nouvelles
+lignes non vides des réponses, indépendamment des retours visuels à la ligne.
+Le flux de révisions du même outil donne le texte et la position des ajouts.
+
+Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
+inachevés en fin de réponse. À la fin du flux il relit le texte original.
+La zone de saisie flotte sur une surface translucide avec flou d’arrière-plan
+sur le web et ombre d’élévation sur Android. Les actions de message restent
+accessibles au toucher. Le changement d’étape se fait en fondu.
 
 Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
 apparaît en pastille. Les liens intégrés aux phrases et les fichiers Cairn
@@ -20,8 +35,9 @@ gardent leur présentation. En remontant dans le fil, un point sur la flèche de
 retour signale que la réponse continue.
 
 Les blocs de code délimités au premier niveau portent le nom du langage et
-permettent de copier le code affiché sans les délimiteurs. Le web garde la
-coloration syntaxique, Android utilise du texte monospace sélectionnable.
+permettent de copier le code affiché sans les délimiteurs. Le web utilise
+highlight.js et Android applique une coloration légère au texte monospace
+sélectionnable avec le lexeur natif de l’éditeur de règles.
 Les diagrammes et les aperçus de données structurées conservent leurs
 commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
 Les agents autorisés retrouvent le Markdown de la réponse avec

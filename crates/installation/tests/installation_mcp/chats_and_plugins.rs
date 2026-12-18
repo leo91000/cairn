@@ -1414,3 +1414,65 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
         );
     }
 }
+
+#[tokio::test]
+async fn both_read_tools_export_only_the_selected_reply_table() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let source = "| Train | Fare |\n| --- | --- |\n| **T01** | =1 |";
+    s.store
+        .event(
+            chat,
+            &EventKind::ItemUpdated,
+            source,
+            Some(json!({
+                "item": {
+                    "id": "csv-test",
+                    "type": "agent_message",
+                    "text": source,
+                },
+            })),
+        )
+        .await
+        .unwrap();
+
+    for internal in [false, true] {
+        let read = client.caller(internal, &["read"]);
+        let page = read("read_chat_timeline", json!({ "chatId": chat })).await;
+        let entry = result(&page)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["entry"]["content"]["itemId"] == "csv-test")
+            .unwrap()["entry"]
+            .clone();
+        let args = json!({
+            "chatId": chat,
+            "entryId": entry["id"],
+            "tableIndex": 0,
+        });
+        let response = read("read_chat_content", args.clone()).await;
+        assert_eq!(result(&response)["format"], "csv");
+        assert_eq!(
+            result(&response)["data"],
+            "\"Train\",\"Fare\"\r\n\"T01\",\"'=1\""
+        );
+
+        let mut missing = args.clone();
+        missing["tableIndex"] = json!(1);
+        assert_eq!(
+            read("read_chat_content", missing).await["result"]["isError"],
+            true
+        );
+
+        let mut stale = args;
+        stale["sha256"] = json!("0".repeat(64));
+        assert_eq!(
+            read("read_chat_content", stale).await["result"]["isError"],
+            true
+        );
+    }
+}

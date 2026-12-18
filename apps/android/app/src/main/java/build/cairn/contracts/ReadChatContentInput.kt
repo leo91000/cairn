@@ -14,6 +14,8 @@ data class ReadChatContentInput(
     val offset: Long = 0,
     val sha256: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val tableIndex: Long? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val timelineSnapshot: TimelineEntry? = null,
 ) {
     init {
@@ -21,5 +23,6 @@ data class ReadChatContentInput(
         eventId?.let { require(it in 1L..9007199254740991L) }
         require(offset in 0L..9007199254740991L)
         sha256?.let { require(Regex("^[a-f0-9]{64}\$").containsMatchIn(it)) }
+        tableIndex?.let { require(it >= 0L) }
     }
 }
