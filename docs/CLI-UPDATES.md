@@ -9,7 +9,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 
 | Tool | Official source | Channel | Native check in CI |
 | --- | --- | --- | --- |
-| Codex | npm `@openai/codex` | dist-tag `latest` | plan-turn boundary, side questions |
+| Codex | npm `@openai/codex` | dist-tag `latest` | turn, resumption, MCP, approval policy, context and compaction settings, plan-turn boundary, side questions |
 | Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
@@ -94,8 +94,18 @@ production, the CLIs may still contact their vendors' public endpoints:
   executes a turn through the adapter against a local Messages API with a
   synthetic API key, and its session resumes with its history. Sessions created by
   the oldest supported release resume on the resolved one.
-- For both engines, sessions move both ways between the resolved release and the
-  release production serves, as after an update or a rollback.
+- Codex runs two workspace-write turns through separate app-server processes
+  against a scripted local Responses API (`tests/native_codex.rs`). The second
+  process must resume the same thread with the first request, tool result and
+  answer in its model input. Each turn gets a fresh loopback MCP endpoint.
+  A read-only lookup must reach it and return to the adapter and model.
+  With Cairn's `never` approval policy, Codex must deny a change requiring
+  approval and a shell escalation without executing either. The resolved
+  app-server also reports the requested context window and automatic compaction
+  threshold through `config/read`. This checks configuration only.
+- For Codex, Claude Code and OpenCode, sessions move both ways between the
+  resolved release and the release production serves, as after an update or a
+  rollback. When the versions match, the resolved self-resume covers both.
 - Antigravity: the job downloads the resolved archive, checks its SHA-512 and
   version, and runs the ignored tests in `tests/antigravity.rs` with
   `ANTIGRAVITY_NATIVE_BIN`. Only the current release can be downloaded, so no
@@ -120,7 +130,7 @@ The `resolve` job reads the served versions from the configuration of the
 installation image production reports at `CAIRN_BEACON_ORIGIN/install/release`
 (`scripts/release/served-tools.mjs`), and checks registry content against its digest.
 When production or the registry cannot be read, or the served image does not record
-its Claude Code or OpenCode version, no version is guessed: the rollback checks are
+a Codex, Claude Code or OpenCode version, the rollback checks are
 skipped with a warning, and the evidence records `served: null`. Such evidence is
 never reused, and a tag fails at once, before building. Before deploying, the
 release job reads the served release again and stops unless it still matches the
@@ -138,6 +148,9 @@ can be reused for the same source tree only when every resolved version matches
 its evidence. Evidence recorded before Claude Code and OpenCode were resolved
 names only Codex and GitHub CLI. It is never reused: such a tree validates a new
 image. The same applies to evidence recorded before Antigravity was resolved.
+A schema 3 record missing `served.codex` also triggers fresh qualification.
+Existing served images already store `APP_CODEX_VERSION`, so they can be used
+as rollback targets without rebuilding them.
 Tools never change after image validation:
 Claude Code runs with `DISABLE_AUTOUPDATER=1`, OpenCode with automatic updates
 disabled, and Antigravity with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, set in the image, exported by the microVM init and passed by Cairn's adapter to every `agy` it starts.
@@ -187,6 +200,11 @@ following checks before merge:
   resuming a subscription session.
 - Antigravity: run the native adapter tests with the candidate binary:
   `ANTIGRAVITY_NATIVE_BIN=/path/to/agy pnpm test:backend -p cairn-installation --test antigravity -- --include-ignored`.
+- Run the Codex checks with
+  `CODEX_NATIVE_BIN=/path/to/codex pnpm test:backend -p cairn-installation --test codex --test native_codex -- --ignored`.
+  Repeat the `native_codex` test with `CODEX_NATIVE_RESUME_BIN` set to the served
+  release, then exchange the two paths to check the opposite direction. The
+  first binary creates the thread and the second opens it from disk.
 - Plan turns (Claude Code and Codex): CI runs `native_plan_turns` for the resolved
   releases. To run it elsewhere:
   `CLAUDE_NATIVE_BIN=… CODEX_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test native_plan_turns -- --ignored`.

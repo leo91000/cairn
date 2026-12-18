@@ -99,6 +99,7 @@ jobs:
       antigravity-url: ${{ steps.tools.outputs.antigravity-url }}
       antigravity-sha512: ${{ steps.tools.outputs.antigravity-sha512 }}
       served-found: ${{ steps.served.outputs.found }}
+      served-codex: ${{ steps.served.outputs.codex }}
       served-claude: ${{ steps.served.outputs.claude }}
       served-opencode: ${{ steps.served.outputs.opencode }}
     steps:
@@ -125,6 +126,7 @@ jobs:
           OPENCODE_VERSION: ${{ steps.tools.outputs.opencode }}
           ANTIGRAVITY_VERSION: ${{ steps.tools.outputs.antigravity }}
           SERVED_FOUND: ${{ steps.served.outputs.found }}
+          SERVED_CODEX: ${{ steps.served.outputs.codex }}
           SERVED_CLAUDE: ${{ steps.served.outputs.claude }}
           SERVED_OPENCODE: ${{ steps.served.outputs.opencode }}
         run: GIT_TREE="$(git rev-parse 'HEAD^{tree}')" node scripts/release/resolve-release.mjs
@@ -493,6 +495,34 @@ jobs:
           test "$("$codex" --version)" = "codex-cli $CODEX_VERSION"
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
             node scripts/dev/test-backend.mjs -p cairn-installation --test native_side_questions -- --ignored --test-threads 1
+      - name: Qualify the resolved Codex release against its native adapter
+        if: inputs.backend-only != true
+        env:
+          CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
+          SERVED_CODEX: ${{ needs.resolve.outputs.served-codex }}
+        shell: bash
+        run: |
+          # Reuse the binary installed for plan turns. An empty libtest selection
+          # succeeds, so also require a passing result for each exact test.
+          native() {
+            node scripts/dev/test-backend.mjs -p cairn-installation --test "$1" -- --ignored --exact "$2" --color never | tee "$RUNNER_TEMP/codex-test.log"
+            grep -Fxq "test $2 ... ok" "$RUNNER_TEMP/codex-test.log"
+          }
+          qualify() {
+            CODEX_NATIVE_BIN="$1" CODEX_NATIVE_RESUME_BIN="$2" native native_codex native_codex_resumes_with_history_mcp_and_approval_policy
+          }
+          resolved="$RUNNER_TEMP/codex-$CODEX_VERSION/bin/codex"
+          test "$("$resolved" --version)" = "codex-cli $CODEX_VERSION"
+          CODEX_NATIVE_BIN="$resolved" native codex native_codex_loads_the_requested_context_window_and_compaction_threshold
+          qualify "$resolved" "$resolved"
+          served=$(node scripts/release/served-tools.mjs rollback-target codex "$SERVED_CODEX" "$CODEX_VERSION")
+          if test -n "$served"; then
+            npm install --global --prefix "$RUNNER_TEMP/codex-$served" "@openai/codex@$served"
+            previous="$RUNNER_TEMP/codex-$served/bin/codex"
+            test "$("$previous" --version)" = "codex-cli $served"
+            qualify "$previous" "$resolved"
+            qualify "$resolved" "$previous"
+          fi
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -1377,6 +1407,7 @@ jobs:
           OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
           ANTIGRAVITY_VERSION: ${{ needs.resolve.outputs.antigravity }}
           SERVED_FOUND: ${{ needs.resolve.outputs.served-found }}
+          SERVED_CODEX: ${{ needs.resolve.outputs.served-codex }}
           SERVED_CLAUDE: ${{ needs.resolve.outputs.served-claude }}
           SERVED_OPENCODE: ${{ needs.resolve.outputs.served-opencode }}
         run: node scripts/ci/record-release-evidence.mjs
@@ -1430,10 +1461,12 @@ jobs:
         env:
           CAIRN_BEACON_ORIGIN: ${{ vars.CAIRN_BEACON_ORIGIN }}
           SERVED_FOUND: ${{ needs.resolve.outputs.served-found }}
+          SERVED_CODEX: ${{ needs.resolve.outputs.served-codex }}
           SERVED_CLAUDE: ${{ needs.resolve.outputs.served-claude }}
           SERVED_OPENCODE: ${{ needs.resolve.outputs.served-opencode }}
           CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
           OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
+          CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
         run: node scripts/release/served-tools.mjs verify-served
       - name: Deploy the published image and verify the running commit
         env:
