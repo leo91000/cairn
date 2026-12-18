@@ -13,22 +13,25 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
-import { artifactUrl } from '../deliverables'
+import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { highlight } from '../highlight'
 import {
   ArrowDown,
-  ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Copy,
   FileText,
+  Images,
   Link,
   Maximize2,
   Minimize2,
+  Play,
   Trash2,
   X,
 } from '../icons'
 import { iconButton } from '../ui'
 import ArtifactGallery from './ArtifactGallery.vue'
+import ArtifactImage from './ArtifactImage.vue'
 import ArtifactSharing from './ArtifactSharing.vue'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
@@ -39,6 +42,7 @@ const props = defineProps<{ items: Deliverable[], initial?: string, conversation
 const emit = defineEmits<{ close: [] }>()
 const ArtifactPdf = defineAsyncComponent(() => import('./ArtifactPdf.vue'))
 const dialog = ref<HTMLDialogElement>()
+const viewer = ref<HTMLElement>()
 const selected = ref(props.initial ?? '')
 const current = computed(() => props.items.find(item => item.id === selected.value))
 const latest = computed(() => latestArtifacts(props.items))
@@ -88,10 +92,32 @@ const versions = computed(() => props.items.filter(item => item.key === current.
 const previousVersion = computed(() => versions.value.find(item => item.version === (current.value?.version ?? 0) - 1 && item.kind === 'image'))
 const compare = ref(false)
 const split = ref(50)
-const zoom = ref(false)
+const image = ref<InstanceType<typeof ArtifactImage>>()
+const position = computed(() => latest.value.findIndex(item => item.key === current.value?.key && item.chatId === current.value?.chatId))
+const media = computed(() => ['image', 'video', 'audio'].includes(current.value?.kind ?? ''))
+const immersive = ref(false)
+const strip = ref<HTMLElement>()
+
+function revealCurrent(moveFocus = false) {
+  const thumbnail = strip.value?.querySelector<HTMLButtonElement>('[aria-current=true]')
+  if (moveFocus && strip.value?.contains(document.activeElement))
+    thumbnail?.focus({ preventScroll: true })
+  thumbnail?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
+watch(position, () => revealCurrent(true), { flush: 'post' })
+// A hidden strip has no layout. Reveal the active file again once it has
+// dimensions, including when rotation makes fewer thumbnails fit.
+watch(strip, (element, _, cleanup) => {
+  if (!element)
+    return
+  const observer = new ResizeObserver(() => revealCurrent())
+  observer.observe(element)
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
 const full = ref(false)
 const sharing = ref(false)
-const width = ref(900)
+
 const content = ref('')
 const error = ref('')
 const loading = ref(false)
@@ -136,7 +162,9 @@ watch(() => current.value?.id, async (_, __, cleanup) => {
   cleanup(() => controller.abort())
   content.value = ''
   error.value = ''
-  zoom.value = false
+  immersive.value = false
+  full.value = false
+  sharing.value = false
   compare.value = false
   source.value = false
   loading.value = false
@@ -167,22 +195,71 @@ watch(() => current.value?.id, async (_, __, cleanup) => {
 }, { immediate: true })
 
 function navigate(direction: number) {
-  const index = latest.value.findIndex(item => item.key === current.value?.key)
+  if (latest.value.length < 2)
+    return
+
+  const index = position.value
   selected.value = latest.value[(index + direction + latest.value.length) % latest.value.length]?.id ?? ''
 }
 
-function resize(event: PointerEvent) {
-  const handle = event.currentTarget as HTMLElement
-  handle.setPointerCapture(event.pointerId)
-  handle.onpointermove = e => width.value = Math.max(480, Math.min(window.innerWidth - 80, window.innerWidth - e.clientX))
-  handle.onpointerup = handle.onpointercancel = () => handle.onpointermove = null
+function dismiss() {
+  if (immersive.value)
+    immersive.value = false
+  else if (full.value)
+    full.value = false
+  else
+    emit('close')
 }
 
-function resizeKeyboard(delta: number) {
-  width.value = Math.max(480, Math.min(window.innerWidth - 80, width.value + delta))
+// Removing the gallery or hiding its toolbar can leave keyboard focus on the
+// document body. Keep shortcuts inside this dialog without interrupting inputs.
+watch([selected, full, immersive], () => {
+  if (full.value || immersive.value || document.activeElement === document.body)
+    viewer.value?.focus({ preventScroll: true })
+}, { flush: 'post' })
+
+function imageFailed() {
+  immersive.value = false
+  full.value = false
+  error.value = 'Image preview unavailable. Download the original to open it.'
 }
 
-onMounted(() => dialog.value?.showModal())
+async function copySource() {
+  try {
+    await navigator.clipboard.writeText(content.value)
+    notify('Source copied.')
+  }
+  catch {
+    notify('Could not copy the source. Select the text to copy it manually.')
+  }
+}
+
+function shortcut(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !current.value || pending.value)
+    return
+  if ((event.target as Element).closest('input, textarea, select, video, audio, [role="combobox"], [role="listbox"]'))
+    return
+
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    const target = event.target as HTMLElement
+    if (latest.value.length < 2 || (target.scrollWidth > target.clientWidth && getComputedStyle(target).overflowX === 'auto'))
+      return
+    navigate(event.key === 'ArrowRight' ? 1 : -1)
+  }
+  else if (image.value && ['+', '=', '-', '0'].includes(event.key)) {
+    image.value.adjust(event.key === '0' ? 0 : event.key === '-' ? 1 / 1.5 : 1.5)
+  }
+  else {
+    return
+  }
+
+  event.preventDefault()
+}
+
+onMounted(() => {
+  dialog.value?.showModal()
+  revealCurrent()
+})
 onBeforeUnmount(() => {
   dialog.value?.close()
   previousFocus?.focus()
@@ -193,39 +270,78 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="artifact-viewer fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh max-w-full border-0 border-l border-line bg-raised p-0 text-ink shadow-2xl backdrop:bg-black/35 backdrop:backdrop-blur-sm phone:w-full!"
-      :style="{ width: full ? '100vw' : `${width}px` }"
+      class="artifact-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full border-0 bg-canvas p-0 text-ink backdrop:bg-black/60"
+      :class="{ 'scheme-dark': media }"
       aria-label="Deliverables viewer"
-      @cancel.prevent="emit('close')"
+      @cancel.prevent="dismiss"
+      @keydown="shortcut"
     >
-      <div class="flex h-full min-h-0 flex-col">
-        <div
-          v-if="!full"
-          role="separator"
-          aria-label="Resize viewer"
-          aria-orientation="vertical"
-          tabindex="0"
-          class="absolute inset-y-0 left-0 z-10 w-1 cursor-ew-resize touch-none hover:bg-accent/40 phone:hidden"
-          @pointerdown="resize"
-          @keydown.left.prevent="resizeKeyboard(40)"
-          @keydown.right.prevent="resizeKeyboard(-40)"
-        />
-        <header class="flex min-w-0 shrink-0 items-center gap-3 border-b border-line px-5 py-4 phone:px-3">
+      <div ref="viewer" tabindex="-1" class="flex h-full min-h-0 flex-col outline-none">
+        <header v-show="!immersive && !full" class="flex min-w-0 shrink-0 items-center gap-3 px-6 py-3 tablet:flex-wrap tablet:gap-1 phone:px-2 phone:py-2">
           <button
             v-if="current"
             :class="iconButton"
             aria-label="All deliverables"
             @click="selected = ''"
           >
-            <Icon :name="ArrowLeft" :size="18" />
+            <Icon :name="Images" :size="18" />
           </button>
           <div class="min-w-0 flex-1">
             <h2 class="m-0! truncate text-base!">
               {{ current?.title ?? 'Files' }}
+              <span v-if="current && versions.length === 1 && !rendering" class="ml-1 rounded bg-hover px-1.5 py-0.5 text-2xs font-medium text-muted">v{{ current.version }}</span>
             </h2><p class="m-0! mt-1! truncate text-xs text-muted">
               {{ current ? `${current.name} · ${fileSize(current.size)}` : `${latest.length} deliverables` }}
             </p>
           </div>
+          <div v-if="current && (versions.length > 1 || rendering)" class="flex shrink-0 items-center gap-2 tablet:order-last tablet:w-full">
+            <VirtualSelect
+              v-if="versions.length > 1"
+              v-model="selected"
+              class="w-32! min-w-0!"
+              label="Version"
+              hide-label
+              compact
+              :options="versions.map(item => ({ value: item.id, label: `Version ${item.version}` }))"
+            />
+            <span v-else class="rounded-md bg-hover px-2 py-1 text-xs text-muted">v{{ current.version }}</span>
+            <button
+              v-if="previousVersion"
+              class="rounded-md px-3 py-2 text-xs hover:bg-hover"
+              :class="{ 'bg-hover text-accent': compare }"
+              :aria-pressed="compare"
+              @click="compare = !compare"
+            >
+              Compare
+            </button>
+            <button
+              v-if="rendering && !loading && !error"
+              class="rounded-md px-3 py-2 text-xs hover:bg-hover"
+              :class="{ 'bg-hover text-accent': source }"
+              :aria-pressed="source"
+              @click="source = !source"
+            >
+              Source
+            </button>
+            <button
+              v-if="rendering === 'page' && source"
+              :class="iconButton"
+              title="Copy source"
+              aria-label="Copy source"
+              @click="copySource"
+            >
+              <Icon :name="Copy" />
+            </button>
+          </div>
+          <button
+            v-if="current && state.installationRole === 'owner'"
+            :class="iconButton"
+            aria-label="Delete file"
+            title="Delete file and all versions"
+            @click="askDelete(versions.slice(0, 1))"
+          >
+            <Icon :name="Trash2" :size="16" class="hover:text-danger" />
+          </button>
           <button
             v-if="current"
             :class="iconButton"
@@ -243,17 +359,26 @@ onBeforeUnmount(() => {
             aria-label="Download original"
           ><Icon :name="ArrowDown" :size="19" /></a>
           <button
+            v-if="current"
             class="phone:hidden"
             :class="[iconButton]"
-            :aria-label="full ? 'Exit fullscreen' : 'Fullscreen preview'"
+            aria-label="Fullscreen preview"
             @click="full = !full"
           >
-            <Icon :name="full ? Minimize2 : Maximize2" :size="18" />
+            <Icon :name="Maximize2" :size="18" />
           </button>
           <button :class="iconButton" aria-label="Close viewer" @click="emit('close')">
             <Icon :name="X" :size="20" />
           </button>
         </header>
+        <button
+          v-if="full && !immersive"
+          class="absolute top-3 right-4 z-10 rounded-full border border-line bg-raised p-3 shadow"
+          aria-label="Exit fullscreen"
+          @click="full = false"
+        >
+          <Icon :name="Minimize2" />
+        </button>
         <div v-if="conversationGallery && state.installationRole === 'owner' && !current && latest.length" class="flex flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-sm phone:px-3">
           <button class="rounded-md px-3 py-2 hover:bg-hover" @click="selecting = !selecting; checked = []">
             {{ selecting ? 'Cancel selection' : 'Select files' }}
@@ -289,62 +414,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </Modal>
-        <ArtifactSharing v-if="current && sharing" :key="current.id" :item="current" />
-        <div v-if="current" class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-5 py-2 phone:px-3">
-          <VirtualSelect
-            v-if="versions.length > 1"
-            v-model="selected"
-            class="w-36"
-            label="Version"
-            hide-label
-            compact
-            :options="versions.map(item => ({ value: item.id, label: `Version ${item.version}` }))"
-          />
-          <span v-else class="text-xs text-muted">Version {{ current.version }}</span>
-          <button
-            v-if="current.kind === 'image'"
-            class="rounded-md px-3 py-2 text-xs hover:bg-hover"
-            :aria-pressed="zoom"
-            @click="zoom = !zoom; compare = false"
-          >
-            {{ zoom ? 'Fit image' : 'Actual size' }}
-          </button>
-          <button
-            v-if="previousVersion"
-            class="rounded-md px-3 py-2 text-xs hover:bg-hover"
-            :class="{ 'bg-hover text-accent': compare }"
-            :aria-pressed="compare"
-            @click="compare = !compare; zoom = false"
-          >
-            Compare
-          </button>
-          <button
-            v-if="rendering && !loading && !error"
-            class="rounded-md px-3 py-2 text-xs hover:bg-hover"
-            :class="{ 'bg-hover text-accent': source }"
-            :aria-pressed="source"
-            @click="source = !source"
-          >
-            Source
-          </button>
-          <button
-            v-if="state.installationRole === 'owner'"
-            :class="iconButton"
-            aria-label="Delete file"
-            title="Delete file and all versions"
-            @click="askDelete(versions.slice(0, 1))"
-          >
-            <Icon :name="Trash2" :size="16" class="text-danger" />
-          </button>
-          <div v-if="latest.length > 1" class="ml-auto flex items-center gap-1">
-            <button :class="iconButton" aria-label="Previous file" @click="navigate(-1)">
-              <Icon :name="ChevronLeft" :size="16" />
-            </button><button :class="iconButton" aria-label="Next file" @click="navigate(1)">
-              <Icon :name="ChevronRight" :size="16" />
-            </button>
-          </div>
-        </div>
-        <div class="min-h-0 flex-1 overflow-auto overscroll-contain p-6 phone:p-3" :class="current && ['image', 'video', 'audio', 'pdf'].includes(current.kind) ? 'bg-inset' : ''">
+        <p
+          v-if="state.toast"
+          role="status"
+          aria-live="polite"
+          class="m-0! shrink-0 border-y border-line px-5 py-2 text-xs text-muted"
+        >
+          {{ state.toast }}
+        </p>
+        <ArtifactSharing v-if="current && sharing && !full && !immersive" :key="current.id" :item="current" />
+        <div
+          :key="current?.id"
+          class="min-h-0 flex-1 overscroll-contain"
+          :class="media && !compare ? 'overflow-hidden' : 'overflow-auto px-6 py-3 phone:px-3'"
+        >
           <p v-if="!latest.length" role="status" class="text-sm text-muted">
             No files remain in this conversation.
           </p>
@@ -362,9 +445,9 @@ onBeforeUnmount(() => {
             <p v-else-if="error" role="alert" class="text-sm text-muted">
               {{ error }}
             </p>
-            <div v-else-if="compare && previousVersion" class="mx-auto max-w-full">
-              <div class="relative overflow-hidden rounded-lg bg-surface">
-                <img :src="artifactUrl(current)" :alt="`Version ${current.version}`" class="block h-auto w-full">
+            <div v-else-if="compare && previousVersion" class="flex h-full flex-col items-center justify-center">
+              <div class="relative flex min-h-0 max-w-full justify-center overflow-hidden rounded-lg">
+                <img :src="artifactUrl(current)" :alt="`Version ${current.version}`" class="block max-h-full max-w-full object-contain">
                 <img
                   :src="artifactUrl(previousVersion)"
                   :alt="`Version ${previousVersion.version}`"
@@ -373,7 +456,7 @@ onBeforeUnmount(() => {
                 >
                 <span class="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow" :style="{ left: `${split}%` }" />
               </div>
-              <label class="mt-4! flex! flex-row! items-center gap-3 text-xs"><span>v{{ previousVersion.version }}</span><input
+              <label class="mt-4! flex! w-full max-w-xl shrink-0 flex-row! items-center gap-3 text-xs"><span>v{{ previousVersion.version }}</span><input
                 v-model.number="split"
                 type="range"
                 min="0"
@@ -382,37 +465,46 @@ onBeforeUnmount(() => {
                 class="min-w-0 flex-1 accent-accent"
               ><span>v{{ current.version }}</span></label>
             </div>
-            <div v-else-if="current.kind === 'image'" class="flex min-h-full" :class="zoom ? 'w-max' : 'items-center justify-center'">
-              <img
-                :src="artifactUrl(current)"
-                :alt="current.title"
-                :class="zoom ? 'max-w-none' : 'max-h-[calc(100dvh-190px)] max-w-full object-contain'"
-                @error="error = 'Image preview unavailable. Download the original to open it.'"
-              >
-            </div>
-            <div v-else-if="current.kind === 'video' || current.kind === 'audio'" class="flex min-h-full items-center justify-center">
-              <video
-                v-if="current.kind === 'video'"
-                :key="current.id"
-                :src="artifactUrl(current)"
-                :poster="current.previewStatus === 'ready' ? artifactUrl(current, 'preview') : undefined"
-                controls
-                playsinline
-                preload="metadata"
-                :aria-label="current.title"
-                class="max-h-[calc(100dvh-190px)] w-full rounded-lg"
-                @error="error = 'Your browser cannot play this format. Download the original to open it.'"
-              />
-              <audio
-                v-else
-                :key="`audio:${current.id}`"
-                :src="artifactUrl(current)"
-                controls
-                preload="metadata"
-                :aria-label="current.title"
-                class="w-full"
-                @error="error = 'Your browser cannot play this format. Download the original to open it.'"
-              />
+            <ArtifactImage
+              v-else-if="current.kind === 'image'"
+              ref="image"
+              :title="current.title"
+              :url="artifactUrl(current)"
+              :immersive="immersive || full"
+              @navigate="navigate"
+              @toggle="full ? full = false : immersive = !immersive"
+              @close="emit('close')"
+              @error="imageFailed"
+            />
+            <video
+              v-else-if="current.kind === 'video'"
+              :key="current.id"
+              :src="artifactUrl(current)"
+              :poster="current.previewStatus === 'ready' ? artifactUrl(current, 'preview') : undefined"
+              controls
+              playsinline
+              preload="metadata"
+              :aria-label="current.title"
+              class="size-full object-contain"
+              @error="error = 'Your browser cannot play this format. Download the original to open it.'"
+            />
+            <div v-else-if="current.kind === 'audio'" class="flex size-full overflow-auto p-4">
+              <div class="m-auto flex w-full min-w-0 max-w-lg shrink-0 flex-col items-center gap-4 rounded-2xl border border-line bg-surface px-6 py-8 shadow-lg short:gap-1 short:py-2">
+                <Icon :name="Play" :size="36" class="text-accent short:hidden" />
+                <h3 class="max-w-full text-center wrap-anywhere">
+                  {{ current.title }}
+                </h3>
+                <span class="text-xs text-muted">{{ current.name.split('.').at(-1)?.toUpperCase() }} · {{ fileSize(current.size) }}</span>
+                <audio
+                  :key="`audio:${current.id}`"
+                  :src="artifactUrl(current)"
+                  controls
+                  preload="metadata"
+                  :aria-label="current.title"
+                  class="w-full"
+                  @error="error = 'Your browser cannot play this format. Download the original to open it.'"
+                />
+              </div>
             </div>
             <ArtifactPdf
               v-else-if="current.kind === 'pdf'"
@@ -420,8 +512,16 @@ onBeforeUnmount(() => {
               :url="artifactUrl(current)"
               :title="current.title"
             />
-            <Markdown v-else-if="current.kind === 'markdown'" :content="content" :resolve-artifact="resolveDocumentImage" />
-            <div v-else-if="table && !source" class="overflow-auto rounded-lg border border-line">
+            <article v-else-if="current.kind === 'markdown'" class="mx-auto max-w-3xl rounded-xl bg-surface p-8 phone:p-4">
+              <Markdown :content="content" :resolve-artifact="resolveDocumentImage" />
+            </article>
+            <div
+              v-else-if="table && !source"
+              tabindex="0"
+              role="region"
+              aria-label="Table preview"
+              class="max-h-full overflow-auto rounded-lg border border-line bg-surface"
+            >
               <table class="min-w-full border-collapse text-xs" :aria-label="current.title">
                 <thead v-if="table.rows.length" class="sticky top-0 bg-surface">
                   <tr>
@@ -454,16 +554,48 @@ onBeforeUnmount(() => {
               sandbox=""
               referrerpolicy="no-referrer"
               :title="current.title"
-              class="block h-[calc(100dvh-190px)] w-full rounded-lg border border-line bg-white"
+              class="block size-full rounded-lg border border-line bg-white"
             />
-            <pre v-else-if="current.kind === 'code'" class="m-0 overflow-visible whitespace-pre-wrap break-words text-xs leading-relaxed"><code v-html="html" /></pre>
-            <div v-else class="flex min-h-full flex-col items-center justify-center gap-4 text-center">
-              <Icon :name="FileText" :size="44" class="text-accent" /><p class="text-sm text-muted">
-                This file is ready to download.
-              </p><a :href="artifactUrl(current, 'download')" :download="current.name" class="rounded-lg bg-accent px-4 py-2 text-sm text-on-brand">Download {{ current.name }}</a>
+            <pre v-else-if="current.kind === 'code'" class="mx-auto max-w-6xl overflow-x-auto rounded-xl bg-inset p-5 whitespace-pre-wrap wrap-anywhere text-sm leading-relaxed phone:p-3"><code v-html="html" /></pre>
+            <div v-else class="mx-auto flex min-h-full max-w-md flex-col items-center justify-center gap-4 text-center">
+              <Icon :name="FileText" :size="44" class="text-accent" /><p class="max-w-full text-sm wrap-anywhere text-muted">
+                {{ current.name }} · {{ fileSize(current.size) }}
+              </p><a :href="artifactUrl(current, 'download')" :download="current.name" class="rounded-lg bg-brand px-4 py-2 text-sm text-on-brand">Download original</a>
             </div>
           </template>
         </div>
+        <footer v-if="current && latest.length > 1" v-show="!immersive && !full" class="flex shrink-0 items-center justify-center gap-3 px-5 py-2 phone:gap-1 phone:px-1">
+          <button :class="iconButton" aria-label="Previous file" @click="navigate(-1)">
+            <Icon :name="ChevronLeft" />
+          </button>
+          <div ref="strip" class="flex min-w-0 max-w-3xl items-center gap-3 overflow-x-auto p-1.5 [scrollbar-width:none]">
+            <button
+              v-for="(file, index) in latest"
+              :key="file.id"
+              :aria-current="position === index"
+              :aria-label="`View ${file.title}`"
+              :title="file.title"
+              class="flex h-12 w-16 shrink-0 flex-col items-center justify-center overflow-hidden rounded-lg border border-line bg-raised text-muted opacity-75 hover:opacity-100 aria-current:opacity-100 aria-current:ring-2 aria-current:ring-accent aria-current:ring-offset-2 aria-current:ring-offset-canvas phone:w-12"
+              @click="selected = file.id"
+            >
+              <img
+                v-if="hasArtifactThumbnail(file)"
+                :src="artifactUrl(file, file.previewStatus === 'ready' ? 'preview' : undefined)"
+                alt=""
+                loading="lazy"
+                class="size-full object-cover"
+              >
+              <template v-else>
+                <Icon :name="artifactIcon(file)" />
+                <span class="max-w-full truncate px-1 text-[10px] uppercase">{{ file.name.split('.').at(-1) }}</span>
+              </template>
+            </button>
+          </div>
+          <button :class="iconButton" aria-label="Next file" @click="navigate(1)">
+            <Icon :name="ChevronRight" />
+          </button>
+          <span class="shrink-0 text-xs text-muted tabular-nums phone:hidden">{{ position + 1 }} / {{ latest.length }}</span>
+        </footer>
       </div>
     </dialog>
   </Teleport>

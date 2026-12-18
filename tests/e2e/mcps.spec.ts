@@ -322,20 +322,23 @@ declare global {
   interface Window { cairnOAuthProbe: (probe: OAuthDepartureProbe) => Promise<void> }
 }
 
-test('canonical installation navigation starts direct authorization only in its destination', async ({ page, workspace }) => {
-  await page.goto(workspacePath('/mcps'))
-  const initialAuthorization = page.waitForResponse(response => response.url().endsWith('/direct/authorize'))
-  await authenticateWorkspace(page)
-  await initialAuthorization
-  await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
-
-  const authorizations: string[] = []
+test('canonical installation navigation starts direct authorization only in its destination', async ({ page: loginPage, context, workspace }) => {
   const errors: string[] = []
+  context.on('weberror', event => errors.push(event.error().message))
+  await loginPage.goto(workspacePath('/mcps'))
+  const initialAuthorization = loginPage.waitForResponse(response => response.url().endsWith('/direct/authorize'))
+  await authenticateWorkspace(loginPage)
+  await initialAuthorization
+  await expect(loginPage.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+
+  // Leaving the login tab can cancel a pending ICE candidate in
+  // WebKit. Exercise the UUID redirect in a fresh tab with the same session.
+  const page = await context.newPage()
+  const authorizations: string[] = []
   page.on('request', (request) => {
     if (request.url().endsWith('/direct/authorize'))
       authorizations.push(new URL(request.frame().url()).pathname)
   })
-  page.on('pageerror', error => errors.push(error.message))
   await page.goto(`/installations/${workspace.installationId}/mcps`)
   await expect(page).toHaveURL(`${workspace.url}/installations/${workspace.installationSlug}/mcps`)
   await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()

@@ -4,8 +4,12 @@ import android.app.Application
 import android.app.Instrumentation
 import android.content.Intent
 import android.graphics.Color
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
@@ -21,6 +25,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.CairnViewModel
@@ -235,6 +240,114 @@ class ArtifactPreviewDeviceTest {
             compose.waitUntil(15000) {
                 screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2
             }
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput { swipeLeft() }
+            compose.waitForIdle()
+            assertTrue(screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2)
+            compose.onNodeWithContentDescription("Ajuster à l’écran").performClick()
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput {
+                pinch(
+                    start0 = Offset(centerX, height * .4f),
+                    end0 = Offset(centerX, height * .2f),
+                    start1 = Offset(centerX, height * .6f),
+                    end1 = Offset(centerX, height * .8f),
+                    durationMillis = 500,
+                )
+            }
+            compose.waitUntil(15000) {
+                screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun htmlRendererLossKeepsTheViewerOpen() {
+        compose.setContent {
+            InertWebPage("<body style='background:lime'>Document</body>", "document.html")
+        }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+
+        interruptRendererAndRetry()
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun interruptedVectorPreviewCanBeRetriedByTouch() {
+        val file = File(compose.activity.cacheDir, "interrupted.svg")
+        file.writeText(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><rect width="160" height="160" fill="red"/></svg>"""
+        )
+        try {
+            val immersive = mutableStateOf(false)
+            compose.setContent {
+                FileContent(
+                    file,
+                    file.name,
+                    "image/svg+xml",
+                    "image",
+                    true,
+                    {},
+                    ImageActions(immersive.value, { immersive.value = !immersive.value }, {}),
+                )
+            }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput { doubleClick() }
+            compose.onNodeWithText("250 %").assertExists()
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput { click() }
+            compose.waitUntil(5000) { immersive.value }
+            interruptRendererAndRetry { assertFalse(immersive.value) }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            compose.onNodeWithText("100 %").assertExists()
+        } finally {
+            file.delete()
+        }
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    private fun interruptRendererAndRetry(checkInterrupted: () -> Unit = {}) {
+        fun findWebView(view: View): WebView? {
+            if (view is WebView) return view
+            if (view is ViewGroup)
+                for (i in 0 until view.childCount) {
+                    findWebView(view.getChildAt(i))?.let {
+                        return it
+                    }
+                }
+            return null
+        }
+        compose.runOnIdle {
+            val view = checkNotNull(findWebView(compose.activity.window.decorView))
+            assertTrue(checkNotNull(view.webViewRenderProcess).terminate())
+        }
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithText("Aperçu interrompu").fetchSemanticsNodes().isNotEmpty()
+        }
+        checkInterrupted()
+        compose.onNodeWithText("Réessayer").performTouchInput { click() }
+    }
+
+    @Test
+    fun largeHtmlCanSwitchBetweenSourceAndPreview() {
+        val file = File(compose.activity.cacheDir, "large-preview.html")
+        file.writeText(
+            "<body style='background:lime'>Large document<!--" + "x".repeat(450000) + "--></body>"
+        )
+        try {
+            compose.setContent {
+                CairnTheme("light") {
+                    FileContent(file, file.name, "text/html", "code", true, {})
+                }
+            }
+            repeat(2) {
+                compose.waitUntil(15000) { screenContains(Color.GREEN) }
+                compose.onNodeWithText("Source").performClick()
+                compose.onNodeWithText("Large document", substring = true).assertExists()
+                compose.onNodeWithText("Source").performClick()
+            }
+            compose.waitUntil(15000) { screenContains(Color.GREEN) }
         } finally {
             file.delete()
         }
@@ -255,6 +368,59 @@ class ArtifactPreviewDeviceTest {
             compose.waitUntil(15000) { screenContains(Color.GREEN) }
             assertNull(server.takeRequest(1, TimeUnit.SECONDS))
             assertFalse(screenContains(Color.RED))
+        }
+    }
+
+    @Test
+    fun hidingControlsKeepsTheBottomOfATallImageInView() {
+        val file = File(compose.activity.cacheDir, "tall.svg")
+        file.writeText(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="1000"><rect y="920" width="100" height="80" fill="red"/></svg>"""
+        )
+        try {
+            val immersive = mutableStateOf(false)
+            compose.setContent {
+                FileContent(
+                    file,
+                    file.name,
+                    "image/svg+xml",
+                    "image",
+                    true,
+                    {},
+                    ImageActions(immersive.value, { immersive.value = !immersive.value }, {}),
+                )
+            }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            val image = compose.onNodeWithTag("artifact-image-gestures")
+            repeat(6) { compose.onNodeWithContentDescription("Agrandir").performClick() }
+            compose.waitUntil(15000) { !screenContains(Color.RED) }
+            repeat(5) { image.performTouchInput { swipeUp() } }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            image.performTouchInput { click() }
+            compose.waitUntil(5000) { immersive.value }
+            compose.waitForIdle()
+            assertTrue(screenContains(Color.RED))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun responsiveSvgCanPanBackToTheEdge() {
+        val file = File(compose.activity.cacheDir, "responsive.svg")
+        file.writeText(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%"><rect width="8%" height="100%" fill="red"/></svg>"""
+        )
+        try {
+            compose.setContent { FileContent(file, file.name, "image/svg+xml", "image", true, {}) }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            val image = compose.onNodeWithTag("artifact-image-gestures")
+            image.performTouchInput { doubleClick() }
+            compose.waitUntil(15000) { !screenContains(Color.RED) }
+            image.performTouchInput { swipeRight() }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+        } finally {
+            file.delete()
         }
     }
 
