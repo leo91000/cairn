@@ -10,6 +10,8 @@ import Markdown from './Markdown.vue'
 
 const props = defineProps<{
   content: string
+  streaming?: boolean
+  reply?: boolean
   label?: string
   language?: string
   resolveArtifact?: ArtifactResolver
@@ -71,7 +73,13 @@ const parts = computed(() => props.language && !['json', 'plaintext'].includes(p
         :code="part.text"
         :language="language"
       />
-      <Markdown v-else :content="part.text" :resolve-artifact="resolveArtifact" />
+      <Markdown
+        v-else
+        :content="part.text"
+        :streaming="streaming"
+        :reply="reply"
+        :resolve-artifact="resolveArtifact"
+      />
     </template>
   </template>
 </template>

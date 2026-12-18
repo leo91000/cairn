@@ -1,12 +1,19 @@
 package build.cairn.app.ui
 
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.text.Selection
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.SpannedString
+import android.text.TextPaint
 import android.text.method.LinkMovementMethod
+import android.text.style.CharacterStyle
 import android.text.style.ClickableSpan
 import android.text.style.LeadingMarginSpan
 import android.view.ActionMode
@@ -37,9 +44,12 @@ import org.commonmark.node.Document
 import org.commonmark.node.FencedCodeBlock
 import org.commonmark.node.Image
 import org.commonmark.node.IndentedCodeBlock
+import org.commonmark.node.Link
 import org.commonmark.node.ListBlock
 import org.commonmark.node.ListItem
 import org.commonmark.node.Node
+import org.commonmark.node.Paragraph
+import org.commonmark.node.Text
 import org.commonmark.renderer.html.HtmlRenderer
 
 /** A rendered group is immutable and shared with the UI until its parsed content changes. */
@@ -50,6 +60,8 @@ internal class MarkdownBlock(
     /** A closed Mermaid fence, drawn natively instead of its code. */
     val diagram: DiagramRender? = null,
     val artifact: ArtifactSpan? = null,
+    val codeLanguage: String? = null,
+    val sourceLink: String? = null,
 )
 
 /**
@@ -61,6 +73,7 @@ internal class MarkdownBlock(
 internal class MarkdownBlocks(
     private val markwon: Markwon,
     measure: TextMeasure = TextMeasure { text, size, _ -> text.length * size * 0.56 },
+    private val reply: Boolean = false,
 ) {
     private val signatures =
         HtmlRenderer.builder()
@@ -71,6 +84,23 @@ internal class MarkdownBlocks(
     private class Group(val signature: String, val blocks: List<MarkdownBlock>)
 
     private var previous = emptyList<Group>()
+
+    // A standalone label can be a source chip. Inline links, rich labels, images
+    // and links to Cairn files keep their normal Markdown handling.
+    private fun sourceLink(node: Node): String? {
+        if (node !is Paragraph || node.firstChild !== node.lastChild) return null
+        val link = node.firstChild as? Link ?: return null
+        if (link.firstChild !== link.lastChild) return null
+        val label = (link.firstChild as? Text)?.literal ?: return null
+        val url = link.destination
+        if (label.length !in 1..36 || label == url || "/artifacts/" in url) return null
+        return url.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+    }
+
+    private fun standalone(node: Node): Boolean =
+        reply &&
+            (node is FencedCodeBlock && !isDiagramLanguage(fenceLanguage(node.info)) ||
+                sourceLink(node) != null)
 
     fun render(content: String): List<MarkdownBlock> =
         Performance.measure(PerfOperation.MARKDOWN) {
@@ -85,21 +115,48 @@ internal class MarkdownBlocks(
             var node = document.firstChild
             while (node != null) {
                 val group = Document()
+                val separate = standalone(node)
                 var count = 0
                 var open = false
                 // Fixed groups keep already displayed boundaries stable while appending.
                 while (node != null && count < 8) {
+                    if (count > 0 && (separate || standalone(node))) break
                     val next = node.next
                     open = open || node === streamingTop
                     group.appendChild(node)
                     node = next
                     count++
                 }
-                val signature = signatures.render(group) + if (open) "\u0000streaming" else ""
+                val signature =
+                    signatures.render(group) +
+                        when {
+                            open -> "\u0000streaming"
+                            separate -> "\u0000standalone"
+                            else -> ""
+                        }
                 val cached = previous.getOrNull(result.size)
                 result.add(
                     if (cached?.signature == signature) cached
-                    else Group(signature, renderGroup(group, signature, streaming))
+                    else if (separate) {
+                        val item = group.firstChild
+                        val block =
+                            if (item is FencedCodeBlock) {
+                                val language =
+                                    fenceLanguage(item.info).orEmpty().take(32).ifBlank { "Code" }
+                                MarkdownBlock(
+                                    signature,
+                                    SpannedString(item.literal.removeSuffix("\n")),
+                                    codeLanguage = language,
+                                )
+                            } else {
+                                MarkdownBlock(
+                                    signature,
+                                    markwon.render(group),
+                                    sourceLink = sourceLink(item),
+                                )
+                            }
+                        Group(signature, listOf(block))
+                    } else Group(signature, renderGroup(group, signature, streaming))
                 )
             }
             previous = result
@@ -282,6 +339,23 @@ internal class MarkdownBlocks(
     }
 }
 
+internal fun markdownTableTheme(context: Context): TableTheme =
+    TableTheme.buildWithDefaults(context)
+        .tableCellPadding((8 * context.resources.displayMetrics.density).toInt())
+        .tableBorderWidth(0)
+        // Markwon treats zero as a request for its default zebra stripes.
+        .tableOddRowBackgroundColor(0x00ffffff)
+        .build()
+
+/** Draw-only span. Fading a fragment must never change line breaks or the scroll position. */
+private class Arrival : CharacterStyle() {
+    var opacity = 0.25f
+
+    override fun updateDrawState(paint: TextPaint) {
+        paint.alpha = (paint.alpha * opacity).toInt()
+    }
+}
+
 /** Binding an unchanged group must not call TextView.setText or request a new text layout. */
 internal class MarkdownTextView(context: Context, copyText: (() -> String)? = null) :
     TextView(context) {
@@ -341,6 +415,24 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
                 }
     }
 
+    // Markwon only supports a full grid. Draw separators at measured row boundaries
+    // so wrapped cells and large fonts retain the same spacing as short rows.
+    private val divider by lazy {
+        Paint().apply { strokeWidth = resources.displayMetrics.density }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (bound?.tableColumns == 0) return
+        val lines = layout ?: return
+        divider.color = currentTextColor
+        divider.alpha = 35
+        for (line in 1 until lines.lineCount) {
+            val y = totalPaddingTop + lines.getLineTop(line).toFloat()
+            canvas.drawLine(0f, y, width.toFloat(), y, divider)
+        }
+    }
+
     /** Markwon's table hit test omits the leading margin and the cell's drawing offsets. */
     private fun tableLink(widget: TextView, buffer: Spannable, event: MotionEvent): Boolean {
         if (event.action != MotionEvent.ACTION_UP) return false
@@ -364,7 +456,7 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
                 layout.getPrimaryHorizontal(buffer.getSpanStart(row))
         if (x < 0) return false
         val cell = row.findLayoutForHorizontalOffset(x.toInt()) ?: return false
-        val padding = TableTheme.create(context).tableCellPadding()
+        val padding = markdownTableTheme(context).tableCellPadding()
         val rowHeight =
             (0 until (bound?.tableColumns ?: 0)).maxOfOrNull {
                 row.findLayoutForHorizontalOffset(it * width)!!.height
@@ -384,10 +476,89 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
         return true
     }
 
-    fun bind(markwon: Markwon, block: MarkdownBlock) {
-        if (bound === block) return
+    private var arrival: ValueAnimator? = null
+    private var boundWidth = 0
+
+    fun bind(
+        markwon: Markwon,
+        block: MarkdownBlock,
+        streaming: Boolean = false,
+        tableWidth: Int = 0,
+    ) {
+        if (bound === block && boundWidth == tableWidth) return
+        arrival?.end()
+        arrival = null
+
+        // Markwon normally discovers cell heights on the first draw and posts a second
+        // layout. Prime those layouts at the Compose width before publishing a growing
+        // table, otherwise every update briefly collapses all rows to one line.
+        if (tableWidth > 0) {
+            val measure =
+                object : Canvas() {
+                    override fun getWidth() = tableWidth
+                }
+            // TextView applies currentTextColor to its paint during onDraw. Markwon
+            // caches the paint earlier, when we measure the cells for the first time.
+            val cellPaint =
+                TextPaint().apply {
+                    set(this@MarkdownTextView.paint)
+                    color = currentTextColor
+                }
+            val cells = block.text
+            for (row in cells.getSpans(0, cells.length, TableRowSpan::class.java)) {
+                row.draw(
+                    measure,
+                    cells,
+                    cells.getSpanStart(row),
+                    cells.getSpanEnd(row),
+                    0f,
+                    0,
+                    0,
+                    0,
+                    cellPaint,
+                )
+            }
+        }
+
+        val previous = bound?.text
+        val append = previous != null && block.tableColumns == 0 && block.text.startsWith(previous)
+        val start = selectionStart
+        val end = selectionEnd
         markwon.setParsedMarkdown(this, block.text)
         bound = block
+        boundWidth = tableWidth
+
+        val displayed = text as? Spannable ?: return
+        if (append && start >= 0 && end >= 0 && start != end)
+            Selection.setSelection(displayed, start, end)
+
+        val offset = previous?.length ?: 0
+        if (
+            !streaming ||
+                !append ||
+                offset == displayed.length ||
+                !ValueAnimator.areAnimatorsEnabled()
+        )
+            return
+        val span = Arrival()
+        arrival =
+            ValueAnimator.ofFloat(span.opacity, 1f).apply {
+                duration = 144
+                addUpdateListener {
+                    // A plain invalidate can replay TextView's cached display list. Notify
+                    // the spannable of the paint change and leave no span on the final frame.
+                    displayed.removeSpan(span)
+                    span.opacity = it.animatedValue as Float
+                    if (span.opacity < 1f)
+                        displayed.setSpan(
+                            span,
+                            offset,
+                            displayed.length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                }
+                start()
+            }
     }
 }
 

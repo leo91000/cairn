@@ -1244,7 +1244,12 @@ defineExpose({
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                       </span>
                     </p>
-                    <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
+                    <ActivityContent
+                      :content="entry.text"
+                      reply
+                      :streaming="entry.streaming"
+                      :resolve-artifact="resolveArtifact"
+                    />
                     <MessageActions
                       v-if="chat && !entry.delivery"
                       :text="entry.text"
@@ -1359,6 +1364,7 @@ defineExpose({
               @blur="latestFocused = false"
             >
               <Icon :name="ArrowDown" :size="18" />
+              <span v-if="chat && streaming" aria-hidden="true" class="absolute top-0 right-0 size-3 rounded-full border-2 border-raised bg-accent" />
             </button>
           </Transition>
           <button

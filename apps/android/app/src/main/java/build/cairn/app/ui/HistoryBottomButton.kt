@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -23,6 +24,7 @@ internal fun BoxScope.HistoryBottomButton(
     list: LazyListState,
     following: Boolean,
     label: String,
+    streaming: Boolean = false,
     onClick: () -> Unit,
 ) {
     val visible by
@@ -36,17 +38,27 @@ internal fun BoxScope.HistoryBottomButton(
         exit = fadeOut(tween(durationMillis = 120)),
     ) {
         IconButton(onClick = onClick, enabled = visible, modifier = Modifier.size(48.dp)) {
-            Surface(
-                modifier = Modifier.size(36.dp),
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shadowElevation = 2.dp,
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(CairnIcons.Bottom, label, Modifier.size(20.dp))
+            Box {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shadowElevation = 2.dp,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(CairnIcons.Bottom, label, Modifier.size(20.dp))
+                    }
                 }
+                if (streaming)
+                    Spacer(
+                        Modifier.align(Alignment.TopEnd)
+                            .size(11.dp)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                            .padding(2.dp)
+                            .background(MaterialTheme.colorScheme.primary, CircleShape)
+                    )
             }
         }
     }

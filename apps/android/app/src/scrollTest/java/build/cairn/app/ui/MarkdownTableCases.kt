@@ -8,7 +8,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
@@ -18,6 +21,35 @@ import org.junit.Assert.*
 
 /** The same native rendering assertions run in Robolectric and on an Android device. */
 internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
+    fun growingTableKeepsItsMeasuredRows() {
+        var source by
+            androidx.compose.runtime.mutableStateOf(
+                "| Trajet | Durée |\n| --- | --- |\n| Train | Deux heures avec une correspondance à la gare centrale |"
+            )
+        val heights = mutableListOf<Int>()
+        compose.setContent {
+            CairnTheme("dark") {
+                Surface(Modifier.width(320.dp).fillMaxHeight()) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Box(Modifier.onSizeChanged { heights.add(it.height) }) {
+                            Markdown(source, streaming = true)
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("markdown-table").assertIsDisplayed()
+        compose.waitForIdle()
+        val initial = heights.last()
+        compose.runOnIdle { source += "\n| Bus | Trois heures |" }
+        compose.waitUntil(10000) { heights.last() > initial }
+        compose.waitForIdle()
+        assertTrue(
+            "Unexpected shrink during append: $heights",
+            heights.zipWithNext().all { (a, b) -> b >= a },
+        )
+    }
+
     fun readableColumns(nesting: String = "") {
         val columns = (1..12).joinToString(" | ") { "Column $it" }
         val values = (1..12).joinToString(" | ") { "Value $it" }
@@ -86,6 +118,16 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
             assertEquals(2, prose.size)
             assertTrue(prose.all { it.width == tables.first().width })
             assertTrue(tables.last().width > tables.first().width * 3)
+            for (table in tables) {
+                for (row in rows(table)) {
+                    val cell = row.findLayoutForHorizontalOffset(0)!!
+                    assertEquals(
+                        "First render of ${cell.text}",
+                        table.currentTextColor,
+                        cell.paint.color,
+                    )
+                }
+            }
             val row = rows(tables.first()).last()
             val description = row.findLayoutForHorizontalOffset(row.cellWidth() + 1)!!
             assertTrue(

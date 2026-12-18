@@ -26,6 +26,31 @@ class MarkdownBlocksTest {
             .build()
 
     @Test
+    fun `reply cards preserve code and only promote short standalone web links`() {
+        val renderer = MarkdownBlocks(markwon, reply = true)
+        val prefix = "[Référence](https://example.com/doc)\n\n"
+        val open = prefix + "```kotlin\nval message = \"<ok>\""
+        val growing = renderer.render(open)
+        assertEquals("https://example.com/doc", growing.first().sourceLink)
+        assertEquals("kotlin", growing.last().codeLanguage)
+        val done = renderer.render(open + "\n  + \"!\"\n```")
+        assertSame(growing.first(), done.first())
+        assertEquals("val message = \"<ok>\"\n  + \"!\"", done.last().text.toString())
+
+        for (text in
+            listOf(
+                "Voir [Documentation](https://example.com).",
+                "[Fichier](/api/chats/chat/artifacts/file)",
+                "[Lien](javascript:alert)",
+                "[https://example.com](https://example.com)",
+                "[**Gras**](https://example.com)",
+            )) assertNull(renderer.render(text).single().sourceLink)
+
+        assertNull(renderer.render("```mermaid\nflowchart LR\nA-->B").single().codeLanguage)
+        assertNull(MarkdownBlocks(markwon).render(open).single().codeLanguage)
+    }
+
+    @Test
     fun `legacy image URLs stay in this installation and chat`() {
         val blocks =
             MarkdownBlocks(markwon)

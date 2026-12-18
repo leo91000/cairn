@@ -13,7 +13,6 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tables.TableRowSpan
-import io.noties.markwon.ext.tables.TableTheme
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,7 +37,7 @@ class MarkdownLinksTest {
             val opened = mutableListOf<String>()
             val markwon =
                 Markwon.builder(activity)
-                    .usePlugin(TablePlugin.create(activity))
+                    .usePlugin(TablePlugin.create(markdownTableTheme(activity)))
                     .usePlugin(
                         object : AbstractMarkwonPlugin() {
                             override fun configureConfiguration(
@@ -81,7 +80,7 @@ class MarkdownLinksTest {
             val cell = row.findLayoutForHorizontalOffset(row.cellWidth() + 1)!!
             val content = cell.text as Spanned
             val link = content.getSpans(0, content.length, ClickableSpan::class.java).single()
-            val padding = TableTheme.create(activity).tableCellPadding()
+            val padding = markdownTableTheme(activity).tableCellPadding()
             val rowHeight = maxOf(row.findLayoutForHorizontalOffset(1)!!.height, cell.height)
             val extra =
                 (view.layout.getLineBottom(line) - view.layout.getLineTop(line) - rowHeight) / 4

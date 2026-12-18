@@ -83,6 +83,136 @@ test('a failed external image becomes a safe link on browsers without URL.parse'
   expect(requests).toBe(1)
 })
 
+test('a fragment fades in using the actual ink colour in dark mode', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' })
+  const colour = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('Début')
+    await window.chatRendering.streamReply('Début de réponse')
+    const paragraph = document.querySelector('.activity-message .markdown p')!
+    // Chromium can resolve currentColor in ::highlight() to black even on a dark canvas.
+    const paint = document.createElement('canvas').getContext('2d')!
+    paint.fillStyle = getComputedStyle(paragraph, '::highlight(cairn-arrival-2)').color
+    paint.fillRect(0, 0, 1, 1)
+    return Array.from(paint.getImageData(0, 0, 1, 1).data)
+  })
+  expect(Math.min(...colour.slice(0, 3))).toBeGreaterThan(200)
+  expect(colour[3]).toBeGreaterThan(100)
+  expect(colour[3]).toBeLessThan(200)
+})
+
+test('a selection in the last line survives streaming a plain code fence', async ({ page }) => {
+  const selected = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Code')
+    await window.chatRendering.streamReply('```text\nfirst line\nlast')
+    const text = document.querySelector('.markdown pre code')!.firstChild!
+    const range = new Range()
+    range.setStart(text, 11)
+    range.setEnd(text, 15)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+    await window.chatRendering.streamReply('```text\nfirst line\nlast line\n```', true)
+    return getSelection()!.toString()
+  })
+  expect(selected).toBe('last')
+})
+
+test('reply sources and code actions keep their targets through a streamed edit', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 })
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.clip = value } },
+    })
+    window.chatRendering.startConversation('Montre-moi le code.')
+  })
+  const prefix = '[Documentation](https://example.test/docs)\n\nVoir [le guide](https://example.test/guide).\n\n```javascript\nconst a = "<test>"'
+  await page.evaluate(text => window.chatRendering.streamReply(text), prefix)
+  const reply = page.locator('.activity-message .markdown')
+  await expect(reply.locator('a.reply-source')).toHaveCount(1)
+  await expect(reply.getByRole('link', { name: 'Documentation' })).toHaveAttribute('href', 'https://example.test/docs')
+  await expect(reply.getByRole('link', { name: 'le guide' })).toHaveAttribute('href', 'https://example.test/guide')
+  await expect(reply.locator('pre')).toHaveAttribute('data-language', 'javascript')
+  const copy = reply.getByRole('button', { name: 'Copy code' })
+  await copy.click()
+  await expect(page.locator('body')).toHaveAttribute('data-clip', 'const a = "<test>"')
+  await copy.focus()
+  await page.evaluate(text => window.chatRendering.streamReply(text, true), `${prefix}\n  + "!"\n\`\`\`\n\nFin`)
+  await expect(copy).toBeFocused()
+  await copy.click()
+  await expect(page.locator('body')).toHaveAttribute('data-clip', 'const a = "<test>"\n  + "!"')
+  expect(await reply.evaluate(root => root.scrollWidth - root.clientWidth)).toBeLessThanOrEqual(1)
+  await page.evaluate(() => window.chatRendering.streamReply('<pre><code>Raw HTML</code></pre>', true))
+  await expect(copy).toHaveCount(0)
+})
+
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`live reply keeps existing lines and columns stable with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply } = window.chatRendering
+      startConversation('Compare les trajets.')
+      let text = 'Le train'
+      await streamReply(text)
+      await document.fonts.ready
+      const root = document.querySelector('.activity-message .markdown')!
+      const paragraph = root.querySelector('p')!
+      const first = paragraph.firstChild!
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+      await frame()
+      const top = paragraph.getBoundingClientRect().top
+      let stable = true
+      for (const fragment of [' reste', ' le', ' plus', ' rapide.']) {
+        text += fragment
+        await streamReply(text)
+        await frame()
+        stable &&= first.isConnected && paragraph.getBoundingClientRect().top === top && paragraph.textContent === text
+      }
+
+      text += '\n\n| Trajet | Durée |\n| --- | --- |\n| Train | 2 h |'
+      await streamReply(text)
+      const table = root.querySelector('table')!
+      const animated = root.getAnimations({ subtree: true }).length > 0
+      const header = table.querySelector('th')!
+      const width = header.getBoundingClientRect().width
+      for (const part of ['\n| Bus | 3 h', ' avec une correspondance à la gare routière |', '\n\n## Bilan']) {
+        text += part
+        await streamReply(text)
+        await frame()
+        stable &&= header.isConnected && header.getBoundingClientRect().width === width && first.isConnected
+      }
+
+      await streamReply(text, true)
+      return { stable, animated, completed: header.isConnected && !root.hasAttribute('data-streaming') }
+    })
+    expect(result).toEqual({ stable: true, animated: reducedMotion === 'no-preference', completed: true })
+  })
+}
+
+test('streaming keeps selection within a growing paragraph and the scroll offset within a growing table', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 })
+  const result = await page.evaluate(async () => {
+    const { markdown } = window.chatRendering
+    await markdown('Une réponse')
+    const paragraph = document.querySelector('.markdown p')!
+    const range = document.createRange()
+    range.selectNodeContents(paragraph.firstChild!)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+    await markdown('Une réponse en **dir')
+    await markdown('Une réponse en **direct**.')
+    const selected = getSelection()!.toString()
+
+    const table = '| A | B | C | D |\n| --- | --- | --- | --- |\n| a | b | c | d |'
+    await markdown(table)
+    const scroller = document.querySelector('.markdown-table')!
+    scroller.scrollLeft = 32
+    await markdown(`${table}\n| e | f | g | h |`)
+    return { selected, offset: document.querySelector('.markdown-table')!.scrollLeft }
+  })
+  expect(result).toEqual({ selected: 'Une réponse', offset: 32 })
+})
+
 test('streaming retains unchanged paragraphs, code, table position and text selection', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 })
   const prefix = '# Heading\n\nA **stable paragraph** with a [link](https://example.test/docs).\n\n```typescript\nconst value = 1\n```\n\n| A | B | C | D |\n| --- | --- | --- | --- |\n| one | two | three | four |\n\n'

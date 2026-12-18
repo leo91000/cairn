@@ -1987,7 +1987,12 @@ internal fun ChatPage(
                                             it != "En direct" && !(handedOff && live.catchingUp)
                                         },
                                 )
-                                HistoryBottomButton(listState, follow, "Derniers messages") {
+                                HistoryBottomButton(
+                                    listState,
+                                    follow,
+                                    "Derniers messages",
+                                    streaming,
+                                ) {
                                     follow = true
                                 }
                             }

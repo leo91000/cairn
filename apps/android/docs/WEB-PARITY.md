@@ -1,5 +1,33 @@
 # Android 0.6.0 / web parity
 
+## Réponses en direct
+
+Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
+gardent leur largeur quand une ligne arrive. Le texte ajouté à un paragraphe
+apparaît en fondu, sans rejouer l’animation du texte déjà lu. Le web respecte
+la préférence de réduction des animations et Android le réglage des animations
+système. L’historique chargé s’affiche directement.
+
+Le web utilise des plages de texte sur les navigateurs compatibles avec CSS
+Highlights et anime aussi les nouveaux blocs. Dans les tableaux à deux colonnes,
+il réserve davantage de place à la description. Android utilise des spans natifs
+et des colonnes de même largeur. Les deux lecteurs séparent les lignes par des
+filets horizontaux. La mesure des cellules précède le premier affichage.
+
+Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
+apparaît en pastille. Les liens intégrés aux phrases et les fichiers Cairn
+gardent leur présentation. En remontant dans le fil, un point sur la flèche de
+retour signale que la réponse continue.
+
+Les blocs de code délimités au premier niveau portent le nom du langage et
+permettent de copier le code affiché sans les délimiteurs. Le web garde la
+coloration syntaxique, Android utilise du texte monospace sélectionnable.
+Les diagrammes et les aperçus de données structurées conservent leurs
+commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
+Les agents autorisés retrouvent le Markdown de la réponse avec
+`read_chat_timeline` et, en cas de troncature, `read_chat_content` dans
+le MCP public et dans `cairn_installation`. Les droits restent inchangés.
+
 ## Fork de conversation
 
 Sous chaque message, **Copier le message** copie le texte et **Forker à

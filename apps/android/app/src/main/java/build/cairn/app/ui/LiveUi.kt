@@ -364,6 +364,7 @@ internal fun TimelineRow(
                 itemId = (card.content as? TimelineContent.B)?.itemId.orEmpty(),
                 firstEvent = card.position,
                 lastEvent = card.source,
+                streaming = (card.content as? TimelineContent.B)?.state == "running",
             )
         }
     else if (entry.proposal) ProposedPlanCard(entry.events.single(), implement, canImplement)
@@ -408,6 +409,7 @@ fun MessageRow(
     firstEvent: Long = 0,
     lastEvent: Long = firstEvent,
     receivedBy: String? = null,
+    streaming: Boolean = false,
 ) {
     run {
         val time =
@@ -435,7 +437,7 @@ fun MessageRow(
                     Surface(
                         color =
                             if (user) MaterialTheme.colorScheme.surfaceContainerHigh
-                            else MaterialTheme.colorScheme.background,
+                            else androidx.compose.ui.graphics.Color.Transparent,
                         shape =
                             RoundedCornerShape(
                                 topStart = 16.dp,
@@ -534,7 +536,7 @@ fun MessageRow(
                                                 { quote -> actions.ask(itemId, quote, firstEvent) }
                                             }
                                 ) {
-                                    Markdown(content)
+                                    Markdown(content, streaming, reply = true)
                                 }
                             if (user)
                                 Text(

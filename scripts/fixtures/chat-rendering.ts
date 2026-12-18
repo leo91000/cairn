@@ -281,7 +281,44 @@ async function freshMarkdownHtml(content: string, compact = false) {
   }
 }
 
+const reply = shallowRef<TimelineEntry>()
+
+function startConversation(question: string) {
+  const root = document.getElementById('app')!
+  root.style.cssText = 'height:100dvh;display:flex;flex-direction:column'
+  const prompt = event(1, question, true)
+  prompt.createdAt = Date.now()
+  if (prompt.content.kind === 'userMessage')
+    prompt.content.sentAt = prompt.createdAt
+  createApp({
+    render: () => h(ActivityFeed, {
+      events: [],
+      timeline: reply.value ? [prompt, reply.value] : [prompt],
+      active: !reply.value || (reply.value.content.kind === 'agentMessage' && reply.value.content.state === 'running'),
+      agent: 'Cairn',
+      task: question,
+      more: false,
+      loading: false,
+      trimmed: 0,
+      chat: true,
+      compactToolbar: true,
+    }),
+  }).mount(root)
+}
+
+async function streamReply(text: string, done = false) {
+  const card = event(2, text)
+  card.createdAt = reply.value?.createdAt ?? Date.now()
+  card.revision = (reply.value?.revision ?? 1) + 1
+  if (done && card.content.kind === 'agentMessage')
+    card.content.state = 'done'
+  reply.value = card
+  await nextTick()
+}
+
 const harness = {
+  startConversation,
+  streamReply,
   measure,
   scroll,
   algorithms,
