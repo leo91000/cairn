@@ -1659,7 +1659,13 @@ fn recheck_progress(
         .get_or_insert_with(WaitObservation::default);
     recheck_observation(db, run, wakeup_id, condition, observation, requester_error);
     if observation.state == "unavailable" {
-        progress.display = None;
+        // Lost supervision leaves the owner's native result intact. An access
+        // denial replaces that result, so it must also hide the job label.
+        let owned_job = matches!(condition, WaitCondition::JobFinished { job_id }
+            if observation.job_id.as_ref() == Some(job_id) && observation.job_result.is_some());
+        if !owned_job {
+            progress.display = None;
+        }
         progress.last_error = None;
     }
     if !has_result {
@@ -1909,6 +1915,54 @@ mod tests {
 #[cfg(test)]
 mod background_wait_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lost_supervision_keeps_the_label_only_for_the_authorized_job() {
+        use crate::common::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction(|db| {
+                let chat = id();
+                let job = id();
+                let run = db.add_run_fixture(&json!({"chatId": chat, "status": "running"}))?;
+                let unknown = json!({"state": "unknown", "message": "Lost supervision"});
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'hash',?)",
+                    rusqlite::params![chat, job, unknown.to_string()],
+                )?;
+                let observation = crate::worker::jobs::result(db, &run, &job, false)?.unwrap();
+                let mut wakeup: ChatWakeup = serde_json::from_value(json!({
+                    "id": "wake",
+                    "messageId": null,
+                    "reason": "Build",
+                    "seconds": 1,
+                    "createdAt": 0,
+                    "wakeAt": 1000,
+                    "condition": { "type": "job_finished", "jobId": job },
+                    "display": { "title": "Android", "short": "Android" },
+                    "observation": observation,
+                }))?;
+                revalidate_wait_observations(db, &run, &mut wakeup);
+                assert_eq!(
+                    wakeup.progress.observation.as_ref().unwrap().state,
+                    "unavailable"
+                );
+                assert_eq!(wakeup.progress.display.as_ref().unwrap().short, "Android");
+
+                db.0.execute("DELETE FROM background_jobs WHERE job_id = ?", [job])?;
+                revalidate_wait_observations(db, &run, &mut wakeup);
+                assert!(wakeup.progress.observation.unwrap().job_result.is_none());
+                assert!(wakeup.progress.display.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn job_recovery_retains_the_exit_when_the_wait_deadline_arrives() {
