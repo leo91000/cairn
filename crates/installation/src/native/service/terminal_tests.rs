@@ -69,6 +69,53 @@ async fn foreground_capacity_is_verified_before_sealing_an_immediate_turn_end() 
 }
 
 #[tokio::test]
+async fn antigravity_stop_seals_the_turn_while_a_foreground_probe_is_blocked() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+    let (root, controller) = fixture().await;
+    let id = crate::config::id();
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({ "chat": { "provider": "antigravity" } }));
+    control.attach(channel, "generation".into()).await.unwrap();
+    let turn = crate::config::id();
+    controller.turn_started(&id, &control, &turn).await.unwrap();
+    let mut commands = tokio::task::JoinSet::new();
+    commands.spawn(std::future::pending::<bool>());
+    let finished = root.path().join("finished");
+    let unstarted = root.path().join("unstarted");
+    let seal = async {
+        control
+            .before_native_stop(controller.finish_command_checks(
+                &id,
+                "run",
+                &mut commands,
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        controller
+            .turn_finished(&id, &control, &turn, 0)
+            .await
+            .unwrap();
+    };
+    let stop = async {
+        tokio::task::yield_now().await;
+        control
+            .drain_antigravity_stop_to(&unstarted, &finished, Some(&turn))
+            .await;
+    };
+    tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(seal, stop) })
+        .await
+        .unwrap();
+    assert!(finished.is_file());
+    assert!(!unstarted.exists());
+}
+
+#[tokio::test]
 async fn disconnect_retains_a_foreground_observation_for_exit_diagnosis() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();

@@ -569,14 +569,15 @@ impl Controller {
                         // Finish the foreground readback before sealing the log.
                         // The worker needs the attempt-scoped hint to keep growth
                         // eligible even when the provider immediately ends its turn.
-                        self.finish_command_checks(
-                            id,
-                            run,
-                            &mut commands,
-                            command_output.check_capacity,
-                            confirmed,
-                        )
-                        .await?;
+                        control
+                            .before_native_stop(self.finish_command_checks(
+                                id,
+                                run,
+                                &mut commands,
+                                command_output.check_capacity,
+                                confirmed,
+                            ))
+                            .await?;
                         confirmed = false;
                         command_output.check_capacity = false;
                         self.turn_finished(id, &control, &turn_id, code).await?;
