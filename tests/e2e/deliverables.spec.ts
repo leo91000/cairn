@@ -116,7 +116,8 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await publish('Review notes', 'review.md', 'markdown', new TextEncoder().encode(`# Mobile review\n\nThe controls stay within reach.\n\n- More room for the conversation\n- A clear place for every deliverable\n\n**Ready for your feedback.**\n\n![Report screenshot](/api/chats/${chatId}/artifacts/${second.id})\n\n![Chat only](artifact:${second.id})`))
   await publish('Component changes', 'chat.ts', 'code', new TextEncoder().encode('export const preview = {\n  fullscreen: true,\n  persistent: true,\n}\n'))
   const video = await publish('A quick walkthrough', 'walkthrough.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
-  await publish('Audio notes', 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
+  const audioTitle = 'W'.repeat(160)
+  await publish(audioTitle, 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
   await publish('Printable review', 'review.pdf', 'pdf', await readFile('tests/fixtures/artifacts/review.pdf'))
   const notes = files.find(item => item.kind === 'markdown')!
   const answer = `The review is ready. [Read the report](/api/chats/${chatId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/chats/${chatId}/artifacts/missing)`
@@ -212,6 +213,12 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
     v.currentTime = 1
   })
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-video-mobile.png') })
+  await page.setViewportSize({ width: 640, height: 320 })
+  await page.getByRole('button', { name: `View ${audioTitle}`, exact: true }).click()
+  const audio = page.getByRole('dialog').locator('audio')
+  await audio.scrollIntoViewIfNeeded()
+  await expect(audio).toBeInViewport({ ratio: 0.99 })
+  await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await page.emulateMedia({ colorScheme: 'light' })
   await page.getByRole('button', { name: 'Files: 6', exact: true }).click()
@@ -228,11 +235,12 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   expect(download.headers()['content-disposition']).toContain('attachment;')
 })
 
-test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace }) => {
+test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
   const encode = (text: string) => new TextEncoder().encode(text)
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
+  await publish('Launch draft', 'draft.html', 'code', encode('<p>Draft</p>'), 'launch', 1)
   await publish('Launch page', 'launch.html', 'code', encode([
     '<!doctype html><html><head><style>h1 { color: rgb(0, 128, 0) }</style></head><body>',
     '<h1>Launch ready</h1><img alt="Tracker" src="https://example.test/pixel.png">',
@@ -240,9 +248,9 @@ test('structured documents preview as tables, formatted data, inert pages, and v
     '<meta http-equiv="refresh" content="0;url=https://example.test/refresh">',
     '<script>parent.document.title = "escaped"; document.body.dataset.ran = "yes"</script>',
     '</body></html>',
-  ].join('')))
+  ].join('')), 'launch', 2)
   await publish('Run summary', 'summary.json', 'code', encode('{"status":"ready","checks":[1,2]}'))
-  await publish('Architecture', 'architecture.svg', 'image', encode('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="#2f855a"/></svg>'))
+  await publish('Architecture', 'architecture.svg', 'image', encode('<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2048"><rect width="4096" height="2048" fill="#2f855a"/></svg>'))
   await publish('Animated walkthrough', 'animated.gif', 'image', await readFile('tests/fixtures/artifacts/animated.gif'))
   let tracked = false
   await page.context().route('https://example.test/**', (route) => {
@@ -255,11 +263,18 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('button', { name: 'Open Quarterly figures', exact: true }).click()
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer).toHaveCSS('width', '1440px')
   const table = viewer.getByRole('table', { name: 'Quarterly figures' })
   await expect(table.getByRole('columnheader')).toHaveText(['Region', 'Revenue', 'Notes'])
   await expect(table.getByRole('row').nth(1).getByRole('cell')).toHaveText(['North', '1,200', 'Steady, "strong"'])
   await expect(table.getByRole('row').nth(2).getByRole('cell').nth(2)).toHaveText('New\nstores')
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-csv-table.png') })
+  const tablePane = viewer.getByRole('region', { name: 'Table preview' })
+  await table.evaluate(element => element.style.minWidth = '2200px')
+  await tablePane.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(() => tablePane.evaluate(element => element.scrollLeft)).toBeGreaterThan(0)
+  await expect(table).toBeVisible()
   await viewer.getByRole('button', { name: 'Source', exact: true }).click()
   await expect(viewer.locator('pre')).toContainText('North,"1,200"')
   await expect(table).toBeHidden()
@@ -280,6 +295,32 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'Source', exact: true }).click()
   await expect(viewer.locator('pre')).toContainText('<h1>Launch ready</h1>')
 
+  await page.setViewportSize({ width: 641, height: 768 })
+  await expect(viewer.getByRole('combobox', { name: 'Version' })).toBeVisible()
+  const title = viewer.getByRole('heading', { name: 'Launch page', exact: true })
+  await expect(title).toBeVisible()
+  expect(await title.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await expect(viewer.locator('header').getByText('launch.html')).toBeVisible()
+  await page.setViewportSize({ width: 1440, height: 1000 })
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: async (value: string) => {
+          if (document.body.dataset.copied)
+            throw new DOMException('Denied', 'NotAllowedError')
+          document.body.dataset.copied = value
+        },
+      },
+    })
+  })
+  await viewer.getByRole('button', { name: 'Copy source' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', /<h1>Launch ready<\/h1>/)
+
+  await expect(viewer.getByRole('status')).toHaveText('Source copied.')
+  await viewer.getByRole('button', { name: 'Copy source' }).click()
+  await expect(viewer.getByRole('status')).toContainText('Could not copy the source')
+
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Run summary', exact: true }).click()
   await expect(viewer.locator('pre')).toContainText('"status": "ready",\n  "checks": [')
@@ -287,15 +328,165 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Architecture', exact: true }).click()
   const vector = viewer.getByRole('img', { name: 'Architecture', exact: true })
-  await expect.poll(() => vector.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(320)
+  await expect.poll(() => vector.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(4096)
+  const nativeMenuAllowed = await vector.evaluate(image =>
+    image.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })),
+  )
+  expect(nativeMenuAllowed).toBe(true)
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-svg.png') })
 
-  await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
-  await viewer.getByRole('button', { name: 'Open Animated walkthrough', exact: true }).click()
+  // The gallery tile and the fullscreen button lose focus when they disappear.
+  const zoom = viewer.getByLabel('Image zoom')
+  await page.keyboard.press('+')
+  await expect(zoom).toHaveText('150%')
+  await viewer.getByRole('button', { name: 'Fullscreen preview' }).click()
+  await expect(viewer.getByRole('button', { name: 'Exit fullscreen' })).toBeVisible()
+  await page.keyboard.press('0')
+  await page.keyboard.press('Escape')
+  await expect(zoom).toHaveText('100%')
+  await expect(zoom).toBeVisible()
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await viewer.getByRole('button', { name: 'Actual size' }).click()
+  await expect.poll(async () => Math.round((await vector.boundingBox())!.width)).toBe(4096)
+  await viewer.getByRole('button', { name: 'Fit image' }).click()
+
+  if (browserName === 'chromium') {
+    const session = await page.context().newCDPSession(page)
+    const points = (distance: number, center = 195) => [
+      { x: center - distance, y: 360, id: 1 },
+      { x: center + distance, y: 360, id: 2 },
+    ]
+    // An asymmetric inward pinch must stay at fit even if the right pointer moves first.
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(50, 150) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(35, 105) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(zoom).toHaveText('100%')
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(40) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(100) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(zoom).toHaveText('250%')
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 295, y: 360 }] })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 95, y: 360 }] })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(vector).toBeVisible()
+    await expect.poll(async () => (await vector.boundingBox())?.x).toBeLessThan(-250)
+    await viewer.getByRole('button', { name: 'Fit image' }).click()
+    await session.detach()
+  }
+
+  await vector.dblclick()
+  await expect(zoom).toHaveText('250%')
+  await viewer.getByRole('button', { name: 'Fit image' }).click()
+  await expect(zoom).toHaveText('100%')
+  await viewer.getByRole('button', { name: 'Zoom in' }).click()
+  await expect(zoom).toHaveText('150%')
+  const zoomOut = viewer.getByRole('button', { name: 'Zoom out' })
+  await zoomOut.click()
+  await expect(zoomOut).toBeDisabled()
+  await expect(zoom).toHaveText('100%')
+  await page.keyboard.press('+')
+  await expect(zoom).toHaveText('150%')
+  await viewer.getByRole('button', { name: 'Actual size' }).click()
+  await zoomOut.click()
+  const zoomIn = viewer.getByRole('button', { name: 'Zoom in' })
+  await zoomIn.click()
+  await expect(zoomIn).toBeDisabled()
+  await page.keyboard.press('0')
+  await expect(zoom).toHaveText('100%')
+  await viewer.getByRole('button', { name: 'View Animated walkthrough', exact: true }).click()
+  await expect(zoom).toHaveText('100%')
   const animation = viewer.getByRole('img', { name: 'Animated walkthrough', exact: true })
   await expect.poll(() => animation.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(64)
   const firstFrame = await animation.screenshot()
   await expect.poll(async () => !(await animation.screenshot()).equals(firstFrame)).toBe(true)
+
+  const thumb = viewer.getByRole('button', { name: 'View Animated walkthrough', exact: true })
+  await thumb.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(thumb).not.toHaveAttribute('aria-current', 'true')
+  await expect(viewer.locator('footer [aria-current=true]')).toBeFocused()
+  await page.keyboard.press('ArrowLeft')
+  await expect(thumb).toBeFocused()
+  await expect(animation).toBeVisible()
+
+  await animation.click()
+  await expect(zoom).toBeHidden()
+  await animation.dispatchEvent('error')
+  await expect(viewer.getByRole('alert')).toContainText('Image preview unavailable')
+  await expect(viewer.getByRole('link', { name: 'Download original' })).toBeVisible()
+  await expect(viewer.getByRole('button', { name: 'Close viewer' })).toBeVisible()
+})
+
+test('actual size preserves the dimensions of a tall screenshot on a phone', async ({ page, workspace }) => {
+  const { chat, publish } = await deliverableChat(workspace)
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="16000"><rect width="360" height="16000" fill="#2f855a"/></svg>'
+  await publish('Tall screenshot', 'tall.svg', 'image', new TextEncoder().encode(svg))
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Open Tall screenshot' }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  const image = viewer.getByRole('img', { name: 'Tall screenshot' })
+  await expect(image).toBeVisible()
+  await viewer.getByRole('button', { name: 'Actual size' }).click()
+  await expect.poll(async () => {
+    const bounds = await image.boundingBox()
+    return bounds && [Math.round(bounds.width), Math.round(bounds.height)]
+  }).toEqual([360, 16000])
+
+  // Pan to the bottom, then reveal more of the image without losing that region.
+  for (let step = 0; step < 20; step++) {
+    await page.mouse.move(195, 570)
+    await page.mouse.down()
+    await page.mouse.move(195, 140)
+    await page.mouse.up()
+  }
+
+  const centerRow = () => image.evaluate((img) => {
+    const bounds = img.getBoundingClientRect()
+    const stage = img.parentElement!.getBoundingClientRect()
+    return (stage.top + stage.height / 2 - bounds.top) / bounds.height * 16000
+  })
+  await expect.poll(centerRow).toBeGreaterThan(15500)
+  for (const hidden of [true, false]) {
+    await page.mouse.click(195, 350)
+    await expect(viewer.locator('header')).toBeVisible({ visible: !hidden })
+    await expect.poll(async () => Math.round((await image.boundingBox())!.height)).toBe(16000)
+    await expect.poll(centerRow).toBeGreaterThan(15500)
+  }
+})
+
+test('the active thumbnail stays visible after rotation and an immersive swipe', async ({ page, workspace }) => {
+  const { chat, publish } = await deliverableChat(workspace)
+  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"/>')
+  for (let n = 1; n <= 15; n++)
+    await publish(`Sheet ${n}`, `sheet-${n}.svg`, 'image', svg)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Open Sheet 8', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  const current = viewer.locator('footer [aria-current=true]')
+  await expect(current).toHaveAccessibleName('View Sheet 8')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(current).toBeInViewport({ ratio: 0.99 })
+  await viewer.getByRole('img', { name: 'Sheet 8' }).click()
+  await expect(viewer.locator('footer')).toBeHidden()
+
+  await page.mouse.move(300, 360)
+  await page.mouse.down()
+  await page.mouse.move(90, 360, { steps: 6 })
+  await page.mouse.up()
+  await expect(current).not.toHaveAccessibleName('View Sheet 8')
+  await expect(current).toBeInViewport({ ratio: 0.99 })
+
+  await page.mouse.move(190, 310)
+  await page.mouse.down()
+  await page.mouse.move(190, 520, { steps: 6 })
+  await page.mouse.up()
+  await expect(viewer).toBeHidden()
 })
 
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
@@ -529,4 +720,35 @@ test('Live owner opens, explicitly shares, revokes and stops a preview', async (
   await click('Stop')
   await expect(dialog).toContainText('Ask the agent')
   expect(actions).toEqual(['list', 'open', 'share', 'list', 'revoke', 'list', 'stop', 'list'])
+})
+
+test('thumbnails leave large originals unfetched until selected', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const { chat, publish } = await deliverableChat(workspace)
+  const encode = (text: string) => new TextEncoder().encode(text)
+  await publish('Notes', 'notes.md', 'markdown', encode('# Travel notes'))
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320"><!--${'x'.repeat(256 * 1024)}--></svg>`
+  const large = await publish('Map', 'map.svg', 'image', encode(svg))
+  const originals: string[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith(`/artifacts/${large.id}`) && !url.searchParams.has('preview'))
+      originals.push(url.pathname)
+  })
+
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Open Notes', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('heading', { name: 'Travel notes' })).toBeVisible()
+  await expect(viewer.getByRole('button', { name: 'View Map' })).toHaveText('svg')
+  await viewer.getByRole('button', { name: 'All deliverables' }).click()
+  const map = viewer.getByRole('button', { name: 'Open Map' })
+  await expect(map).toBeVisible()
+  await expect(map.locator('img')).toHaveCount(0)
+  expect(originals).toHaveLength(0)
+  await map.click()
+  await expect.poll(() => originals.length).toBeGreaterThan(0)
+  await expect(viewer.getByRole('img', { name: 'Map' })).toBeVisible()
 })
