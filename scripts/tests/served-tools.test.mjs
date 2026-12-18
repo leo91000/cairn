@@ -81,11 +81,11 @@ describe('rollback targets', () => {
 
   it('qualifies the served release only when it is known, supported and different', () => {
     expect(rollbackTarget('claude', '2.1.280', '2.1.308')).toEqual({ target: '2.1.280', reason: '' })
-    expect(rollbackTarget('opencode', '1.19.4', '1.19.4')).toEqual({ target: null, reason: '' })
+    expect(rollbackTarget('opencode', '2.6.4', '2.6.4')).toEqual({ target: null, reason: '' })
     // No version is guessed when production or its image could not be read.
     expect(rollbackTarget('claude', '', '2.1.308')).toMatchObject({ target: null, reason: expect.stringContaining('unknown') })
     // A rollback runs the served image's own adapter.
-    expect(rollbackTarget('opencode', '1.18.35', '1.19.4')).toMatchObject({ target: null, reason: expect.stringContaining('older than this adapter\'s minimum 1.19.0') })
+    expect(rollbackTarget('opencode', '1.19.6', '2.6.4')).toMatchObject({ target: null, reason: expect.stringContaining('older than this adapter\'s minimum 2.6.4') })
   })
 })
 

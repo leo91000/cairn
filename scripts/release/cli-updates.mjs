@@ -20,10 +20,10 @@ export const engines = {
   },
   opencode: {
     name: 'OpenCode',
-    package: 'opencode-ai',
+    package: '@opencode/cli',
     channel: 'latest',
     // The oldest release whose protocol the adapter speaks (opencode::MINIMUM).
-    minimum: '1.19.0',
+    minimum: '2.6.4',
   },
   // Antigravity has no npm package. Google's updater manifest names only its
   // current release, as one tarball per platform with its SHA-512; earlier

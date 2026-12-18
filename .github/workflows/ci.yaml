@@ -376,8 +376,8 @@ jobs:
           served=$(node scripts/release/served-tools.mjs rollback-target opencode "$SERVED_OPENCODE" "$OPENCODE_VERSION")
           # Command substitutions do not inherit errexit, so installation failures return explicitly.
           install() {
-            npm install --global --prefix "$RUNNER_TEMP/opencode-$1" --allow-scripts=opencode-ai "opencode-ai@$1" >&2 || return 1
-            test "$("$RUNNER_TEMP/opencode-$1/bin/opencode" --version)" = "$1" || return 1
+            npm install --global --prefix "$RUNNER_TEMP/opencode-$1" --allow-scripts=@opencode/cli "@opencode/cli@$1" >&2 || return 1
+            test "$("$RUNNER_TEMP/opencode-$1/bin/opencode" --version)" = "opencode v$1" || return 1
             echo "$RUNNER_TEMP/opencode-$1/bin/opencode"
           }
           native() {

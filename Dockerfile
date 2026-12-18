@@ -194,8 +194,8 @@ RUN arch="${TARGETARCH:-amd64}" \
 RUN pnpm add --global --allow-build @anthropic-ai/claude-code "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
     && test "$(claude --version)" = "${CLAUDE_VERSION} (Claude Code)" \
     && test "$(codex --version)" = "codex-cli ${CODEX_VERSION}"
-RUN pnpm add --global --allow-build opencode-ai "opencode-ai@${OPENCODE_VERSION}" \
-    && test "$(opencode --version)" = "$OPENCODE_VERSION"
+RUN pnpm add --global --allow-build @opencode/cli "@opencode/cli@${OPENCODE_VERSION}" \
+    && test "$(opencode --version)" = "opencode v$OPENCODE_VERSION"
 # Antigravity ships no npm package: its resolved linux-x64 archive is checked against the
 # SHA-512 its updater manifest published. Cairn pins the release, so the CLI never updates itself.
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true

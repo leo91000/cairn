@@ -11,7 +11,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 | --- | --- | --- | --- |
 | Codex | npm `@openai/codex` | dist-tag `latest` | plan-turn boundary, side questions |
 | Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
-| OpenCode | npm `opencode-ai` | dist-tag `latest` | catalog, turn, resumption |
+| OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
 
@@ -28,12 +28,11 @@ a model becomes available to Cairn when it ships in a qualified stable release.
 The adapter supports Claude Code 2.1.280 and later (its `minimum`); a channel
 release older than that fails resolution.
 
-OpenCode documents its npm package `opencode-ai` as the install path and
-publishes releases on the `latest` dist-tag. Only that dist-tag is read; the
-others carry `0.0.0-*` development snapshots or older release lines. The adapter
-speaks the HTTP session protocol of OpenCode 1.19.0 and later, and rejects older
-releases at startup (`opencode::MINIMUM`). A `latest` release older than that
-fails resolution.
+OpenCode 2 [uses `@opencode/cli`](https://opencode.ai/docs/migrate-v1).
+The previous package, `opencode-ai`, tracks only the 1.x line. The image and
+native qualification install the exact resolved 2.x or newer release and verify
+its `opencode vMAJOR.MINOR.PATCH` output. The adapter requires 2.6.4 or later
+(`opencode::MINIMUM`). A release below this minimum fails resolution.
 
 Antigravity (`agy`) has no npm package. Google's CLI updater publishes one
 manifest per platform,

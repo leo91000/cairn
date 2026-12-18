@@ -22,7 +22,7 @@ const registry = {
   'https://registry.npmjs.org/@openai/codex/latest': { version: '0.159.0' },
   [claudeRelease]: { version: claudeVersion },
   'https://registry.npmjs.org/@anthropic-ai/claude-code/latest': { version: '2.1.330' },
-  'https://registry.npmjs.org/opencode-ai/latest': { version: '1.19.4' },
+  'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.6.5' },
   'https://api.github.com/repos/cli/cli/releases/latest': { tag_name: 'v2.101.0', draft: false, prerelease: false },
   [antigravityManifest]: { version: '1.5.14', url: antigravityUrl('1.5.14'), sha512: antigravitySha512 },
 }
@@ -30,7 +30,7 @@ const resolved = {
   'codex': '0.159.0',
   'gh': '2.101.0',
   'claude': claudeVersion,
-  'opencode': '1.19.4',
+  'opencode': '2.6.5',
   'antigravity': '1.5.14',
   'antigravity-url': antigravityUrl('1.5.14'),
   'antigravity-sha512': antigravitySha512,
@@ -61,7 +61,8 @@ describe('application image tool versions', () => {
     expect(dockerfile).toContain('test "$(claude --version)" = "${CLAUDE_VERSION} (Claude Code)"')
     // eslint-disable-next-line no-template-curly-in-string -- Docker expands these build arguments.
     expect(dockerfile).toContain('test "$(codex --version)" = "codex-cli ${CODEX_VERSION}"')
-    expect(dockerfile).toContain('test "$(opencode --version)" = "$OPENCODE_VERSION"')
+    expect(dockerfile).toContain(`--allow-build ${engines.opencode.package} "${engines.opencode.package}@\${OPENCODE_VERSION}"`)
+    expect(dockerfile).toContain('test "$(opencode --version)" = "opencode v$OPENCODE_VERSION"')
     // Antigravity is the exact archive its manifest named, checked by digest, and never updates itself.
     for (const name of ['ANTIGRAVITY_URL', 'ANTIGRAVITY_SHA512'])
       expect(dockerfile).toMatch(new RegExp(`^ARG ${name}$`, 'm'))
@@ -156,6 +157,8 @@ describe('application image tool versions', () => {
     }
 
     const opencode = qualification.steps.find(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')
+    expect(opencode.run).toContain(`--allow-scripts=${engines.opencode.package} "${engines.opencode.package}@$1"`)
+    expect(opencode.run).toContain('--version)" = "opencode v$1"')
     expect(opencode.env).toEqual({
       OPENCODE_VERSION: expression('needs.resolve.outputs.opencode'),
       SERVED_OPENCODE: expression('needs.resolve.outputs.served-opencode'),
@@ -192,12 +195,12 @@ describe('application image tool versions', () => {
 
   it('holds an engine at an exact version given as its channel', async () => {
     const channel = engines.opencode.channel
-    engines.opencode.channel = '1.19.3'
+    engines.opencode.channel = '2.6.4'
     try {
-      expect((await buildVersions({ request: fixture({ 'https://registry.npmjs.org/opencode-ai/1.19.3': { version: '1.19.3' } }) })).opencode).toBe('1.19.3')
+      expect((await buildVersions({ request: fixture({ 'https://registry.npmjs.org/@opencode/cli/2.6.4': { version: '2.6.4' } }) })).opencode).toBe('2.6.4')
       await expect(buildVersions({
-        request: fixture({ 'https://registry.npmjs.org/opencode-ai/1.19.3': { version: '1.19.4' } }),
-      })).rejects.toThrow('resolved 1.19.4 instead of pinned version 1.19.3')
+        request: fixture({ 'https://registry.npmjs.org/@opencode/cli/2.6.4': { version: '2.6.5' } }),
+      })).rejects.toThrow('resolved 2.6.5 instead of pinned version 2.6.4')
     }
     finally {
       engines.opencode.channel = channel
@@ -230,7 +233,7 @@ describe('application image tool versions', () => {
     expect(requests).toEqual(expect.arrayContaining([
       { url: 'https://registry.npmjs.org/@openai/codex/latest', options: undefined },
       { url: claudeRelease, options: undefined },
-      { url: 'https://registry.npmjs.org/opencode-ai/latest', options: undefined },
+      { url: 'https://registry.npmjs.org/@opencode/cli/latest', options: undefined },
       { url: antigravityManifest, options: undefined },
       {
         url: 'https://api.github.com/repos/cli/cli/releases/latest',
@@ -266,11 +269,11 @@ describe('application image tool versions', () => {
     const versions = await buildVersions({
       request: fixture({
         'https://registry.npmjs.org/@openai/codex/latest': { version: '1.0.0' },
-        'https://registry.npmjs.org/opencode-ai/latest': { version: '1.20.0' },
+        'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.7.0' },
       }),
     })
     // Only channel releases are built; the package lists are never consulted.
-    expect(versions).toMatchObject({ codex: '1.0.0', opencode: '1.20.0' })
+    expect(versions).toMatchObject({ codex: '1.0.0', opencode: '2.7.0' })
   })
 
   it.each([
@@ -296,9 +299,9 @@ describe('application image tool versions', () => {
   })
 
   it('fails when OpenCode latest moves below the oldest release its adapter supports', async () => {
-    await expect(buildVersions({ request: fixture({ 'https://registry.npmjs.org/opencode-ai/latest': { version: '1.18.35' } }) }))
+    await expect(buildVersions({ request: fixture({ 'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.6.3' } }) }))
       .rejects
-      .toThrow('OpenCode 1.18.35 on the latest channel is older than 1.19.0, the oldest release its adapter supports.')
+      .toThrow('OpenCode 2.6.3 on the latest channel is older than 2.6.4, the oldest release its adapter supports.')
   })
 })
 
@@ -320,7 +323,7 @@ describe('build-versions command', () => {
       expect(result.status).toBe(0)
       expect(result.stderr).toBe('')
       expect(JSON.parse(result.stdout)).toEqual(resolved)
-      expect(readFileSync(output, 'utf8')).toBe(`existing=value\ncodex=0.159.0\ngh=2.101.0\nclaude=${claudeVersion}\nopencode=1.19.4\nantigravity=1.5.14\nantigravity-url=${antigravityUrl('1.5.14')}\nantigravity-sha512=${antigravitySha512}\n`)
+      expect(readFileSync(output, 'utf8')).toBe(`existing=value\ncodex=0.159.0\ngh=2.101.0\nclaude=${claudeVersion}\nopencode=2.6.5\nantigravity=1.5.14\nantigravity-url=${antigravityUrl('1.5.14')}\nantigravity-sha512=${antigravitySha512}\n`)
     }
     finally {
       rmSync(directory, { recursive: true, force: true })
