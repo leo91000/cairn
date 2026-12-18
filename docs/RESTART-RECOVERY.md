@@ -46,7 +46,8 @@ minutes. Sustained pressure alone cannot renew it. Missing pressure data
 keeps the normal allowance. Once the native controller authenticates
 the environment, a separate 180-second allowance covers provider startup.
 The controller records the elapsed time at the turn-start event, before
-waiting for the output log. A lost start response allows one retry of the
+waiting for the output log. The client allows up to 30 additional seconds
+to read a delayed cursor for an on-time start. A lost start response allows one retry of the
 same cursor read without submitting the turn again. Explicit recovery
 cutoffs, execution limits, cancellation and lease fencing remain in force.
 

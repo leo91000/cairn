@@ -386,7 +386,11 @@ impl Controller {
                 }
                 TurnStart::ProviderPending(age) => {
                     if fixed.is_none() {
-                        let remaining = TURN_START_TIMEOUT.saturating_sub(age);
+                        // Allow the controller to finish publishing a timely
+                        // cursor after log contention. The event's own age is
+                        // checked above, independently of this readout grace.
+                        let readout = TURN_START_TIMEOUT + TURN_RECONNECT_GRACE;
+                        let remaining = readout.saturating_sub(age);
                         let cutoff = Instant::now() + remaining;
                         // The controller measures from the authenticated channel,
                         // including time spent waiting for a lost poll response.
@@ -2004,16 +2008,19 @@ mod physical_result_tests {
         use axum::{Json, Router, response::IntoResponse, routing::get};
         use std::sync::{Arc, atomic::AtomicU64};
 
-        for (advancing, pressure, ready_after, provider_at, succeeds) in [
-            (false, false, 11, None, false),
-            (false, true, 11, None, true),
-            (false, true, 17, None, false),
-            (true, false, 11, None, true),
-            (true, true, 26, None, false),
+        for (advancing, pressure, ready_after, provider_at, event_age, succeeds) in [
+            (false, false, 11, None, None, false),
+            (false, true, 11, None, None, true),
+            (false, true, 17, None, None, false),
+            (true, false, 11, None, None, true),
+            (true, true, 26, None, None, false),
             // Authenticated readiness after 160 seconds leaves a separate
             // provider allowance. Repeated polls cannot extend that allowance.
-            (false, false, 12, Some(8), true),
-            (false, false, 18, Some(8), false),
+            (false, false, 12, Some(8), Some(80_000), true),
+            // Same delayed cursor publication, different actual start times.
+            (false, false, 17, Some(8), Some(40_000), true),
+            (false, false, 17, Some(8), Some(181_000), false),
+            (false, false, 20, Some(8), Some(40_000), false),
         ] {
             let attempt = crate::config::id();
             let turn = crate::config::id();
@@ -2033,7 +2040,11 @@ mod physical_result_tests {
                         let poll = observed.fetch_add(1, Ordering::Relaxed);
                         async move {
                             if poll >= ready_after {
-                                return Json(json!({ "offset": 0 })).into_response();
+                                return Json(json!({
+                                    "offset": 0,
+                                    "nativeProviderElapsedMs": event_age,
+                                }))
+                                .into_response();
                             }
                             // One real controller long poll, accelerated on this test runtime.
                             tokio::time::pause();
