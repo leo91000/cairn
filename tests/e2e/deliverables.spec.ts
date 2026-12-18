@@ -240,6 +240,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   const { chat, publish } = await deliverableChat(workspace)
   const encode = (text: string) => new TextEncoder().encode(text)
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
+  await publish('Launch draft', 'draft.html', 'code', encode('<p>Draft</p>'), 'launch', 1)
   await publish('Launch page', 'launch.html', 'code', encode([
     '<!doctype html><html><head><style>h1 { color: rgb(0, 128, 0) }</style></head><body>',
     '<h1>Launch ready</h1><img alt="Tracker" src="https://example.test/pixel.png">',
@@ -247,7 +248,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
     '<meta http-equiv="refresh" content="0;url=https://example.test/refresh">',
     '<script>parent.document.title = "escaped"; document.body.dataset.ran = "yes"</script>',
     '</body></html>',
-  ].join('')))
+  ].join('')), 'launch', 2)
   await publish('Run summary', 'summary.json', 'code', encode('{"status":"ready","checks":[1,2]}'))
   await publish('Architecture', 'architecture.svg', 'image', encode('<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2048"><rect width="4096" height="2048" fill="#2f855a"/></svg>'))
   await publish('Animated walkthrough', 'animated.gif', 'image', await readFile('tests/fixtures/artifacts/animated.gif'))
@@ -293,6 +294,14 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-html-page.png') })
   await viewer.getByRole('button', { name: 'Source', exact: true }).click()
   await expect(viewer.locator('pre')).toContainText('<h1>Launch ready</h1>')
+
+  await page.setViewportSize({ width: 641, height: 768 })
+  await expect(viewer.getByRole('combobox', { name: 'Version' })).toBeVisible()
+  const title = viewer.getByRole('heading', { name: 'Launch page', exact: true })
+  await expect(title).toBeVisible()
+  expect(await title.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await expect(viewer.locator('header').getByText('launch.html')).toBeVisible()
+  await page.setViewportSize({ width: 1440, height: 1000 })
 
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', {

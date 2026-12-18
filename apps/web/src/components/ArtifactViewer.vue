@@ -266,7 +266,7 @@ onBeforeUnmount(() => {
       @keydown="shortcut"
     >
       <div ref="viewer" tabindex="-1" class="flex h-full min-h-0 flex-col outline-none">
-        <header v-show="!immersive && !full" class="flex min-w-0 shrink-0 items-center gap-3 px-6 py-3 phone:flex-wrap phone:gap-1 phone:px-2 phone:py-2">
+        <header v-show="!immersive && !full" class="flex min-w-0 shrink-0 items-center gap-3 px-6 py-3 tablet:flex-wrap tablet:gap-1 phone:px-2 phone:py-2">
           <button
             v-if="current"
             :class="iconButton"
@@ -283,11 +283,11 @@ onBeforeUnmount(() => {
               {{ current ? `${current.name} · ${fileSize(current.size)}` : `${latest.length} deliverables` }}
             </p>
           </div>
-          <div v-if="current && (versions.length > 1 || rendering)" class="flex shrink-0 items-center gap-2 phone:order-last phone:w-full">
+          <div v-if="current && (versions.length > 1 || rendering)" class="flex shrink-0 items-center gap-2 tablet:order-last tablet:w-full">
             <VirtualSelect
               v-if="versions.length > 1"
               v-model="selected"
-              class="w-32"
+              class="w-32! min-w-0!"
               label="Version"
               hide-label
               compact
