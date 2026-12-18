@@ -106,8 +106,9 @@ const compact = computed(() => pending.value && !resume.value && (members.value.
 const showDetails = ref(false)
 watch(() => wakeup.value?.id, () => showDetails.value = false)
 const remaining = computed(() => members.value.filter(member => !member.outcome))
+const retrying = computed(() => remaining.value.find(member => member.lastError))
 const problem = computed(() => members.value.find(member => member.outcome?.tone === 'error')
-  ?? members.value.find(member => member.lastError || member.outcome?.tone === 'warning'))
+  ?? members.value.find(member => member.outcome?.tone === 'warning') ?? retrying.value)
 const focus = computed(() => {
   if (problem.value)
     return problem.value.title
@@ -121,17 +122,19 @@ const focus = computed(() => {
   return condition?.type === 'plugin' && condition.conditionType === 'github_pr_checks' ? 'Required checks' : 'GitHub Actions'
 })
 const summary = computed(() => {
-  const retry = problem.value?.lastError || polled.value?.lastError
-  const issue = problem.value?.outcome?.title || (retry ? 'Check failed' : '')
-  if (waitDue(polled.value!, now.value))
+  const due = waitDue(polled.value!, now.value)
+  const retry = retrying.value || polled.value?.lastError
+  const retryLabel = due ? 'Check failed' : 'Check failed · retrying'
+  const issue = [problem.value?.outcome?.title, retry && retryLabel].filter(Boolean).join(' · ')
+  if (due)
     return [issue, 'Resuming soon'].filter(Boolean).join(' · ')
-  const status = retry ? 'Check failed · retrying' : issue || (groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
+  const status = issue || (groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
   return `${status} · deadline ${wakeTime(polled.value!.wakeAt, now.value)}`
 })
 const visibleLinks = computed(() => {
   if (!compact.value || showDetails.value || !members.value.length)
     return links.value
-  return (problem.value?.links ?? remaining.value.find(member => member.links)?.links ?? members.value.find(member => member.links)?.links)
+  return problem.value?.links ?? retrying.value?.links ?? remaining.value.find(member => member.links)?.links
 })
 
 // Why the agent waits, shown apart from the status: a long one is clamped so the card stays small.

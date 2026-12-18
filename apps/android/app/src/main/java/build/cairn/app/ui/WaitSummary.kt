@@ -15,9 +15,9 @@ import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import kotlinx.serialization.json.*
 
-internal data class WaitLink(val label: String, val url: String)
+internal data class WaitLink(val label: String, val url: String, val repository: String)
 
-private val repositoryName = Regex("[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+")
+private val repositoryName = Regex("[a-zA-Z0-9_.-]{1,100}/[a-zA-Z0-9_.-]{1,100}")
 
 /** Construct only github.com destinations from the authorized display or result. */
 internal fun githubWaitLinks(
@@ -31,7 +31,7 @@ internal fun githubWaitLinks(
     val workflow = source.string("type") == "github_workflow"
     if (!workflow && source.string("type") != "github_pr_checks") return emptyList()
     val repo = result.string("repository").ifBlank { details.firstOrNull { '/' in it }.orEmpty() }
-    if (!repositoryName.matches(repo) || repo.substringAfter('/') in listOf(".", ".."))
+    if (!repositoryName.matches(repo) || repo.split('/').any { it == "." || it == ".." })
         return emptyList()
 
     val base = "https://github.com/$repo"
@@ -44,9 +44,10 @@ internal fun githubWaitLinks(
         else number(source, "prNumber")
     val run = number(source, "runId")
     return buildList {
-        if (pr != null && pr in 1..9007199254740991L) add(WaitLink("PR #$pr", "$base/pull/$pr"))
+        if (pr != null && pr in 1..9007199254740991L)
+            add(WaitLink("PR #$pr", "$base/pull/$pr", repo))
         if (workflow && run != null && run in 1..9007199254740991L)
-            add(WaitLink("Actions #$run", "$base/actions/runs/$run"))
+            add(WaitLink("Actions #$run", "$base/actions/runs/$run", repo))
     }
 }
 
@@ -99,9 +100,11 @@ internal fun WaitSummary(
     pause: LiveWait?,
 ) {
     val remaining = members.filter { it.outcome == null }
+    val retrying = remaining.firstOrNull { it.lastError != null }
     val problem =
         members.firstOrNull { it.outcome?.tone == WaitTone.ERROR }
-            ?: members.firstOrNull { it.lastError != null || it.outcome?.tone == WaitTone.WARNING }
+            ?: members.firstOrNull { it.outcome?.tone == WaitTone.WARNING }
+            ?: retrying
     val title =
         when {
             problem != null -> problem.title
@@ -113,15 +116,12 @@ internal fun WaitSummary(
             wakeup.conditionJson.string("type") == "github_pr_checks" -> "Vérifications requises"
             else -> "GitHub Actions"
         }
-    val retry = problem?.lastError != null || !wakeup.lastError.isNullOrBlank()
-    val issue = problem?.outcome?.title ?: if (retry) "Contrôle échoué" else null
-    val status =
-        problem?.outcome?.title
-            ?: when {
-                retry -> "Contrôle échoué · nouvel essai"
-                mode == "any" -> "Au premier résultat"
-                else -> "En cours"
-            }
+    val due = waitDue(wakeup, now)
+    val retry = retrying != null || !wakeup.lastError.isNullOrBlank()
+    val retryLabel = if (due) "Contrôle échoué" else "Contrôle échoué · nouvel essai"
+    val issue =
+        listOfNotNull(problem?.outcome?.title, retryLabel.takeIf { retry }).joinToString(" · ")
+    val status = issue.ifBlank { if (mode == "any") "Au premier résultat" else "En cours" }
     Row(
         Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -167,8 +167,10 @@ internal fun WaitSummary(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (waitDue(wakeup, now))
-                        listOfNotNull(issue, "Reprise imminente").joinToString(" · ")
+                    if (due)
+                        listOf(issue, "Reprise imminente")
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
                     else "$status · limite à ${wakeTime(wakeup.wakeAt, now)}",
                     style = MaterialTheme.typography.bodySmall,
                     color =
@@ -187,7 +189,7 @@ internal fun WaitSummary(
     else if (!expanded)
         WaitLinks(
             problem?.links?.takeIf { it.isNotEmpty() }
-                ?: remaining.firstOrNull { it.links.isNotEmpty() }?.links
-                ?: members.firstOrNull { it.links.isNotEmpty() }?.links.orEmpty()
+                ?: retrying?.links?.takeIf { it.isNotEmpty() }
+                ?: remaining.firstOrNull { it.links.isNotEmpty() }?.links.orEmpty()
         )
 }

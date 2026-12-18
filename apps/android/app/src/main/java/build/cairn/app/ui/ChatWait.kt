@@ -286,6 +286,14 @@ internal fun waitMembers(
                     .map { it.text() }
                     .filter { it.isNotBlank() }
             val links = githubWaitLinks(condition, details, result)
+            val githubDetails =
+                links.firstOrNull()?.let { link ->
+                    val sha =
+                        condition.string("headSha").take(7).ifBlank {
+                            details.firstOrNull { it.matches(Regex("[a-fA-F0-9]{7}")) }.orEmpty()
+                        }
+                    listOf(link.repository, sha).filter { it.isNotBlank() }
+                }
             val title =
                 display
                     ?.get("short")
@@ -306,7 +314,7 @@ internal fun waitMembers(
             WaitMember(
                 WaitKind.CONDITION,
                 title,
-                if (links.isEmpty()) details else emptyList(),
+                githubDetails ?: details,
                 outcome = outcome,
                 links = links,
                 jobStatus = if (job) jobStatus(result, outcome) else null,
@@ -1393,12 +1401,16 @@ private fun WaitMemberRow(
                     member.title,
                     Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
-                member.details.take(2).forEach { WaitChip(it) }
+                if (member.links.isEmpty()) member.details.take(2).forEach { WaitChip(it) }
                 if (first) WaitChip("Premier", signal.attentionSoft, signal.attention)
             }
+            if (member.links.isNotEmpty())
+                Text(
+                    member.details.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             Text(
                 status,
                 style = MaterialTheme.typography.bodySmall,

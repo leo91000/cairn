@@ -161,10 +161,11 @@ const tones: Record<State, string> = {
         </span>
         <span class="min-w-0 flex-1">
           <span class="flex min-w-0 items-center gap-1.5">
-            <span class="truncate text-xs font-semibold text-ink">{{ member.title }}</span>
-            <span v-for="detail in member.details.slice(0, 2)" :key="detail" class="shrink-0 rounded-full bg-hover px-1.5 font-mono text-[10px] text-muted">{{ detail }}</span>
+            <span class="text-xs font-semibold text-ink wrap-anywhere">{{ member.title }}</span>
+            <span v-for="detail in member.links ? [] : member.details.slice(0, 2)" :key="detail" class="shrink-0 rounded-full bg-hover px-1.5 font-mono text-[10px] text-muted">{{ detail }}</span>
             <span v-if="start + index === first" class="shrink-0 rounded-full bg-coral-soft px-1.5 text-[10px] font-bold text-coral">First</span>
           </span>
+          <span v-if="member.links" class="block text-2xs text-muted wrap-anywhere">{{ member.details.join(' · ') }}</span>
           <span class="block truncate text-2xs" :class="member.lastError && !member.outcome && live ? 'text-warning' : tones[state(member)]">{{ status(member) }}</span>
           <details v-if="member.jobStatus && member.outcome?.detail" class="text-2xs text-muted">
             <summary class="cursor-pointer">Details</summary>

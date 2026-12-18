@@ -949,6 +949,7 @@ abstract class BackgroundWaitCases {
                     put("type", "github_workflow")
                     put("pluginId", "github")
                     put("runId", 42)
+                    put("headSha", "abcd1234")
                 }
             }
         }
@@ -1022,6 +1023,7 @@ abstract class BackgroundWaitCases {
             )
         }
         compose.onNodeWithTag("wait-summary").performClick()
+        compose.onNodeWithText("fixture/repo · abcd123").assertIsDisplayed()
         compose.onNodeWithText("4 min 53 s").assertIsDisplayed()
         compose.onNodeWithText("Tests Android").assertIsDisplayed()
         compose.onNodeWithText("Validation finale").assertIsDisplayed()

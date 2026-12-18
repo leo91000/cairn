@@ -248,8 +248,8 @@ fn waiting_display(raw: &Value, plugin: &str) -> Option<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        // A GitHub owner/repository can occupy 39 + 1 + 100 characters.
-        .filter_map(|detail| short(detail, if plugin == "github" { 140 } else { 80 }))
+        // The GitHub plugin accepts up to 100 characters on each side of the slash.
+        .filter_map(|detail| short(detail, if plugin == "github" { 201 } else { 80 }))
         .take(4)
         .collect::<Vec<_>>();
     Some(json!({
@@ -1313,6 +1313,16 @@ mod tests {
         .unwrap();
         assert_eq!(waiting["details"], json!(["abc1234", "b", "c", "d"]));
         assert!(waiting_display(&json!({ "short": "only" }), "fixture").is_none());
+        let repository = format!("{}/{}", "a".repeat(100), "b".repeat(100));
+        let github = waiting_display(
+            &json!({
+                "title": "GitHub workflow",
+                "details": [repository, "x".repeat(202)],
+            }),
+            "github",
+        )
+        .unwrap();
+        assert_eq!(github["details"], json!([repository]));
         let result = result_display(&json!({ "tone": "loud", "title": "Done" })).unwrap();
         assert_eq!(result["tone"], "neutral");
         assert_eq!(result["detail"], "");

@@ -218,6 +218,8 @@ it('links authorized GitHub waits and results without trusting arbitrary URLs', 
   expect(githubWaitLinks(wakeup.condition, ['test/repo'])[0]?.url).toBe('https://github.com/test/repo/pull/1')
   const completed = { state: 'completed', type: 'github_workflow', pluginResult: { pluginId: 'github', repository: 'test/repo', runId: 42 } }
   expect(githubWaitLinks(condition, github.display.details, completed).map(link => link.label)).toEqual(['Actions #42'])
+  expect(githubWaitLinks(condition, ['dev_team/repo'])[0]?.url).toBe('https://github.com/dev_team/repo/actions/runs/42')
+  expect(githubWaitLinks(condition, ['../repo'])).toEqual([])
   expect(githubWaitLinks(condition, ['test/..'])).toEqual([])
   expect(githubWaitLinks(condition, ['test/repo'], { state: 'unavailable' })).toEqual([])
   expect(githubWaitLinks(undefined, [], {
@@ -275,4 +277,37 @@ it('names jobs that finished immediately', async () => {
   expect(await render({ wakeup: null, observation: result }, { wakeup: null, paused: false })).toContain('Android tests')
   const members = waitMembers(null, { type: 'group', members: [{ condition: { type: 'job_finished', jobId: 'id' }, result }] })
   expect(members[0]?.title).toBe('Android tests')
+})
+
+it('reports retries alongside an attention outcome in either order', async () => {
+  for (const reverse of [false, true]) {
+    const conditions = [{ type: 'task_finished' as const, chatId: 'task' }, wakeup.condition as never]
+    const members = [{
+      observation: {
+        state: 'completed',
+        type: 'task_finished',
+        status: 'succeeded',
+        outcomeStatus: 'blocked',
+      },
+    }, { lastError: 'Busy' }]
+    const group: ChatWakeup = {
+      ...wakeup,
+      wakeAt: Date.now() + 60_000,
+      condition: { type: 'group', mode: 'all', conditions: reverse ? conditions.reverse() : conditions },
+      members: reverse ? members.reverse() : members,
+    }
+    const card = await render({ wakeup: group }, { wakeup: group, paused: false })
+    expect(card).toContain('Blocked · Check failed · retrying')
+  }
+})
+
+it('distinguishes identical PR numbers across projects in expanded rows', () => {
+  const members = ['first/repo', 'second/repo'].map(repository => ({ display: { short: 'PR #7 checks', title: 'Checks', details: ['abcdef0', repository] } }))
+  const conditions = members.map(() => ({
+    type: 'plugin' as const,
+    conditionType: 'github_pr_checks',
+    pluginId: 'github',
+    input: { prNumber: 7, headSha: 'abcdef00' },
+  }))
+  expect(waitMembers({ condition: { type: 'group', mode: 'all', conditions }, members }).map(member => member.details)).toEqual([['first/repo', 'abcdef0'], ['second/repo', 'abcdef0']])
 })

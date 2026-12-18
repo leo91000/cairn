@@ -99,6 +99,7 @@ function capitalized(value: string) {
 }
 
 export interface WaitLink {
+  repository: string
   label: string
   url: string
 }
@@ -114,7 +115,7 @@ export function githubWaitLinks(condition: WaitCondition | undefined, details: s
   if (!workflow && type !== 'github_pr_checks')
     return []
   const repository = plugin?.repository ?? details.find(detail => detail.includes('/'))
-  if (typeof repository !== 'string' || !/^[a-z0-9-]+\/[\w.-]+$/i.test(repository) || /^\.{1,2}$/.test(repository.split('/')[1]!))
+  if (typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) || repository.split('/').some(part => part === '.' || part === '..'))
     return []
 
   const links: WaitLink[] = []
@@ -124,9 +125,9 @@ export function githubWaitLinks(condition: WaitCondition | undefined, details: s
   const pr = workflow ? associated : source?.input.prNumber ?? plugin?.prNumber
   const run = source?.input.runId ?? plugin?.runId
   if (typeof pr === 'number' && Number.isSafeInteger(pr) && pr > 0)
-    links.push({ label: `PR #${pr}`, url: `${base}/pull/${pr}` })
+    links.push({ repository, label: `PR #${pr}`, url: `${base}/pull/${pr}` })
   if (workflow && typeof run === 'number' && Number.isSafeInteger(run) && run > 0)
-    links.push({ label: `Actions #${run}`, url: `${base}/actions/runs/${run}` })
+    links.push({ repository, label: `Actions #${run}`, url: `${base}/actions/runs/${run}` })
   return links
 }
 
@@ -183,12 +184,14 @@ export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | 
     }
 
     const links = githubWaitLinks(condition, display?.details, result)
+    const head = condition?.type === 'plugin' ? condition.input.headSha : undefined
+    const sha = typeof head === 'string' ? head.slice(0, 7) : display?.details.find(value => /^[a-f0-9]{7}$/i.test(value))
     const title = display?.short || display?.title || capitalized(words(String(condition?.type === 'plugin' ? condition.conditionType : condition?.type ?? 'condition')))
     return {
       kind: 'condition',
       title,
       ...(links.length ? { links } : {}),
-      details: links.length ? [] : display?.details ?? [],
+      details: links[0] ? [links[0].repository, ...(sha ? [sha] : [])] : display?.details ?? [],
       outcome,
       ...(outcome || !progress?.nextCheckAt ? {} : { nextCheckAt: progress.nextCheckAt }),
       ...(outcome || !progress?.lastError ? {} : { lastError: progress.lastError }),

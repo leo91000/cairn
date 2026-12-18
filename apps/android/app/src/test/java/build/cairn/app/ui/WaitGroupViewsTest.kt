@@ -360,6 +360,35 @@ class WaitGroupViewsTest {
         assertEquals("Tests Android", waitMembers(null, group).single().title)
     }
 
+    @Test
+    fun retryAndWarningStayVisibleInEitherOrder() {
+        val blocked =
+            JsonObject(
+                finished(failedTask, "succeeded") + ("outcomeStatus" to JsonPrimitive("blocked"))
+            )
+        val taskProgress = buildJsonObject { put("observation", blocked) }
+        val retry = buildJsonObject { put("lastError", "Busy") }
+        val first = wakeup(group("all", task(failedTask), checks), taskProgress, retry)
+        val second = wakeup(group("all", checks, task(failedTask)), retry, taskProgress)
+        var waiting by mutableStateOf(first)
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
+                    WaitCard(ActivityWait(waiting))
+                }
+            }
+        }
+        val label = "Tâche bloquée · Contrôle échoué · nouvel essai"
+        compose.onNodeWithText(label, substring = true).assertIsDisplayed()
+        compose.runOnIdle { waiting = second }
+        compose.onNodeWithText(label, substring = true).assertIsDisplayed()
+        assertEquals(
+            "https://github.com/dev_team/repo/pull/377",
+            githubWaitLinks(checks, listOf("dev_team/repo"), null).single().url,
+        )
+        assertEquals(emptyList<WaitLink>(), githubWaitLinks(checks, listOf("../repo"), null))
+    }
+
     private fun shot(name: String) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         File(dir).mkdirs()
