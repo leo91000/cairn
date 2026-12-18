@@ -2614,7 +2614,9 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         &state.join("controller.lock"),
         "Another native controller owns this storage.",
     )?;
-    super::quota::require(&state)?;
+    let pool = super::quota::require(&state)?;
+    // Keep the validated mount pinned through restoration, before releasing the lock.
+    let _writeback = systemd::bound_pool_writeback(&pool);
     super::quota::migration::require_settled(&state).await?;
     disk::recover_exports(&state).await?;
     atomic_write(
