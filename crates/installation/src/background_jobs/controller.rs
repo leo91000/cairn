@@ -824,8 +824,8 @@ impl Control {
         offset.ok_or_else(|| Error::unavailable("Missing turn start."))
     }
 
-    /// The first native long poll spanning authentication returns immediately
-    /// so the client can switch clocks before preparation times out.
+    /// Report authentication immediately, even when it happened between
+    /// polls or a previous response was lost near the preparation cutoff.
     pub(crate) async fn native_start(&self, turn: &str) -> Result<(Option<u64>, Option<Duration>)> {
         self.observe_start(turn, true).await
     }
@@ -836,7 +836,6 @@ impl Control {
         native: bool,
     ) -> Result<(Option<u64>, Option<Duration>)> {
         let until = Instant::now() + Duration::from_secs(20);
-        let mut preparing = false;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -862,10 +861,9 @@ impl Control {
                         .as_ref()
                         .filter(|(id, _)| id == turn)
                         .map(|(_, ready)| ready.elapsed());
-                    if (preparing && elapsed.is_some()) || Instant::now() >= until {
+                    if elapsed.is_some() || Instant::now() >= until {
                         return Ok((None, elapsed));
                     }
-                    preparing = elapsed.is_none();
                 }
             }
             if native {
@@ -930,6 +928,8 @@ mod tests {
         let (channel, _events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
         assert_eq!(poll.await.unwrap(), (None, Some(Duration::ZERO)));
+        let ready = Instant::now();
+        tokio::time::advance(Duration::from_secs(20)).await;
         assert_eq!(
             control.native_start("turn").await.unwrap(),
             (None, Some(Duration::from_secs(20)))
@@ -939,7 +939,7 @@ mod tests {
         let observed = Instant::now();
         tokio::time::advance(Duration::from_secs(150)).await;
         control.begin_observed("turn", 23, observed).await.unwrap();
-        let expected = (Some(23), Some(Duration::from_secs(40)));
+        let expected = (Some(23), Some(observed.duration_since(ready)));
         assert_eq!(control.native_start("turn").await.unwrap(), expected);
         control.finished("attempt", "turn", 0, 29).await.unwrap();
         assert_eq!(control.native_start("turn").await.unwrap(), expected);

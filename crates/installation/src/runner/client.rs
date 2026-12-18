@@ -316,11 +316,20 @@ impl Controller {
                     let stream = response
                         .bytes_stream()
                         .map(|result| result.map_err(std::io::Error::other));
-                    let body = crate::process::read_bounded(
+                    let body = match crate::process::read_bounded(
                         tokio_util::io::StreamReader::new(stream),
                         ERROR_BODY_LIMIT,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(error) if error.is_internal() => {
+                            return Ok(TurnStart::Interrupted(
+                                "Provider turn refusal was interrupted.",
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let error: Value = serde_json::from_slice(&body).unwrap_or_default();
                     if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
                         return Ok(TurnStart::NotAdmitted);
@@ -412,7 +421,12 @@ impl Controller {
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let delay = Duration::from_millis(250).min(remaining / 2);
+            let pace = if provider {
+                TURN_RECONNECT_DELAY
+            } else {
+                Duration::from_millis(250)
+            };
+            let delay = pace.min(remaining / 2);
             tokio::time::sleep(delay).await;
         };
         let Some(offset) = offset else {
@@ -1944,7 +1958,7 @@ mod physical_result_tests {
         let server = tokio::spawn(async move {
             for (method, response) in [
                 ("POST ", "200 OK\r\nContent-Length: 0\r\n\r\n"),
-                ("GET ", "200 OK\r\nContent-Length: 12\r\n\r\n{"),
+                ("GET ", "409 Conflict\r\nContent-Length: 40\r\n\r\n{"),
                 (
                     "GET ",
                     "409 Conflict\r\nContent-Length: 40\r\n\r\n{\"code\":\"antigravity_turn_not_admitted\"}",
