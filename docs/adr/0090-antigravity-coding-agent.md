@@ -212,7 +212,8 @@ de la session pour un message déjà reçu. Si l'expiration survient avant l'acc
 du message, l'utilisateur envoie un nouveau message.
 
 Le propriétaire peut lire les quotas d'un compte Google actif avec le bouton de
-vérification dans Connexions. Le manager utilise `agy usage --json` (depuis 1.5.22)
+vérification dans Connexions. Le manager utilise `agy usage --json` depuis la version 1.5.22
+et `agy -p /usage --output-format json` sur les versions antérieures,
 dans un HOME temporaire privé avec le seul jeton d'accès. La requête ne dépend
 pas de la durée du relevé et l'actualisation habituelle de Connexions affiche
 les résultats, gardés en mémoire jusqu'au redémarrage du manager ou à une

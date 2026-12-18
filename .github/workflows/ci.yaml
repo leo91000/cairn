@@ -370,6 +370,7 @@ jobs:
         env:
           OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
           SERVED_OPENCODE: ${{ needs.resolve.outputs.served-opencode }}
+        shell: bash
         run: |
           # The resolved release lists its catalog and runs a turn, then resumes sessions an
           # installation can hold: from the oldest supported release, and both ways with the
@@ -383,7 +384,8 @@ jobs:
             echo "$RUNNER_TEMP/opencode-$1/bin/opencode"
           }
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test opencode -- --ignored --exact "$1"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test opencode -- --ignored --exact "$1" --color never | tee "$RUNNER_TEMP/opencode-test.log"
+            grep -Fxq "test $1 ... ok" "$RUNNER_TEMP/opencode-test.log"
           }
           qualify() {
             OPENCODE_NATIVE_BIN="$1" OPENCODE_NATIVE_RESUME_BIN="$2" native pinned_native_cli_executes_and_resumes_without_global_plugins
@@ -391,6 +393,16 @@ jobs:
           resolved=$(install "$OPENCODE_VERSION")
           OPENCODE_NATIVE_BIN="$resolved" native native_cli_lists_providers_and_models
           qualify "$resolved" "$resolved"
+          # The v1 server uses a different protocol. Drive it with the legacy
+          # test client during migration, including when production runs v2.
+          legacy=1.19.6
+          if [[ "$SERVED_OPENCODE" == 1.* ]]; then
+            legacy="$SERVED_OPENCODE"
+          fi
+          npm install --global --prefix "$RUNNER_TEMP/opencode-v1" --allow-scripts=opencode-ai "opencode-ai@$legacy"
+          previous="$RUNNER_TEMP/opencode-v1/bin/opencode"
+          test "$("$previous" --version)" = "$legacy"
+          OPENCODE_NATIVE_BIN="$resolved" OPENCODE_V1_BIN="$previous" native native_cli_migrates_v1_and_rolls_back
           if test "$minimum" != "$OPENCODE_VERSION" && test "$minimum" != "$served"; then
             oldest=$(install "$minimum")
             qualify "$oldest" "$resolved"

@@ -30,9 +30,10 @@ release older than that fails resolution.
 
 OpenCode 2 [uses `@opencode/cli`](https://opencode.ai/docs/migrate-v1).
 The previous package, `opencode-ai`, tracks only the 1.x line. The image and
-native qualification install the exact resolved 2.x or newer release and verify
+native qualification install the exact resolved release and verify
 its `opencode vMAJOR.MINOR.PATCH` output. The adapter requires 2.6.4 or later
-(`opencode::MINIMUM`). A release below this minimum fails resolution.
+in the v2 line (`opencode::MINIMUM`). A release below this minimum fails resolution.
+A different major release fails native qualification pending adapter review.
 
 Antigravity (`agy`) has no npm package. Google's CLI updater publishes one
 manifest per platform,
@@ -84,7 +85,9 @@ production, the CLIs may still contact their vendors' public endpoints:
 - OpenCode lists its provider and model catalog. It executes a turn against a
   local model server, without loading global config, and its session resumes with
   the history it stored. Sessions created by the oldest supported release resume
-  on the resolved one.
+  on the resolved one. A separate [migration test](AGENT-ACCOUNTS.md#session-upgrades-and-rollback)
+  runs the legacy HTTP protocol with the served v1 binary (or 1.19.6 after
+  cutover). It exercises import, rollback of conversational text and re-upgrade.
 - Claude Code ships the OAuth client and token endpoint that account token
   rotation uses (`accounts/claude.rs`). It answers the `initialize` and
   `get_usage` control requests that model
@@ -187,9 +190,9 @@ that depends on engine behavior, or a reported engine regression, needs the
 following checks before merge:
 
 - OpenCode: run the native adapter tests with the candidate binary:
-  `OPENCODE_NATIVE_BIN=/path/to/opencode pnpm test:backend -p cairn-installation --test opencode -- --include-ignored`,
-  and with `OPENCODE_NATIVE_RESUME_BIN` set to the previous release. Check the
-  `/global/health` version, the session and event protocol, and the catalog.
+  `OPENCODE_NATIVE_BIN=/path/to/opencode OPENCODE_V1_BIN=/path/to/v1 pnpm test:backend -p cairn-installation --test opencode -- --include-ignored`,
+  and with `OPENCODE_NATIVE_RESUME_BIN` set to the previous v2 release. Check the
+  `/api/info` version, the session and event protocol, and the catalog.
 - Claude Code: run the ignored native tests in `tests/claude.rs` the same way,
   with `CLAUDE_NATIVE_BIN` and `CLAUDE_NATIVE_RESUME_BIN`. Compare the credential-free
   `initialize` response with the current release's: the model catalog fields and

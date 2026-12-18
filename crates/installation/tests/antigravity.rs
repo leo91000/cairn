@@ -35,7 +35,7 @@ fn launcher(root: &Path, binary: &str, base_url: Option<&str>) -> String {
     let script = format!(
         "#!/bin/sh\nhooks=\"$HOME/.gemini/config/hooks.json\"\n\
          if [ -f \"$hooks\" ]; then sed -i 's|{test}|{cairn}|g' \"$hooks\"; fi\n\
-         {base}if [ \"${{1-}}\" = 'usage' ]; then\n\
+         {base}if [ \"${{1-}}\" = 'usage' ] || [ \"${{2-}}\" = '/usage' ]; then\n\
            exec bash -c 'exec \"$@\"' cairn-quota '{binary}' \"$@\"\n\
          fi\n\
          exec '{binary}' \"$@\"\n",

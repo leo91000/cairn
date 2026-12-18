@@ -181,7 +181,7 @@ async function quota() {
   const current = credential()
   if (current?.kind !== 'google' || current.token.token.refresh_token
     || current.token.token.access_token === 'fixture-quota-unavailable'
-    || args.length !== 2 || args[1] !== '--json') {
+    || (args[0] === 'usage' ? args.length !== 2 || args[1] !== '--json' : option('--output-format') !== 'json')) {
     process.stderr.write('Antigravity quota fixture unavailable\n')
     process.exit(2)
   }
@@ -710,7 +710,7 @@ else if (args[0] === 'models') {
 else if (args[0] === 'acp' && args.includes('--login')) {
   login()
 }
-else if (args[0] === 'usage') {
+else if (args[0] === 'usage' || option('-p') === '/usage') {
   void quota()
 }
 else if (args.includes('-p=') || args.includes('-p')) {

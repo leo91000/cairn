@@ -155,6 +155,9 @@ describe('application image tool versions', () => {
     const opencode = qualification.steps.find(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')
     expect(opencode.run).toContain(`--allow-scripts=${engines.opencode.package} "${engines.opencode.package}@$1"`)
     expect(opencode.run).toContain('--version)" = "opencode v$1"')
+    expect(opencode.shell).toBe('bash')
+    expect(opencode.run).toContain('OPENCODE_V1_BIN="$previous" native native_cli_migrates_v1_and_rolls_back')
+    expect(opencode.run).toContain('grep -Fxq "test $1 ... ok"')
     expect(opencode.env).toEqual({
       OPENCODE_VERSION: expression('needs.resolve.outputs.opencode'),
       SERVED_OPENCODE: expression('needs.resolve.outputs.served-opencode'),
