@@ -519,6 +519,25 @@ abstract class NodePlacementCases {
     @Test
     fun dismissingTheConfigurationOfANewNativeNodeCancelsTheLastStep() = nativeEnrollment(false)
 
+    private fun requestEnrollmentCode(code: String, enrolled: AtomicBoolean) {
+        // The page renders before connect() finishes refreshing the workspace.
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodes(hasText("Créer un code d’inscription") and isEnabled())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+        compose.onNodeWithText("Créer un code d’inscription").performScrollTo().performClick()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText(code).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // The machine can only connect after the owner has read the code. An inventory
+        // poll between the POST and the first rendered frame must not skip this step.
+        enrolled.set(true)
+    }
+
     private fun nativeEnrollment(save: Boolean) {
         MockWebServer().use { server ->
             val writes = CopyOnWriteArrayList<Pair<String, JsonObject>>()
@@ -551,7 +570,6 @@ abstract class NodePlacementCases {
                         val body =
                             when (path) {
                                 "/api/installations/fixture/api/nodes/enrollments" -> {
-                                    enrolled.set(true)
                                     """{"code":"native-enrollment","expiresAt":4102444800000,"installCommand":"curl https://fixture.invalid/native | bash","backend":"native","nodeId":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"}"""
                                 }
                                 "/api/installations/fixture/api/nodes/native-callers" ->
@@ -613,18 +631,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Nom de la machine").performTextInput("Desk")
             compose.onNodeWithText("Exécution native sur l’hôte").performClick()
 
-            // The page renders before connect() finishes refreshing the workspace.
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Créer un code d’inscription") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-
-            compose.onNodeWithText("Créer un code d’inscription").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithText("native-enrollment").fetchSemanticsNodes().isNotEmpty()
-            }
+            requestEnrollmentCode("native-enrollment", enrolled)
             // Once the machine connects, it is configured first: native execution and people.
             repeat(15) {
                 if (
@@ -1513,7 +1520,7 @@ abstract class NodePlacementCases {
             var revoked = false
             var configured = false
             var granted = false
-            var enrolled = false
+            val enrolled = AtomicBoolean(false)
             var cleaned = false
             // Granted from its agent page in another window while the last step is open.
             var grantedElsewhere = false
@@ -1531,7 +1538,6 @@ abstract class NodePlacementCases {
                         val body =
                             when {
                                 path == "/api/installations/fixture/api/nodes/enrollments" -> {
-                                    enrolled = true
                                     """{"code":"fixture-enrollment","nodeId":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","expiresAt":4102444800000,"installCommand":"curl https://fixture.invalid/install | bash"}"""
                                 }
                                 path ==
@@ -1558,7 +1564,7 @@ abstract class NodePlacementCases {
                                     """{"freedMiB":2048,"failed":0}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"reserveMiB":4096},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"reserveMiB":4096},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled.get()) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
                                 path == "/api/installations/fixture/api/agents" ->
                                     """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","instructions":"","model":"","name":"Agent test","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["f65d5a2a-81d0-5580-bfa4-7ec33313e328"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","instructions":"","model":"","name":"Agent autorisé","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","instructions":"","model":"","name":"Agent tardif","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":null,"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","instructions":"","model":"","name":"Agent global","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0},{"access":{"backend":"native","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":[],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"38235acc-317f-50db-b506-53809ad1c8a0","instructions":"","model":"","name":"Agent natif","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
@@ -1807,10 +1813,7 @@ abstract class NodePlacementCases {
             )
             compose.onNodeWithText("Ajouter une machine").performScrollTo().performClick()
             compose.onNodeWithText("Nom de la machine").performTextInput("Nouvelle node")
-            compose.onNodeWithText("Créer un code d’inscription").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithText("fixture-enrollment").fetchSemanticsNodes().isNotEmpty()
-            }
+            requestEnrollmentCode("fixture-enrollment", enrolled)
             assertEquals(
                 "Nouvelle node",
                 writes
