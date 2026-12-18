@@ -460,15 +460,27 @@ class ChatWaitTest {
             )
         val scheduled = wakeup(workflow).copy(display = original)
         val resumed = scheduled.copy(display = original.copy(details = listOf("fixture/repo")))
+        val other = buildJsonObject {
+            put("type", "build_ready")
+            put("pluginId", "build")
+        }
+        val buildLabel = original.copy(title = "Build", short = "Build", details = listOf("Linux"))
         val group =
             wakeup(
                     buildJsonObject {
                         put("type", "group")
                         put("mode", "any")
-                        put("conditions", JsonArray(listOf(workflow, checks)))
+                        put("conditions", JsonArray(listOf(workflow, other)))
                     }
                 )
-                .copy(id = "group")
+                .copy(
+                    id = "group",
+                    members =
+                        listOf(
+                            build.cairn.contracts.WaitMemberProgress(),
+                            build.cairn.contracts.WaitMemberProgress(display = buildLabel),
+                        ),
+                )
         val polled =
             group.copy(
                 members =
@@ -488,6 +500,7 @@ class ChatWaitTest {
                 chat = true,
             )
         val waits = entries.mapNotNull { it.wait?.wakeup }
+        assertEquals(listOf("Linux"), waitMembers(waits[1])[1].details)
         assertEquals(
             listOf("Actions #42"),
             githubWaitLinks(workflow, waits[0].display!!.details, null).map { it.label },

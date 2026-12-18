@@ -15,6 +15,32 @@ internal fun ChatEvent.item(): JsonObject? = activityData()?.get("item") as? Jso
 internal fun JsonObject?.string(key: String) =
     this?.get(key)?.let { it as? JsonPrimitive }?.contentOrNull.orEmpty()
 
+// Keep the authorized registration display when a plugin clears it. GitHub
+// links require the association at resumption, even if it has disappeared.
+private fun ChatWakeup.resumedDisplays(resumed: ChatWakeup): ChatWakeup {
+    val source = resumed.conditionJson ?: return this
+    val conditions = source["conditions"].asArray()
+    fun registered(previous: build.cairn.contracts.WaitDisplay?, condition: JsonObject?) =
+        if (
+            condition.string("pluginId") == "github" &&
+                condition.string("type") in listOf("github_workflow", "github_pr_checks")
+        )
+            previous?.copy(details = emptyList())
+        else previous
+    return copy(
+        display = resumed.display ?: registered(display, source),
+        members =
+            (resumed.members ?: members)?.mapIndexed { index, member ->
+                val previous = members?.getOrNull(index)?.display
+                member.copy(
+                    display =
+                        resumed.members?.getOrNull(index)?.display
+                            ?: registered(previous, conditions?.getOrNull(index).asObject())
+                )
+            },
+    )
+}
+
 /** Approval identity is distinct from the row anchored for reading. */
 internal fun proposedPlanApproval(
     events: List<ChatEvent>,
@@ -383,27 +409,8 @@ internal fun timelineEntries(
                                 result.lastIndex
                             }
                     updateWait(index) {
-                        // Keep the registered label if a plugin clears its display.
-                        // Link details must come from resumption, even when absent.
-                        val original = it.wakeup
                         val latest =
-                            if (wakeup?.condition != null && original != null) {
-                                original.copy(
-                                    display =
-                                        wakeup.display
-                                            ?: original.display?.copy(details = emptyList()),
-                                    members =
-                                        wakeup.members?.mapIndexed { position, member ->
-                                            val previous =
-                                                original.members?.getOrNull(position)?.display
-                                            member.copy(
-                                                display =
-                                                    member.display
-                                                        ?: previous?.copy(details = emptyList())
-                                            )
-                                        },
-                                )
-                            } else original
+                            if (wakeup != null) it.wakeup?.resumedDisplays(wakeup) else it.wakeup
                         it.copy(
                             wakeup = latest,
                             observation = wakeup?.observationJson ?: it.observation,

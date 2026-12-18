@@ -762,7 +762,8 @@ it('uses the resumed GitHub associations for both single and grouped waits', () 
   const latest = { ...display, details: ['fixture/repo'] }
   const scheduled = wakeup({ condition: workflow, display: old })
   const resumed = { ...scheduled, display: latest, observation: { state: 'timed_out' } }
-  const group = wakeup({ id: 'group', condition: { type: 'group', mode: 'any', conditions: [workflow, checks] }, members: [{}, {}] })
+  const other = { ...checks, pluginId: 'build', conditionType: 'build_ready' }
+  const group = wakeup({ id: 'group', condition: { type: 'group', mode: 'any', conditions: [workflow, other] }, members: [{}, { display: { short: 'Build', title: 'Build', details: ['Linux'] } }] })
   const entries = fixtureEntries([
     event('chat.wait', { ...scheduled }),
     event('chat.wakeup', resumed),
@@ -771,5 +772,6 @@ it('uses the resumed GitHub associations for both single and grouped waits', () 
   ], true)
   const waits = entries.flatMap(entry => entry.kind === 'wait' ? [entry.wait.wakeup] : [])
   expect(githubWaitLinks(workflow, waits[0]?.display?.details).map(link => link.label)).toEqual(['Actions #42'])
+  expect(waitMembers(waits[1])[1]?.details).toEqual(['Linux'])
   expect(waitMembers(waits[1])[0]?.links?.map(link => link.label)).toEqual(['PR #7', 'Actions #42'])
 })

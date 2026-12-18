@@ -1,4 +1,4 @@
-import type { ChatWakeup, WaitObservation } from '../../../packages/contracts/chats'
+import type { ChatWakeup, WaitCondition, WaitObservation } from '../../../packages/contracts/chats'
 import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { AgentPlan, PlanChange, PlanProgress } from './agent-plan'
@@ -757,17 +757,23 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         })
       }
 
-      // A completed plugin can clear its waiting display. Retain the registered
-      // label, but only use details from resumption for links (even when absent).
+      // Preserve authorized labels when polling ends. A GitHub association can
+      // disappear, so only the resumed display can supply its link details.
       if (wait.wakeup && wakeup.condition && wait.wakeup !== wakeup) {
         const original = wait.wakeup
-        const label = (display: ChatWakeup['display']) => display && { ...display, details: [] }
+        const conditions = wakeup.condition.type === 'group' ? wakeup.condition.conditions : []
+        const registered = (display: ChatWakeup['display'], condition?: WaitCondition) => {
+          if (display && condition?.type === 'plugin' && condition.pluginId === 'github' && ['github_workflow', 'github_pr_checks'].includes(condition.conditionType))
+            return { ...display, details: [] }
+          return display
+        }
+
         wait.wakeup = {
           ...original,
-          display: wakeup.display ?? label(original.display),
-          members: wakeup.members?.map((member, index) => ({
+          display: wakeup.display ?? registered(original.display, wakeup.condition),
+          members: (wakeup.members ?? original.members)?.map((member, index) => ({
             ...member,
-            display: member.display ?? label(original.members?.[index]?.display),
+            display: wakeup.members?.[index]?.display ?? registered(original.members?.[index]?.display, conditions[index]),
           })),
         }
       }
