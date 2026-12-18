@@ -1097,7 +1097,7 @@ pub async fn delete(state: &Path, run: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64, bool)> {
+pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64)> {
     let workload = workspace::workload(state, run)?;
     tokio::task::spawn_blocking(move || -> Result<_> {
         let temporary = workload.join("tmp");
@@ -1106,8 +1106,8 @@ pub async fn usage(state: &Path, run: &str) -> Result<(u64, u64, bool)> {
         } else {
             0
         };
-        let (total, exhausted) = quota::monitored_usage(&workload)?;
-        Ok((total.saturating_sub(temporary), temporary, exhausted))
+        let total = quota::usage(&workload)?;
+        Ok((total.saturating_sub(temporary), temporary))
     })
     .await
     .map_err(Error::internal)?

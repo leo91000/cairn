@@ -506,58 +506,179 @@ impl Controller {
             }
             return Err(Error::unavailable(message));
         }
+        self.environment_events(id, text(plan, "runId"), control, (channel, events), stop)
+            .await
+    }
+
+    async fn environment_events(
+        &self,
+        id: &str,
+        run: &str,
+        control: crate::background_jobs::controller::Control,
+        (channel, mut events): (
+            crate::background_jobs::channel::Channel,
+            tokio::sync::mpsc::Receiver<EnvironmentEvent>,
+        ),
+        stop: CancellationToken,
+    ) -> Result<()> {
         let mut command_output = super::disk_recovery::CommandOutput::default();
-        loop {
-            let event = tokio::select! { () = stop.cancelled() => return Ok(()), event = events.recv() => event };
-            match event {
-                Some(EnvironmentEvent::TurnStarted { turn_id }) => {
-                    command_output = super::disk_recovery::CommandOutput::default();
-                    self.turn_started(id, &control, &turn_id).await?;
+        let mut commands = tokio::task::JoinSet::new();
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut confirmed = false;
+        let result = async {
+            loop {
+                // Keep the ordered reader responsive. A burst of failed jobs must
+                // not consume the supervisor's two-second terminal drain budget.
+                if commands.is_empty() && std::mem::take(&mut command_output.check_capacity) {
+                    let (controller, run) = (self.clone(), run.to_owned());
+                    commands.spawn(async move { controller.check_command_capacity(&run).await });
                 }
-                Some(EnvironmentEvent::Output { stderr, data, .. }) => {
-                    let bytes = STANDARD.decode(data).map_err(Error::internal)?;
-                    self.workload_output(id, stderr, &bytes, &mut command_output)
-                        .await?;
-                }
-                Some(EnvironmentEvent::TurnFinished {
-                    turn_id,
-                    code,
-                    provider_never_started,
-                }) => {
-                    if provider_never_started {
-                        self.record_native_no_start(id, &turn_id).await?;
+                let event = tokio::select! {
+                    () = stop.cancelled() => return Ok(()),
+                    Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                        result.map_err(Error::internal)?;
+                        continue;
                     }
-                    self.turn_finished(id, &control, &turn_id, code).await?;
+                    Some(result) = commands.join_next(), if !commands.is_empty() => {
+                        if result.map_err(Error::internal)? {
+                            self.capacity.lock().await.record_disk_failure(id, None);
+                            confirmed = true;
+                        }
+                        continue;
+                    }
+                    event = events.recv() => event,
+                };
+                match event {
+                    Some(EnvironmentEvent::TurnStarted { turn_id }) => {
+                        command_output = super::disk_recovery::CommandOutput::default();
+                        self.turn_started(id, &control, &turn_id).await?;
+                    }
+                    Some(EnvironmentEvent::Output { stderr, data, .. }) => {
+                        let bytes = STANDARD.decode(data).map_err(Error::internal)?;
+                        self.workload_output(id, stderr, &bytes, &mut command_output)
+                            .await?;
+                    }
+                    Some(EnvironmentEvent::TurnFinished {
+                        turn_id,
+                        code,
+                        provider_never_started,
+                    }) => {
+                        if provider_never_started {
+                            self.record_native_no_start(id, &turn_id).await?;
+                        }
+                        // Finish the foreground readback before sealing the log.
+                        // The worker needs the attempt-scoped hint to keep growth
+                        // eligible even when the provider immediately ends its turn.
+                        self.finish_command_checks(
+                            id,
+                            run,
+                            &mut commands,
+                            command_output.check_capacity,
+                            confirmed,
+                        )
+                        .await?;
+                        confirmed = false;
+                        command_output.check_capacity = false;
+                        self.turn_finished(id, &control, &turn_id, code).await?;
+                    }
+                    Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
+                        return Err(self.process_failure(id, &control, uid).await);
+                    }
+                    Some(EnvironmentEvent::TurnFailed { message, .. }) => {
+                        return Err(Error::coded(
+                            502,
+                            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+                            message,
+                        ));
+                    }
+                    Some(EnvironmentEvent::JobChanged {
+                        outcome: crate::background_jobs::Outcome::Unknown { message },
+                        ..
+                    }) => {
+                        return Err(Error::coded(
+                            502,
+                            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+                            message,
+                        ));
+                    }
+                    Some(EnvironmentEvent::JobChanged { job_id, outcome }) => {
+                        if super::disk_recovery::failed_job(&outcome).is_some() {
+                            let (controller, attempt) = (self.clone(), id.to_owned());
+                            jobs.spawn(async move {
+                                controller
+                                    .check_failed_job_capacity(&attempt, &job_id, &outcome)
+                                    .await;
+                            });
+                        }
+                    }
+                    Some(_) => {}
+                    // After Close the helper can drop its socket before systemd-run
+                    // exits. Let the supervisor observe the process and disk result.
+                    None => return channel.finish_native(),
                 }
-                Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
-                    return Err(self.process_failure(id, &control, uid).await);
-                }
-                Some(EnvironmentEvent::TurnFailed { message, .. }) => {
-                    return Err(Error::coded(
-                        502,
-                        crate::background_jobs::protocol::CONTROL_INTERRUPTED,
-                        message,
-                    ));
-                }
-                Some(EnvironmentEvent::JobChanged {
-                    outcome: crate::background_jobs::Outcome::Unknown { message },
-                    ..
-                }) => {
-                    return Err(Error::coded(
-                        502,
-                        crate::background_jobs::protocol::CONTROL_INTERRUPTED,
-                        message,
-                    ));
-                }
-                Some(EnvironmentEvent::JobChanged { job_id, outcome }) => {
-                    self.check_failed_job_capacity(id, &job_id, &outcome).await;
-                }
-                Some(_) => {}
-                // After Close the helper can drop its socket before systemd-run
-                // exits. Let the supervisor observe the process and disk result.
-                None => return channel.finish_native(),
             }
         }
+        .await;
+
+        // A disconnected guest can no longer return these receipts. Give
+        // accepted probes their retry window, preserving the original error.
+        let drain = async {
+            while let Some(result) = jobs.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(attempt = id, %error, "Native job capacity probe failed");
+                }
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(1750), drain)
+            .await
+            .is_err()
+        {
+            tracing::debug!(
+                attempt = id,
+                "Native job capacity probes exceeded drain deadline"
+            );
+        }
+        result
+    }
+
+    async fn finish_command_checks(
+        &self,
+        id: &str,
+        run: &str,
+        commands: &mut tokio::task::JoinSet<bool>,
+        recheck: bool,
+        confirmed: bool,
+    ) -> Result<()> {
+        // Retain a positive sample even if a later read fails. Both reads
+        // share one retry window when a second failure arrived during the first.
+        let (first, latest) = tokio::join!(commands.join_next(), async {
+            recheck && self.check_command_capacity(run).await
+        });
+        let exhausted = first.transpose().map_err(Error::internal)?.unwrap_or(false) || latest;
+        let pending = {
+            let mut capacity = self.capacity.lock().await;
+            if exhausted {
+                capacity.record_disk_failure(id, None);
+            }
+            exhausted || (confirmed && capacity.disk_activity(id).is_some_and(|disk| disk.pending))
+        };
+        if pending
+            && let Err(error) = self
+                .append(
+                    id,
+                    false,
+                    crate::run_output::NATIVE_CAPACITY_EXHAUSTED,
+                    LogPurpose::CapacityNotice,
+                )
+                .await
+        {
+            tracing::debug!(
+                attempt = id,
+                status = error.status,
+                "Native capacity observation could not be recorded"
+            );
+        }
+        Ok(())
     }
 
     /// Records a turn start under the log lock. Its offset also starts the
@@ -2495,12 +2616,9 @@ impl Controller {
                 _ = timer.tick() => {
                     let leased = self.leased(id).await;
                     let expired = self.expired(id, plan["expires"].as_i64()).await;
-                    let (workspace_bytes, temporary_bytes, quota_exhausted) =
-                        directory::usage(&self.state, text(&plan, "runId")).await?;
+                    let (workspace_bytes, temporary_bytes) = directory::usage(&self.state, text(&plan, "runId")).await?;
                     let conversation_bytes = workspace_bytes.saturating_add(temporary_bytes);
-                    let conversation_limit = self.monitor_capacity(
-                        id, &plan, workspace_bytes, temporary_bytes, quota_exhausted,
-                    ).await?;
+                    let conversation_limit = self.monitor_capacity(id, &plan, workspace_bytes, temporary_bytes).await?;
                     let node_bytes = disk::actual_used(&self.data, &self.state).await?;
                     let node_limit = self.disk_limit().await?;
                     let reason = supervision_stop_reason(

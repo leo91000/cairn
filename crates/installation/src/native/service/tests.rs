@@ -100,7 +100,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     {
         let mut capacity = controller.capacity.lock().await;
         capacity.register(&active, &run, 384 * disk::MIB);
-        capacity.observe(&active, 350 * disk::MIB, 0, 384 * disk::MIB, false);
+        capacity.observe(&active, 350 * disk::MIB, 0, 384 * disk::MIB);
     }
     let new_run = crate::config::id();
     let project = controller

@@ -915,22 +915,17 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
 }
 
 pub(super) fn usage(root_path: &Path) -> Result<u64> {
-    project_usage(root_path).map(|quota| quota.space)
+    usage_with_inodes(root_path).map(|(bytes, _)| bytes)
 }
 
-pub(super) fn monitored_usage(root_path: &Path) -> Result<(u64, bool)> {
-    let quota = project_usage(root_path)?;
-    let now = crate::config::now().max(0) as u64 / 1000;
-    Ok((quota.space, quota.exhausted(1, 1, now)))
-}
-
-fn project_usage(root_path: &Path) -> Result<Quota> {
+pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     let root = open(root_path)?;
     let project = owned_project(root_path, &root)?;
     if project == 0 {
         return Err(Error::conflict("Native directory has no project quota."));
     }
-    current(&root, project)
+    let usage = current(&root, project)?;
+    Ok((usage.space, usage.inodes))
 }
 
 pub(super) struct RecoveryQuota {
@@ -1447,20 +1442,6 @@ mod tests {
         assert!(reserve >= work.inode_limit(work.total_bytes - reserve) * 512);
         let migrated = inode_reserve(work, 512, gib / 512, 2 * gib / 512);
         assert!(migrated >= 3 * gib + work.inode_limit(work.total_bytes - migrated) * 512);
-    }
-
-    #[test]
-    fn empty_files_can_exhaust_a_project_below_the_byte_threshold() {
-        let mut quota = Quota {
-            block_hard: 32 << 20,
-            space: 4096,
-            inode_hard: 500,
-            inodes: 499,
-            ..Default::default()
-        };
-        assert!(!quota.exhausted(1, 1, 10));
-        quota.inodes += 1;
-        assert!(quota.exhausted(1, 1, 10));
     }
 
     #[test]

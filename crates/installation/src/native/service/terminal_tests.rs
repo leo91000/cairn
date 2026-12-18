@@ -3,6 +3,166 @@ use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[tokio::test]
+async fn foreground_capacity_is_verified_before_sealing_an_immediate_turn_end() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+    use crate::run_output::{NATIVE_CAPACITY_EXHAUSTED, NATIVE_COMMAND_FAILED};
+
+    for (exhausted, recheck, full_log) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (_root, controller) = fixture().await;
+        let id = crate::config::id();
+        let turn = crate::config::id();
+        let log = controller.file(&id, "log");
+        atomic_write(&log, b"").await.unwrap();
+        let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(host);
+        let control = Control::for_plan(json!({}));
+        control.attach(channel, "generation".into()).await.unwrap();
+        controller
+            .environments
+            .lock()
+            .await
+            .insert(id.clone(), control.clone());
+        controller
+            .capacity
+            .lock()
+            .await
+            .register(&id, "run", 32 << 30);
+        controller.turn_started(&id, &control, &turn).await.unwrap();
+        let mut output = super::super::disk_recovery::CommandOutput::default();
+        controller
+            .workload_output(&id, false, NATIVE_COMMAND_FAILED, &mut output)
+            .await
+            .unwrap();
+        assert!(output.check_capacity);
+        if full_log {
+            grow(&log, MAX_LOG + 1).await;
+        }
+        let mut commands = tokio::task::JoinSet::new();
+        commands.spawn(async move { exhausted });
+        controller
+            .finish_command_checks(&id, "run", &mut commands, recheck, false)
+            .await
+            .unwrap();
+        controller
+            .turn_finished(&id, &control, &turn, 0)
+            .await
+            .unwrap();
+        let activity = controller.capacity.lock().await.disk_activity(&id);
+        assert_eq!(activity.is_some_and(|disk| disk.pending), exhausted);
+        if full_log {
+            assert!(controller.terminal_reason(&id).await.is_none());
+            continue;
+        }
+        let mut log = tokio::io::BufReader::new(tokio::fs::File::open(log).await.unwrap());
+        wire::read(&mut log).await.unwrap().unwrap();
+        let hint = wire::read(&mut log).await.unwrap();
+        assert_eq!(
+            hint.map(|event| event["data"].clone()),
+            exhausted.then(|| json!(STANDARD.encode(NATIVE_CAPACITY_EXHAUSTED)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_failed_jobs_do_not_block_terminal_frames() {
+    use crate::background_jobs::{Outcome, channel::Channel, controller::Control};
+
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({}));
+    control
+        .attach(channel.clone(), "generation".into())
+        .await
+        .unwrap();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&id, "run", 32 << 30);
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let turn_id = crate::config::id();
+    tx.send(EnvironmentEvent::TurnStarted {
+        turn_id: turn_id.clone(),
+    })
+    .await
+    .unwrap();
+    let mut observers = tokio::task::JoinSet::new();
+    let release = CancellationToken::new();
+    let mut jobs = Vec::new();
+    for _ in 0..12 {
+        let job_id = crate::config::id();
+        jobs.push(job_id.clone());
+        let outcome = Outcome::Finished {
+            receipt: super::super::disk_recovery::failed_receipt(),
+            disk_error: None,
+            disk_recovery: None,
+        };
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let event = EnvironmentEvent::JobChanged {
+            job_id: job_id.clone(),
+            outcome: outcome.clone(),
+        };
+        let (observer, attempt, gate) = (controller.clone(), id.clone(), release.clone());
+        observers.spawn(async move {
+            let mut started = Some(started);
+            observer
+                .check_job_with(&attempt, &job_id, &outcome, |_| {
+                    started.take().unwrap().send(()).unwrap();
+                    async {
+                        gate.cancelled().await;
+                        super::super::disk_recovery::Pressure::PoolFull
+                    }
+                })
+                .await;
+        });
+        ready.await.unwrap();
+        tx.send(event).await.unwrap();
+    }
+    tx.send(EnvironmentEvent::TurnFinished {
+        turn_id: turn_id.clone(),
+        code: 0,
+        provider_never_started: false,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let read = controller.environment_events(
+        &id,
+        "run",
+        control.clone(),
+        (channel, rx),
+        CancellationToken::new(),
+    );
+    tokio::pin!(read);
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = &mut read => panic!("reader dropped outstanding probes on disconnect: {result:?}"),
+            receipt = control.wait(&turn_id) => { receipt.unwrap(); }
+        }
+        release.cancel();
+        read.await
+    }).await.unwrap();
+    assert!(
+        result.is_err(),
+        "the test channel disconnected without Close"
+    );
+    let mut capacity = controller.capacity.lock().await;
+    for job in jobs {
+        assert!(capacity.disk_failure_job(&id, &job).is_some());
+    }
+}
+
+#[tokio::test]
 async fn terminal_reason_is_bounded_closed_and_never_follows_child_output_or_symlinks() {
     use crate::runner::TerminalReason::NativeOutputLimit;
 

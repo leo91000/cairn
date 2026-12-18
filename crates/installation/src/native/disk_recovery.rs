@@ -3,7 +3,7 @@
 use crate::{
     background_jobs::protocol::{DISK_RECOVERY_WINDOW_MS, DiskActivity, DiskActivityResult},
     background_jobs::{DiskRecovery, Outcome, Receipt},
-    run_output::NATIVE_DISK_FAILURE_HINT,
+    run_output::{NATIVE_COMMAND_FAILED, NATIVE_DISK_FAILURE_HINT},
 };
 use serde_json::Value;
 use std::{
@@ -48,9 +48,7 @@ pub(crate) fn reported_failure(event: &Value) -> bool {
     if item["type"] == "command_execution" {
         // A failed shell pipeline can print arbitrary source files or documentation.
         // Only a separate error from the adapter can report a disk failure.
-        return (item["status"] == "failed"
-            || item["exit_code"].as_i64().is_some_and(|code| code != 0))
-            && reports_error(&item["error"]);
+        return crate::run_output::failed_command(event) && reports_error(&item["error"]);
     }
     // Remote tools can report their own storage failures. Restrict results
     // to the providers' local file operations and to terminal failures.
@@ -71,31 +69,27 @@ pub(crate) fn reported_failure(event: &Value) -> bool {
         && (reports_error(&item["error"]) || reports_error(&item["result"]))
 }
 
-/// Match only the small marker at a line boundary. Never buffer the command's
+/// Match only small markers at a line boundary. Never buffer the command's
 /// transcript, which can span many chunks.
 #[derive(Default)]
 pub(super) struct CommandOutput {
-    offset: Option<usize>,
-    started: bool,
+    prefix: Vec<u8>,
+    pub check_capacity: bool,
 }
 
 impl CommandOutput {
     pub fn observe(&mut self, bytes: &[u8]) -> bool {
-        if !self.started {
-            self.offset = Some(0);
-            self.started = true;
-        }
         let mut failed = false;
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-            self.offset = self.offset.and_then(|offset| {
-                NATIVE_DISK_FAILURE_HINT
-                    .get(offset..offset + segment.len())
-                    .filter(|expected| *expected == segment)
-                    .map(|_| offset + segment.len())
-            });
+            let limit = NATIVE_DISK_FAILURE_HINT
+                .len()
+                .max(NATIVE_COMMAND_FAILED.len());
+            self.prefix
+                .extend_from_slice(&segment[..segment.len().min(limit - self.prefix.len())]);
             if segment.ends_with(b"\n") {
-                failed |= self.offset == Some(NATIVE_DISK_FAILURE_HINT.len());
-                self.offset = Some(0);
+                failed |= self.prefix == NATIVE_DISK_FAILURE_HINT;
+                self.check_capacity |= self.prefix == NATIVE_COMMAND_FAILED;
+                self.prefix.clear();
             }
         }
         failed
@@ -416,6 +410,7 @@ mod tests {
             },
         });
         assert!(!reported_failure(&event));
+        assert!(crate::run_output::failed_command(&event));
         event["type"] = "item.updated".into();
         event["item"]["aggregated_output"] = "EDQUOT: disk quota exceeded".into();
         assert!(!reported_failure(&event));
@@ -480,6 +475,9 @@ mod tests {
         assert!(!output.observe(marker));
         assert!(!output.observe(&marker[..marker.len() - 3]));
         assert!(output.observe(&marker[marker.len() - 3..]));
+        assert!(!output.observe(&NATIVE_COMMAND_FAILED[..5]));
+        assert!(!output.observe(&NATIVE_COMMAND_FAILED[5..]));
+        assert!(output.check_capacity);
     }
 
     #[test]

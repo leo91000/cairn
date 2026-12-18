@@ -20,6 +20,19 @@ pub fn conversation_item(event: &Value) -> bool {
 }
 
 pub const NATIVE_DISK_FAILURE_HINT: &[u8] = b"{\"type\":\"runtime.disk_failure_hint\"}\n";
+pub const NATIVE_COMMAND_FAILED: &[u8] = b"{\"type\":\"runtime.command_failed\"}\n";
+
+pub(crate) const NATIVE_CAPACITY_EXHAUSTED: &[u8] =
+    b"{\"type\":\"runtime.disk_failure_hint\",\"measured\":true}\n";
+
+pub fn failed_command(event: &Value) -> bool {
+    let item = &event["item"];
+    matches!(
+        event["type"].as_str(),
+        Some("item.completed" | "item.updated")
+    ) && item["type"] == "command_execution"
+        && (item["status"] == "failed" || item["exit_code"].as_i64().is_some_and(|code| code != 0))
+}
 
 pub fn native_disk_failure_hint(event: &Value) -> bool {
     crate::native::disk_recovery::reported_failure(event)
