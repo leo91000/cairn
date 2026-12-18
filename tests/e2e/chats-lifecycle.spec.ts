@@ -11,6 +11,7 @@ import {
   expectSingleScroll,
   headerStatus,
   initializeRepository,
+  isolatedWorkspaceTest,
   openChatDetails,
   test,
   useRelayForHttpMocks,
@@ -1582,13 +1583,20 @@ test('returning from Account reconciles a provisional slug draft and reload keep
   }
 })
 
-test('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
-  test.setTimeout(60000)
+// Both source turns need a free worker, independent of earlier interrupted conversations.
+isolatedWorkspaceTest('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   const first = 'Compare two release strategies'
   const later = 'Choose the second strategy'
   await sendMessageAndWaitForSuccess(workspace, chat.id, first)
   await sendMessageAndWaitForSuccess(workspace, chat.id, later)
+
+  const source = workspace.service.chats.detail(chat.id)
+  expect(source.messages.map(({ text, status }) => ({ text, status }))).toEqual([
+    { text: first, status: 'delivered' },
+    { text: later, status: 'delivered' },
+  ])
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
