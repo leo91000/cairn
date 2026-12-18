@@ -8,8 +8,7 @@ agent. Closing a viewer never cancels a run.
 
 - `GET /api/chats/stream` follows the conversation list.
 - `GET /api/chats/:id/stream` follows one conversation, including its list, queue,
-  questions, run status, events, and deliverables.
-- `GET /api/runs/:id/stream` follows task activity and deliverables.
+  questions, execution status, events, and deliverables.
 
 The `batch` event carries `{events, state?, reset, more}`. Its SSE `id` is the last
 persisted event delivered. `Last-Event-ID` takes precedence over `?after=`. A fresh
@@ -38,6 +37,11 @@ recent window as a reset, as when the conversation opens, instead of replaying
 every stored update. Older messages then load from the window's boundary. A
 viewer reading older messages omits the flag and keeps the replay, so its reading
 position stays valid. Servers without this behavior ignore the flag.
+
+Tool activity arrives summarized: a page or batch carries each call's latest
+snapshot without its output, diffs or arguments, and only the latest step of
+each subagent. Readers read the rest when it is opened
+(see [summarized activity](CONVERSATION-OPENING.md#summarized-activity)).
 
 Text uses a complete baseline followed by append-only `payload.item.delta`
 updates. Every reconnect establishes its own baseline; replacements send a new

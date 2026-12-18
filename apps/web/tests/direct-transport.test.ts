@@ -399,7 +399,7 @@ it('requests gzip event streams and decodes each flushed chunk as it arrives', a
   channel.readyState = 'open'
   const transport = new DirectChannel(channel as unknown as RTCDataChannel, { account_id: 'a', role: 'owner' }, () => {})
   try {
-    const pending = transport.request('/api/chats/stream?after=0&compact=1', { headers: { accept: 'text/event-stream' } })
+    const pending = transport.request('/api/chats/stream?after=0', { headers: { accept: 'text/event-stream' } })
     await vi.waitFor(() => expect(channel.packets.length).toBe(1))
     const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
     expect(request.headers).toContainEqual(['accept-encoding', 'identity'])
@@ -651,7 +651,7 @@ it('moves live streams between routes using only the accepted cursor and history
   const connection = liveConnection('/chats/c/stream', accept, vi.fn(), { cursor: 7, history: 'v1' })
   await vi.waitFor(() => expect(channel.packets.length).toBe(1))
   const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
-  expect(request.path).toBe('/api/chats/c/stream?after=7&history=v1&window=1&compact=1')
+  expect(request.path).toBe('/api/chats/c/stream?after=7&history=v1&window=1')
   reply(channel, {
     type: 'stream_start',
     id: request.id,

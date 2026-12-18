@@ -13,6 +13,39 @@ use std::{
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+/// Only transport and decoding failures are unexpected for every request.
+/// HTTP errors are ordinary responses, including in the JSON helpers.
+pub trait TestRequest: Sized {
+    async fn response(self) -> reqwest::Response;
+
+    #[track_caller]
+    fn expect_status(
+        self,
+        expected: reqwest::StatusCode,
+    ) -> impl Future<Output = reqwest::Response> {
+        let caller = std::panic::Location::caller();
+        async move {
+            let response = self.response().await;
+            assert_eq!(response.status(), expected, "request at {caller}");
+            response
+        }
+    }
+
+    async fn response_status(self) -> reqwest::StatusCode {
+        self.response().await.status()
+    }
+
+    async fn response_json(self) -> Value {
+        self.response().await.json().await.unwrap()
+    }
+}
+
+impl TestRequest for reqwest::RequestBuilder {
+    async fn response(self) -> reqwest::Response {
+        self.send().await.unwrap()
+    }
+}
+
 #[derive(Default)]
 pub struct Mailbox(
     pub Mutex<Vec<(String, String)>>,
@@ -46,6 +79,7 @@ pub struct Fixture {
     pub client: Client,
     pub mail: Arc<Mailbox>,
     pub pool: PgPool,
+    pub push_pool: PgPool,
     pub admin: PgPool,
     pub schema: String,
     pub server: JoinHandle<()>,
@@ -124,6 +158,40 @@ impl Fixture {
         .await
     }
 
+    pub async fn with_live(origin: &str, secret: String) -> Self {
+        let relay = cairn_beacon::Relay::default()
+            .with_live(
+                &reqwest::Url::parse("https://beacon.example").unwrap(),
+                "live.example",
+                origin,
+                secret,
+            )
+            .unwrap();
+        Self::with_server(
+            cairn_beacon::OAuthProviders::default(),
+            5,
+            cairn_beacon::TrustedProxies::default(),
+            None,
+            None,
+            false,
+            relay,
+        )
+        .await
+    }
+
+    pub async fn with_webhooks(oauth: cairn_beacon::OAuthProviders) -> Self {
+        Self::with_server(
+            oauth,
+            5,
+            cairn_beacon::TrustedProxies::default(),
+            None,
+            None,
+            false,
+            cairn_beacon::Relay::default().with_webhook_key([37; 32]),
+        )
+        .await
+    }
+
     async fn with_socket_buffer(
         oauth: cairn_beacon::OAuthProviders,
         connections: u32,
@@ -131,6 +199,27 @@ impl Fixture {
         push: Option<Arc<dyn cairn_beacon::PushSender>>,
         send_buffer: Option<u32>,
         subdomains: bool,
+    ) -> Self {
+        Self::with_server(
+            oauth,
+            connections,
+            proxies,
+            push,
+            send_buffer,
+            subdomains,
+            cairn_beacon::Relay::default(),
+        )
+        .await
+    }
+
+    async fn with_server(
+        oauth: cairn_beacon::OAuthProviders,
+        connections: u32,
+        proxies: cairn_beacon::TrustedProxies,
+        push: Option<Arc<dyn cairn_beacon::PushSender>>,
+        send_buffer: Option<u32>,
+        subdomains: bool,
+        relay: cairn_beacon::Relay,
     ) -> Self {
         let database = std::env::var("CAIRN_BEACON_TEST_DATABASE_URL")
             .expect("Set CAIRN_BEACON_TEST_DATABASE_URL to a disposable Postgres database");
@@ -165,8 +254,7 @@ impl Fixture {
             url.clone()
         };
         let mail = Arc::new(Mailbox::default());
-        let relay = cairn_beacon::Relay::default();
-        let app = cairn_beacon::router_with_installation_hosts(
+        let (app, push_pool) = cairn_beacon::router_and_push_pool(
             pool.clone(),
             mail.clone(),
             cairn_beacon::InstallationHosts::new(&browser_origin, subdomains).unwrap(),
@@ -197,6 +285,7 @@ impl Fixture {
                 .unwrap(),
             mail,
             pool,
+            push_pool,
             admin,
             schema,
             server,
@@ -218,6 +307,21 @@ impl Fixture {
             .send()
             .await
             .unwrap()
+    }
+
+    // Requests to the fixture's own origin, without a browser host override.
+    pub fn session_request(
+        &self,
+        cookie: &str,
+        session: &Value,
+        method: reqwest::Method,
+        route: &str,
+    ) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{}{route}", self.url))
+            .header("origin", &self.url)
+            .header("cookie", cookie)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
     }
 
     pub fn authenticated(
@@ -266,7 +370,10 @@ impl Fixture {
 
     pub async fn close(self) {
         self.server.abort();
-        self.pool.close().await;
+
+        // Relay jobs can still hold installation locks in the separate push pool.
+        tokio::join!(self.pool.close(), self.push_pool.close());
+
         query(&format!("DROP SCHEMA {} CASCADE", self.schema))
             .execute(&self.admin)
             .await
@@ -485,6 +592,20 @@ impl RelayedInstallation {
         fixture
     }
 
+    pub fn owner_session_request(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+    ) -> reqwest::RequestBuilder {
+        self.app
+            .session_request(&self.cookie, &self.session, method, route)
+    }
+
+    pub fn owner_request(&self, method: reqwest::Method, route: &str) -> reqwest::RequestBuilder {
+        self.app
+            .authenticated(&self.cookie, &self.session, method, route)
+    }
+
     pub fn get(&self, route: &str) -> reqwest::RequestBuilder {
         self.app
             .client
@@ -524,15 +645,11 @@ pub async fn chat_run_fixture(
         .await
         .unwrap();
     let detail = installation.chat_detail(&chat_id).await.unwrap();
-    let run = installation
-        .store
-        .run(detail["runId"].as_str().unwrap())
-        .await
-        .unwrap();
+    let run = installation.store.run(&chat_id).await.unwrap();
     (detail, run)
 }
 
-/// A private run deliverable stored directly in the installation, with no preview.
+/// A private conversation deliverable stored directly in the installation, with no preview.
 pub async fn seeded_artifact(
     relay: &RelayedInstallation,
     bytes: &[u8],
@@ -549,7 +666,7 @@ pub async fn seeded_conversation_artifact(
 ) -> (Value, String, String) {
     let installation = &relay.installation;
     let (conversation, run) = chat_run_fixture(installation, "Make a report").await;
-    let run = run["id"].as_str().unwrap().to_owned();
+    let chat = run["chatId"].as_str().unwrap().to_owned();
     let artifact = uuid::Uuid::new_v4().to_string();
     let directory = installation.config.data_dir.join("artifacts");
     tokio::fs::create_dir_all(&directory).await.unwrap();
@@ -557,18 +674,18 @@ pub async fn seeded_conversation_artifact(
         .await
         .unwrap();
     let record: cairn_contracts::Deliverable = serde_json::from_value(json!({
-        "id": artifact, "runId": run, "messageId": null,
+        "id": artifact, "chatId": chat, "messageId": null,
         "key": "report", "version": 1, "group": "", "kind": "file", "size": bytes.len(), "createdAt": 1,
         "name": "report.html", "title": "Report", "mediaType": media_type,
         "visibility": "private", "previewStatus": "none",
-        "url": format!("/api/runs/{run}/artifacts/{artifact}"),
+        "url": format!("/api/chats/{chat}/artifacts/{artifact}"),
     })).unwrap();
     installation
         .store
         .transaction(move |db| db.insert_artifact(&record))
         .await
         .unwrap();
-    (conversation, run, artifact)
+    (conversation, chat, artifact)
 }
 
 /// Three independent accounts can fill all 24 installation stream slots while

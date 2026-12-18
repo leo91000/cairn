@@ -47,7 +47,7 @@ class McpModelTest {
         command: String = "",
         args: List<String> = emptyList(),
         envKeys: List<String> = emptyList(),
-        signedIn: Boolean? = false,
+        signedIn: Boolean = false,
     ) =
         Mcp(
             id = id,
@@ -196,17 +196,6 @@ class McpModelTest {
             McpHealth.UNTESTED,
             connectionHealth(connection(auth = "oauth", signedIn = true)),
         )
-        val older =
-            wireJson.decodeFromString(
-                Mcp.serializer(),
-                wireJson.encodeToString(
-                    Mcp.serializer(),
-                    connection(auth = "oauth", signedIn = null),
-                ),
-            )
-        assertNull(older.signedIn)
-        assertEquals(McpHealth.UNTESTED, connectionHealth(older))
-        assertEquals(McpFix.SIGN_IN, connectionFix(older))
         assertEquals(
             McpFix.SIGN_IN,
             connectionFix(
@@ -733,6 +722,7 @@ class McpModelTest {
         // Inactive OAuth clientId/scopes never trigger endpointChanged for bearer/none auth.
         val bearerSaved =
             Mcp(
+                signedIn = false,
                 id = "m2",
                 name = "API",
                 transport = "http",

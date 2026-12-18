@@ -137,22 +137,24 @@ pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A new execution invalidates restore idempotence after acquiring exclusive
-/// ownership. Retrying an old backup after later work must really restore it.
 pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_lock::Guard> {
     super::cleanup::check(state, run)?;
     let root = directory(state, run)?;
     private_dir(&root).await?;
-    let owner = crate::file_lock::exclusive(
+    crate::file_lock::exclusive(
         &root.join("owner.lock"),
-        "Native workspace is still active.",
-    )?;
-    if root.join("block-restore.pending.json").exists() {
-        return Err(Error::conflict(
-            "Native block restore must finish before execution resumes.",
-        ));
-    }
-    Ok(owner)
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+    )
+    .map_err(|error| {
+        if error.is_conflict() {
+            return Error::coded(
+                503,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                error.message,
+            );
+        }
+        error
+    })
 }
 
 #[cfg(test)]
@@ -186,12 +188,15 @@ pub(super) async fn copy_admitted(
     }
     result?;
     send.await.map_err(Error::internal)??;
-    sync_directories(target).await
+    sync_directories(target, None).await
 }
 
 /// Files received through nodes::files are already synced; sync each directory
-/// from leaves upward before a journal can name this prepared tree.
-pub async fn sync_directories(root: &Path) -> Result<()> {
+/// from leaves upward before publishing the prepared tree.
+pub(super) async fn sync_directories(
+    root: &Path,
+    trace: Option<&super::bootstrap::Trace>,
+) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     let mut directories = Vec::new();
     while let Some(path) = pending.pop() {
@@ -209,6 +214,9 @@ pub async fn sync_directories(root: &Path) -> Result<()> {
     }
     for directory in directories.into_iter().rev() {
         tokio::fs::File::open(directory).await?.sync_all().await?;
+        if let Some(trace) = trace {
+            trace.add(super::bootstrap::Counter::SeedDirectoriesSynced, 1);
+        }
     }
     Ok(())
 }

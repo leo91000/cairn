@@ -13,7 +13,6 @@ pub async fn monitor(
 ) -> Result<()> {
     systemd::wait_started(attempt, &stop).await?;
     suspension.bind().await?;
-    volume.activate_attempt(attempt)?;
     let mut confirmed = false;
     volume.set_paused(false);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -26,7 +25,8 @@ pub async fn monitor(
         let blocked = reason.is_some();
         if blocked != confirmed {
             // The backend/controller remain runnable while every process in the
-            // workload cgroup freezes. Publication can free journal headroom.
+            // workload cgroup freezes. Free space can recover while paused.
+            volume.set_pause_pending(true);
             let transition = suspension.set_reason(&Reason::Storage, blocked).await;
             if stop.is_cancelled() {
                 return Ok(());
@@ -34,6 +34,7 @@ pub async fn monitor(
             transition?;
             confirmed = blocked;
             volume.set_paused(blocked);
+            volume.set_pause_pending(false);
             tracing::info!(
                 attempt,
                 paused = blocked,

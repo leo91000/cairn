@@ -7,7 +7,7 @@ import { deliveryEntries } from '../src/deliverables'
 function image(id: string, version: number, createdAt: number, messageId = 'turn1'): Deliverable {
   return {
     id,
-    runId: 'run',
+    chatId: 'chat',
     messageId,
     key: 'mobile',
     version,
@@ -68,14 +68,14 @@ describe('published deliverables', () => {
     }]
     expect(deliveryEntries(entries, [image('file', 1, 3)]).map(entry => entry.kind)).toEqual(['message', 'deliverables', 'message'])
     expect(deliveryEntries([], [image('file', 1, 3)])[0].kind).toBe('deliverables')
-    expect(artifactUrl(image('file', 1, 3))).toBe('/api/runs/run/artifacts/file')
+    expect(artifactUrl(image('file', 1, 3))).toBe('/api/chats/chat/artifacts/file')
   })
 })
 
 it('resolves artifact message links only against the connected origin', () => {
   const origin = 'https://cairn.example'
-  for (const link of ['/api/runs/run/artifacts/file', 'https://cairn.example/api/runs/run/artifacts/file?download=1#top'])
-    expect(artifactLink(link, origin)).toEqual({ runId: 'run', id: 'file' })
-  for (const link of ['https://other.example/api/runs/run/artifacts/file', '//other.example/api/runs/run/artifacts/file', 'https://user@cairn.example/api/runs/run/artifacts/file', 'https://cairn.example:444/api/runs/run/artifacts/file', '/api/runs/run/artifacts', '/api/runs/run/artifacts/file/preview', 'javascript:alert(1)', 'file:///api/runs/run/artifacts/file'])
+  for (const link of ['/api/chats/chat/artifacts/file', 'https://cairn.example/api/chats/chat/artifacts/file?download=1#top'])
+    expect(artifactLink(link, origin)).toEqual({ chatId: 'chat', id: 'file' })
+  for (const link of ['https://other.example/api/chats/chat/artifacts/file', '//other.example/api/chats/chat/artifacts/file', 'https://user@cairn.example/api/chats/chat/artifacts/file', 'https://cairn.example:444/api/chats/chat/artifacts/file', '/api/chats/chat/artifacts', '/api/chats/chat/artifacts/file/preview', '/api/runs/run/artifacts/file', 'javascript:alert(1)', 'file:///api/chats/chat/artifacts/file'])
     expect(artifactLink(link, origin)).toBeNull()
 })

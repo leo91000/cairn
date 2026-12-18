@@ -7,10 +7,10 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class InstallationOverview(
     val agents: Long,
+    val chatsByStatus: ChatsByStatus,
     val concurrency: Long,
     val hookRules: Long,
     val projects: Long,
-    val runsByStatus: RunsByStatus,
 ) {
     init {
         require(agents >= 0L)
@@ -23,7 +23,7 @@ data class InstallationOverview(
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 @JvmInline
-value class RunsByStatus(
+value class ChatsByStatus(
     val value:
         Map<
             String,

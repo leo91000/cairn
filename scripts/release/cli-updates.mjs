@@ -6,17 +6,17 @@ const registry = 'https://registry.npmjs.org'
 
 // Coding engines installed from their official npm packages. Builds resolve an
 // npm dist-tag or an exact version, then qualify it through its CI adapter.
-// `legacy` is the release shipped by images without recorded engine versions.
 // See docs/CLI-UPDATES.md.
 export const engines = {
   codex: { name: 'Codex', package: '@openai/codex', channel: 'latest' },
   claude: {
     name: 'Claude Code',
     package: '@anthropic-ai/claude-code',
-    // Claude Code 2.1.323 puts the bundle over the installed supervisors' limit.
-    // Restore `stable` after qualifying a bundle that fits their limits.
-    channel: '2.1.311',
-    legacy: '2.1.280',
+    // Anthropic's documented stable channel: about a week old, skipping releases
+    // with major regressions. Its `latest` channel is not used.
+    channel: 'stable',
+    // The oldest release the adapter supports (docs/CLAUDE-CODE.md).
+    minimum: '2.1.280',
   },
   opencode: {
     name: 'OpenCode',
@@ -24,11 +24,10 @@ export const engines = {
     channel: 'latest',
     // The oldest release whose protocol the adapter speaks (opencode::MINIMUM).
     minimum: '1.19.0',
-    legacy: '1.19.0',
   },
   // Antigravity has no npm package. Google's updater manifest names only its
   // current release, as one tarball per platform with its SHA-512; earlier
-  // releases are not addressable, so it has no channel, legacy or rollback.
+  // releases are not addressable, so it has no channel or rollback.
   antigravity: {
     name: 'Antigravity',
     manifest: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json',

@@ -106,13 +106,11 @@ private fun McpEnvironmentValueField(
 internal data class PendingMcpCreate(
     val endpoint: String,
     val input: McpInput,
-    val legacy: Boolean,
     val rejected: Boolean = false,
 )
 
 private data class CreatedMcp(
     val view: Mcp,
-    val guardsRevision: Boolean,
     val wasRemoved: (String) -> Boolean,
 )
 
@@ -123,7 +121,6 @@ private data class McpAddSubmission(
     val acknowledgedStanzas: Map<String, ImportAcknowledgment> = emptyMap(),
     val sentCreationIds: Set<String> = emptySet(),
     val unconfirmedCreations: Map<String, String> = emptyMap(),
-    val legacyCreations: Set<String> = emptySet(),
     val submittedConfigProbes: Map<String, ProbeMcpOutput?> = emptyMap(),
     val inspectAfterRestore: Boolean = false,
     val interruptedSingles: Set<String> = emptySet(),
@@ -358,7 +355,6 @@ internal fun McpAddSheet(
                 McpAddSubmission(
                     sentCreationIds = pending.keys,
                     unconfirmedCreations = pending.mapValues { (_, entry) -> entry.endpoint },
-                    legacyCreations = pending.filterValues { it.legacy }.keys,
                 )
             )
         }
@@ -919,7 +915,6 @@ internal fun McpAddSheet(
             submission.copy(
                 creationIds = submission.creationIds - keys,
                 sentCreationIds = submission.sentCreationIds - id,
-                legacyCreations = submission.legacyCreations - id,
                 submittedConfigProbes = submission.submittedConfigProbes - keys,
                 interruptedSingles = submission.interruptedSingles - keys,
             )
@@ -936,16 +931,12 @@ internal fun McpAddSheet(
         target: CairnApi,
         endpoint: String,
         input: McpInput,
-        retryLegacy: Boolean = false,
     ): CreatedMcp {
         if (!isCurrentMcpTarget(target)) throw CancellationException("L’installation a changé.")
         val id = requireNotNull(input.creationId)
         val wasRemoved = captureMcpRemovals(target)
         val original = pendingCreates.value[id]?.input ?: input
-        val uncertain =
-            "La demande précédente a peut-être enregistré ce MCP. Vérifiez la liste avant de l’ajouter à nouveau."
-        check(id !in submission.legacyCreations || retryLegacy) { uncertain }
-        val first = retryLegacy || id !in submission.sentCreationIds
+        val first = id !in submission.sentCreationIds
         submission =
             submission.copy(
                 sentCreationIds = submission.sentCreationIds + id,
@@ -953,8 +944,7 @@ internal fun McpAddSheet(
             )
         createCheck.value = true
         if (id !in pendingCreates.value)
-            pendingCreates.value =
-                pendingCreates.value + (id to PendingMcpCreate(endpoint, input, legacy = false))
+            pendingCreates.value = pendingCreates.value + (id to PendingMcpCreate(endpoint, input))
         fun resumeDetection() {
             if (!isCurrentMcpTarget(target)) return
             val key = submission.creationIds.entries.firstOrNull { it.value == id }?.key ?: return
@@ -968,9 +958,9 @@ internal fun McpAddSheet(
                 }
         }
 
-        val result =
+        val created =
             try {
-                target.createMcp(original) to true
+                target.createMcp(original)
             } catch (e: ApiException) {
                 if (
                     e.status == 409 &&
@@ -981,73 +971,34 @@ internal fun McpAddSheet(
                     throw e
                 }
                 if (e.status != 400 || !e.explained) throw e
-                if (e.message?.startsWith("unknown field `creationId`") != true) {
-                    if (first) {
-                        submission =
-                            submission.copy(sentCreationIds = submission.sentCreationIds - id)
-                        clearUnconfirmed(id)
-                        resumeDetection()
-                    } else {
-                        pendingCreates.value =
-                            pendingCreates.value +
-                                (id to pendingCreates.value.getValue(id).copy(rejected = true))
-                    }
-                    throw e
+                if (first) {
+                    submission = submission.copy(sentCreationIds = submission.sentCreationIds - id)
+                    clearUnconfirmed(id)
+                    resumeDetection()
+                } else {
+                    pendingCreates.value =
+                        pendingCreates.value +
+                            (id to pendingCreates.value.getValue(id).copy(rejected = true))
                 }
-                submission = submission.copy(legacyCreations = submission.legacyCreations + id)
-                pendingCreates.value =
-                    pendingCreates.value +
-                        (id to pendingCreates.value.getValue(id).copy(legacy = true))
-                check(first) { uncertain }
-                if (!isCurrentMcpTarget(target))
-                    throw CancellationException("L’installation a changé.")
-                try {
-                    target.createMcp(original.copy(creationId = null)) to false
-                } catch (legacyError: ApiException) {
-                    // Decode and settings validation reject before writing the connection.
-                    if (legacyError.status == 400 && legacyError.explained) {
-                        submission =
-                            submission.copy(
-                                legacyCreations = submission.legacyCreations - id,
-                                sentCreationIds = submission.sentCreationIds - id,
-                            )
-                        clearUnconfirmed(id)
-                        resumeDetection()
-                    }
-                    throw legacyError
-                }
+                throw e
             }
-        val (created, guardsRevision) = result
         clearUnconfirmed(id)
         if (isCurrentMcpTarget(target)) {
             requireCreated(created.id, id, wasRemoved)
             rememberMcpView(target, created, allowInsert = true)
         }
-        return CreatedMcp(created, guardsRevision, wasRemoved)
-    }
-
-    fun legacyEndpointListed(entry: PendingMcpCreate): Boolean = currentConnections.any { item ->
-        val input = entry.input
-        item.transport == input.transport &&
-            if (item.transport == "http") item.url == input.url
-            else item.command == input.command && item.args == input.args
+        return CreatedMcp(created, wasRemoved)
     }
 
     fun retryPending(entry: PendingMcpCreate) {
-        if (state.busy || needsListCheck || (entry.legacy && legacyEndpointListed(entry))) return
+        if (state.busy || needsListCheck) return
         val target = sheetTarget
         vm.clearMessage()
         vm.perform {
             if (!isCurrentMcpTarget(target)) return@perform
             progress = "Reprise de la demande…"
             try {
-                if (entry.legacy) {
-                    refreshMcps()
-                    currentConnections = this.state.value.mcps
-                    if (!isCurrentMcpTarget(target) || legacyEndpointListed(entry)) return@perform
-                }
-                val (created, _, wasRemoved) =
-                    createConnection(target, entry.endpoint, entry.input, entry.legacy)
+                val (created, wasRemoved) = createConnection(target, entry.endpoint, entry.input)
                 if (!isCurrentMcpTarget(target)) return@perform
                 try {
                     refreshMcps()
@@ -1083,7 +1034,7 @@ internal fun McpAddSheet(
         val http = server.transport == "http"
         val id = creationId(server)
         progress = "Ajout…"
-        val (created, guardsRevision, wasRemoved) =
+        val (created, wasRemoved) =
             createConnection(
                 target,
                 server.endpointKey(),
@@ -1111,15 +1062,6 @@ internal fun McpAddSheet(
         requireCreated(created.id, id, wasRemoved)
         if (created.replayedCreation == true) {
             notify("Connexion déjà enregistrée.")
-            completion = McpAddCompletion.Open(mcpRoute(created.id))
-            return
-        }
-        if (!guardsRevision) {
-            notify(
-                if (created.auth == "oauth")
-                    "MCP enregistré. Connectez-vous depuis la page du serveur."
-                else "MCP enregistré. Utilisez Tester pour vérifier sa connexion."
-            )
             completion = McpAddCompletion.Open(mcpRoute(created.id))
             return
         }
@@ -1167,7 +1109,7 @@ internal fun McpAddSheet(
             )
 
         val added = mutableListOf<String>()
-        var manualTest = false
+        val testErrors = mutableListOf<String>()
         try {
             for (server in requests) {
                 if (!isCurrentMcpTarget(target)) return
@@ -1214,8 +1156,7 @@ internal fun McpAddSheet(
                         )
                 }
                 progress = "Ajout de ${payload.name}…"
-                val (created, guardsRevision) =
-                    createConnection(target, server.endpointKey(), payload)
+                val created = createConnection(target, server.endpointKey(), payload).view
                 if (!isCurrentMcpTarget(target)) return
                 if (created.replayedCreation != true) added += created.id
                 submission =
@@ -1227,9 +1168,7 @@ internal fun McpAddSheet(
                     )
                 // A retry after a failure must not create this server again.
                 chosen = chosen - server.key
-                if (!guardsRevision && created.auth != "oauth") {
-                    manualTest = true
-                } else if (created.replayedCreation != true && created.auth != "oauth") {
+                if (created.replayedCreation != true && created.auth != "oauth") {
                     progress = "Test de ${payload.name}…"
                     try {
                         val tested =
@@ -1240,7 +1179,7 @@ internal fun McpAddSheet(
                             rememberMcpView(target, tested)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        if (e.isMissingMcpRevisionTest()) manualTest = true
+                        testErrors += "${payload.name}: ${e.message ?: "Test indisponible."}"
                     }
                 }
             }
@@ -1255,9 +1194,7 @@ internal fun McpAddSheet(
         val summary =
             if (added.isEmpty()) "Les connexions sélectionnées étaient déjà enregistrées."
             else plural(added.size, "MCP ajouté", "MCP ajoutés")
-        notify(
-            if (manualTest) "$summary. Utilisez Tester pour vérifier leur connexion." else summary
-        )
+        notify((listOf(summary) + testErrors).joinToString(". "))
         completion = McpAddCompletion.Close
     }
 
@@ -1301,31 +1238,15 @@ internal fun McpAddSheet(
                             Button(onClick = { discardRejected(entry) }, enabled = editable) {
                                 Text("Vérifier la liste et abandonner la demande")
                             }
-                        } else if (entry.legacy && !needsListCheck && legacyEndpointListed(entry)) {
-                            Note("La liste des MCP contient déjà une connexion à cette adresse.")
-                            Button(
-                                onClick = {
-                                    retireCreation(requireNotNull(entry.input.creationId))
-                                },
-                                enabled = editable,
-                            ) {
-                                Text("Ignorer cette reprise")
-                            }
                         } else {
                             Note(
-                                if (entry.legacy)
-                                    "Consultez la liste des MCP avant de réessayer. La première demande peut encore aboutir et un nouvel essai peut créer une deuxième connexion."
-                                else
-                                    "Reprenez la demande avec les réglages d’origine pour retrouver la connexion sans créer de doublon."
+                                "Reprenez la demande avec les réglages d’origine pour retrouver la connexion sans créer de doublon."
                             )
                             Button(
                                 onClick = { retryPending(entry) },
                                 enabled = editable && !needsListCheck,
                             ) {
-                                Text(
-                                    if (entry.legacy) "Réessayer après vérification de la liste"
-                                    else "Réessayer la demande"
-                                )
+                                Text("Réessayer la demande")
                             }
                         }
                     }

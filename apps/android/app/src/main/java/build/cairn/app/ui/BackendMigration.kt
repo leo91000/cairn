@@ -25,21 +25,20 @@ private data class BackendMigrationState(
     val pending: Boolean = false,
     val environmentExpired: Boolean = false,
     val reason: String? = null,
-    val error: String? = null,
 )
 
 @Composable
-fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit = {}) {
-    var state by remember(runId) { mutableStateOf<BackendMigrationState?>(null) }
-    var destination by remember(runId) { mutableStateOf("") }
-    var confirm by remember(runId) { mutableStateOf(false) }
-    var busy by remember(runId) { mutableStateOf(false) }
-    var completed by remember(runId) { mutableStateOf(false) }
-    var error by remember(runId) { mutableStateOf<String?>(null) }
+fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit = {}) {
+    var state by remember(chatId) { mutableStateOf<BackendMigrationState?>(null) }
+    var destination by remember(chatId) { mutableStateOf("") }
+    var confirm by remember(chatId) { mutableStateOf(false) }
+    var busy by remember(chatId) { mutableStateOf(false) }
+    var completed by remember(chatId) { mutableStateOf(false) }
+    var error by remember(chatId) { mutableStateOf<String?>(null) }
     suspend fun load() {
         try {
             val value: BackendMigrationState =
-                vm.api.get("/nodes/placement/$runId/backend-migration")
+                vm.api.get("/nodes/placement/$chatId/backend-migration")
             if (
                 state?.pending == true &&
                     !value.pending &&
@@ -56,12 +55,12 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Old installations and non-owner views do not expose these controls.
+            // Non-owner views do not expose these controls.
             if (state != null) error = e.message
         }
     }
-    LaunchedEffect(runId) { load() }
-    LaunchedEffect(runId, state?.pending) {
+    LaunchedEffect(chatId) { load() }
+    LaunchedEffect(chatId, state?.pending) {
         while (state?.pending == true) {
             delay(1500)
             load()
@@ -117,7 +116,7 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
             OutlinedButton(onClick = { completed = false }) {
                 Text("Changer encore l’environnement")
             }
-        (error ?: value.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
     if (confirm)
         Confirm(
@@ -126,7 +125,7 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
                 if (value.environmentExpired)
                     "L’environnement précédent a expiré. Confirmez $target pour un environnement vide. L’historique, les pièces jointes et les artefacts sont conservés. La première admission attend la capacité sur la node choisie tant qu’elle reste autorisée."
                 else
-                    "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. Le prochain environnement démarre sur la node choisie avec une nouvelle session et l’historique ; il y attend la capacité tant qu’elle reste autorisée. Les messages en file et les attentes planifiées y reprennent ; sinon, la conversation attend le prochain message.",
+                    "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. Le prochain environnement démarre sur la node choisie avec une nouvelle session et l’historique. Il y attend la capacité tant qu’elle reste autorisée. L’attente d’un tour déjà terminé peut reprendre sur la destination. Si un tour s’arrête avec une attente en cours, Cairn conserve l’attente, les résultats enregistrés et les messages en file jusqu’à votre prochain message.",
             busy = busy,
             error = error,
             dismiss = { confirm = false },
@@ -136,7 +135,7 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
                 try {
                     api.request(
                         "POST",
-                        "/nodes/placement/$runId/backend-migration",
+                        "/nodes/placement/$chatId/backend-migration",
                         buildJsonObject {
                             put("nodeId", destination)
                             put("backend", value.toBackend)

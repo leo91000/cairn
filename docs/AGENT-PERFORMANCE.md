@@ -402,7 +402,7 @@ pnpm test:backend -p cairn-installation --test node_inventory_performance -- --i
 ```
 
 It varies saved snapshots and checkpoints across 300 materialized volumes and
-checks stale-disk and local unconsolidated-journal results. Measurements are local reads
+checks stale-disk results and native disk accounting. Measurements are local reads
 through the shipped inventory function, not production HTTP or disk-transfer
 measurements. Keep raw measurements outside tracked files and include the
 reference comparison and host conditions in the PR description.
@@ -416,7 +416,7 @@ pnpm test:backend -p cairn-installation --test native_inventory_performance -- -
 This fixture reports retained local native environments with released execution
 leases while varying frozen snapshots and prepared checkpoints. It checks local
 accounting and stale ownership. No environment can be reclaimed by eviction;
-consolidation, expiration and explicit deletion release its backing.
+expiration and explicit deletion release its backing.
 
 ## VM import timings
 
@@ -434,7 +434,7 @@ The optional `traceId` in import requests links host and guest records by `id`.
 | --- | --- |
 | `guest_prepare` | Keeps `current_entrypoint` separate from `run_connect` and `run_request`. |
 | `vm_import` / `vm_project_import` | Guest status, connection, request, host `tar` startup, archive streaming, end marker, host `tar` exit and guest acknowledgement. Project imports also measure the ready/reused reply. |
-| `guest_import` / `guest_project_import` | Target preparation, guest `tar` startup, receiving the archive into `tar`, `tar` exit, ownership, permissions where applicable and acknowledgement. Project imports also measure lock acquisition, reopening, publication and `sync`. |
+| `guest_import` / `guest_project_import` | Target preparation, guest `tar` startup, receiving the archive into `tar`, `tar` exit, ownership, permissions where applicable and acknowledgement. Project imports also measure lock acquisition, reopening and publication. Publication includes flushing the staged data and policy record. |
 | `vm_archive_stream` | Total archive `bytes`, `chunks`, cumulative `read_ms` and `write_ms`, labelled `side="host"` or `side="guest"`. |
 
 Host stream reads wait on the archive-producing process; host writes wait on the

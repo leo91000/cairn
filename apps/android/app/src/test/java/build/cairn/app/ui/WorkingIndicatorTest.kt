@@ -11,7 +11,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
@@ -30,7 +30,7 @@ class WorkingIndicatorTest {
     @get:Rule val compose = createComposeRule()
 
     private fun tool(id: Long, command: String, running: Boolean = false, exit: Int = 0) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = 1000 + id,
             type = if (running) "item.started" else "item.completed",
@@ -50,7 +50,7 @@ class WorkingIndicatorTest {
         )
 
     private fun user(id: Long, at: Long) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = at,
             type = "chat.user",
@@ -97,7 +97,7 @@ class WorkingIndicatorTest {
     @Test
     fun `the turn is timed from when the person sent its message`() {
         val sent =
-            RunEvent(
+            ChatEvent(
                 id = 1,
                 createdAt = 8000,
                 type = "chat.user",
@@ -116,7 +116,7 @@ class WorkingIndicatorTest {
             listOf(
                 tool(1, "./gradlew build", running = true),
                 user(2, 7000),
-                RunEvent(
+                ChatEvent(
                     id = 3,
                     createdAt = 7100,
                     type = "turn.started",
@@ -152,7 +152,7 @@ class WorkingIndicatorTest {
         val card =
             build.cairn.app.data.TimelineCard(
                 id = "notice:3",
-                runId = "run",
+                chatId = "chat",
                 position = 3,
                 revision = 3,
                 source = 3,

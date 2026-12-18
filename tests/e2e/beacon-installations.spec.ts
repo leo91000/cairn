@@ -14,8 +14,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { fillSessionStorage } from './account-draft-journey'
 import { revokeMcpClient } from './mcp-revocation'
 import { NativeFixture } from './native-fixture'
+import { openSettings, sidebar } from './navigation'
 
 test('selects installations, remembers the last one and honours deep workspace URLs', async ({ page }) => {
   test.setTimeout(120000)
@@ -99,8 +101,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     }).toPass({ timeout: 15000 })
     await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
     await expect(page.getByRole('combobox', { name: 'Current installation' })).toHaveCount(0)
-    await page.getByRole('link', { name: 'Atelier', exact: true }).first().click()
-    await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+    await openSettings(page, 'Agents')
     await expect(page).toHaveURL(/\/installations\/[^/]+\/agents$/)
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible()
     await page.reload()
@@ -134,7 +135,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.keyboard.press('Escape')
     await page.getByRole('link', { name: 'Agents', exact: true }).click()
     const firstUrl = page.url()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const secondCode = await page.getByLabel('Installation claim code').inputValue()
     await expect(page.getByLabel('Installation command', { exact: true })).toHaveValue(`curl -fsSL '${url}/install.sh' | sudo bash -s -- --claim-code '${secondCode}'`)
@@ -156,6 +157,7 @@ test('selects installations, remembers the last one and honours deep workspace U
       return session.installations.length
     }, { timeout: 30000 }).toBe(2)
     await page.reload()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     const selector = page.getByRole('combobox', { name: 'Current installation' })
     await expect(selector).toBeVisible()
     await selector.press('ArrowDown')
@@ -189,37 +191,38 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.goto(url)
     await expect(page).toHaveURL(officeUrl)
     await expect(selector).toHaveValue('Office')
+    const homeUrl = firstUrl.replace(/agents$/, '')
     await page.goto(firstUrl)
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await expect(selector).toHaveValue('Home')
     await page.goto(url)
-    await expect(page).toHaveURL(firstUrl.replace(/agents$/, ''))
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await expect(page).toHaveURL(homeUrl)
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Rename installation', exact: true }).click({ timeout: 7000 })
     const homeName = 'My home · Paris · Atelier de développement et de maintenance'
     await page.getByLabel('Installation name', { exact: true }).fill(homeName)
     await page.getByRole('button', { name: 'Save installation name', exact: true }).click()
-    await expect(selector).toHaveValue(homeName)
+    await expect(page.getByRole('heading', { name: `Installation “${homeName}”`, exact: true })).toBeVisible()
     await page.reload()
-    await expect(selector).toHaveValue(homeName)
-    const settingsUrl = page.url()
+    await expect(page.getByRole('heading', { name: `Installation “${homeName}”`, exact: true })).toBeVisible()
     for (const theme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: theme })
       for (const width of [1440, 390, 320]) {
         await page.setViewportSize({ width, height: width === 320 ? 568 : 900 })
-        const banner = page.getByRole('banner', { name: 'Current installation', exact: true })
-        // Phones fold the installation bar into the Fil header and its Connection sheet.
+        await page.goto(homeUrl)
+        // Phones fold the installation into the Fil header and its Connection sheet.
         if (width < 641) {
-          await expect(banner).toBeHidden()
-          await page.goto(firstUrl.replace(/agents$/, ''))
+          await expect(sidebar(page)).toBeHidden()
           const header = page.getByRole('group', { name: 'Installation', exact: true })
           await expect(header.getByRole('status', { name: 'Installation availability', exact: true })).toHaveText('Online')
           await header.getByRole('button', { name: homeName, exact: true }).click()
           await expect(page.getByRole('dialog', { name: 'Connection', exact: true })).toBeVisible()
         }
         else {
-          await page.goto(settingsUrl)
-          expect((await banner.boundingBox())!.height).toBeLessThan(80)
+          const header = sidebar(page).getByRole('group', { name: 'Installation', exact: true })
+          await expect(header).toBeVisible()
+          await expect(header.getByRole('button', { name: /^Connection: Online · (Direct|Relais)$/ })).toBeVisible()
         }
 
         await expect(selector).toHaveAttribute('title', homeName)
@@ -240,9 +243,9 @@ test('selects installations, remembers the last one and honours deep workspace U
       }
     }
 
-    await page.goto(settingsUrl)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.emulateMedia({ colorScheme: 'light' })
+    await page.goto(homeUrl)
     await page.getByRole('link', { name: 'New conversation', exact: true }).first().click()
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('A conversation at home')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -279,11 +282,11 @@ test('selects installations, remembers the last one and honours deep workspace U
     expect(file.status()).toBe(200)
     expect(await file.text()).toBe('A relayed file')
     const chat = seed.store.list('chats').find(item => page.url().endsWith(item.slug || item.id))!
-    const run = seed.chatRun(chat.id, 'Relayed files')
-    seed.store.updateRun(run.id, { status: 'succeeded', finishedAt: Date.now() })
+    seed.chatRun(chat.id, 'Relayed files')
+    seed.store.updateRun(chat.id, { status: 'succeeded', finishedAt: Date.now() })
     const artifact = {
       id: randomUUID(),
-      runId: run.id,
+      chatId: chat.id,
       messageId: null,
       key: 'notes',
       version: 1,
@@ -300,21 +303,20 @@ test('selects installations, remembers the last one and honours deep workspace U
     await mkdir(join(root, 'data', 'artifacts'), { recursive: true })
     await writeFile(join(root, 'data', 'artifacts', artifact.id), '# Notes from my machine')
     seed.store.insertArtifact(artifact)
-    seed.store.event(run.id, 'item.completed', 'Notes', {
+    seed.store.event(chat.id, 'item.completed', 'Notes', {
       item: {
         id: 'notes-reply',
         type: 'agent_message',
-        text: `[Read the notes](/api/runs/${run.id}/artifacts/${artifact.id})`,
+        text: `[Read the notes](/api/chats/${chat.id}/artifacts/${artifact.id})`,
       },
     })
-    seed.store.put('chats', { ...chat, runId: run.id })
     await page.reload()
     const notesLink = page.getByRole('link', { name: 'Read the notes', exact: true })
-    await expect(notesLink).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/runs\//)
+    await expect(notesLink).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/chats\/[^/]+\/artifacts\//)
     await notesLink.click()
     await expect(page.getByRole('heading', { name: 'Notes from my machine', exact: true })).toBeVisible()
     const notesDownload = page.getByRole('link', { name: 'Download original', exact: true })
-    await expect(notesDownload).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/runs\//)
+    await expect(notesDownload).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/chats\/[^/]+\/artifacts\//)
     const notesResponse = await page.request.get(new URL((await notesDownload.getAttribute('href'))!, url).href)
     expect(notesResponse.status()).toBe(200)
     expect(await notesResponse.text()).toBe('# Notes from my machine')
@@ -322,8 +324,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.getByRole('button', { name: 'Enable public link', exact: true }).click()
     const publicArtifactUrl = await page.getByRole('textbox', { name: 'Public link', exact: true }).inputValue()
     await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
-    await page.getByRole('link', { name: 'Atelier', exact: true }).first().click()
-    await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+    await openSettings(page, 'Agents')
     await page.getByRole('link', { name: 'Edit Main agent', exact: true }).click()
     await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Identity & instructions/ }).click()
     const portrait = page.getByRole('region', { name: 'Agent portrait' })
@@ -332,7 +333,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(portrait.locator('img')).toHaveAttribute('src', /\/api\/installations\/[^/]+\/api\/agents\//)
     // The portrait is saved immediately: the agent page has nothing left to save.
     await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await expect(page).toHaveURL(/\/installations\/[^/]+\/settings\/installation$/)
     await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Conversation storage', exact: true })).toHaveCount(0)
@@ -392,22 +393,41 @@ test('selects installations, remembers the last one and honours deep workspace U
     await revokeMcpClient(page, () => page.getByText('Browser OAuth client', { exact: true }).locator('..').locator('..').getByRole('button', { name: 'Revoke', exact: true }).click(), url)
     await expect(page.getByText('Browser OAuth client', { exact: true })).toHaveCount(0)
     expect((await page.request.post(`${url}/mcp`, { headers: { authorization: `Bearer ${oauthToken}` }, data: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).status()).toBe(401)
+    await page.goto(homeUrl)
     for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 900 })
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-      const banner = page.getByRole('banner', { name: 'Current installation', exact: true })
       if (width < 641)
-        await expect(banner).toBeHidden()
+        await expect(sidebar(page)).toBeHidden()
       else
-        expect((await banner.boundingBox())!.height).toBeLessThan(80)
+        await expect(sidebar(page).getByRole('combobox', { name: 'Current installation', exact: true })).toBeVisible()
       await page.screenshot({ path: test.info().outputPath(`installation-selector-${width}.png`) })
     }
 
     await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(conversationUrl)
+    await expect(page.getByRole('heading', { name: 'A conversation at home', exact: true })).toBeVisible()
+    const switchDraft = 'Draft kept across installation switch'
+    const homeComposer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await fillSessionStorage(page)
+    await homeComposer.fill(switchDraft)
+    expect(await page.evaluate(value => Object.values(sessionStorage).includes(value), switchDraft)).toBe(false)
+    await expect(selector).toHaveValue(homeName)
+    await selector.click()
+    await page.getByRole('option', { name: 'Office', exact: true }).click()
+    await expect(selector).toHaveValue('Office')
+    await selector.click()
+    await page.getByRole('option', { name: homeName, exact: true }).click()
+    await expect(selector).toHaveValue(homeName)
+    await page.goto(conversationUrl)
+    await expect(homeComposer).toHaveValue(switchDraft)
+    await homeComposer.fill('')
+    await page.evaluate(() => sessionStorage.clear())
+
     await page.goto(`${url}/installations/${randomUUID()}/agents`)
     await expect(page.getByRole('alert')).toContainText('unavailable or no longer accessible')
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toHaveCount(0)
-    await page.goto(firstUrl)
+    await page.goto(homeUrl)
     await expect(selector).toHaveValue(homeName)
     await selector.click()
     await page.getByRole('option', { name: 'Office', exact: true }).click()
@@ -421,7 +441,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect.poll(async () => (await (await page.request.get(`${url}/api/installations`)).json())
       .find((entry: { name: string }) => entry.name === 'Office')
       ?.online).toBe(true)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
     await expect(page.getByText('Its data stays on the machine.')).toBeVisible()
@@ -462,13 +482,13 @@ test('selects installations, remembers the last one and honours deep workspace U
         automaticPresenceSimulation: true,
       },
     })
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
     await page.getByLabel('Passkey name').fill('Delete confirmation')
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
     await expect(page.getByText('Delete confirmation', { exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Account security', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Delete account', exact: true }).click()

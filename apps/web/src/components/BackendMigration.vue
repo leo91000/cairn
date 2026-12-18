@@ -16,10 +16,9 @@ interface Migration {
   pending: boolean
   environmentExpired?: boolean
   reason?: string | null
-  error?: string | null
 }
 
-const props = defineProps<{ runId: string }>()
+const props = defineProps<{ chatId: string }>()
 const emit = defineEmits<{ completed: [] }>()
 const state = ref<Migration>()
 const destination = ref('')
@@ -38,7 +37,7 @@ onUnmounted(() => {
 
 async function load() {
   try {
-    const value = await api<Migration>(`/nodes/placement/${props.runId}/backend-migration`)
+    const value = await api<Migration>(`/nodes/placement/${props.chatId}/backend-migration`)
     if (stopped)
       return
     if (state.value?.pending && !value.pending && value.fromBackend === state.value.toBackend && value.fromBackend !== state.value.fromBackend) {
@@ -52,7 +51,7 @@ async function load() {
     error.value = ''
   }
   catch (e) {
-    // Older installations and non-owner views do not expose migration controls.
+    // Non-owner views do not expose migration controls.
     if (state.value)
       error.value = e instanceof Error ? e.message : 'Unable to read migration progress'
   }
@@ -69,7 +68,7 @@ async function migrate() {
   busy.value = true
   error.value = ''
   try {
-    await api(`/nodes/placement/${props.runId}/backend-migration`, {
+    await api(`/nodes/placement/${props.chatId}/backend-migration`, {
       method: 'POST',
       body: JSON.stringify({
         nodeId: destination.value,
@@ -142,8 +141,8 @@ async function migrate() {
         Authorize a destination node on the agent's page before migrating.
       </p>
     </template>
-    <p v-if="error || state?.error" role="alert" class="text-coral">
-      {{ error || state?.error }}
+    <p v-if="error" role="alert" class="text-coral">
+      {{ error }}
     </p>
     <Modal v-if="confirm" title="Migrate this conversation?" @close="confirm = false">
       <div class="p-6 grid gap-4">
@@ -155,7 +154,7 @@ async function migrate() {
         </p>
         <p>The next environment starts on the selected node with a fresh engine session and the conversation history. It waits for capacity there while that node stays authorized.</p>
         <p v-if="!state?.environmentExpired">
-          The current turn stops and open questions close. Queued messages and scheduled waits continue there; otherwise the conversation waits for your next message.
+          The current turn stops and open questions close. A completed turn’s scheduled wait can resume on the destination. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
         </p>
         <div class="mt-4 flex justify-end gap-2">
           <UiButton :disabled="busy" @click="confirm = false">

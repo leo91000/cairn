@@ -1,3 +1,4 @@
+import { beaconAccountFetch } from './beacon-account-fetch'
 import {
   beaconOrigin,
   centralAccount,
@@ -5,25 +6,63 @@ import {
   installationSubdomains,
   installationUrl,
 } from './beacon-location'
+import {
+  importWorkspaceDrafts,
+  workspaceDraftPrefix,
+  workspaceDraftStorageScope,
+  workspaceSessionDraftTimestamp,
+} from './workspace-drafts'
 
 const transferPrefix = 'cairn-draft-transfer:'
-const transferParameter = 'cairn_draft_transfer'
+export const transferParameter = 'cairn_draft_transfer'
 const transferLifetime = 5 * 60 * 1000
-let pendingTransfer = ''
+const transferHistoryKey = 'cairnDraftTransferId'
+let transferredConversation: { installationId: string, accountId: string, text: string } | undefined
+
+function validConversationText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 1_000_000
+}
+
+export function takeTransferredConversationText(accountId: string, installationId: string) {
+  const conversation = transferredConversation
+  transferredConversation = undefined
+  if (conversation?.accountId === accountId && conversation.installationId === installationId)
+    return conversation.text
+}
 
 function validTransferId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
 }
 
-function draftEntries(drafts: unknown, installationId: string) {
+function draftEntries(drafts: unknown, installationId: string, accountId: string) {
   if (!drafts || typeof drafts !== 'object' || Array.isArray(drafts))
     throw new Error('Invalid draft transfer')
   const entries = Object.entries(drafts)
-  const prefix = `cairn-chat-draft:${installationId}:`
+  const prefix = workspaceDraftPrefix({ installationId, accountId })
   const draftKeys = new Set(entries.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key))
   if (draftKeys.size > 1000 || entries.length > 2000 || entries.some(([key, value]) => !key.startsWith(prefix) || typeof value !== 'string' || value.length > 1000000 || (key.endsWith(':plan') && value !== 'true' && value !== 'false')))
     throw new Error('Invalid draft transfer')
-  return entries as [string, string][]
+  return (entries as [string, string][]).filter(([key]) =>
+    key.endsWith(':plan') || Object.hasOwn(drafts, `${key}:plan`))
+}
+
+function draftTimestamps(value: unknown, fields: [string, string][]) {
+  if (value === undefined)
+    return new Map<string, number>()
+
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('Invalid draft transfer timestamps')
+
+  const keys = new Set(fields.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key))
+  const timestamps = new Map<string, number>()
+  for (const [key, timestamp] of Object.entries(value)) {
+    if (!keys.has(key) || !Number.isSafeInteger(timestamp) || timestamp < 0)
+      throw new Error('Invalid draft transfer timestamp')
+
+    timestamps.set(key, timestamp)
+  }
+
+  return timestamps
 }
 
 function removeExpiredTransfers() {
@@ -47,16 +86,19 @@ export function prepareDraftTransfer() {
   const url = new URL(window.location.href)
   const id = url.searchParams.get(transferParameter)
   if (id !== null) {
-    pendingTransfer = validTransferId(id) ? id : ''
     url.searchParams.delete(transferParameter)
-    window.history.replaceState(window.history.state, '', url.href)
+    window.history.replaceState({
+      ...window.history.state,
+      [transferHistoryKey]: validTransferId(id) ? id : undefined,
+    }, '', url.href)
   }
 }
 
 // WebKit partitions iframe sessionStorage; a short-lived target-origin mailbox survives navigation.
 // Consume only this tab's account/installation-bound batch before the composer is mounted.
 export function restoreInstallationDrafts(installationId: string, accountId: string) {
-  if (!pendingTransfer) {
+  const transferId: unknown = window.history.state?.[transferHistoryKey]
+  if (!validTransferId(transferId)) {
     try {
       removeExpiredTransfers()
     }
@@ -66,46 +108,64 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
   }
 
   removeExpiredTransfers()
-  const key = `${transferPrefix}${pendingTransfer}`
+  const scope = { installationId, accountId }
+  const key = transferPrefix + workspaceDraftStorageScope(scope) + transferId
   const raw = localStorage.getItem(key)
-  if (!raw)
-    return
-  const batch = JSON.parse(raw)
-  if (batch.id !== installationId || batch.accountId !== accountId || batch.origin !== beaconOrigin || batch.expiresAt <= Date.now()) {
+  if (raw) {
+    const batch = JSON.parse(raw)
+    if (batch.id === installationId && batch.accountId === accountId && batch.origin === beaconOrigin && batch.expiresAt > Date.now()) {
+      const fields = draftEntries(batch.drafts, installationId, accountId)
+      const timestamps = draftTimestamps(batch.timestamps, fields)
+      const drafts = new Map<string, { text: string | null, plan: string | null, updatedAt?: number }>()
+      for (const [field, value] of fields) {
+        const plan = field.endsWith(':plan')
+        const key = plan ? field.slice(0, -5) : field
+        const draft = drafts.get(key) ?? { text: null, plan: null, updatedAt: timestamps.get(key) }
+        draft[plan ? 'plan' : 'text'] = value
+        drafts.set(key, draft)
+      }
+
+      if (!importWorkspaceDrafts(scope, drafts))
+        throw new Error('Unable to persist transferred drafts')
+      if (window.location.pathname === '/chats' && validConversationText(batch.conversationText))
+        transferredConversation = { installationId, accountId, text: batch.conversationText }
+    }
+
     localStorage.removeItem(key)
-    pendingTransfer = ''
-    return
   }
 
-  const entries = draftEntries(batch.drafts, installationId)
-  const existingDrafts = new Set(entries.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key)
-    .filter(key => sessionStorage.getItem(key) !== null || sessionStorage.getItem(`${key}:plan`) !== null))
-  for (const [key, value] of entries) {
-    // Text and Plan belong together. Empty text is a newer deliberate clear,
-    // including legacy drafts whose absent Plan field means ordinary execution.
-    const draftKey = key.endsWith(':plan') ? key.slice(0, -5) : key
-    if (!existingDrafts.has(draftKey))
-      sessionStorage.setItem(key, value)
-  }
-
-  localStorage.removeItem(key)
-  pendingTransfer = ''
+  window.history.replaceState({ ...window.history.state, [transferHistoryKey]: undefined }, '')
 }
 
 // Transfer only this installation's drafts, directly between browser frames.
 // The central server never stores or receives their contents.
-export async function transferInstallationDrafts(id: string, slug: string, accountId: string) {
-  if (!installationSubdomains || !centralAccount)
+export async function transferInstallationDrafts(
+  id: string,
+  slug: string,
+  accountId: string,
+  { conversationText }: { conversationText?: string } = {},
+) {
+  if (!installationSubdomains || !centralAccount || !accountId)
     return
   const drafts: Record<string, string> = {}
-  const prefix = `cairn-chat-draft:${id}:`
+  const prefix = workspaceDraftPrefix({ installationId: id, accountId })
   for (let i = 0; i < sessionStorage.length; i++) {
     const key = sessionStorage.key(i)
-    if (key?.startsWith(prefix))
+    if (!key || (!key.endsWith(':plan') && sessionStorage.getItem(`${key}:plan`) === null))
+      continue
+    if (key.startsWith(prefix))
       drafts[key] = sessionStorage.getItem(key) || ''
   }
 
-  if (!Object.values(drafts).some(Boolean))
+  const scopedDraftKeys = new Set(Object.keys(drafts).map(key => key.replace(/:plan$/, '')))
+  const timestamps: Record<string, number> = {}
+  for (const key of scopedDraftKeys) {
+    const timestamp = workspaceSessionDraftTimestamp(key)
+    if (timestamp !== undefined)
+      timestamps[key] = timestamp
+  }
+
+  if (!conversationText && !Object.values(drafts).some(Boolean))
     return
 
   const transferId = crypto.randomUUID()
@@ -134,6 +194,8 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
           id,
           accountId,
           drafts,
+          timestamps,
+          conversationText,
         }, target.origin)
       }
 
@@ -145,6 +207,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
     window.addEventListener('message', receive)
     document.body.append(frame)
   })
+
   return transferId
 }
 
@@ -152,7 +215,7 @@ export async function receiveInstallationDrafts(slug: string) {
   const transferId = new URL(window.location.href).searchParams.get(transferParameter)
   if (!validTransferId(transferId))
     return
-  const response = await fetch('/api/account/session', { credentials: 'same-origin' })
+  const response = await beaconAccountFetch('/api/account/session', { credentials: 'same-origin' })
   if (!response.ok)
     return
   const session = await response.json()
@@ -168,14 +231,20 @@ export async function receiveInstallationDrafts(slug: string) {
       return
     let ok = false
     try {
-      draftEntries(data.drafts, installation.id)
+      const fields = draftEntries(data.drafts, installation.id, session.account.id)
+      draftTimestamps(data.timestamps, fields)
+      if (data.conversationText !== undefined && !validConversationText(data.conversationText))
+        throw new Error('Invalid conversation text transfer')
+
       removeExpiredTransfers()
-      localStorage.setItem(`${transferPrefix}${transferId}`, JSON.stringify({
+      localStorage.setItem(transferPrefix + workspaceDraftStorageScope({ installationId: installation.id, accountId: session.account.id }) + transferId, JSON.stringify({
         id: installation.id,
         accountId: session.account.id,
         origin: beaconOrigin,
         expiresAt: Date.now() + transferLifetime,
         drafts: data.drafts,
+        timestamps: data.timestamps,
+        conversationText: data.conversationText,
       }))
       ok = true
     }

@@ -45,12 +45,19 @@ concurrency. Monitor disk space and memory under real work. Rerunning the
 installer regenerates its Compose defaults; reapply reviewed budgets afterwards.
 
 The installation host needs Linux x86-64, systemd, Docker Engine/Compose,
-Python 3, curl, working `/dev/kvm`, `/dev/net/tun`, `ublk_drv` with
-`/dev/ublk-control` and io_uring enabled, and at least
+Python 3, curl, working `/dev/kvm`, `/dev/net/tun`, io_uring enabled, and at least
 16 GiB free **in addition to** Postgres and conversation disks. See
 [installation prerequisites](INSTALLATION.md). KVM is for the installation,
 not the beacon process. Do not give the beacon container privileged mode,
 KVM, the Docker socket or installation volumes.
+
+## Optional Beacon Live
+
+[Live setup](LIVE.md#beacon-operator-setup) covers the dedicated site,
+isolated media relay, private endpoint and three Beacon settings. Configure
+these centrally. Keep both Live listeners separate from the Beacon web origin
+and its database network. The public listener serves untrusted application
+content under a distinct registrable domain.
 
 ## DNS and TLS
 
@@ -358,8 +365,7 @@ complete one-command installer on this same host within ten minutes. It creates
 `cairn-installation-update.timer`. No installation service publishes a host port;
 the manager and runner communicate over their private Compose network.
 Conversation working disks remain local to their execution node. See
-[local conversation disks](INSTALLATION.md#local-conversation-disks) before
-upgrading an older installation that used S3.
+[local conversation disks](INSTALLATION.md#local-conversation-disks).
 
 The host **and its containers** must resolve and reach `https://cairn.build:443`
 via the server's public address and TLS proxy, even though beacon is on the
@@ -536,6 +542,11 @@ MCP endpoints, push service worker and installation enrollment remain canonical.
 The proxy must preserve Host. Unknown or unclaimed installation hostnames return
 404; malformed hosts return 421. Session deadlines and identity proofs are
 preserved when cookies migrate to the shared domain.
+
+Owners can now choose a label in **Settings → Installation**. No per-installation
+DNS change is required. Before adding a service hostname, check the permanent
+[`installation_slugs` registry](BEACON.md#installation-subdomains) and reserve
+the label in Beacon. Keep all wildcard hosts under Beacon’s control.
 
 To roll back routing, remove the overlay or set the flag to `false` and deploy.
 Keep wildcard DNS/TLS and the proxy hostname route temporarily so existing child

@@ -189,12 +189,7 @@ fun connectionFix(connection: Mcp): McpFix? {
         if (connection.auth == "bearer") return McpFix.REPLACE_TOKEN
         if (connection.auth == "none") return McpFix.CHOOSE_SIGN_IN
     }
-    if (
-        connection.auth == "oauth" &&
-            (connection.signedIn == false ||
-                (connection.signedIn == null && connection.state != "connected"))
-    )
-        return McpFix.SIGN_IN
+    if (connection.auth == "oauth" && !connection.signedIn) return McpFix.SIGN_IN
     if (health !in setOf(McpHealth.SIGN_IN, McpHealth.CREDENTIALS)) return null
     return when {
         connection.auth == "oauth" -> McpFix.SIGN_IN
@@ -226,7 +221,6 @@ fun accountState(connection: Mcp): String =
             if (connection.signedIn == true) "Le fournisseur demande de se reconnecter."
             else "Connexion requise."
         connection.signedIn == false -> "Pas encore connecté."
-        connection.signedIn == null -> "Testez la connexion pour la vérifier."
         connection.state == "error" -> "Connecté, mais le dernier test a échoué."
         else -> "Connecté. Testez pour vérifier la connexion."
     }

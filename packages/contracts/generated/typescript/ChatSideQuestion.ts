@@ -5,7 +5,6 @@ import type { SideQuestionStatus } from './SideQuestionStatus'
 export interface ChatSideQuestion {
   id: string
   chatId: string
-  runId: string
   text: string
   /**
    * The passage of a reply the question is about.

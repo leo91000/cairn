@@ -69,7 +69,6 @@ impl Fixture {
         s.store
             .put_node_fixture(json!({
                 "id": LOCAL_NODE_ID,
-                "exclusiveReservations": true,
                 "limits": { "memoryMiB": 4096 },
             }))
             .await
@@ -108,8 +107,8 @@ impl Fixture {
             .chat_tick(&HashSet::from([self.run.clone()]))
             .await
             .unwrap();
-        let run = self.s.chat_detail(text(&chat, "id")).await.unwrap()["run"].clone();
-        let run_id = text(&run, "id").to_owned();
+        let run = self.s.chat_detail(text(&chat, "id")).await.unwrap()["execution"].clone();
+        let run_id = text(&run, "chatId").to_owned();
         self.s
             .store
             .change_run(
@@ -297,6 +296,66 @@ async fn access_revocation_releases_but_never_grants_another_agent_permission() 
 }
 
 #[tokio::test]
+async fn revoking_a_requesters_delegation_releases_an_exclusive_descendant() {
+    let f = Fixture::new().await;
+    f.s.agent_fixture(json!({"access":{"delegation":true}}), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
+    let requester =
+        f.s.agent_fixture(
+            json!({
+                "name":"Root", "access":{"delegation":true}, "exclusiveNodes":[LOCAL_NODE_ID],
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let root_id = text(&requester, "id");
+    let root = f.s.chat_create(json!({"agentId":root_id})).await.unwrap();
+    let middle = f.s.chat_create(json!({})).await.unwrap();
+    let ids = [
+        text(&root, "id").to_owned(),
+        text(&middle, "id").to_owned(),
+        f.run.clone(),
+    ];
+    f.s.store
+        .transaction(move |db| {
+            for pair in ids.windows(2) {
+                db.save_lineage(
+                    &pair[1],
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: pair[0].clone(),
+                        request_id: None,
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let grant = exclusive::acquire(&f.s, &f.token, &request())
+        .await
+        .unwrap();
+    assert_eq!(grant["state"], "acquired");
+    f.s.agent_fixture(json!({"access":{"delegation":false}}), Some(root_id))
+        .await
+        .unwrap();
+    let id = text(&grant, "id");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = f.s.store.exclusive_reservation(id).await.unwrap().unwrap();
+            if record.state == cairn_contracts::ExclusiveState::Released {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.remote.lock().await["reservation"].is_null());
+}
+
+#[tokio::test]
 async fn another_run_cannot_release_and_the_next_request_waits_in_order() {
     let f = Fixture::new().await;
     let acquired = exclusive::acquire(&f.s, &f.token, &request())
@@ -407,9 +466,6 @@ async fn native_reservations_use_the_same_authorization_queue_and_revocation() {
             .await
             .unwrap()
             .unwrap();
-    let mut local = node.clone();
-    local["exclusiveReservations"] = false.into();
-    f.s.store.put_node_fixture(local).await.unwrap();
     node["id"] = NATIVE_NODE_ID.into();
     node["local"] = false.into();
     node["capabilities"] = json!({ "backend": "native" });

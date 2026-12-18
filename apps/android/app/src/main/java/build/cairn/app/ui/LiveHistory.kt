@@ -245,17 +245,17 @@ internal class TimelineKeys {
     private fun regroup(entries: List<TimelineEntry>): List<TimelineEntry> {
         val result = mutableListOf<TimelineEntry>()
         val nextPositions = mutableMapOf<Long, Int>()
-        val activity = mutableListOf<RunEvent>()
+        val activity = mutableListOf<ChatEvent>()
         val sources = mutableMapOf<Long, List<Long>>()
         val notices = mutableMapOf<Long, build.cairn.app.data.TimelineNotice>()
-        fun identities(event: RunEvent) = sources[event.id] ?: listOf(event.id)
-        fun previous(event: RunEvent) = identities(event).firstNotNullOfOrNull(fullPositions::get)
+        fun identities(event: ChatEvent) = sources[event.id] ?: listOf(event.id)
+        fun previous(event: ChatEvent) = identities(event).firstNotNullOfOrNull(fullPositions::get)
         fun flush() {
             if (activity.isEmpty()) return
             // Older starts may move the oldest tool around a notice; anchor from the end.
             val anchor = activity.indexOfLast { previous(it) != null }
             val offset = if (anchor < 0) 0 else checkNotNull(previous(activity[anchor])) - anchor
-            var group = mutableListOf<RunEvent>()
+            var group = mutableListOf<ChatEvent>()
             var previousWindow: Int? = null
             fun append() {
                 if (group.isEmpty()) return
@@ -301,7 +301,7 @@ internal class TimelineKeys {
         return result
     }
 
-    private fun TimelineEntry.sources(event: RunEvent): List<Long> =
+    private fun TimelineEntry.sources(event: ChatEvent): List<Long> =
         sourceIds[event.id] ?: listOf(event.id)
 }
 

@@ -35,7 +35,6 @@ export interface ExecutionNode {
   nativeModeObserved?: NativeModeObserved | null
   nativeModeProposal?: NativeModeProposal | null
   nativeModeStatus?: string | null
-  exclusiveReservations: boolean
   exclusiveReservation: ExclusiveReservation | null
   exclusiveAgents: Array<string>
   usage?: NodeUsage | null
@@ -53,7 +52,6 @@ export interface ExecutionNode {
   createdAt: number
   storage: NodeStoragePolicy
   retainedRuns?: Array<string> | null
-  diskGrowthProtocol?: number | null
   diskCapacity?: NodeDiskObservation | null
   occupiedSlots: number
   availableSlots: number

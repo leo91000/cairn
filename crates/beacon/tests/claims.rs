@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::Fixture;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -42,29 +44,19 @@ async fn claim_codes_require_a_session_and_csrf_and_expire_without_claiming() {
         .unwrap()
         .to_owned();
     let session: Value = response.json().await.unwrap();
-    assert_eq!(
-        app.client
-            .post(&endpoint)
-            .header("cookie", &cookie)
-            .header("origin", &app.url)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        app.client
-            .post(&endpoint)
-            .header("cookie", &cookie)
-            .header("origin", "https://foreign.test")
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    app.client
+        .post(&endpoint)
+        .header("cookie", &cookie)
+        .header("origin", &app.url)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    app.client
+        .post(&endpoint)
+        .header("cookie", &cookie)
+        .header("origin", "https://foreign.test")
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     let issue_code = || {
         app.client
             .post(&endpoint)
@@ -72,7 +64,7 @@ async fn claim_codes_require_a_session_and_csrf_and_expire_without_claiming() {
             .header("origin", &app.url)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
     };
-    let code: Value = issue_code().send().await.unwrap().json().await.unwrap();
+    let code: Value = issue_code().response_json().await;
     // Advance expiry, matching the existing account tests' clock fixture.
     query("UPDATE installation_claim_codes SET expires_at = now() - interval '1 second'")
         .execute(&app.pool)
@@ -87,19 +79,11 @@ async fn claim_codes_require_a_session_and_csrf_and_expire_without_claiming() {
                 "protocol": protocol,
             }))
     };
-    assert_eq!(
-        claim(&code, cairn_protocol::PROTOCOL_VERSION)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let code: Value = issue_code().send().await.unwrap().json().await.unwrap();
-    assert_eq!(
-        claim(&code, 999).send().await.unwrap().status(),
-        StatusCode::CONFLICT
-    );
+    claim(&code, cairn_protocol::PROTOCOL_VERSION)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    let code: Value = issue_code().response_json().await;
+    claim(&code, 999).expect_status(StatusCode::CONFLICT).await;
     // Incompatible claims leave the code available; racing valid claims have one winner.
     let (first, second) = tokio::join!(
         claim(&code, cairn_protocol::PROTOCOL_VERSION).send(),
@@ -114,8 +98,7 @@ async fn claim_codes_require_a_session_and_csrf_and_expire_without_claiming() {
 #[tokio::test]
 async fn relay_requires_the_installation_credential_even_with_an_identity_header() {
     let app = Fixture::new().await;
-    let response = app
-        .client
+    app.client
         .get(format!("{}/api/relay/unknown/connect", app.url))
         .header("connection", "upgrade")
         .header("upgrade", "websocket")
@@ -123,9 +106,7 @@ async fn relay_requires_the_installation_credential_even_with_an_identity_header
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .header("authorization", "Bearer fixture-invalid")
         .header("x-cairn-role", "owner")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     app.close().await;
 }

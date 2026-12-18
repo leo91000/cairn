@@ -58,26 +58,23 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 39. Existing installations can upgrade from
-schema 37 or 38. The schema-39 migration converts missions to Clock rules, links
-their runs to conversations and retains waits, history and personal activity.
+New installations create schema 44. An existing database on schema 39, 40, 41,
+42 or 43 upgrades to schema 44 in a single transaction. Schema 44 only adds the
+index that reads a subagent's steps apart from its parent's history. The upgrade
+retains conversations, existing rule versions and delivered question text. Before
+updating, stop the manager and keep a consistent database/WAL backup together
+with its installation identity, configuration, data roots and node state.
+Restore that backup with the manager of its schema version to roll back.
 
-For a schema-37 source, start a compatible manager that completed
-[local-disk retirement](migrations/0033-local-conversation-disks.md).
-Let that manager clean up abandoned backend conversion copies before stopping
-it. When present, `backend-migration-staging` in the manager data directory must
-be empty. The intermediate schema-38 step drops retired remote-disk
-coordination tables while retaining working files and the local retirement queue.
-For schemas 11–36, use a compatible schema-37 release such as Cairn v0.80.0
-and verify a successful start before attempting the schema-39 upgrade. Use
-the documented upgrade path for installations older than schema 11.
+Update Android to the app from the same release before opening the node
+inventory against the updated manager. Earlier apps require a protocol field
+that the manager no longer sends in native disk observations.
 
-Before the upgrade, stop the manager and retain a consistent database/WAL
-backup. Preserve the installation identity, configuration, data roots and
-node state. Before an S3-era upgrade, save working files that depend on remote
-storage and retain the corresponding bucket for rollback. Run matching manager,
-runner, node and guest versions. To roll back from schema 39, restore the
-corresponding pre-upgrade backup with its compatible manager.
+If native hosts already loaded the combined-tool-bundle supervisor, rerun their
+install commands against the restored manager and restart each idle
+`cairn-native-node` service. The supervisor must match the release layout
+served by the restored manager. Check that the nodes report that manager's
+runtime before admitting work.
 
 Beacon has its own Postgres migration ledger. The installation schema upgrade
 leaves Beacon data intact. Validate ledger compatibility before promotion.
@@ -95,13 +92,6 @@ remain necessary; historical production shapes also need this private check.
    coordinated stopped-manager backup that preserves the database and its WAL.
    Copying only a live `manager.db` file is not a consistent backup. Record its
    schema version and checksum. Keep directories owner-only and files private.
-   For schema 37, verify `backend-migration-staging` on the stopped manager's
-   data volume before rehearsing the database copy. Record its aggregate state
-   as absent or as a real, empty directory. If a real staging directory contains
-   abandoned copies, let the schema-37 manager finish cleaning it up. A symlink,
-   non-directory entry or unreadable staging path requires the operator to repair
-   the path or its permissions. Verify the staging state with the manager stopped
-   before retrying the upgrade.
 2. Make a separate writable rehearsal copy containing `manager.db`. Never pass
    the live installation directory or the untouched source backup to the helper.
    Keep all database copies on the installation host; do not upload them to CI,
@@ -120,9 +110,9 @@ remain necessary; historical production shapes also need this private check.
    This operation writes the supplied copy. It requires an existing `manager.db`
    and opens the Store without configuration loading, Service, Vault or credential
    refresh. It does not start a manager or verify application readiness.
-4. Require `versionBefore: 37` or `38` to match the source, `versionAfter: 39`,
+4. Require the source's `versionBefore` (39, 40, 41, 42 or 43), `versionAfter: 44`,
    `quickCheck: "ok"` and `foreignKeyCheck: "ok"`. Reopen the copy to confirm
-   schema 39 and verify the untouched source checksum. Retain only aggregate
+   schema 44 and verify the untouched source checksum. Retain only aggregate
    verdicts and source and artifact identities in public evidence. Keep database
    contents, credentials and private paths out of published logs.
    A failure blocks the tag: preserve the private copies and repair the migration.
@@ -159,7 +149,7 @@ L’effacement de Beacon est une opération distincte ; cette procédure ne l’
 
 The installation timer polls `/install/release` every five minutes. It downloads
 the approved image, acquires a deployment lease, then replaces manager and runner
-while preserving their data and any legacy Garage service. An installation can appear **Offline**
+while preserving their data. An installation can appear **Offline**
 during replacement. The manager has a 300-second stop grace period so it can
 save checkpoints; the runner has a separate 60-second stop grace period, followed
 by startup/readiness checks. These delays are separate from the polling interval.
@@ -194,9 +184,7 @@ copies have been removed. No data restore point is provided by the release syste
 If a rollout fails, stop further releases and inspect the updater state before
 intervening. Record the current and previous immutable image pairs. Use a forward fix or an explicitly validated compatible recovery image; automatic update retries retain
 the candidate image instead of starting an older binary against current data. Preserve the active installation directory, private
-identity and Beacon database while investigating. Keep any legacy Garage data
-and bucket until rollback is no longer needed; see
-[local conversation disks](INSTALLATION.md#local-conversation-disks).
+identity and Beacon database while investigating.
 
 ## Configuration reference
 

@@ -21,12 +21,12 @@ data class TimelinePreview(
 @Serializable
 data class Snapshot(
     val attempt: Long,
+    val chatId: String,
     val content: TimelineContent,
     val createdAt: Long,
     val id: String,
     val position: Long,
     val revision: Long,
-    val runId: String,
     val source: Long,
     val turn: Long,
     val updatedAt: Long,

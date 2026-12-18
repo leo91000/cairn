@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -51,13 +53,7 @@ abstract class BackgroundWaitCases {
     fun rejectedQuotaSwitchRemainsVisibleAfterOptionsRefresh() =
         conversation("running", quota = true, codingAgentChoices = true, rejectSwitch = true) { _, _
             ->
-            compose.waitUntil(5000) {
-                compose
-                    .onAllNodesWithText("Continuer avec Codex")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Continuer avec Codex").performScrollTo().performClick()
+            clickQuotaAction("Continuer avec Codex")
             // The changed label proves the options response after the POST was rendered.
             compose.waitUntil(5000) {
                 compose
@@ -114,30 +110,24 @@ abstract class BackgroundWaitCases {
             }
             compose.onNodeWithText("Continuer avec Codex").performScrollTo().assertIsDisplayed()
             capture("quota-switch-android")
-            compose.onNodeWithText("Continuer avec Codex").performClick()
+            clickQuotaAction("Continuer avec Codex")
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
             }
                 .first { it.method == "POST" && it.path?.endsWith("/coding-agent") == true }
             val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
             assertTrue(body["provider"] == JsonPrimitive("codex"))
-            assertTrue(body["runId"] == JsonPrimitive(SAVED_RUN_ID))
+            assertFalse("runId" in body)
             assertTrue(body["turnId"] == JsonPrimitive("quota-turn"))
             assertTrue(body["requestId"]!!.jsonPrimitive.content.isNotBlank())
-            compose.waitUntil(5000) {
-                compose
-                    .onAllNodes(hasText("Annuler le changement") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Annuler le changement").performScrollTo().performClick()
+            clickQuotaAction("Annuler le changement")
             compose.waitUntil(5000) {
                 compose
                     .onAllNodes(hasText("Continuer avec Codex") and isEnabled())
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose.onNodeWithText("Claude Code").assertIsSelected()
             compose.onNodeWithText("Codex").assertIsNotSelected()
         }
@@ -181,26 +171,26 @@ abstract class BackgroundWaitCases {
             history = { _, now ->
                 quotaEvents(now) +
                     listOf(
-                        RunEvent(
+                        ChatEvent(
                             id = 7,
                             createdAt = now,
                             type = "turn.started",
                             text = "",
-                            runId = SAVED_RUN_ID,
+                            chatId = SAVED_CHAT_ID,
                         ),
-                        RunEvent(
+                        ChatEvent(
                             id = 8,
                             createdAt = now,
                             type = "turn.completed",
                             text = "",
-                            runId = SAVED_RUN_ID,
+                            chatId = SAVED_CHAT_ID,
                         ),
-                        RunEvent(
+                        ChatEvent(
                             id = 9,
                             createdAt = now,
                             type = "status",
                             text = "succeeded",
-                            runId = SAVED_RUN_ID,
+                            chatId = SAVED_CHAT_ID,
                         ),
                     )
             },
@@ -321,17 +311,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithContentDescription("Masquer l’erreur").assertDoesNotExist()
             compose.onNodeWithText("L’agent a rencontré une erreur").assertDoesNotExist()
             compose.onNodeWithText("Exécution en échec").assertDoesNotExist()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Reprendre la conversation") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose
-                .onNodeWithText("Reprendre la conversation")
-                .performScrollTo()
-                .assertIsDisplayed()
-                .performClick()
+            clickQuotaAction("Reprendre la conversation")
             val effects = mutableListOf<String>()
             var resumeBody: JsonObject? = null
             compose.waitUntil(10000) {
@@ -367,10 +347,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 resumeBody!!["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(
-                SAVED_RUN_ID,
-                resumeBody!!["runId"]!!.jsonPrimitive.content,
-            )
+            assertFalse("runId" in resumeBody!!)
             org.junit.Assert.assertEquals(
                 "quota-turn",
                 resumeBody!!["turnId"]!!.jsonPrimitive.content,
@@ -381,10 +358,13 @@ abstract class BackgroundWaitCases {
     fun savedCodexQuotaResumeSubmitsChangedModelDefaultEffort() =
         conversation("failed", quota = true, resumeChangedModel = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
+            compose
+                .onNodeWithText("Reprenez avec un autre compte Codex si disponible.")
+                .assertExists()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("GPT-6 Sol").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(hasText("Modèle de la conversation") and isSelectable())
                 .assertIsSelected()
@@ -392,7 +372,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("GPT-6 Luna").performScrollTo().performClick()
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Faible"))
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -407,7 +387,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals(
                 "gpt-6-luna",
@@ -430,10 +410,10 @@ abstract class BackgroundWaitCases {
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Sonnet").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose.onNodeWithText("OpenCode Zen · Crédits").performScrollTo().performClick()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -448,7 +428,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals(
                 "opencode/ling-3.1-flash-free",
@@ -474,14 +454,14 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             val pinnedRoute = compose.onNode(hasText("OpenCode Zen · Crédits") and hasClickAction())
             pinnedRoute.assertIsSelected()
             val automaticRoute = compose.onNode(hasText("Auto") and hasClickAction())
             automaticRoute.performClick()
             automaticRoute.assertIsSelected()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -496,7 +476,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals(
                 "auto/sonnet",
@@ -517,7 +497,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -532,7 +512,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
@@ -555,7 +535,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             val inheritedEffort = compose.onNodeWithTag("reasoning-default")
             inheritedEffort.assertIsSelected()
             inheritedEffort.assert(hasText("Par défaut · Moyen", substring = true))
@@ -564,7 +544,7 @@ abstract class BackgroundWaitCases {
                 .performClick()
             inheritedEffort.assertIsSelected()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -579,7 +559,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             val selection = body["selection"]!!.jsonObject
             org.junit.Assert.assertEquals("gpt-6-sol", selection["model"]!!.jsonPrimitive.content)
@@ -603,7 +583,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(
                     hasText("GPT-6 Sol", substring = false) and
@@ -620,7 +600,7 @@ abstract class BackgroundWaitCases {
                 .performClick()
             defaultEffort.assertIsSelected()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -635,7 +615,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             val selection = body["selection"]!!.jsonObject
             org.junit.Assert.assertEquals("gpt-6-sol", selection["model"]!!.jsonPrimitive.content)
@@ -656,7 +636,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(
                     hasText("GPT-6 Sol", substring = false) and
@@ -672,7 +652,7 @@ abstract class BackgroundWaitCases {
             }
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Faible"))
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -687,7 +667,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals(
                 "gpt-6-sol",
@@ -712,7 +692,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(
                     hasText("GPT-6 Sol", substring = false) and
@@ -727,7 +707,7 @@ abstract class BackgroundWaitCases {
                 .performScrollTo()
                 .performClick()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -742,7 +722,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
@@ -751,7 +731,7 @@ abstract class BackgroundWaitCases {
     fun prelaunchQuotaFailureUsesOrdinaryResumeWithoutSavedSelection() =
         conversation("failed", quota = true, resumePrelaunch = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -766,7 +746,7 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 body["chatId"]!!.jsonPrimitive.content,
             )
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
@@ -775,7 +755,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexResumeKeepsUntouchedBlankModelWhenNothingChanges() =
         conversation("failed", quota = true, resumeBlankModelNoChange = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -786,7 +766,7 @@ abstract class BackgroundWaitCases {
                             true
                 }
             val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(SAVED_RUN_ID, body["runId"]!!.jsonPrimitive.content)
+            assertFalse("runId" in body)
             org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
@@ -803,7 +783,7 @@ abstract class BackgroundWaitCases {
                 .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
                 .performClick()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -836,7 +816,7 @@ abstract class BackgroundWaitCases {
             }
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Élevé"))
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -853,6 +833,15 @@ abstract class BackgroundWaitCases {
             org.junit.Assert.assertEquals("high", selection["reasoning"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("standard", selection["speed"]!!.jsonPrimitive.content)
         }
+
+    private fun clickQuotaAction(label: String) {
+        // The quota card can render while installation startup still disables its actions.
+        val enabledAction = hasText(label) and isEnabled()
+        compose.waitUntil(10000) {
+            compose.onAllNodes(enabledAction).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(enabledAction).performScrollTo().assertIsDisplayed().performClick()
+    }
 
     private fun openResumeModelPicker() {
         // The quota card can render while installation startup still disables the picker.
@@ -956,7 +945,7 @@ abstract class BackgroundWaitCases {
                 )
                 .assertExists()
             compose.onNodeWithTag("chat-wait").assertIsDisplayed()
-            compose.onNodeWithText("Attente de la fin d’une autre exécution").assertIsDisplayed()
+            compose.onNodeWithText("Attente de la fin d’une tâche déléguée").assertIsDisplayed()
             compose.onNodeWithText("7 min max").assertIsDisplayed()
             compose.onAllNodesWithTag("agent-working").assertCountEquals(0)
             compose.onAllNodesWithTag("agent-waiting").assertCountEquals(0)
@@ -979,7 +968,7 @@ abstract class BackgroundWaitCases {
             reason = reason,
             history = { wakeup, now ->
                 fun message(id: Long, text: String) =
-                    RunEvent(
+                    ChatEvent(
                         id = id,
                         createdAt = now - 20_000 + id,
                         type = "item.completed",
@@ -997,7 +986,7 @@ abstract class BackgroundWaitCases {
                             ),
                     )
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = now - 30_000,
                         type = "turn.started",
@@ -1005,7 +994,7 @@ abstract class BackgroundWaitCases {
                         payload = kotlinx.serialization.json.JsonObject(emptyMap()),
                     ),
                     message(2, "Lot poussé dans la PR."),
-                    RunEvent(
+                    ChatEvent(
                         id = 3,
                         createdAt = now - 15_000,
                         type = "chat.wait",
@@ -1015,7 +1004,7 @@ abstract class BackgroundWaitCases {
                                 wireJson.encodeToJsonElement(wakeup!!).jsonObject
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 4,
                         createdAt = now - 10_000,
                         type = if (lateStart) "turn.started" else "diagnostic",
@@ -1023,7 +1012,7 @@ abstract class BackgroundWaitCases {
                         payload = kotlinx.serialization.json.JsonObject(emptyMap()),
                     ),
                     message(5, "CI en cours, reprise programmée pour la vérifier."),
-                    RunEvent(
+                    ChatEvent(
                         id = 6,
                         createdAt = now - 5_000,
                         type = "turn.completed",
@@ -1062,6 +1051,94 @@ abstract class BackgroundWaitCases {
         compose.onNodeWithText("Voir plus").assertExists().performClick()
         compose.onNodeWithText("Voir moins").assertExists().performClick()
         compose.onNodeWithText("Voir plus").assertExists()
+    }
+
+    @Test
+    fun aTurnBlockingItsReadyWaitOffersAnExplicitResume() {
+        val wakeup = wakeupFixture("wait", "message", "Attendre la suite de tests", 60, 1, 60001)
+        fun resume(state: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 1,
+                requestedAt = null,
+                state = state,
+                wakeupId = "wait",
+            )
+        val requested = AtomicReference<String?>(null)
+        var recorded by mutableStateOf(ActivityWait(wakeup))
+        var live by
+            mutableStateOf(
+                LiveWait(wakeup, paused = false, resume = resume("waiting_for_turn")) {
+                    requested.set(it)
+                }
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides live) {
+                    // The conversation scrolls: a long explanation never hides the action.
+                    androidx.compose.foundation.layout.Column(
+                        Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+                    ) {
+                        WaitCard(recorded)
+                    }
+                }
+            }
+        }
+        // The turn may still end by itself: nothing to stop yet.
+        compose.onNodeWithText("Prêt à reprendre", substring = true).assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resume = resume("blocked")) }
+        compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        val resumeWait = live.resumeWait
+        compose.runOnIdle { live = live.copy(resumeWait = null) }
+        compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resumeWait = resumeWait) }
+        compose.onNodeWithTag("chat-wait-resume").performScrollTo().assertIsDisplayed()
+        capture("blocked-wait-android")
+        compose.onNodeWithTag("chat-wait-resume").performClick()
+        compose.runOnIdle { assertEquals("wait", requested.get()) }
+        compose.runOnIdle { live = live.copy(resume = resume("stopping")) }
+        compose.onNodeWithText("Arrêt du tour précédent pour reprendre").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(paused = true) }
+        compose.onNodeWithText("Reprise demandée").assertExists()
+        compose.onNodeWithText("Cairn conserve le résultat.", substring = true).assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        fun result(logTail: String? = null) = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            put("jobId", "target")
+            put(
+                "jobResult",
+                buildJsonObject {
+                    put("state", "finished")
+                    put(
+                        "receipt",
+                        buildJsonObject {
+                            put("exitCode", 0)
+                            put("elapsedMs", 2000)
+                            if (logTail != null) put("logTail", logTail)
+                        },
+                    )
+                },
+            )
+        }
+        val observed = wakeup.withWaitProgress(observation = result())
+        compose.runOnIdle {
+            recorded =
+                ActivityWait(
+                    wakeup,
+                    observation = result("Journal conservé"),
+                    observed = true,
+                    resumedAt = 60002,
+                )
+            live = live.copy(wakeup = observed, paused = true, resume = resume("environment_lost"))
+        }
+        compose.onNodeWithText("L’environnement précédent est indisponible").assertExists()
+        compose.onNodeWithText("Le travail de fond est terminé", substring = true).assertExists()
+        compose.onNodeWithText("Code 0", substring = true).assertExists()
+        compose.onNodeWithText("Journal conservé", substring = true).assertDoesNotExist()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 
     @Test
@@ -1163,22 +1240,22 @@ abstract class BackgroundWaitCases {
                 60000,
                 condition =
                     buildJsonObject {
-                        put("type", "run_finished")
-                        put("runId", "dependency")
+                        put("type", "task_finished")
+                        put("chatId", "dependency")
                     },
             )
         val observation = buildJsonObject {
             put("immediate", true)
             put("reason", "Revue terminée")
             put("state", "completed")
-            put("type", "run_finished")
-            put("runId", "dependency")
+            put("type", "task_finished")
+            put("chatId", "dependency")
             put("status", "succeeded")
         }
         val waits =
             fixtureEntries(
                     listOf(
-                        RunEvent(
+                        ChatEvent(
                             id = 1,
                             createdAt = 1,
                             type = "chat.wait",
@@ -1188,7 +1265,7 @@ abstract class BackgroundWaitCases {
                                     wireJson.encodeToJsonElement(wakeup).jsonObject
                                 ),
                         ),
-                        RunEvent(
+                        ChatEvent(
                             id = 2,
                             createdAt = 2,
                             type = "chat.wait_ready",
@@ -1210,7 +1287,7 @@ abstract class BackgroundWaitCases {
             .assertExists()
         compose.onNodeWithText("Le résultat était déjà disponible", substring = true).assertExists()
         compose.onNodeWithText("Revue terminée", substring = true).assertExists()
-        compose.onNodeWithText("L’exécution est terminée").assertExists()
+        compose.onNodeWithText("La tâche est terminée").assertExists()
     }
 
     private fun conversation(
@@ -1241,7 +1318,7 @@ abstract class BackgroundWaitCases {
         questions: List<ChatQuestion> = emptyList(),
         usableAgents: (() -> List<String>)? = null,
         reason: String = "Attendre la CI",
-        history: ((ChatWakeup?, Long) -> List<RunEvent>)? = null,
+        history: ((ChatWakeup?, Long) -> List<ChatEvent>)? = null,
         recoveryPending: Boolean = false,
         check: (MockWebServer, CairnViewModel) -> Unit,
     ) {
@@ -1267,10 +1344,9 @@ abstract class BackgroundWaitCases {
                     agentName = "Agent principal",
                     paused = paused,
                     questions = questions,
-                    runId = SAVED_RUN_ID,
-                    run =
-                        Run(
-                            id = SAVED_RUN_ID,
+                    execution =
+                        ConversationExecution(
+                            chatId = SAVED_CHAT_ID,
                             status = status,
                             executionBackend = if (recoveryPending) "firecracker" else null,
                             nativeCleanupPending = recoveryPending.takeIf { it },
@@ -1352,7 +1428,7 @@ abstract class BackgroundWaitCases {
                                                 else "",
                                         ),
                                     task =
-                                        build.cairn.contracts.RunTaskSnapshot(
+                                        build.cairn.contracts.ConversationTaskSnapshot(
                                             agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                             id = "00000000-0000-4000-8000-000000000003",
                                             name = "Fixture",
@@ -1368,7 +1444,6 @@ abstract class BackgroundWaitCases {
                                     else -> null
                                 },
                             error = if (quota && status == "failed") SPEND_LIMIT else null,
-                            taskId = "",
                         ),
                     wakeup =
                         if (sleeping || conditional)
@@ -1382,15 +1457,15 @@ abstract class BackgroundWaitCases {
                                 condition =
                                     if (conditional)
                                         buildJsonObject {
-                                            put("type", "run_finished")
-                                            put("runId", "other-run")
+                                            put("type", "task_finished")
+                                            put("chatId", "other-chat")
                                         }
                                     else null,
                             )
                         else null,
                 )
             val waiting =
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = now - 30_000,
                     type = "turn.waiting",
@@ -1431,8 +1506,8 @@ abstract class BackgroundWaitCases {
                                     wireJson.encodeToString(
                                         chat.copy(
                                             paused = true,
-                                            run =
-                                                chat.run?.copy(
+                                            execution =
+                                                chat.execution?.copy(
                                                     status = "cancelled",
                                                     recoveryPending = false,
                                                 ),
@@ -1465,7 +1540,7 @@ abstract class BackgroundWaitCases {
                                     return MockResponse()
                                         .setHeader("Content-Type", "application/json")
                                         .setBody(
-                                            """{"runId":"$SAVED_RUN_ID","turnId":"quota-turn","provider":"claude","choices":[]}"""
+                                            """{"turnId":"quota-turn","provider":"claude","choices":[]}"""
                                         )
                             }
                             if (request.method == "POST") switching = true
@@ -1478,14 +1553,14 @@ abstract class BackgroundWaitCases {
                                 .setBody(
                                     if (request.method == "POST") "{}"
                                     else
-                                        """{"runId":"$SAVED_RUN_ID","turnId":"quota-turn","provider":"claude","choices":[{"provider":"codex","label":"$label"}]$progress}"""
+                                        """{"turnId":"quota-turn","provider":"claude","choices":[{"provider":"codex","label":"$label"}]$progress}"""
                                 )
                         }
                         if (hasResumeSelection && path.endsWith("/coding-agent"))
                             return MockResponse()
                                 .setHeader("Content-Type", "application/json")
                                 .setBody(
-                                    """{"runId":"$SAVED_RUN_ID","turnId":"quota-turn","provider":"${if (resumeRouteSelection) "opencode" else "codex"}","choices":[]}"""
+                                    """{"turnId":"quota-turn","provider":"${if (resumeRouteSelection) "opencode" else "codex"}","choices":[]}"""
                                 )
 
                         if (
@@ -1562,6 +1637,7 @@ abstract class BackgroundWaitCases {
                                 "/api/installations/fixture/api/codex/models" ->
                                     wireJson.encodeToString(
                                         ModelCatalog(
+                                            connected = true,
                                             models =
                                                 listOf(
                                                     CodingAgentModel(
@@ -1616,6 +1692,7 @@ abstract class BackgroundWaitCases {
                                 "/api/installations/fixture/api/opencode/models" ->
                                     wireJson.encodeToString(
                                         ModelCatalog(
+                                            connected = true,
                                             models =
                                                 listOf(
                                                     CodingAgentModel(
@@ -1675,13 +1752,12 @@ abstract class BackgroundWaitCases {
                                             checkedAt = now,
                                         )
                                     )
-                                "/api/installations/fixture/api/runs/$SAVED_RUN_ID/resume" ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ResumeRunOutput(SAVED_RUN_ID)
-                                    )
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume" ->
                                     wireJson.encodeToString(
-                                        chat.run!!.copy(status = "queued", resumeAvailable = false)
+                                        chat.execution!!.copy(
+                                            status = "queued",
+                                            resumeAvailable = false,
+                                        )
                                     )
                                 else ->
                                     if (
@@ -1695,11 +1771,6 @@ abstract class BackgroundWaitCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -1739,7 +1810,6 @@ abstract class BackgroundWaitCases {
                                         else state,
                                         "6cc6efab-10af-54c7-a91b-dcff664166a1",
                                         openChat = {},
-                                        openRun = {},
                                         back = {},
                                     )
                                 }
@@ -1767,20 +1837,20 @@ abstract class BackgroundWaitCases {
 private const val SPEND_LIMIT =
     "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)"
 
-private fun quotaEvents(now: Long): List<RunEvent> {
+private fun quotaEvents(now: Long): List<ChatEvent> {
     fun event(
         id: Long,
         type: String,
         text: String = "",
         payload: Map<String, JsonElement>? = null,
     ) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = now - 30_000 + id * 1000,
             type = type,
             text = text,
             payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
-            runId = SAVED_RUN_ID,
+            chatId = SAVED_CHAT_ID,
         )
     fun message(id: Long, text: String) =
         event(
@@ -1861,4 +1931,4 @@ private class BackgroundWaitVault : SessionVault {
     override fun write(origin: String, cookie: String?) = Unit
 }
 
-private const val SAVED_RUN_ID = "123e4567-e89b-42d3-a456-426614174000"
+private const val SAVED_CHAT_ID = "6cc6efab-10af-54c7-a91b-dcff664166a1"

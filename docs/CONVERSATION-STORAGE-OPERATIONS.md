@@ -16,13 +16,10 @@ dedicated ext4 filesystem with project quotas, separate from controller metadata
 in `state/native/<run>/`. Each environment receives a non-reused project identity,
 a block limit and an inode limit based on the pool's actual geometry. No native
 block device, per-environment filesystem mount or application journal is created.
-The OS page cache is governed by the execution's memory cgroup. `memoryCacheMiB`
-remains a compatibility setting for legacy journals; it does not add a cache layer
-to the new directory/image paths.
+The OS page cache is governed by the execution's memory cgroup.
 
 VMs receive `data.ext4` directly through Firecracker's block interface. The image
-size bounds its filesystem capacity. The VMM uses asynchronous file IO and discard;
-there is no ublk or application journal between the VMM and the file. While a VMM
+size bounds its filesystem capacity. The VMM uses asynchronous file IO and discard. While a VMM
 can write, its full image capacity is reserved against the node budget and
 physical free-space admission. Sparse holes and guest discards reduce actual
 allocation but cannot make that writable capacity available to a second VMM.
@@ -67,7 +64,7 @@ teardown retains its leases and retries observably. A controller restart may
 reconcile reservations only after the old execution namespace has been fenced.
 
 Expiration/deletion removes the environment's directories, images, private Docker
-data, temporary paths, old owned attachments and technical execution records.
+data, temporary paths and technical execution records.
 Quota retirement persists its intent outside the data pool, waits for open-unlinked
 bytes/inodes to disappear, then clears its kernel limits. A stale ownership record
 cannot retire a replacement directory. Immutable retirement receipts and small
@@ -82,34 +79,6 @@ interrupted publication verifies the already-renamed data without overwriting it
 The pin is removed after publication or environment deletion. A committed marker
 wins over a leftover pin, preserving later user edits during cleanup.
 
-## Local format conversion
-
-Existing journal-backed environments use a compatibility reader during conversion.
-Their source remains intact until verified replacement data and a format marker
-are durable. Native conversion records a versioned proof of the replacement's
-filesystem/inode, contents, links, ownership/modes/timestamps and extended
-attributes. Replays validate that proof and quota ownership before publishing the
-format or deleting any surviving journal; missing or changed output keeps the
-journal intact. Obsolete unversioned verification markers fail explicitly without
-erasing either source. Native conversion copies files with ownership, links and xattrs,
-verifies them with a checksum pass and respects the destination quota. VM conversion
-exports the stopped logical disk, compares every byte and checks ext4 before
-publishing its direct image. Interrupted phases resume; a committed replacement
-wins over partly removed legacy files, whose cleanup is retried.
-
-Unknown formats, missing source data and mismatched ownership fail without making
-a new blank environment. Allow room for both the retained source and its temporary
-replacement. If space is insufficient, increase available capacity or expire the
-environment explicitly under its existing policy. No remote fetch is attempted.
-A recognized interrupted legacy resize restores its authoritative `resize-source`
-journal under ownership locks before conversion. Its partially resized raw image
-is never treated as retained data. Unknown or ambiguous resize states remain
-untouched and fail explicitly. Obsolete resize markers and source data are removed
-only after the new format is durably committed.
-
-A rollback to the old format needs an operator backup. This implementation's
-qualification does not authorize a production migration or deployment.
-
 ## Expiration, deletion and upgrades
 
 See [conversation retention](CONVERSATION-RETENTION.md) for inactivity expiration.
@@ -118,23 +87,7 @@ background. History, attachments and artifacts remain. Cleanup on an unavailable
 node retries; a revoked node's disk is forgotten. The next environment on the same
 node waits for the old writer to stop and its disk to be removed.
 
-Deleting a conversation remains irreversible and revokes its artifact links. Cairn
-removes the manager's conversation data and reachable node disks, but never deletes
-remote disk objects, including previously queued deletions. The publication,
-restore and remote collection workers no longer run.
-
-The [historical local-disk upgrade](migrations/0033-local-conversation-disks.md)
-expired S3-dependent environments and environments on already revoked nodes.
-It preserved never-published environments on non-revoked nodes and cancelled
-pending moves, recoveries and backend migrations. To upgrade an installation
-that still uses S3, boot a compatible schema-37 manager to complete that
-transition before installing schema 38. See the
-[data-preserving upgrade procedure](PRODUCTION-CAIRN.md#data-preserving-upgrades).
-
-The upgrade leaves the bucket, credentials, `storage-s3.json`, `STORAGE_S3_*` and
-Garage data untouched. Operators may remove them once no rollback is contemplated.
-A rollback requires an operator database backup taken **before** the upgrade and
-the matching bucket; the supervisor does not take that backup. Restored files only
-reach their last published generation. Continue to protect the application database
-and `DATA_DIR/mcp-encryption-key` separately. Agent and engine subprocesses continue
-to exclude `AWS_*`, `STORAGE_S3_*` and `ARCHIVE_*` variables.
+Deleting a conversation revokes its artifact links and removes the manager's
+conversation data and reachable node disks. Keep the installation, supervisors
+and execution controllers on the same release. Protect the manager database and
+`DATA_DIR/mcp-encryption-key` in operator backups.

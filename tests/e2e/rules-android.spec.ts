@@ -4,7 +4,7 @@ import process from 'node:process'
 import {
   expect,
   signIn,
-  test,
+  isolatedWorkspaceTest as test,
   workspacePath,
 } from './fixtures'
 import { createNativeAndroidDevice } from './native-android-device'
@@ -133,15 +133,32 @@ async function fill(label: string, value: string | (() => string)) {
   await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
 }
 
-async function finishStep() {
-  const document = await screen()
-  if (document.includes('content-desc="Close sheet"')) {
-    await scrollTo('Terminer cette étape')
-    return
+// Source can span many lines. Select the whole document and confirm it was
+// cleared before typing, so a failed selection never appends to a draft.
+async function editCode(source: string, valid = true) {
+  await scrollTo('Code JavaScript', true)
+  const focused = async () => nativeNodes(await screen()).find(node => node.attributes.class === 'android.widget.EditText' && node.attributes.focused === 'true')
+  await expect.poll(focused).toBeTruthy()
+  await expect.poll(async () => {
+    await adb('shell', 'input', 'keycombination', 'KEYCODE_CTRL_LEFT', 'KEYCODE_A')
+    await adb('shell', 'input', 'keyevent', 'KEYCODE_DEL')
+    return (await focused())?.attributes.text
+  }, { timeout: 10000 }).toBe('')
+  // A single burst of hundreds of adb key events can be truncated under load.
+  // Wait for each prefix to reach the focused field before sending more.
+  const chunkSize = 80
+  for (let start = 0; start < source.length; start += chunkSize) {
+    const chunk = source.slice(start, start + chunkSize)
+    await adb('shell', 'input', 'text', `'${chunk.replaceAll(' ', '%s')}'`)
+    await expect.poll(async () => (await focused())?.attributes.text).toBe(source.slice(0, start + chunkSize))
   }
 
-  // Back may already dismiss the sheet when the keyboard was not visible.
-  expect(document).toContain('text="Enregistrer"')
+  await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+  await expect.poll(async () => Boolean(positionIn(await screen(), 'Enregistrer')), { timeout: 12000 }).toBe(valid)
+}
+
+function program(agent: string, instance: string, name: string, steps: string) {
+  return `const agent="${agent}",id="${instance}";return rule({name:"${name}",executionAgentId:agent,trigger:plugin(id,"message"),limits:{triggeringsPerHour:1,conversationsPerHour:5},steps:[${steps}]})`
 }
 
 async function capture(file: string) {
@@ -176,12 +193,10 @@ test('native rules persist edits, integer waits and every creator control agains
   await page.getByText('Result', { exact: true }).click()
   await expect(page.locator('details[open] pre').filter({ hasText: 'Received: A real local rule execution' })).toBeVisible()
   await page.screenshot({ path: info.outputPath('web-history.png'), animations: 'disabled' })
-  await page.getByRole('button', { name: 'Flow', exact: true }).click()
+  await page.getByRole('button', { name: 'Code', exact: true }).click()
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Save version', exact: true })).toBeEnabled()
-  await page.getByRole('button', { name: 'Edit Acknowledge the message', exact: true }).click()
-  await expect(page.getByText('#support', { exact: true }).first()).toBeVisible()
-  await page.getByRole('textbox', { name: 'Rule name', exact: true }).scrollIntoViewIfNeeded()
+  await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveValue(/Acknowledge the message/)
   await page.screenshot({ path: info.outputPath('web-editor.png'), animations: 'disabled', fullPage: true })
   const port = new URL(workspace.url).port
   await adb('reverse', `tcp:${port}`, `tcp:${port}`)
@@ -195,7 +210,7 @@ test('native rules persist edits, integer waits and every creator control agains
   await tap('Recevoir un code')
   await fill('Code reçu par e-mail', () => workspace.emailProof().code)
   await tap('Se connecter')
-  await tap('Atelier')
+  await tap('Réglages')
   await tap('Règles')
   await expect.poll(async () => (await screen()).includes('Support messages')).toBe(true)
   await capture(info.outputPath('android-list.png'))
@@ -203,18 +218,15 @@ test('native rules persist edits, integer waits and every creator control agains
   await expect.poll(async () => Boolean(positionIn(await screen(), 'Modifier'))).toBe(true)
   await capture(info.outputPath('android-detail.png'))
   await tap('Modifier')
-  await fill('Nom de la règle', 'Support messages mobile')
-  await expect.poll(async () => Boolean(positionIn(await screen(), 'Enregistrer'))).toBe(true)
+  const source = program(fixture.agent.id, fixture.instanceId, 'Support messages mobile', 'storeValue("remember","sender",cel("author"))')
+  await editCode(source)
   await capture(info.outputPath('android-editor.png'))
-  await adb('shell', 'input', 'swipe', '360', '1000', '360', '600', '600')
-  await capture(info.outputPath('android-flow.png'))
-  await adb('shell', 'input', 'swipe', '360', '1000', '360', '300', '600')
-  await capture(info.outputPath('android-flow-lower.png'))
   await workspace.api(`/api/hook-rules/${rule.id}/enabled`, 'POST', { ruleId: rule.id, enabled: false })
   await workspace.api(`/api/hook-rules/${rule.id}/enabled`, 'POST', { ruleId: rule.id, enabled: true })
   await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.name).toBe('Support messages mobile')
+  expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.code).toBe(source)
   await scrollTo('Désactiver')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('disabled')
   await scrollTo('Réactiver')
@@ -244,47 +256,26 @@ test('native rules persist edits, integer waits and every creator control agains
     definition: {
       ...fixture.definition,
       name: 'Native wait',
-      steps: [
-        { type: 'action', id: 'pause', action: { type: 'wait', seconds: { type: 'literal', value: 600 } } },
-        {
-          type: 'action',
-          id: 'remember',
-          label: 'Syntaxe JSON',
-          action: {
-            type: 'storeValue',
-            scope: 'rule',
-            name: 'last',
-            value: { type: 'literal', value: 'done' },
-          },
-        },
-      ],
+      handler: { tools: [] },
+      code: 'await cairn.wait(600)',
+      steps: [],
     },
     enabled: false,
   })
   await scrollTo('Native wait')
   await scrollTo('Modifier')
-  await scrollTo('Attendre 10 min')
-  await scrollTo('600')
-  await fill('600', '900')
-  for (let step = 0; step < 2 && !(await screen()).includes('Enregistrer'); step++)
-    await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+  const waitSource = 'await cairn.wait(900); await cairn.storeValue("last","done")'
+  await editCode(waitSource)
   await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(2)
-  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.steps[0].action.seconds).toEqual({ type: 'literal', value: 900 })
+  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.code).toBe(waitSource)
   await scrollTo('Modifier')
-  await scrollTo('Syntaxe JSON')
-  await fill('Valeur à mémoriser', '{"count":')
-  await finishStep()
-  await expect.poll(async () => nativeNodes(await screen()).some(node => node.attributes.text === 'Enregistrer' && !node.enabled)).toBe(true)
+  await editCode('return rule({', false)
   expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(2)
-  await scrollTo('Syntaxe JSON')
-  // The exact invalid text must survive dismissing/reopening its native sheet.
-  await expect.poll(async () => nativeNodes(await screen()).some(node => node.attributes.class === 'android.widget.EditText' && node.attributes.text === '{"count":')).toBe(true)
-  await fill('Valeur à mémoriser', '{"count":2}')
-  await finishStep()
+  await editCode(waitSource.replace('"done"', '{count:2}'))
   await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(3)
-  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.steps[1].action.value).toEqual({ type: 'literal', value: { count: 2 } })
+  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.code).toBe(waitSource.replace('"done"', '{count:2}'))
   await expect.poll(async () => {
     const nodes = nativeNodes(await screen())
     return nodes.some(node => node.attributes.text === 'Native wait' && node.attributes.class === 'android.widget.TextView')
@@ -301,7 +292,7 @@ test('native rules persist edits, integer waits and every creator control agains
   await expect.poll(async () => (await screen()).includes('Received: A real local rule execution')).toBe(true)
   await capture(info.outputPath('android-history.png'))
 })
-test('a native member selects people and a channel through the execution agent', async ({ page, browser, workspace }, info) => {
+test('a native member codes a person condition and a channel through the execution agent', async ({ page, browser, workspace }, info) => {
   test.setTimeout(300000)
   expect((await adb('shell', 'getprop', 'ro.kernel.qemu')).trim()).toBe('1')
   expect(await adb('shell', 'wm', 'size')).toContain('720x1280')
@@ -375,22 +366,14 @@ test('a native member selects people and a channel through the execution agent',
     await expect.poll(() => workspace.emailProof().code).not.toBe(firstCode)
     await fill('Code reçu par e-mail', () => workspace.emailProof().code)
     await tap('Se connecter')
-    await tap('Atelier')
+    await tap('Réglages')
     await tap('Règles')
     await scrollTo('Member choices')
     await scrollTo('Modifier')
-    await scrollTo('Si / sinon')
-    await scrollTo('Choisir une personne…')
-    await expect.poll(async () => (await screen()).includes('Bob'), { timeout: 15000 }).toBe(true)
-    await capture(info.outputPath('android-member-people.png'))
-    await tap('Bob')
-    await finishStep()
-    await scrollTo('Member channel')
-    await scrollTo('Choisir une ressource')
-    await expect.poll(async () => (await screen()).includes('#general'), { timeout: 15000 }).toBe(true)
-    await capture(info.outputPath('android-member-channels.png'))
-    await tap('#general')
-    await finishStep()
+    const tool = fixture.definition.steps[0].then[0].action.tool
+    const code = program(fixture.agent.id, fixture.instanceId, 'Member choices', `when("trusted",authorIn(cel("author"),[{resourceType:"person",id:"bob"}]),[callTool("post",id,"${tool}",{channel:"general",text:"OK"})])`)
+    await editCode(code)
+    await capture(info.outputPath('android-member-code.png'))
     await tap('Enregistrer')
     await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
     const saved = await workspace.api(`/api/hook-rules/${rule.id}`)
@@ -407,11 +390,7 @@ test('a native member selects people and a channel through the execution agent',
     await scrollTo('Member conversation author')
     await scrollTo('Modifier')
     await expect.poll(async () => nativeNodes(await screen()).some(node => node.attributes.text === 'Enregistrer'), { timeout: 25000 }).toBe(true)
-    await scrollTo('Member author')
-    await scrollTo('Auteur externe (facultatif)')
-    await fill('Auteur externe (facultatif)', 'payload.author')
-    await capture(info.outputPath('android-member-start-author-field.png'))
-    await finishStep()
+    await editCode(program(fixture.agent.id, fixture.instanceId, 'Member conversation author', 'startAgent("start",agent,"Reply",{author:cel("payload.author")})'))
     await tap('Enregistrer')
     await expect.poll(async () => (await workspace.api(`/api/hook-rules/${authorRule.id}`)).version).toBe(2)
     const authored = await workspace.api(`/api/hook-rules/${authorRule.id}`)

@@ -40,7 +40,11 @@ abstract class ChatJourneyCases {
         androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
     }
 
-    protected fun exercise(sharingOnly: Boolean, reopenDraftFromRail: Boolean = false) {
+    protected fun exercise(
+        sharingOnly: Boolean,
+        reopenDraftFromRail: Boolean = false,
+        inlineMedia: Boolean = false,
+    ) {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000088"
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
@@ -104,7 +108,7 @@ abstract class ChatJourneyCases {
             val artifact =
                 Deliverable(
                     id = "report-v2",
-                    runId = "run",
+                    chatId = chatId,
                     key = "report",
                     version = 2,
                     title = "Compte rendu",
@@ -119,7 +123,7 @@ abstract class ChatJourneyCases {
             val picture =
                 Deliverable(
                     id = "image",
-                    runId = "run",
+                    chatId = chatId,
                     key = "image",
                     version = 1,
                     title = "Aperçu du projet",
@@ -156,7 +160,7 @@ abstract class ChatJourneyCases {
                     }
                     .toByteArray()
             val event =
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1789315200000,
                     type = "item.completed",
@@ -170,13 +174,16 @@ abstract class ChatJourneyCases {
                                         put("type", "agent_message")
                                         put(
                                             "text",
-                                            "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/runs/run/artifacts/report-v2).",
+                                            if (inlineMedia)
+                                                "Voici la capture.\n\n![Vue mobile](artifact:image)\n\n![Autre](artifact:foreign)\n\n![Invalide](artifact:../image)"
+                                            else
+                                                "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/chats/$chatId/artifacts/report-v2).",
                                         )
                                     }
                             )
                         ),
                 )
-            fun stream(state: LiveState, events: List<RunEvent> = emptyList()): MockResponse {
+            fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
                 val body =
                     "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events,state,false,false))}\n\n"
                 return MockResponse()
@@ -188,6 +195,30 @@ abstract class ChatJourneyCases {
                         java.util.concurrent.TimeUnit.SECONDS,
                     )
             }
+            val summarizedCommand =
+                ChatEvent(
+                    id = 12,
+                    createdAt = 1789315190200,
+                    type = "item.completed",
+                    text = "",
+                    chatId = chatId,
+                    payload =
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "item" to
+                                    buildJsonObject {
+                                        put("id", "command-1")
+                                        put("type", "command_execution")
+                                        put("command", "git status --short")
+                                        put("status", "completed")
+                                        put("output_tail", "Workspace clean")
+                                        put("output_bytes", 15)
+                                        put("started_at", 1789315190100)
+                                        put("detail_omitted", true)
+                                    }
+                            )
+                        ),
+                )
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -207,13 +238,10 @@ abstract class ChatJourneyCases {
                                 title = "Revue du projet",
                                 agentName = "Cairn",
                                 status = "running",
-                                runId = "run",
-                                run =
-                                    Run(
-                                        id = "run",
+                                execution =
+                                    ConversationExecution(
+                                        chatId = chatId,
                                         status = "running",
-                                        trigger = "chat",
-                                        taskId = "",
                                     ),
                                 questions = if (answered) emptyList() else listOf(question),
                                 messages =
@@ -238,7 +266,6 @@ abstract class ChatJourneyCases {
                                         """{"token":"fixture-link","publicUrl":"https://example.test/conversations/fixture-link","expiresAt":1893456000000}"""
                                     else """{"token":null,"publicUrl":null,"expiresAt":null}"""
                                 }
-                                "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("csrf-fixture")
                                 "/api/installations/fixture/api/agents" ->
@@ -267,7 +294,6 @@ abstract class ChatJourneyCases {
                                         )
                                     )
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                                "/api/installations/fixture/api/tasks/activity",
                                 "/api/installations/fixture/api/skills" -> "[]"
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                                 "/api/installations/fixture/api/overview" ->
@@ -275,6 +301,7 @@ abstract class ChatJourneyCases {
                                 "/api/installations/fixture/api/codex/models" ->
                                     wireJson.encodeToString(
                                         ModelCatalog(
+                                            connected = true,
                                             models =
                                                 listOf(
                                                     CodingAgentModel(
@@ -294,7 +321,7 @@ abstract class ChatJourneyCases {
                                                                 ),
                                                             ),
                                                     )
-                                                )
+                                                ),
                                         )
                                     )
                                 "/api/installations/fixture/api/chats/stream" ->
@@ -305,7 +332,7 @@ abstract class ChatJourneyCases {
                                     return stream(
                                         LiveState(
                                             chat = chat,
-                                            run = chat.run,
+                                            execution = chat.execution,
                                             artifacts =
                                                 listOf(
                                                     artifact.copy(id = "report-v1", version = 1),
@@ -313,46 +340,49 @@ abstract class ChatJourneyCases {
                                                     picture,
                                                 ),
                                         ),
-                                        listOf(
-                                            RunEvent(
+                                        listOfNotNull(
+                                            ChatEvent(
                                                 id = 9,
                                                 createdAt = 1789315189000,
                                                 type = "chat.user",
                                                 text =
                                                     "Peux-tu examiner le projet et préparer un compte rendu ?",
                                             ),
-                                            RunEvent(
+                                            ChatEvent(
                                                 id = 10,
                                                 createdAt = 1789315190000,
                                                 type = "turn.started",
                                                 text = "",
                                             ),
-                                            RunEvent(
-                                                id = 11,
-                                                createdAt = 1789315190100,
-                                                type = "item.started",
-                                                text = "",
-                                                payload =
-                                                    kotlinx.serialization.json.JsonObject(
-                                                        mapOf(
-                                                            "item" to
+                                            // The call arrives summarized, as its latest
+                                            // snapshot: its output loads when it is opened.
+                                            summarizedCommand,
+                                            event.copy(id = 13),
+                                            if (inlineMedia)
+                                                event.copy(
+                                                    id = 14,
+                                                    payload =
+                                                        buildJsonObject {
+                                                            put(
+                                                                "item",
                                                                 buildJsonObject {
-                                                                    put("id", "command-1")
-                                                                    put("type", "command_execution")
+                                                                    put("id", "plan")
+                                                                    put("type", "proposed_plan")
                                                                     put(
-                                                                        "command",
-                                                                        "git status --short",
+                                                                        "text",
+                                                                        "![Plan mobile](artifact:image)",
                                                                     )
-                                                                    put("status", "in_progress")
-                                                                }
-                                                        )
-                                                    ),
-                                            ),
-                                            RunEvent(
-                                                id = 12,
-                                                createdAt = 1789315190200,
-                                                type = "item.completed",
-                                                text = "",
+                                                                },
+                                                            )
+                                                        },
+                                                )
+                                            else null,
+                                        ),
+                                    )
+                                "/api/installations/fixture/api/chats/$chatId/event-content" -> {
+                                    val full =
+                                        wireJson.encodeToString(
+                                            summarizedCommand.copy(
                                                 payload =
                                                     kotlinx.serialization.json.JsonObject(
                                                         mapOf(
@@ -371,11 +401,24 @@ abstract class ChatJourneyCases {
                                                                     )
                                                                 }
                                                         )
-                                                    ),
-                                            ),
-                                            event.copy(id = 13),
-                                        ),
+                                                    )
+                                            )
+                                        )
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ChatContentOutput(
+                                            chatId = summarizedCommand.chatId,
+                                            data = full,
+                                            encoding = "utf-8",
+                                            eventId = summarizedCommand.id,
+                                            format = "json",
+                                            nextOffset = null,
+                                            offset = 0,
+                                            sha256 = "a".repeat(64),
+                                            totalBytes =
+                                                full.toByteArray(Charsets.UTF_8).size.toLong(),
+                                        )
                                     )
+                                }
                                 "/api/installations/fixture/api/chats/$chatId/messages" ->
                                     wireJson.encodeToString(
                                         ChatMessage(id = "00000000-0000-4000-8000-000000000089")
@@ -390,11 +433,11 @@ abstract class ChatJourneyCases {
                                         ChatMessage(id = "00000000-0000-4000-8000-000000000089")
                                     )
                                 }
-                                "/api/installations/fixture/api/runs/run/artifacts/image" ->
+                                "/api/installations/fixture/api/chats/$chatId/artifacts/image" ->
                                     return MockResponse()
                                         .setHeader("Content-Type", "image/png")
                                         .setBody(okio.Buffer().write(pictureBytes))
-                                "/api/installations/fixture/api/runs/run/artifacts/report-v2" ->
+                                "/api/installations/fixture/api/chats/$chatId/artifacts/report-v2" ->
                                     return MockResponse()
                                         .setHeader("Content-Type", "text/markdown")
                                         .setBody(
@@ -490,6 +533,35 @@ abstract class ChatJourneyCases {
             compose.onNodeWithText("Terminé").performClick()
             compose.onNodeWithContentDescription("Envoyer").performClick()
             waitText("1 question · Répondre")
+            if (inlineMedia) {
+                val history = compose.onNodeWithTag("conversation-history")
+                history.performScrollToNode(hasTestTag("proposed-plan"))
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Plan mobile")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                history.performScrollToNode(hasText("Autre · Fichier indisponible"))
+                compose.onNodeWithText("Invalide · Fichier indisponible").assertExists()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Vue mobile")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose
+                    .onNodeWithContentDescription("Vue mobile")
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .performClick()
+                waitText("projet.png")
+                compose.onNodeWithTag("artifact-page:image").assertIsSelected()
+                assertFalse(calls.any { it.second.contains("foreign") })
+                compose.onNodeWithContentDescription("Fermer le fichier").performClick()
+                vm.api.closeStreams()
+                return@use
+            }
             if (sharingOnly) {
                 shareConversation()
                 vm.api.closeStreams()
@@ -618,7 +690,10 @@ abstract class ChatJourneyCases {
             compose.onNodeWithText("État du dépôt Git").assertExists()
             compose.onNodeWithText("État du dépôt Git").performClick()
             compose.onNodeWithTag("agent-step-sheet").assertExists()
-            compose.onNodeWithText("Workspace clean").assertExists()
+            // Its output is read when the step opens.
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Workspace clean").fetchSemanticsNodes().isNotEmpty()
+            }
             screenshot("chat-tools-dark")
             compose.onNodeWithContentDescription("Fermer").performClick()
             compose.waitUntil(10000) {

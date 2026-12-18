@@ -160,7 +160,7 @@ async fn controller_held_attempt_keeps_output_open_until_released() {
     let response = serve_controller(State(controller.clone()), request).await;
     let mut stream = response.into_body().into_data_stream();
     let output: Value = serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
-    assert_eq!(output["type"], "output");
+    assert_eq!(output["event"]["type"], "output");
 
     // The runner reconciles a clean output EOF after five seconds.
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -175,6 +175,8 @@ async fn controller_held_attempt_keeps_output_open_until_released() {
     controller
         .hold
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    let end: Value = serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(end, json!({ "type": "end", "offset": 1 }));
     assert!(stream.next().await.is_none());
 }
 
@@ -185,26 +187,15 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
     let slots = fixture.service.config.concurrency + 1;
     fixture.stop(false).await;
     let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
         slots,
         hold: std::sync::atomic::AtomicBool::new(true),
+        ..Controller::new(&fixture)
     });
     let app = Router::new()
         .fallback(any(serve_controller))
         .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
-    let home = fixture.service.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
+    let server = fixture.serve_runner(app).await;
+    fixture.seed_codex_home().await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
@@ -232,7 +223,12 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
     let mut queued = Vec::new();
     let mut running = 0;
     for run in &runs {
-        let current = fixture.service.store.run(text(run, "id")).await.unwrap();
+        let current = fixture
+            .service
+            .store
+            .run(text(run, "chatId"))
+            .await
+            .unwrap();
         if current["status"] == RunStatus::Queued {
             queued.push(current);
         } else {
@@ -256,7 +252,7 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
         .store(false, std::sync::atomic::Ordering::Relaxed);
     for run in &runs {
         assert_eq!(
-            fixture.until_finished(text(run, "id")).await["status"],
+            fixture.until_finished(text(run, "chatId")).await["status"],
             RunStatus::Succeeded
         );
     }
@@ -269,15 +265,16 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
 async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_public_url() {
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: std::sync::atomic::AtomicBool::new(false),
-    });
+    let controller = Arc::new(Controller::new(&fixture));
     // A token granted to another run of the same installation.
-    let other_run = json!({ "id": id(), "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
+    let other_run = json!({ "chatId": id(), "status": "succeeded", "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
+    let admitted = other_run.clone();
+    fixture
+        .service
+        .store
+        .transaction(move |db| db.add_run_fixture(&admitted))
+        .await
+        .unwrap();
     let other = fixture
         .service
         .mcps
@@ -300,18 +297,14 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
     })
     .await;
     let server = common::serve(listener, app);
-    let home = fixture.service.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
+    fixture.seed_codex_home().await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
     let run = fixture.enqueue("Open a project").await;
     fixture.start().await;
 
-    let finished = fixture.until_finished(text(&run, "id")).await;
+    let finished = fixture.until_finished(text(&run, "chatId")).await;
 
     assert_eq!(finished["status"], RunStatus::Succeeded, "{finished}");
     let calls = probe.calls.lock().await.clone();
@@ -337,22 +330,11 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
 async fn refused_local_budget_keeps_presence_and_exposes_the_reason() {
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: std::sync::atomic::AtomicBool::new(false),
-    });
+    let controller = Arc::new(Controller::new(&fixture));
     let app = Router::new()
         .fallback(any(serve_controller))
         .with_state(controller);
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
+    let server = fixture.serve_runner(app).await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
@@ -409,13 +391,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
     for provider in [false, true] {
         let mut fixture = Fixture::new().await;
         fixture.stop(false).await;
-        let controller = Arc::new(Controller {
-            data: fixture.service.config.data_dir.clone(),
-            plans: tokio::sync::Mutex::new(Vec::new()),
-            failures: 0,
-            slots: 4,
-            hold: AtomicBool::new(false),
-        });
+        let controller = Arc::new(Controller::new(&fixture));
         let busy = Arc::new(AtomicBool::new(true));
         let rejections = Arc::new(AtomicUsize::new(0));
         let (reject, seen) = (busy.clone(), rejections.clone());
@@ -442,12 +418,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
                 },
             ))
             .with_state(controller.clone());
-        let (listener, address) = common::bind().await;
-        common::reconfigure(&mut fixture.service, |config| {
-            config.runner_url = format!("http://{address}");
-        })
-        .await;
-        let server = common::serve(listener, app);
+        let server = fixture.serve_runner(app).await;
         let service = fixture.service.clone();
         let home = service.config.home.join(".codex");
         tokio::fs::create_dir_all(&home).await.unwrap();
@@ -457,7 +428,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
         let run = fixture
             .enqueue("Preserve paid admission after refusal")
             .await;
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         fixture.start().await;
         let first = fixture
             .until(&id, |run| {
@@ -555,420 +526,6 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
 }
 
 #[tokio::test]
-async fn transferred_paid_move_launches_once_without_resetting_controller_count() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let mut fixture = Fixture::new().await;
-    fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: AtomicBool::new(false),
-    });
-    let busy = Arc::new(AtomicBool::new(true));
-    let rejections = Arc::new(AtomicUsize::new(0));
-    let (reject, seen) = (busy.clone(), rejections.clone());
-    let app = Router::new()
-        .fallback(any(
-            move |state: State<Arc<Controller>>, request: Request| {
-                let (reject, seen) = (reject.clone(), seen.clone());
-                async move {
-                    let path = request.uri().path();
-                    if request.method() == "POST"
-                        && path.starts_with("/runs/")
-                        && path.trim_matches('/').split('/').count() == 2
-                        && reject.load(Ordering::SeqCst)
-                    {
-                        seen.fetch_add(1, Ordering::SeqCst);
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({ "error": "All VM slots are occupied." })),
-                        )
-                            .into_response();
-                    }
-                    serve_controller(state, request).await
-                }
-            },
-        ))
-        .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
-    let service = fixture.service.clone();
-    let home = service.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
-    let run = fixture.enqueue("Resume paid move").await;
-    let id = text(&run, "id").to_owned();
-    fixture.start().await;
-    let waiting = fixture
-        .until(&id, |run| {
-            finished(run)
-                || (rejections.load(Ordering::SeqCst) >= 1
-                    && run["status"] == RunStatus::Queued
-                    && run["recoveryPending"] == false)
-        })
-        .await;
-    assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
-    fixture.stop(false).await;
-    let mut saved = fixture.checkpoint(&id).await;
-    let old = text(&saved, "runnerId").to_owned();
-    saved["startRejected"] = false.into();
-    saved["terminalCode"] = 75.into();
-    saved["capacityRetryAt"] = (now() - 1).into();
-    saved["controllerRecoveries"] = 4.into();
-    saved["controllerRecoveryReservation"] = old.clone().into();
-    saved["moveRecoveryReservation"] = old.into();
-    service
-        .store
-        .save_checkpoint_boundary(&id, saved)
-        .await
-        .unwrap();
-    service
-        .store
-        .change_run(
-            &id,
-            cairn_installation::runs::RunChanges {
-                recovery_pending: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    busy.store(false, Ordering::SeqCst);
-    fixture.start().await;
-    let completed = fixture.until_finished(&id).await;
-    assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
-    let saved = fixture.checkpoint(&id).await;
-    assert_eq!(saved["controllerRecoveries"], 4);
-    assert!(saved["moveRecoveryReservation"].is_null());
-    assert_eq!(controller.plans.lock().await.len(), 1);
-    fixture.stop(false).await;
-    server.abort();
-}
-
-#[tokio::test]
-async fn a_post_expiration_protocol_failure_releases_its_reservation_and_retries() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let mut fixture = Fixture::new().await;
-    fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: AtomicBool::new(false),
-    });
-    let unavailable = Arc::new(AtomicBool::new(false));
-    let rejected = Arc::new(AtomicUsize::new(0));
-    let owner = Arc::new(tokio::sync::Mutex::new(None::<String>));
-    let (fail, observed, target, store) = (
-        unavailable.clone(),
-        rejected.clone(),
-        owner.clone(),
-        fixture.service.store.clone(),
-    );
-    let app = Router::new()
-        .fallback(any(
-            move |state: State<Arc<Controller>>, request: Request| {
-                let (fail, observed, target, store) = (
-                    fail.clone(),
-                    observed.clone(),
-                    target.clone(),
-                    store.clone(),
-                );
-                async move {
-                    if request.uri().path() == "/health"
-                        && request.headers().contains_key("authorization")
-                        && fail.load(Ordering::SeqCst)
-                    {
-                        let run = target.lock().await.clone().unwrap();
-                        let reserved = store.attempts().await.unwrap().into_iter().any(|attempt| {
-                            attempt.run_id == run && !attempt.released && !attempt.disk_materialized
-                        });
-                        if reserved {
-                            observed.fetch_add(1, Ordering::SeqCst);
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        }
-                    }
-                    serve_controller(state, request).await
-                }
-            },
-        ))
-        .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
-    let s = fixture.service.clone();
-    let home = s.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
-    tokio::fs::write(
-        s.config.data_dir.join("storage-s3.json"),
-        json!({ "bucket":"fixture-storage","endpoint":"https://127.0.0.1:1" }).to_string(),
-    )
-    .await
-    .unwrap();
-    fixture.start().await;
-    let chat = fixture.start_chat(message("First healthy VM turn")).await;
-    let run = fixture.chat_run(&chat).await;
-    assert_eq!(
-        fixture.until_finished(&run).await["status"],
-        RunStatus::Succeeded
-    );
-    fixture.until_worker_quiescent().await;
-    fixture.stop(false).await;
-    // This is an ordinary turn of an already admitted fresh environment, rather
-    // than the first admission path which binds in resolve_backend.
-    let mut agent = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
-    agent["access"]["backend"] = "firecracker".into();
-    s.store.put_agent_fixture(agent.clone()).await.unwrap();
-    let run_id = run.clone();
-    s.store.transaction(move |db| {
-        let mut snapshot = db.run(&run_id)?.unwrap()["snapshot"].clone();
-        snapshot["agent"] = agent;
-        db.change_run(&run_id,cairn_installation::runs::RunChanges { snapshot:Some(serde_json::from_value(snapshot)?), ..Default::default() })?;
-        db.update_run_boundary(&run_id,&json!({ "environmentExpiredAt":1,"environmentExpirationCause":"node-change","environmentState":null }))
-    }).await.unwrap();
-    *owner.lock().await = Some(run.clone());
-    unavailable.store(true, Ordering::SeqCst);
-    s.chat_send(&chat, message("Retry after protocol health recovers"))
-        .await
-        .unwrap();
-    fixture.start().await;
-    eventually(
-        Duration::from_secs(20),
-        Duration::from_millis(30),
-        async || (rejected.load(Ordering::SeqCst) > 0).then_some(()),
-    )
-    .await;
-    fixture
-        .until(&run, |run| run["status"] == RunStatus::Queued)
-        .await;
-    fixture.until_worker_quiescent().await;
-    assert!(
-        s.store
-            .attempts()
-            .await
-            .unwrap()
-            .iter()
-            .all(|attempt| attempt.run_id != run || attempt.released),
-        "a failed health check retained unbound capacity"
-    );
-    unavailable.store(false, Ordering::SeqCst);
-    s.store
-        .change_run(
-            &run,
-            cairn_installation::runs::RunChanges {
-                capacity_wait_until: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let resumed = fixture.until_finished(&run).await;
-    assert_eq!(resumed["status"], RunStatus::Succeeded, "{resumed}");
-    assert_eq!(controller.plans.lock().await.len(), 2);
-    fixture.stop(false).await;
-    server.abort();
-}
-
-#[tokio::test]
-async fn a_first_expired_admission_failure_preserves_its_replaceable_destination() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let mut fixture = Fixture::new().await;
-    fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: AtomicBool::new(false),
-    });
-    let unavailable = Arc::new(AtomicBool::new(false));
-    let rejected = Arc::new(AtomicUsize::new(0));
-    let owner = Arc::new(tokio::sync::Mutex::new(None::<String>));
-    let (fail, observed, target, store) = (
-        unavailable.clone(),
-        rejected.clone(),
-        owner.clone(),
-        fixture.service.store.clone(),
-    );
-    let app = Router::new()
-        .fallback(any(
-            move |state: State<Arc<Controller>>, request: Request| {
-                let (fail, observed, target, store) = (
-                    fail.clone(),
-                    observed.clone(),
-                    target.clone(),
-                    store.clone(),
-                );
-                async move {
-                    if request.uri().path() == "/health"
-                        && request.headers().contains_key("authorization")
-                        && fail.load(Ordering::SeqCst)
-                    {
-                        let run = target.lock().await.clone().unwrap();
-                        let reserved = store.attempts().await.unwrap().into_iter().any(|attempt| {
-                            attempt.run_id == run && !attempt.released && !attempt.disk_materialized
-                        });
-                        if reserved {
-                            observed.fetch_add(1, Ordering::SeqCst);
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        }
-                    }
-                    serve_controller(state, request).await
-                }
-            },
-        ))
-        .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
-    let s = fixture.service.clone();
-    let home = s.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
-    tokio::fs::write(
-        s.config.data_dir.join("storage-s3.json"),
-        json!({ "bucket":"fixture-storage","endpoint":"https://127.0.0.1:1" }).to_string(),
-    )
-    .await
-    .unwrap();
-    fixture.start().await;
-    let chat = fixture.start_chat(message("First healthy VM turn")).await;
-    let run = fixture.chat_run(&chat).await;
-    assert_eq!(
-        fixture.until_finished(&run).await["status"],
-        RunStatus::Succeeded
-    );
-    fixture.until_worker_quiescent().await;
-    fixture.stop(false).await;
-    // Start a real first admission after inactivity expiration, with an imposed
-    // destination that must remain replaceable throughout preparation.
-    let mut agent = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
-    agent["access"]["backend"] = "firecracker".into();
-    s.store.put_agent_fixture(agent.clone()).await.unwrap();
-    let (run_id, chat_id) = (run.clone(), chat.clone());
-    s.store
-        .transaction(move |db| {
-            let mut snapshot = db.run(&run_id)?.unwrap()["snapshot"].clone();
-            snapshot["agent"] = agent;
-            let old = now() - 8 * 86_400_000;
-            db.change_run(
-                &run_id,
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(snapshot)?),
-                    finished_at: Some(Some(old)),
-                    ..Default::default()
-                },
-            )?;
-            let mut retained = db.conversation(&chat_id)?.unwrap();
-            retained.created_at = old;
-            retained.updated_at = old;
-            retained.last_activity_at = Some(old);
-            db.save_conversation(&retained)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    s.save_conversation_retention(json!({ "inactivityDays":7 }))
-        .await
-        .unwrap();
-    s.cleanup_conversations().await.unwrap();
-    s.detach_stopped_environments().await.unwrap();
-    s.retire_environments().await.unwrap();
-    let expired = s.store.run(&run).await.unwrap();
-    assert_eq!(expired["environmentState"], "expired");
-    cairn_installation::nodes::moves::request(&s, &expired, &json!({ "nodeId":LOCAL_NODE_ID }))
-        .await
-        .unwrap();
-    assert_eq!(
-        s.store.run(&run).await.unwrap()["targetNodeId"],
-        LOCAL_NODE_ID
-    );
-    *owner.lock().await = Some(run.clone());
-    unavailable.store(true, Ordering::SeqCst);
-    s.chat_send(&chat, message("Retry after protocol health recovers"))
-        .await
-        .unwrap();
-    fixture.start().await;
-    eventually(
-        Duration::from_secs(20),
-        Duration::from_millis(30),
-        async || (rejected.load(Ordering::SeqCst) > 0).then_some(()),
-    )
-    .await;
-    fixture
-        .until(&run, |run| run["status"] == RunStatus::Queued)
-        .await;
-    fixture.until_worker_quiescent().await;
-    assert!(
-        s.store
-            .attempts()
-            .await
-            .unwrap()
-            .iter()
-            .all(|attempt| attempt.run_id != run || attempt.released),
-        "a failed health check retained unbound capacity"
-    );
-    let pending = s.store.run(&run).await.unwrap();
-    assert_eq!(pending["environmentState"], "expired");
-    assert_eq!(pending["targetNodeId"], LOCAL_NODE_ID);
-    assert!(pending["nodeId"].is_null());
-    // Reconfiguration is still the expired branch: no second discard confirmation.
-    s.store
-        .change_run(
-            &run,
-            cairn_installation::runs::RunChanges {
-                capacity_wait_until: Some(Some(now() + 60_000)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    cairn_installation::nodes::moves::request(&s, &pending, &json!({ "nodeId":LOCAL_NODE_ID }))
-        .await
-        .unwrap();
-    unavailable.store(false, Ordering::SeqCst);
-    s.store
-        .change_run(
-            &run,
-            cairn_installation::runs::RunChanges {
-                capacity_wait_until: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let resumed = fixture.until_finished(&run).await;
-    assert_eq!(resumed["status"], RunStatus::Succeeded, "{resumed}");
-    assert_eq!(controller.plans.lock().await.len(), 2);
-    assert!(resumed["environmentState"].is_null());
-    assert!(resumed["targetNodeId"].is_null());
-    assert!(resumed["pinnedNodeId"].is_null());
-    assert_eq!(resumed["nodeId"], LOCAL_NODE_ID);
-    fixture.stop(false).await;
-    server.abort();
-}
-
-#[tokio::test]
 async fn controller_capacity_rejection_waits_and_retries_without_an_agent_session() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1000,13 +557,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
     ] {
         let mut fixture = Fixture::new().await;
         fixture.stop(false).await;
-        let controller = Arc::new(Controller {
-            data: fixture.service.config.data_dir.clone(),
-            plans: tokio::sync::Mutex::new(Vec::new()),
-            failures: 0,
-            slots: 4,
-            hold: AtomicBool::new(false),
-        });
+        let controller = Arc::new(Controller::new(&fixture));
         let busy = Arc::new(AtomicBool::new(true));
         let rejections = Arc::new(AtomicUsize::new(0));
         let fence_blocked = Arc::new(AtomicBool::new(deferred_fence));
@@ -1036,12 +587,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
                 },
             ))
             .with_state(controller.clone());
-        let (listener, address) = common::bind().await;
-        common::reconfigure(&mut fixture.service, |config| {
-            config.runner_url = format!("http://{address}");
-        })
-        .await;
-        let server = common::serve(listener, app);
+        let server = fixture.serve_runner(app).await;
         let s = fixture.service.clone();
         let home = s.config.home.join(".codex");
         tokio::fs::create_dir_all(&home).await.unwrap();
@@ -1049,7 +595,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
             .await
             .unwrap();
         let run = fixture.enqueue("Wait for an available VM slot").await;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         fixture.start().await;
         let waiting = fixture
             .until(run_id, |run| {

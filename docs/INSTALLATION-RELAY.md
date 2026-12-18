@@ -189,8 +189,8 @@ There is no negotiation: any different or missing version is rejected before the
 installation becomes online, with an update-required WebSocket close reason.
 All peers support credited streams, notifications, direct control and node channels.
 
-Routes ending in `/stream`, public shared files and private run-artifact originals
-(`/api/runs/{run}/artifacts/{id}` without `metadata=1` or `preview`) are streams;
+Routes ending in `/stream`, public shared files and private conversation-artifact originals
+(`/api/chats/{chat}/artifacts/{id}` without `metadata=1` or `preview`) are streams;
 `cairn_protocol::stream_path` defines this set and the web and Android direct
 clients mirror it. The direct DataChannel always serves streams in identity
 encoding, because its clients read stream chunks without an HTTP decoder.
@@ -265,7 +265,7 @@ restarting each process. Build those binaries and the web bundle first.
 ## Current installation in the web application
 
 The beacon web entry point reuses the existing workspace views (Fil,
-conversations, Agents, Atelier and Settings). Browser routes are rooted at
+conversations, Rules, Runs, Agents and Settings). Browser routes are rooted at
 `/installations/{installation}/`; API requests, attachment/portrait/file reads
 and SSE connections use `/api/installations/{installation}/api/...`.
 The beacon account session provides authentication and CSRF; the web does

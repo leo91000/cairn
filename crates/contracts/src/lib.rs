@@ -6,18 +6,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-/// Wire UUID for an existing run; distinct from a mission/task identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(transparent)]
-#[schemars(inline)]
-pub struct RunId(pub Uuid);
-
-impl std::fmt::Display for RunId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResumeExecutionSelection {
@@ -37,25 +25,6 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ResumeRunInput {
-    pub run_id: RunId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 200))]
-    #[ts(optional = nullable)]
-    pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub selection: Option<ResumeExecutionSelection>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ResumeRunOutput {
-    pub run_id: RunId,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -63,20 +32,20 @@ pub struct ResumeRunOutput {
     deny_unknown_fields
 )]
 pub enum QualificationResult {
-    Resumed { run_id: RunId },
-    Rejected { response: ResumeRunError },
+    Resumed { chat_id: ConversationId },
+    Rejected { response: QualificationError },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ResumeRunError {
+pub struct QualificationError {
     pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QualificationFixture {
-    pub id: RunId,
+    pub id: ConversationId,
     pub result: QualificationResult,
     #[serde(default)]
     pub enabled: bool,
@@ -90,11 +59,6 @@ pub struct QualificationFixture {
     pub labels: Vec<String>,
     pub names: std::collections::BTreeMap<String, String>,
 }
-
-pub const RESUME_RUN_ID: &str = "resume_run";
-pub const RESUME_RUN_SCOPE: &str = "run";
-pub const RESUME_RUN_PATH: &str = "/runs/{runId}/resume";
-pub const RESUME_RUN_DESCRIPTION: &str = "Resume an existing stopped conversation run with its saved workspace, session and checkpoint. An optional selection changes only the model, reasoning and speed for this same coding agent; turnId is required and guards against a stale selection. An empty model resolves to the current catalog default unless preserveModel is true, in which case the saved model must also be blank and remains unchanged. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. This does not create a new run.";
 
 /// One schema profile for exported files and live MCP discovery.
 pub fn schema_for<T: JsonSchema>(contract: Contract) -> serde_json::Value {
@@ -249,6 +213,53 @@ pub use plugins::*;
 mod runs;
 
 pub use runs::*;
+
+// These persisted states are also read from untyped run and conversation
+// documents. Use the same wire spelling for serde, SQL and JSON comparisons.
+macro_rules! wire_status {
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident => $wire:literal,)+
+        }
+    ) => {
+        $(#[$attr])*
+        pub enum $name {
+            $(
+                $(#[$variant_attr])*
+                #[serde(rename = $wire)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+
+            pub fn parse(value: &str) -> Option<Self> {
+                match value {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<$name> for serde_json::Value {
+            fn from(status: $name) -> Self {
+                status.as_str().into()
+            }
+        }
+
+        impl PartialEq<$name> for serde_json::Value {
+            fn eq(&self, status: &$name) -> bool {
+                self.as_str() == Some(status.as_str())
+            }
+        }
+    };
+}
 
 mod run_status;
 

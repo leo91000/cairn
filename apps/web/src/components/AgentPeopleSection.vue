@@ -30,7 +30,6 @@ const props = defineProps<{
   loaded: boolean
   error: string
   // The installation predates account access: every member can use every agent.
-  outdated: boolean
   saving: string[]
   failure: { accountId: string, message: string } | null
 }>()
@@ -68,14 +67,6 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
 
     <p v-if="isNew" class="rounded-xl border border-dashed border-line px-5 py-4 text-sm text-muted">
       Only you can use a new agent. Create it first, then choose who else can use it here.
-    </p>
-
-    <p v-else-if="outdated" class="flex items-start gap-3 rounded-xl border border-line bg-surface px-5 py-4 text-sm" role="note">
-      <Icon :name="Users" :size="18" class="mt-0.5 shrink-0 text-muted" />
-      <span>
-        Every member can use {{ name }} on this version of the installation.
-        <span class="text-muted">Update the installation to choose who can use it.</span>
-      </span>
     </p>
 
     <template v-else>

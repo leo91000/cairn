@@ -717,9 +717,10 @@ impl Coverage {
     pub(crate) fn authorize(&self, db: &Db<'_>) -> Result<()> {
         for (agent, revision) in &self.profiles {
             if required(db.agent(agent)?, "Agent not found")?.revision != *revision {
-                return Err(Error::conflict(
-                    "Plugin grants changed during coverage resolution.",
-                ));
+                return Err(
+                    Error::conflict("Plugin grants changed during coverage resolution.")
+                        .with_stale_agent_revision(),
+                );
             }
         }
         for (instance, snapshot) in &self.resolved {
@@ -732,18 +733,22 @@ impl Coverage {
 
 /// Resolve selected resource roots afresh, retaining the profile, instance and
 /// package identities that make that ancestry authoritative.
-pub(crate) async fn check_coverage_authorized(
-    s: &crate::service::Service,
-    requester: &str,
-    target: &str,
+pub(crate) fn check_coverage_authorized<'a>(
+    s: &'a crate::service::Service,
+    requester: &'a str,
+    target: &'a str,
     authority: Option<crate::capabilities::plugin_packages::Authority>,
-) -> Result<Coverage> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(40),
-        Box::pin(check_coverage_inner(s, requester, target, authority)),
-    )
-    .await
-    .map_err(|_| Error::unavailable("Resource coverage could not be resolved in time."))?
+) -> futures_util::future::BoxFuture<'a, Result<Coverage>> {
+    // Resource resolution itself checks live authorization. Erase the future
+    // at this boundary to keep that cycle out of the caller's future type.
+    Box::pin(async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            check_coverage_inner(s, requester, target, authority),
+        )
+        .await
+        .map_err(|_| Error::unavailable("Resource coverage could not be resolved in time."))?
+    })
 }
 
 async fn check_coverage_inner(
@@ -779,7 +784,8 @@ async fn check_coverage_inner(
         {
             return Err(Error::forbidden(
                 "Plugin grants changed during resource coverage resolution.",
-            ));
+            )
+            .with_stale_agent_revision());
         }
         Ok(())
     }));

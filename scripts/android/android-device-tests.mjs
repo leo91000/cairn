@@ -9,6 +9,7 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { waitForDeviceReady } from './android-device-ready.mjs'
 
@@ -254,6 +255,8 @@ export function parseArguments(argv) {
   return options
 }
 
+const artifactTimeoutMs = 20 * 60 * 1000
+
 /**
  * Device jobs boot their emulator while the build job compiles, then wait here
  * for its artifact. A build that ends without uploading it stops the wait.
@@ -266,9 +269,9 @@ export async function waitForArtifact({
   job,
 }, {
   gh,
-  sleep = delay => new Promise(resolve => setTimeout(resolve, delay)),
+  sleep = delay,
   now = Date.now,
-  timeoutMs = 20 * 60 * 1000,
+  timeoutMs = artifactTimeoutMs,
 }) {
   const deadline = now() + timeoutMs
   while (now() < deadline) {
@@ -286,17 +289,58 @@ export async function waitForArtifact({
       throw new Error(`The ${job} job finished (${producer.conclusion}) without uploading ${artifact}`)
     }
 
-    await sleep(5000)
+    const remaining = deadline - now()
+    if (remaining > 0)
+      await sleep(Math.min(5000, remaining))
   }
 
   throw new Error(`Timed out waiting for the ${artifact} artifact`)
+}
+
+export async function downloadArtifact(run, output, {
+  gh,
+  now = Date.now,
+  sleep = delay,
+  timeoutMs = artifactTimeoutMs,
+}) {
+  const deadline = now() + timeoutMs
+  const boundedGh = (args) => {
+    const remaining = deadline - now()
+    if (remaining <= 0)
+      throw new Error(`Timed out waiting for the ${run.artifact} artifact`)
+    return gh(args, Math.min(300000, remaining))
+  }
+
+  await waitForArtifact(run, {
+    gh: boundedGh,
+    now,
+    sleep,
+    timeoutMs,
+  })
+
+  // The filtered API can see a new upload before gh run download lists it.
+  const args = ['run', 'download', run.runId, '--repo', run.repository, '--name', run.artifact, '--dir', output]
+  const retryMs = 5000
+  for (let retries = 0; ; retries++) {
+    try {
+      await boundedGh(args)
+      return
+    }
+    catch (error) {
+      const missing = error.code === 1 && error.stderr?.trim() === 'no valid artifacts found to download'
+      if (!missing || retries >= 3 || now() + retryMs >= deadline)
+        throw error
+
+      await sleep(retryMs)
+    }
+  }
 }
 
 async function fetchArtifact(options) {
   const artifact = options.positional?.[0]
   if (!artifact || !options.output)
     throw new Error('fetch needs the artifact name and --output')
-  const gh = async args => (await exec('gh', args, { maxBuffer: 16 * 1024 * 1024, timeout: 300000 })).stdout
+  const gh = async (args, timeout) => (await exec('gh', args, { maxBuffer: 16 * 1024 * 1024, timeout })).stdout
   const started = Date.now()
   const run = {
     repository: process.env.GITHUB_REPOSITORY,
@@ -305,8 +349,7 @@ async function fetchArtifact(options) {
     artifact,
     job: options.job || 'build',
   }
-  await waitForArtifact(run, { gh })
-  await gh(['run', 'download', run.runId, '--repo', run.repository, '--name', artifact, '--dir', options.output])
+  await downloadArtifact(run, options.output, { gh })
   console.log(`Fetched ${artifact} after ${((Date.now() - started) / 1000).toFixed(0)}s`)
 }
 

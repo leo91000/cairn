@@ -220,13 +220,13 @@ private fun McpPage(
     BackHandler { leave() }
 
     fun test() {
-        if (canTest) vm.perform { testConnection(connection.id, connection.actionRevision()) }
+        if (canTest) vm.perform { testConnection(connection.id, connection.revision) }
     }
 
     fun signIn() {
         val browser = captureBrowser()
         vm.perform {
-            if (beginSignIn(browser, connection.id, connection.actionRevision())) dismissNotice()
+            if (beginSignIn(browser, connection.id, connection.revision)) dismissNotice()
         }
     }
 
@@ -273,7 +273,7 @@ private fun McpPage(
                     testConnection(saved.id, saved.revision)
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    if (isCurrentMcpTarget(target) && !e.isMissingMcpRevisionTest()) report(e)
+                    if (isCurrentMcpTarget(target)) report(e)
                 }
         }
     }

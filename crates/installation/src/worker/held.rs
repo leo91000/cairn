@@ -3,6 +3,7 @@
 use futures_util::TryStreamExt;
 use std::{collections::HashSet, time::Duration};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
     /// Stable JSON-RPC identity scoped to the authenticated request.
@@ -11,17 +12,19 @@ tokio::task_local! {
 
 use super::{
     Worker,
-    checkpoint::{HeldEnvironment, RunCheckpoint, Settled},
+    checkpoint::{HeldEnvironment, NativeResume, RunCheckpoint, Settled},
 };
 use crate::{
     config::now,
     error::{Error, Result},
     nodes::LeaseGrant,
     run_status::RunStatus,
+    service::Service,
     store::Db,
     validation::text,
 };
 use cairn_contracts::EventKind;
+use serde_json::Value;
 
 pub(super) const DEADLINE_MESSAGE: &str = "Environment background work reached its time limit.";
 pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
@@ -99,6 +102,22 @@ fn observation_reply_matches(
                 ..
             },
         ) => request_id == returned && job_id == observed,
+        (
+            Request::ResumeTurn {
+                request_id, plan, ..
+            },
+            Event::ResumeQuotaPending {
+                request_id: returned,
+                ..
+            },
+        ) => request_id == returned && plan["nativeResumeQuotaRequired"] == true,
+        (
+            Request::ResumeTurn { request_id, .. },
+            Event::Accepted {
+                request_id: returned,
+            },
+        ) => request_id == returned,
+        (_, Event::ResumeQuotaPending { .. }) => false,
         (Request::LookupJob { .. } | Request::JobStatus { .. } | Request::Activity { .. }, _) => {
             false
         }
@@ -218,11 +237,10 @@ pub(super) enum Retirement<'a> {
     Interrupted(&'a str),
 }
 
-pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::RunState) -> Result<bool> {
+pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::ExecutionState) -> Result<bool> {
     Ok(run.status == RunStatus::Succeeded
-        && run.trigger == "chat"
         && db
-            .conversation_for_run(&run.id)?
+            .conversation(&run.chat_id)?
             .is_some_and(|chat| chat.wakeup.is_none()))
 }
 
@@ -253,6 +271,14 @@ pub(super) fn settle_retirement(
             .or(Some(DEADLINE_MESSAGE)),
         Retirement::Interrupted(message) => Some(message),
     };
+    let parked_past_hold = if matches!(reason, Retirement::Deadline)
+        && observed_control_failure.is_none()
+        && let Some(attempt) = saved.runner_id().map(str::to_owned)
+    {
+        saved.remember_native_wake(db, id, &attempt, held_deadline)?
+    } else {
+        false
+    };
     let settled = if run.cancel_requested_at.is_some() {
         Settled::failure(RunStatus::Cancelled, "Background work was stopped.")
     } else if let Some(message) = interruption {
@@ -261,16 +287,21 @@ pub(super) fn settle_retirement(
         // applies when a separate error interrupted supervision.
         if matches!(reason, Retirement::Deadline)
             && observed_control_failure.is_none()
-            && completed_chat(db, &run)?
+            && (parked_past_hold || completed_chat(db, &run)?)
         {
-            db.event(id, &EventKind::Diagnostic, message, None)?;
+            if !parked_past_hold {
+                db.event(id, &EventKind::Diagnostic, message, None)?;
+            }
             Settled::from_state(&run)
         } else {
             crate::chats::continuation::cancel_for_run(db, id)?;
             db.event(id, &EventKind::Error, message, None)?;
             Settled::failure(RunStatus::Failed, message)
         }
-    } else if run.status == RunStatus::Succeeded && run.trigger == "chat" {
+    } else if run.status == RunStatus::Succeeded {
+        if let Some(attempt) = saved.runner_id().map(str::to_owned) {
+            saved.remember_native_wake(db, id, &attempt, held_deadline)?;
+        }
         saved.retired_environment_deadline = Some(held_deadline);
         Settled::from_state(&run)
     } else {
@@ -333,7 +364,7 @@ impl Observation {
 
     pub(super) fn for_held(run: &serde_json::Value, held: &HeldEnvironment) -> Self {
         Self {
-            run: text(run, "id").into(),
+            run: text(run, "chatId").into(),
             execution: crate::waits::execution_id(run).clone(),
             attempt: held.attempt.clone(),
             generation: held.generation.clone(),
@@ -344,7 +375,7 @@ impl Observation {
         self.authorize_current(db, None)
     }
 
-    fn authorize_current(
+    pub(crate) fn authorize_current(
         &self,
         db: &Db<'_>,
         admission_revision: Option<&serde_json::Value>,
@@ -399,13 +430,70 @@ impl Observation {
         if crate::waits::execution_id(&run) != &self.execution
             || held.generation != self.generation
             || crate::waits::Owner::for_run(db, &run)?.run_id() != self.run
-            || !crate::service::covers(&current, &run["snapshot"]["agent"])
         {
             return Err(changed());
+        }
+        if !crate::service::covers(&current, &run["snapshot"]["agent"]) {
+            return Err(Error::forbidden(crate::agent_grants::ACCESS_REDUCED));
         }
         crate::delegation::authorize_run(db, &run)?;
         if now() >= held.expires_at {
             return Err(Error::coded(403, HELD_DEADLINE_CODE, DEADLINE_MESSAGE));
+        }
+        Ok(())
+    }
+
+    /// Refusals can arrive after Stop or revocation. They can update the same
+    /// turn's receipt, but must never overwrite a replacement owner's state.
+    pub(super) fn require_resume_identity(
+        &self,
+        db: &Db<'_>,
+        saved: &RunCheckpoint,
+        admission_revision: Option<&Value>,
+    ) -> Result<()> {
+        let run = crate::error::required(db.run(&self.run)?, "Run not found")?;
+        if let Some(revision) = admission_revision {
+            crate::environment_expiration::require_admission_revision(&run, revision)?;
+        }
+        let same_hold = saved
+            .held_environment
+            .as_ref()
+            .is_some_and(|held| held.attempt == self.attempt && held.generation == self.generation);
+        if !same_hold
+            || saved.runner_id() != Some(&self.attempt)
+            || crate::waits::execution_id(&run) != &self.execution
+        {
+            return Err(Error::conflict(
+                "The observed environment ended or changed.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback_unsent_wait_launch(
+        &self,
+        db: &Db<'_>,
+        saved: &mut RunCheckpoint,
+        native_turn: Option<&str>,
+        native_prior: Option<NativeResume>,
+    ) -> Result<()> {
+        // Retirement changes the admission revision before stopping the
+        // worker. The exact old hold can still prove its dispatch was unsent.
+        self.require_resume_identity(db, saved, None)?;
+        let changed = || Error::conflict("The prepared continuation changed.");
+        let turn = self.execution.as_str().ok_or_else(changed)?;
+        if saved.launched_turn.as_deref() != Some(turn)
+            || native_turn.is_some_and(|wire| {
+                !matches!(saved.native_resume, Some(NativeResume::Dispatched { .. }))
+                    || saved.native_recovery_turn.as_deref() != Some(wire)
+            })
+        {
+            return Err(changed());
+        }
+        if native_turn.is_some() {
+            saved.native_resume_refused(native_prior);
+        } else {
+            saved.launched_turn = saved.launched_turn_before.take();
         }
         Ok(())
     }
@@ -497,7 +585,7 @@ pub(super) async fn observe(
         request,
         ObservationRequest::LookupJob(_) | ObservationRequest::JobStatus(_)
     ) {
-        record_job_control_failure(s, text(run, "id"), attempt, &result).await;
+        record_job_control_failure(s, text(run, "chatId"), attempt, &result).await;
     }
     result
 }
@@ -509,11 +597,16 @@ async fn observe_with_retry(
     request: &ObservationRequest<'_>,
     retry: &ObservationRetry<'_>,
 ) -> Result<crate::background_jobs::protocol::Event> {
-    let mut result =
-        request_after_preparation(s, run, Some(attempt), &request.request(), async || {
-            retry.check_running(s)
-        })
-        .await;
+    let mut result = request_after_preparation(
+        s,
+        run,
+        Some(attempt),
+        "environment",
+        &request.request(),
+        RequestControl::default(),
+        async || retry.check_running(s),
+    )
+    .await;
 
     // Each read owns its recovery window. A previous job's outage does not
     // constrain the remaining jobs after that particular read recovers.
@@ -528,8 +621,14 @@ async fn observe_with_retry(
             use crate::background_jobs::{Outcome, protocol::Event};
 
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let response =
-                request_after_preparation(s, run, Some(attempt), &request.request(), async || {
+            let response = request_after_preparation(
+                s,
+                run,
+                Some(attempt),
+                "environment",
+                &request.request(),
+                RequestControl::default(),
+                async || {
                     retry.authorize(s, run).await?;
                     if Instant::now() >= deadline {
                         return Err(observation_transport_interrupted(
@@ -537,8 +636,9 @@ async fn observe_with_retry(
                         ));
                     }
                     Ok(())
-                })
-                .await;
+                },
+            )
+            .await;
             // Grants can change while the read is on the wire. Controller
             // refusals and confirmed faults go straight to settlement.
             if matches!(
@@ -592,7 +692,7 @@ pub(crate) fn execution_lease(
             ..Default::default()
         });
     }
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let Some(saved) = RunCheckpoint::load_in(db, id)? else {
         return Ok(LeaseGrant::default());
     };
@@ -630,13 +730,261 @@ pub(crate) fn execution_lease(
     })
 }
 
+pub(crate) fn owns_held_work_for_growth(
+    db: &Db<'_>,
+    run: &serde_json::Value,
+    attempt: &str,
+    at: i64,
+) -> Result<bool> {
+    let id = text(run, "chatId");
+    let Some(saved) = RunCheckpoint::load_in(db, id)? else {
+        return Ok(false);
+    };
+    if !owned_hold(db, run, &saved, attempt).is_some_and(|held| {
+        held.expires_at > at
+            && saved.closing_held_generation.as_deref() != Some(held.generation.as_str())
+    }) || crate::environment_expiration::pending(db, id)?
+    {
+        return Ok(false);
+    }
+    if super::jobs::has_pending_job(db, id, Some(attempt))? {
+        return Ok(true);
+    }
+    has_foreground_disk_failure(db, id, attempt, at)
+}
+
+fn has_foreground_disk_failure(db: &Db<'_>, run_id: &str, attempt: &str, at: i64) -> Result<bool> {
+    use crate::background_jobs::protocol::DISK_RECOVERY_WINDOW_MS;
+
+    Ok(db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE chat_id=?1 AND type='engine.notice'
+         AND created_at BETWEEN ?2 AND ?3 AND json_extract(payload,'$.diskFailureAttempt')=?4)",
+        rusqlite::params![run_id, at - DISK_RECOVERY_WINDOW_MS, at, attempt],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) async fn record_disk_activity(
+    s: &crate::service::Service,
+    run: &str,
+    attempt: &str,
+    seen: &mut Vec<String>,
+    disk: crate::background_jobs::protocol::DiskActivity,
+) -> Result<()> {
+    use crate::background_jobs::DiskRecovery;
+    use cairn_contracts::EventKind;
+
+    let results: Vec<_> = disk
+        .results
+        .into_iter()
+        .take(4)
+        .filter(|result| {
+            result.recovery != DiskRecovery::Pending && crate::validation::uuid(&result.id).is_ok()
+        })
+        .collect();
+    let writes: Vec<_> = results
+        .iter()
+        .filter(|result| !seen.contains(&result.id))
+        .cloned()
+        .collect();
+    if writes.is_empty() {
+        return Ok(());
+    }
+
+    let run = run.to_owned();
+    let attempt = attempt.to_owned();
+    s.store
+        .transaction(move |db| {
+            let checkpoint = RunCheckpoint::load_in(db, &run)?;
+            if let Some(checkpoint) = checkpoint.as_ref() {
+                require_attempt(checkpoint, Some(&attempt))?;
+            } else {
+                return Ok(());
+            }
+            for result in writes {
+                let published: bool = db.0.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE chat_id=?1 AND type='engine.notice'
+                 AND json_extract(payload,'$.diskRecoveryId')=?2)",
+                    rusqlite::params![run, result.id],
+                    |row| row.get(0),
+                )?;
+                if !published {
+                    let message = result.recovery.message();
+                    db.event(&run, &EventKind::EngineNotice, &message, Some(&serde_json::json!({
+                    "level": "suggestion", "message": message, "diskRecovery": result.recovery,
+                    "diskRecoveryId": result.id,
+                })))?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    *seen = results.into_iter().map(|result| result.id).collect();
+    Ok(())
+}
+
+async fn read_native_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+) -> Result<Option<crate::background_jobs::protocol::DiskActivity>> {
+    use crate::background_jobs::protocol::{Event, Request};
+    let request = Request::Activity {
+        request_id: crate::config::id(),
+    };
+    let response = tokio::time::timeout(
+        Duration::from_millis(750),
+        request_disk_receipt(s, run, attempt, &request),
+    )
+    .await
+    .map_err(|_| observation_transport_interrupted("Native disk observation timed out."))?;
+    match response {
+        Ok(Event::Activity { disk, .. }) => Ok(disk),
+        Ok(_) => Err(crate::background_jobs::protocol::invalid_control_frame()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn harvest_native_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+) {
+    use crate::background_jobs::{DiskRecovery, protocol::DiskActivityResult};
+
+    let collect = async {
+        let Some(mut disk) = read_native_disk_activity(s, run, attempt).await? else {
+            return Ok(());
+        };
+        if disk.pending {
+            disk.results.push(DiskActivityResult {
+                id: crate::config::id(),
+                recovery: DiskRecovery::ObservationTimedOut,
+            });
+            if disk.results.len() > 4 {
+                disk.results.remove(0);
+            }
+        }
+        record_disk_activity(s, text(run, "chatId"), attempt, &mut Vec::new(), disk).await
+    };
+    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(1), collect).await {
+        tracing::debug!(run_id = text(run, "chatId"), %attempt, %error, "Cannot collect cached disk recovery activity");
+    }
+}
+
+pub(crate) async fn harvest_fenced_native_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    saved: &RunCheckpoint,
+) {
+    if !saved.confirmed_disk_failure_before_expiry() {
+        return;
+    }
+    let at = now();
+    let deadline = saved
+        .recovery_deadline_at(at)
+        .into_iter()
+        .chain(saved.held_environment.as_ref().map(|held| held.expires_at))
+        .min();
+    let remaining = deadline.map_or(1_000, |deadline| deadline.saturating_sub(at).min(1_000));
+    if remaining > 0 {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(remaining as u64),
+            harvest_native_disk_activity(s, run, attempt),
+        )
+        .await;
+    }
+}
+
+pub(super) async fn settle_failed_native_turn_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline_ms: Option<i64>,
+) {
+    use crate::background_jobs::protocol::DISK_RECOVERY_WINDOW_MS;
+
+    // Reserve room for a final cache read within the caller's deadline.
+    let budget = deadline_ms.map_or(DISK_RECOVERY_WINDOW_MS + 1_000, |deadline| {
+        deadline
+            .saturating_sub(now())
+            .clamp(0, DISK_RECOVERY_WINDOW_MS + 1_000)
+    });
+    if budget == 0 {
+        return;
+    }
+    let collect = async {
+        let mut seen = Vec::new();
+        let run_id = text(run, "chatId").to_owned();
+        let owner = attempt.to_owned();
+        let mut pending = s
+            .store
+            .read(move |db| has_foreground_disk_failure(db, &run_id, &owner, now()))
+            .await?;
+        loop {
+            match read_native_disk_activity(s, run, attempt).await {
+                Ok(Some(disk)) => {
+                    pending = disk.pending;
+                    record_disk_activity(s, text(run, "chatId"), attempt, &mut seen, disk).await?;
+                    if !pending {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) if pending => {}
+                Err(error) => return Err(error),
+            }
+            // The provider already ended. Only the current controller's
+            // supervised quota check and existing lease can make progress.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok::<(), Error>(())
+    };
+    let observe = async {
+        let polling = Duration::from_millis(budget.saturating_sub(1_000).max(0) as u64);
+        match tokio::time::timeout(polling, collect).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(run_id = text(run, "chatId"), %attempt, %error, "Native disk recovery activity unavailable");
+            }
+            Err(_) => harvest_native_disk_activity(s, run, attempt).await,
+        }
+    };
+    tokio::select! {
+        () = cancel.cancelled() => {},
+        () = s.shutdown.cancelled() => {},
+        _ = tokio::time::timeout(Duration::from_millis(budget as u64), observe) => {},
+    }
+}
+
+pub(super) fn foreground_recovery_context(db: &Db<'_>, run_id: &str) -> Result<Vec<String>> {
+    use crate::background_jobs::DiskRecovery;
+    let reports =
+        db.0.prepare(
+            "SELECT json_extract(payload,'$.diskRecovery') FROM events
+         WHERE chat_id=?1 AND type='engine.notice' AND json_type(payload,'$.diskRecoveryId')='text'
+         AND id>COALESCE((SELECT max(id) FROM events WHERE chat_id=?1 AND type='turn.started'),0)
+         ORDER BY id DESC LIMIT 4",
+        )?
+        .query_map([run_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(reports
+        .into_iter()
+        .rev()
+        .filter_map(|value| serde_json::from_str::<DiskRecovery>(&value).ok())
+        .map(DiskRecovery::message)
+        .collect())
+}
+
 fn owned_hold<'a>(
     db: &Db<'_>,
     run: &serde_json::Value,
     saved: &'a RunCheckpoint,
     attempt: &str,
 ) -> Option<&'a HeldEnvironment> {
-    if crate::conversation_lifecycle::require_active_run(db, text(run, "id")).is_err() {
+    if crate::conversation_lifecycle::require_active_run(db, text(run, "chatId")).is_err() {
         return None;
     }
     saved.held_environment.as_ref().filter(|held| {
@@ -661,29 +1009,6 @@ impl Worker {
     }
 }
 
-/// Minimal controller capability needed before emitting a multi-turn plan.
-pub(crate) async fn supported(
-    s: &crate::service::Service,
-    run: &serde_json::Value,
-) -> crate::error::Result<bool> {
-    let url = crate::nodes::transport::url(s, text(run, "id")).await?;
-    let response = s
-        .http
-        .get(format!("{url}/health"))
-        .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await;
-    let Ok(response) = response else {
-        return Ok(false);
-    };
-    if !response.status().is_success() {
-        return Ok(false);
-    }
-    let value: serde_json::Value = response.json().await.unwrap_or_default();
-    Ok(value["environmentProtocol"] == 1)
-}
-
 /// The controller owns each admission receipt; a late manager response must
 /// never be routed through a newly selected attempt.
 fn require_attempt(saved: &RunCheckpoint, expected: Option<&str>) -> crate::error::Result<()> {
@@ -697,68 +1022,336 @@ fn require_attempt(saved: &RunCheckpoint, expected: Option<&str>) -> crate::erro
 
 /// Calls only the already admitted controller. This path never prepares a disk
 /// or launches a replacement environment after an ambiguous response.
-pub(crate) async fn request(
-    s: &crate::service::Service,
-    run: &serde_json::Value,
-    request: &crate::background_jobs::protocol::Request,
-) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_bound(s, run, None, request).await
-}
-
 pub(crate) async fn request_bound(
     s: &crate::service::Service,
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, expected_attempt, request, async || Ok(())).await
+    request_after_preparation(
+        s,
+        run,
+        expected_attempt,
+        "environment",
+        request,
+        RequestControl::default(),
+        async || Ok(()),
+    )
+    .await
+}
+
+pub(super) async fn request_disk_receipt(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    expected_attempt: &str,
+    request: &crate::background_jobs::protocol::Request,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH;
+    request_after_preparation(
+        s,
+        run,
+        Some(expected_attempt),
+        NATIVE_DISK_RECEIPTS_PATH,
+        request,
+        RequestControl::default(),
+        async || Ok(()),
+    )
+    .await
+}
+
+/// Read the retained node's boot clock before sending a command that can start a turn.
+/// The sample predates receipt, so adding the time left at receipt gives a conservative
+/// node-local cutoff without assuming that wall clocks on both machines agree.
+pub(super) async fn resume_clock(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+) -> Result<(crate::nodes::disk_capacity::PoolStamp, Instant)> {
+    use crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH;
+    use crate::nodes::disk_capacity::PoolStamp;
+
+    let saved = RunCheckpoint::load(&s.store, text(run, "chatId"))
+        .await?
+        .ok_or_else(|| Error::conflict("No active environment."))?;
+    require_attempt(&saved, Some(attempt))?;
+    let url = crate::nodes::transport::url_for_node(
+        s,
+        saved.node_id.as_ref().and_then(|value| value.as_deref()),
+    );
+    let response = s
+        .http
+        .get(format!("{url}/runs/{attempt}/{NATIVE_RESUME_CLOCK_PATH}"))
+        .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
+        .timeout(ENVIRONMENT_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| Error::unavailable("Could not read the native node's continuation clock."))?;
+    let body = crate::process::read_bounded(
+        tokio_util::io::StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
+        1024,
+    )
+    .await?;
+    let received_at = Instant::now();
+    let sampled: PoolStamp = serde_json::from_slice(&body)?;
+    if sampled.boot_ms == u64::MAX || crate::validation::uuid(&sampled.boot_id).is_err() {
+        return Err(Error::bad_gateway("Invalid native continuation clock."));
+    }
+    Ok((sampled, received_at))
+}
+
+pub(super) fn native_workspace_wait_error() -> crate::error::Error {
+    crate::error::Error::unavailable(format!(
+        "{} can accept this execution right now. {}",
+        crate::nodes::placement::NO_CAPACITY,
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+    ))
+}
+
+/// Only the authenticated controller's exact attempt and turn can establish
+/// that the initial or recovered turn was refused before sending provider input.
+pub(super) async fn read_native_recovery_refusal(
+    s: &Service,
+    saved: &RunCheckpoint,
+) -> Option<crate::background_jobs::protocol::NativeRecoveryRefusal> {
+    use crate::background_jobs::protocol::{NATIVE_RECOVERY_REFUSAL_PATH, NativeRecoveryRefusal};
+
+    let attempt = saved.runner_id()?;
+    let turn = if saved.native_resume_uncertain() {
+        saved.native_recovery_turn.as_deref()?
+    } else {
+        saved.initial_native_input()?
+    };
+    let url = crate::nodes::transport::url_for_node(
+        s,
+        saved.node_id.as_ref().and_then(|value| value.as_deref()),
+    );
+    let read = || async {
+        let response = s
+            .http
+            .get(format!(
+                "{url}/runs/{attempt}/turn/{turn}/{NATIVE_RECOVERY_REFUSAL_PATH}"
+            ))
+            .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
+            .send()
+            .await
+            .map_err(|_| crate::error::Error::unavailable("Native refusal observation failed."))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|_| crate::error::Error::unavailable("Native refusal observation failed."))?;
+        let body = crate::process::read_bounded(
+            tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            ),
+            4096,
+        )
+        .await?;
+        let refusal: NativeRecoveryRefusal = serde_json::from_slice(&body)?;
+        Ok::<_, crate::error::Error>(
+            (refusal.attempt_id == attempt && refusal.turn_id == turn).then_some(refusal),
+        )
+    };
+    // A transient relay failure after fencing must not turn a durable refusal
+    // into an ambiguous launch. Keep the existing continuation budget intact.
+    let attempts = if saved.initial_native_input().is_some() {
+        3
+    } else {
+        1
+    };
+    for index in 0..attempts {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Ok(Ok(receipt)) = tokio::time::timeout(Duration::from_secs(2), read()).await {
+            return receipt;
+        }
+    }
+    None
+}
+
+pub(super) async fn resume_readiness(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    request: &crate::background_jobs::protocol::Request,
+    cancel: &CancellationToken,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::{NATIVE_RESUME_READINESS_PATH, Request};
+    let Request::ResumeTurn {
+        request_id,
+        turn_id,
+        plan,
+    } = request
+    else {
+        return Err(Error::bad(
+            "Expected a native continuation readiness query.",
+        ));
+    };
+    let request = Request::ResumeTurn {
+        request_id: request_id.clone(),
+        turn_id: turn_id.clone(),
+        plan: serde_json::json!({
+            "nativeResumeQuotaRequired": plan["nativeResumeQuotaRequired"],
+            "resumeBootId": plan["resumeBootId"],
+            "resumeBeforeBootMs": plan["resumeBeforeBootMs"],
+        }),
+    };
+    request_after_preparation(
+        s,
+        run,
+        Some(attempt),
+        NATIVE_RESUME_READINESS_PATH,
+        &request,
+        RequestControl {
+            cancel: Some(cancel),
+            ..Default::default()
+        },
+        async || Ok(()),
+    )
+    .await
 }
 
 pub(super) async fn request_tracking_dispatch(
     s: &crate::service::Service,
     run: &serde_json::Value,
+    expected_attempt: &str,
     request: &crate::background_jobs::protocol::Request,
-    attempted: &mut bool,
+    control: RequestControl<'_>,
+    authorize: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, None, request, async || {
-        *attempted = true;
-        Ok(())
-    })
+    request_after_preparation(
+        s,
+        run,
+        Some(expected_attempt),
+        "environment",
+        request,
+        control,
+        authorize,
+    )
     .await
+}
+
+pub(super) const PAUSE_DURING_ADMISSION: &str = "pause_during_admission";
+
+pub(super) async fn wait_for_pause(
+    s: &crate::service::Service,
+    maintenance: Option<&mut tokio::sync::watch::Receiver<()>>,
+) {
+    if let Some(pause) = maintenance {
+        tokio::select! {
+            () = s.shutdown.cancelled() => {},
+            _ = pause.changed() => {},
+        }
+    } else {
+        s.shutdown.cancelled().await;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RequestControl<'a> {
+    pub cancel: Option<&'a CancellationToken>,
+    pub attempted: Option<&'a mut bool>,
+    pub maintenance: Option<tokio::sync::watch::Receiver<()>>,
+    pub deadline: Option<Instant>,
 }
 
 async fn request_after_preparation(
     s: &crate::service::Service,
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
+    route: &str,
     request: &crate::background_jobs::protocol::Request,
+    control: RequestControl<'_>,
     on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     use crate::background_jobs::protocol::Request;
-    use crate::error::Error;
-    let id = text(run, "id");
-    let saved = RunCheckpoint::load(&s.store, id)
-        .await?
-        .ok_or_else(|| Error::conflict("No active environment."))?;
-    let attempt = saved
-        .runner_id()
-        .ok_or_else(|| Error::conflict("No active environment."))?;
-    require_attempt(&saved, expected_attempt)?;
-    let url = crate::nodes::transport::url_for_node(
-        s,
-        saved.node_id.as_ref().and_then(|value| value.as_deref()),
-    );
-    let dispatch = s
-        .http
-        .post(format!("{url}/runs/{attempt}/environment"))
-        .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
-        .json(request)
-        .timeout(if matches!(request, Request::ResumeTurn { .. }) {
-            Duration::from_secs(60)
-        } else {
-            ENVIRONMENT_REQUEST_TIMEOUT
-        });
+    let id = text(run, "chatId");
+    let RequestControl {
+        cancel,
+        attempted,
+        mut maintenance,
+        deadline,
+    } = control;
+    let deadline_elapsed = || Error::conflict("The native continuation deadline elapsed.");
+    let prepare = async {
+        let saved = RunCheckpoint::load(&s.store, id)
+            .await?
+            .ok_or_else(|| Error::conflict("No active environment."))?;
+        let attempt = saved
+            .runner_id()
+            .ok_or_else(|| Error::conflict("No active environment."))?;
+        require_attempt(&saved, expected_attempt)?;
+        let url = crate::nodes::transport::url_for_node(
+            s,
+            saved.node_id.as_ref().and_then(|value| value.as_deref()),
+        );
+        let dispatch = s
+            .http
+            .post(format!("{url}/runs/{attempt}/{route}"))
+            .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
+            .json(request)
+            .timeout(if matches!(request, Request::ResumeTurn { .. }) {
+                Duration::from_secs(60)
+            } else {
+                ENVIRONMENT_REQUEST_TIMEOUT
+            });
+        Ok::<_, Error>((dispatch, attempt.to_owned()))
+    };
+    let (dispatch, attempt) = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, prepare)
+            .await
+            .map_err(|_| deadline_elapsed())??
+    } else {
+        prepare.await?
+    };
+    // Dropping the writer's reply cannot cancel an enqueued transaction.
+    // Resolve the launch claim before enforcing the transport deadline again.
     on_dispatch().await?;
+    let response = async move {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(deadline_elapsed());
+        }
+        // A cancellation that wins before this future is polled leaves the
+        // request unsent even though the checkpoint was already published.
+        if let Some(attempted) = attempted {
+            *attempted = true;
+        }
+        environment_response(dispatch, id, &attempt, request).await
+    };
+    let observe = async {
+        if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(Error::conflict("Execution stopped during native continuation.")),
+                () = wait_for_pause(s, maintenance.as_mut()) => Err(Error::coded(
+                    409, PAUSE_DURING_ADMISSION, "Execution stopped during retained continuation.",
+                )),
+                result = response => result,
+            }
+        } else {
+            response.await
+        }
+    };
+    if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, observe)
+            .await
+            .map_err(|_| deadline_elapsed())?
+    } else {
+        observe.await
+    }
+}
+
+async fn environment_response(
+    dispatch: reqwest::RequestBuilder,
+    id: &str,
+    attempt: &str,
+    request: &crate::background_jobs::protocol::Request,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::Request;
+
     let response = dispatch.send().await.map_err(|error| {
         tracing::debug!(
             run_id = id,
@@ -793,10 +1386,22 @@ async fn request_after_preparation(
     })
     .and_then(|bytes| {
         if status == reqwest::StatusCode::BAD_GATEWAY {
-            use crate::background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME};
+            use crate::background_jobs::protocol::{
+                CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_ATTACHMENTS_UNAVAILABLE,
+                RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
+            };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             let message = "Execution controller failed to complete the control request.";
+            if matches!(request, Request::ResumeTurn { .. })
+                && let Some(
+                    code @ (RESUME_PAUSED_BY_STORAGE
+                    | RESUME_DEADLINE_ELAPSED
+                    | RESUME_ATTACHMENTS_UNAVAILABLE),
+                ) = body["code"].as_str()
+            {
+                return Err(Error::coded(502, code, message));
+            }
             if let Some(code @ (CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) =
                 body["code"].as_str()
             {
@@ -862,27 +1467,13 @@ async fn job_attempt(
             "Background jobs require a writable execution turn.",
         ));
     }
-    let checkpoint = RunCheckpoint::load(&s.store, text(run, "id"))
+    let checkpoint = RunCheckpoint::load(&s.store, text(run, "chatId"))
         .await?
         .ok_or_else(|| Error::conflict("No active environment."))?;
     require_attempt(&checkpoint, expected_attempt)?;
     let attempt = checkpoint
         .runner_id()
         .ok_or_else(|| Error::conflict("No active environment."))?;
-    let plan: serde_json::Value = serde_json::from_slice(
-        &tokio::fs::read(
-            s.config
-                .data_dir
-                .join("runner-plans")
-                .join(format!("{attempt}.json")),
-        )
-        .await?,
-    )?;
-    if plan["environmentProtocol"] != 1 {
-        return Err(Error::conflict(
-            "This environment predates managed background jobs. Start a new environment to use start_job.",
-        ));
-    }
     Ok(attempt.to_owned())
 }
 
@@ -1101,6 +1692,29 @@ mod tests {
     }
 
     #[test]
+    fn a_native_quota_refusal_requires_the_exact_gated_request() {
+        use crate::background_jobs::protocol::{Event, Request};
+        let id = "turn".to_owned();
+        let request = Request::ResumeTurn {
+            request_id: id.clone(),
+            turn_id: "turn".into(),
+            plan: serde_json::json!({"nativeResumeQuotaRequired": true}),
+        };
+        let reply = |request_id| Event::ResumeQuotaPending {
+            request_id,
+            retry_before_boot_ms: 17,
+        };
+        assert!(observation_reply_matches(&request, &reply(id.clone())));
+        assert!(!observation_reply_matches(&request, &reply("other".into())));
+        assert!(!observation_reply_matches(
+            &Request::Activity {
+                request_id: id.clone()
+            },
+            &reply(id)
+        ));
+    }
+
+    #[test]
     fn a_job_observation_requires_the_requested_event_and_identity() {
         use crate::background_jobs::{
             Outcome,
@@ -1137,7 +1751,8 @@ mod tests {
             &Event::Activity {
                 request_id: "other".into(),
                 jobs: false,
-                containers: false
+                containers: false,
+                disk: None,
             },
         ));
     }
@@ -1155,10 +1770,7 @@ mod tests {
                 let message = "New credential paths require a fresh environment.";
                 for (id, status) in [("active", "running"), ("completed", "succeeded")] {
                     let chat = format!("chat-{id}");
-                    db.add_run_fixture(
-                        &json!({"id":id, "taskId":chat, "status":status, "trigger":"chat"}),
-                        None,
-                    )?;
+                    db.add_run_fixture(&json!({"id":id, "taskId":chat, "status":status}))?;
                     db.save_conversation_boundary(&json!({"id": chat, "runId": id}))?;
                     let mut saved = RunCheckpoint::fresh(None);
                     settle_retirement(
@@ -1198,8 +1810,7 @@ mod tests {
             .await
             .unwrap();
         service.store.transaction(move |db| {
-            let record = db.add_run_fixture(&json!({"id":"observed","taskId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}),None)?;
-            db.save_conversation_boundary(&json!({ "id": "observed", "runId": "observed" }))?;
+            let record = db.add_run_fixture(&json!({"chatId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}))?;
             let mut saved = RunCheckpoint::fresh(None);
             saved.runner_id = Some(Some("attempt".into()));
             saved.completed = Some(true);

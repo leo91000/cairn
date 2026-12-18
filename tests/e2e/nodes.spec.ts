@@ -53,7 +53,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     nativeModeObserved: null,
     nativeModeProposal: null,
     nativeModeStatus: null,
-    exclusiveReservations: false,
     exclusiveReservation: null,
     exclusiveAgents: [],
     usage: null,
@@ -67,7 +66,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     imageDigest: null,
     updateError: null,
     retainedRuns: null,
-    diskGrowthProtocol: null,
     diskCapacity: null,
     occupiedSlots: 0,
     availableSlots: 4,
@@ -75,7 +73,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     staleDisks: { count: 2, diskMiB: 3072 },
     diskAccounting: null,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -89,9 +86,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
     tags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
-      nativeModeProtocol: 0,
       diskTotalMiB: 0,
       cpu: 8,
       memoryMiB: 16384,
@@ -111,14 +106,11 @@ test('shows disk accounting and keeps the storage draft revision through invento
     localBytes: 80 * 1024 ** 3,
     unusedGrantedBytes: 12 * 1024 ** 3,
     hostFreeBytes: 90 * 1024 ** 3,
-    hostReserveBytes: 20 * 1024 ** 3,
-    poolReserveBytes: 5 * 1024 ** 3,
-    unconsolidatedBytes: 8 * 1024 ** 3,
   }
   node.exclusiveReservation = {
     id: 'reservation',
     nodeId: node.id,
-    ownerRunId: randomUUID(),
+    ownerChatId: randomUUID(),
     reason: 'GPU benchmark',
     state: 'acquired',
     renewalPending: false,
@@ -126,7 +118,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
     createdAt: Date.now(),
     expiresAt: null,
     waitUntil: Date.now(),
-    pausedRunIds: [],
+    pausedChatIds: [],
     minimumAvailableMemoryMiB: 0,
   }
   await page.route('**/api/nodes', route => route.fulfill({ json: [node] }))
@@ -137,6 +129,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   })
   await page.goto(workspacePath('/nodes'))
   await workspace.signIn(page)
+  // Narrow desktop widths beside the sidebar switch the Machines table to its compact layout so names keep usable width.
+  await page.setViewportSize({ width: 680, height: 900 })
+  const machineName = nodeRow(page, 'Disk capacity fixture').locator('[title="Disk capacity fixture"]')
+  await expect(machineName).toBeVisible()
+  expect((await machineName.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  await page.setViewportSize({ width: 1280, height: 800 })
   const panel = await openNode(page, 'Disk capacity fixture')
   // A failed action is reported inside the panel, above the page it covers.
   await panel.getByRole('button', { name: 'Release reservation', exact: true }).click()
@@ -154,7 +153,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
   await expect(details).not.toContainText('Reclaimable, at least')
-  await expect(figure(details, 'Awaiting consolidation')).toHaveText('8 GiB')
   await expect(details).toContainText('Disks remain on this node')
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(details).toBeVisible()
@@ -162,7 +160,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await page.screenshot({ path: 'test-results/nodes-disk-accounting-phone.png', fullPage: true })
   await panel.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'Storage · Disk capacity fixture' })
-  await editor.getByLabel('Shared memory cache (MiB)', { exact: true }).fill('1024')
+  await editor.getByLabel('Minimum free disk (MiB)', { exact: true }).fill('4096')
   const requests: { revision: string, storage: ExecutionNode['storage'] }[] = []
   await page.route(`**/api/nodes/${node.id}/storage`, async (route) => {
     const input = route.request().postDataJSON()
@@ -190,13 +188,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await editor.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await panel.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   await expect(editor.getByLabel('Minimum free disk (%)', { exact: true })).toHaveValue('10')
-  await editor.getByLabel('Shared memory cache (MiB)', { exact: true }).fill('1024')
+  await editor.getByLabel('Minimum free disk (MiB)', { exact: true }).fill('2048')
   await editor.getByRole('button', { name: 'Save storage settings', exact: true }).click()
   await expect(editor).toHaveCount(0)
   expect(requests[1]?.revision).toBe('remote-change')
   expect(node.storage.reservePercent).toBe(10)
-  expect(node.storage.memoryCacheMiB).toBe(1024)
-  expect(Object.keys(requests[1]!.storage).sort()).toEqual(['memoryCacheMiB', 'reserveMiB', 'reservePercent'])
+  expect(node.storage.reserveMiB).toBe(2048)
+  expect(Object.keys(requests[1]!.storage).sort()).toEqual(['reserveMiB', 'reservePercent'])
 })
 
 test('registers, configures and revokes a node through the owner interface', async ({ page, workspace }) => {
@@ -218,11 +216,11 @@ test('registers, configures and revokes a node through the owner interface', asy
     data: {
       code,
       name: 'Browser Linux',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
@@ -265,10 +263,27 @@ test('registers, configures and revokes a node through the owner interface', asy
   // Laptop widths keep usage and agents; narrower windows drop them for the name.
   await page.setViewportSize({ width: 1100, height: 844 })
   await expect(row.getByText('Usage unavailable')).toBeVisible()
+  await expect(row.locator('.node-agents')).toBeVisible()
+  const machines = page.getByRole('region', { name: 'Machines', exact: true })
+  await expect(machines.getByText('Usage', { exact: true })).toBeVisible()
+  const horizontalOverflow = () => row.evaluate((element) => {
+    const bounds = element.getBoundingClientRect()
+    const clipped = [...element.children].filter(child => child.getClientRects().length).some((child) => {
+      const cell = child.getBoundingClientRect()
+      return cell.left < bounds.left || cell.right > bounds.right
+    })
+    const main = element.closest('main')!
+    return clipped || element.scrollWidth > element.clientWidth || main.scrollWidth > main.clientWidth
+  })
+  await expect.poll(horizontalOverflow).toBe(false)
   await page.setViewportSize({ width: 800, height: 844 })
   await expect(row.getByText('Usage unavailable')).toBeHidden()
+  await expect(machines.getByText('Usage', { exact: true })).toBeHidden()
   await expect(row.getByText('VM', { exact: true })).toBeVisible()
+  await expect.poll(horizontalOverflow).toBe(false)
   await page.setViewportSize({ width: 390, height: 844 })
+  await expect(row.getByText('VM', { exact: true })).toBeHidden()
+  await expect.poll(horizontalOverflow).toBe(false)
   await page.screenshot({ path: 'test-results/nodes-phone.png', fullPage: true })
   // On phones a row keeps the name and the free slots; the name gets the width.
   const name = (await row.getByText('Browser Linux', { exact: true }).boundingBox())!
@@ -278,7 +293,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await node.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   const storage = page.getByRole('dialog', { name: 'Storage · Browser Linux' })
   await expect(storage.getByLabel('Clean disk cache budget (MiB)')).toHaveCount(0)
-  await expect(storage.getByLabel('Shared memory cache (MiB)')).toHaveValue('256')
+  await expect(storage.getByLabel('Minimum free disk (MiB)')).toHaveValue('10240')
   await page.screenshot({ path: 'test-results/storage-phone.png' })
   await page.keyboard.press('Escape')
   await expect(storage).toHaveCount(0)
@@ -336,27 +351,28 @@ test('registers, configures and revokes a node through the owner interface', asy
   await expect(node.getByRole('button', { name: 'Configure' })).toHaveCount(0)
 })
 
-test('conversation placement distinguishes a preference from a strict pin and shows local disk consolidation', async ({ page, workspace }) => {
+test('conversation placement distinguishes a preference from a strict pin and shows local disk usage', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Inspect the fixture' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Recovery server' })
   const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: invitation.code,
       name: 'Recovery server',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -367,7 +383,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     // real commit notification instead of relying on an empty scheduler pass.
     const reply = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
       headers: { authorization: `Bearer ${node.token}` },
-      data: { runtimeId: 'development', nodeProtocol: 2 },
+      data: { runtimeId: 'development' },
     })
     expect(reply.ok()).toBe(true)
   }
@@ -377,23 +393,24 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     data: {
       code: destinationInvitation.code,
       name: 'Destination server',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
   expect(destinationResponse.ok()).toBe(true)
   const destinationNode = await destinationResponse.json()
-  const agent = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === detail.run.snapshot.agent.id)
+  const agent = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === detail.execution.snapshot.agent.id)
   await workspace.api(`/api/agents/${agent.id}`, 'PUT', { ...agent, access: { ...agent.access, nodes: [node.nodeId, destinationNode.nodeId] } })
-  workspace.service.store.updateRun(detail.run.id, { nodeId: node.nodeId, resources: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 } } as any)
+  workspace.service.store.updateRun(chat.id, { nodeId: node.nodeId, resources: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 } } as any)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   // Routine local storage stays out of the header; the menu names the node.
@@ -418,32 +435,32 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await panel.getByRole('combobox', { name: 'Node', exact: true }).click()
   await panel.getByRole('option', { name: 'Recovery server', exact: true }).click()
   await save.click()
-  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${detail.run.id}`)).preferredNodeId).toBe(node.nodeId)
+  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).preferredNodeId).toBe(node.nodeId)
   await expect(save).toBeDisabled()
   await panel.getByRole('button', { name: 'Fix to a node' }).click()
   await save.click()
-  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${detail.run.id}`)).pinnedNodeId).toBe(node.nodeId)
+  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBe(node.nodeId)
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(details).toBeFocused()
   // A legacy native file workspace is only saved once execution stops.
-  workspace.service.store.updateRun(detail.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     status: 'running',
     executionBackend: 'native',
-    storage: { mode: 'native', localBytes: 191392768, dirtyBytes: 0 },
+    storage: { mode: 'native', localBytes: 191392768 },
   } as any)
   await heartbeat()
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
-  // A running native ublk conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768, dirtyBytes: 0 } } as any)
+  // A running native conversation synchronizes like a VM: its last sync stays visible.
+  workspace.service.store.updateRun(chat.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
-  const nativePlacement = await workspace.api(`/api/nodes/placement/${detail.run.id}`)
+  const nativePlacement = await workspace.api(`/api/nodes/placement/${chat.id}`)
   let privilegeStatus = 'pending'
   const privilegeGeneration = randomUUID()
-  await page.route(`**/nodes/placement/${detail.run.id}`, route => route.fulfill({
+  await page.route(`**/nodes/placement/${chat.id}`, route => route.fulfill({
     json: {
       ...nativePlacement,
       nodes: nativePlacement.nodes.map((candidate: { id: string }) => candidate.id !== node.nodeId
@@ -461,7 +478,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     },
   }))
   await nodeAction.click()
-  await expect(panel).toContainText('Last execution: Native protected · shared host GPU · files load on demand')
+  await expect(panel).toContainText('Last execution: Native protected · shared host GPU · checkpoints between turns')
   await expect(panel).toContainText('Node privilege change in progress; current privileges are unconfirmed. New placements are blocked.')
   privilegeStatus = 'failed'
   await expect(panel).toContainText('Node privilege change failed; current privileges are unconfirmed. New placements are blocked.')
@@ -470,38 +487,34 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel).toContainText('Last execution: Native protected')
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await page.unroute(`**/nodes/placement/${detail.run.id}`)
-  workspace.service.store.updateRun(detail.run.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
-  workspace.service.store.updateRun(detail.run.id, {
+  await page.unroute(`**/nodes/placement/${chat.id}`)
+  workspace.service.store.updateRun(chat.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
+  workspace.service.store.updateRun(chat.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
-      dirtySince: Date.now() - 60000,
     },
   } as any)
   await heartbeat()
   await details.click()
-  await expect(nodeAction).toHaveAccessibleDescription(/awaiting consolidation/, { timeout: 15000 })
+  await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
+  await expect(panel).toContainText('Local VM disk image')
   await expect(panel).toContainText('182.5 MiB on this node')
-  await expect(panel).toContainText('175.4 MiB awaiting consolidation')
-  workspace.service.store.updateRun(detail.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
-      dirtySince: Date.now() - 600000,
       waitingFor: 'disk-space',
     },
   } as any)
   await heartbeat()
-  // Pending journal consolidation is visible in the header.
+  // A full disk is visible in the header.
   await expect(chip).toHaveText('Disk full', { timeout: 15000 })
   await expect(chip).toHaveAccessibleName('Execution node: Disk full')
   // The chip appears already filled, so the header's mounted live region announces it.
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('Disk full')
-  await expect(panel).toContainText('The journal is durable on this node')
+  await expect(panel).toContainText('Paused until disk space is available.')
   await page.screenshot({ path: 'test-results/execution-desktop.png' })
   await page.keyboard.press('Escape')
   await expect(details).toBeFocused()
@@ -522,16 +535,15 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   // Opened from the chip, the panel keeps it until it closes; focus then falls back to ⋯ once it is gone.
   await chip.click()
   await expect(panel).toBeVisible()
-  workspace.service.store.updateRun(detail.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
       waitingFor: null,
     },
   } as any)
   await heartbeat()
-  await expect(chip).toHaveAccessibleName('Execution node: 175.4 MiB awaiting consolidation', { timeout: 15000 })
+  await expect(chip).toHaveAccessibleName('Execution node: Local disk', { timeout: 15000 })
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(chip).toHaveCount(0)
@@ -566,13 +578,14 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel.getByRole('button', { name: 'Save preference' })).toBeInViewport()
   await panel.getByRole('button', { name: 'Move…' }).click()
   const move = page.getByRole('dialog', { name: 'Move to another node', exact: true })
+  await expect(move).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
   await move.getByRole('combobox', { name: 'Destination', exact: true }).click()
   await move.getByRole('option', { name: 'Destination server · Firecracker VM', exact: true }).click()
   await expect(move.getByRole('combobox', { name: 'Destination', exact: true })).toHaveValue('Destination server · Firecracker VM')
   await expect(move.getByRole('button', { name: 'Move now' })).toBeEnabled()
   await expect(move.getByRole('spinbutton')).toHaveCount(0)
   // Omission preserves existing tag constraints; an explicit [] would clear them.
-  const movePath = `**/nodes/placement/${detail.run.id}/move`
+  const movePath = `**/nodes/placement/${chat.id}/move`
   let expiredChoice = false
   await page.route(movePath, async (route) => {
     expect(route.request().postDataJSON()).not.toHaveProperty('requiredTags')
@@ -587,7 +600,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
   expiredChoice = true
-  workspace.service.store.updateRun(detail.run.id, { environmentState: 'expired', environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
+  workspace.service.store.updateRun(chat.id, { environmentExpired: true, environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
   await heartbeat()
   await panel.getByRole('button', { name: 'Move…' }).click()
   await expect(move).toContainText('The previous environment expired')
@@ -595,18 +608,18 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.screenshot({ path: 'test-results/expired-node-choice.png' })
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
-  workspace.service.store.updateRun(detail.run.id, { environmentState: null } as any)
+  workspace.service.store.updateRun(chat.id, { environmentExpired: false } as any)
   await page.unroute(movePath)
   await page.screenshot({ path: 'test-results/execution-phone.png' })
   await page.mouse.click(5, 5)
   await expect(panel).toHaveCount(0)
   await expect(header).toBeFocused()
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', waitingFor: 'integrity' } } as any)
+  workspace.service.store.updateRun(chat.id, { storage: { mode: 'vm-image', waitingFor: 'storage-observation' } } as any)
   await heartbeat()
-  await expect(header).toContainText('Disk needs attention', { timeout: 15000 })
+  await expect(header).toContainText('Checking storage', { timeout: 15000 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await header.click()
-  await expect(panel).toContainText('Paused: disk integrity needs attention')
+  await expect(panel).toContainText('Paused until storage can be checked; resumes automatically')
   await page.screenshot({ path: 'test-results/execution-phone-error-dark.png' })
   await page.keyboard.press('Escape')
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
@@ -684,15 +697,16 @@ test('finishing the first step keeps an agent allowed while it was open', async 
     data: {
       code,
       name: 'Shared Linux',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -715,34 +729,66 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   await expect(night).toBeDisabled()
   await expect(grant.locator('label').filter({ hasText: 'Night shift' })).toContainText('Already allowed on this machine')
 
-  const finishing = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.endsWith(`/nodes/${nodeId}/agents`))
+  const finishing = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${nodeId}/agents`))
   await grant.getByRole('checkbox', { name: 'Main agent', exact: true }).check()
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
+  const granted = await finishing
+  expect(granted.ok()).toBe(true)
   await expect(grant).toHaveCount(0)
   // Finishing only adds the chosen agents: it never replaces the machine's list.
-  expect((await finishing).postDataJSON()).toEqual({ agentIds: [MAIN_AGENT_ID], add: true })
+  expect(granted.request().postDataJSON()).toEqual({ agentIds: [MAIN_AGENT_ID], add: true })
   const saved = (await workspace.api('/api/nodes')).find((node: { id: string }) => node.id === nodeId)
   expect(saved.agents.map((item: { id: string }) => item.id).sort()).toEqual([MAIN_AGENT_ID, nightShift.id].sort())
 })
 
+const nativeCapabilities = {
+  backend: 'native',
+  os: 'linux',
+  arch: 'x86_64',
+  cpu: 8,
+  memoryMiB: 16384,
+  diskMiB: 65536,
+  diskTotalMiB: 65536,
+  kvm: false,
+}
+
+test('shows native supervisor recovery in the fleet and node overview', async ({ page, workspace }) => {
+  const name = 'Previous supervisor'
+  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name, backend: 'native' })
+  const nodes = `${workspace.installationUrl}/internal/nodes`
+  const enrollment = await page.request.post(`${nodes}/enroll`, {
+    data: {
+      code: invitation.code,
+      name,
+      runtimeId: 'development',
+      capabilities: nativeCapabilities,
+    },
+  })
+  expect(enrollment.ok()).toBe(true)
+  const headers = { authorization: `Bearer ${(await enrollment.json()).token}` }
+  const release = await page.request.post(`${nodes}/native-release`, { headers, data: {} })
+  expect(release.status()).toBe(422)
+  const heartbeat = await page.request.post(`${nodes}/heartbeat`, { headers, data: { runtimeId: 'previous-release' } })
+  expect(heartbeat.status()).toBe(422)
+
+  await page.goto(workspacePath('/nodes'))
+  await authenticateWorkspace(page)
+  const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+  const row = nodeRow(page, name)
+  await expect(row).toContainText(recovery)
+  await expect(row.getByText(recovery, { exact: false })).not.toHaveCSS('white-space', 'nowrap')
+  const panel = await openNode(page, name)
+  await expect(panel.getByRole('region', { name: 'Health' })).toContainText(recovery)
+})
+
 test('native enrollment requires explicit people and native agent grants', async ({ page, workspace }) => {
   test.setTimeout(90000)
-  const nativeCapabilities = {
-    backend: 'native',
-    os: 'linux',
-    arch: 'x86_64',
-    cpu: 8,
-    memoryMiB: 16384,
-    diskMiB: 65536,
-    kvm: false,
-  }
   // A native agent already runs on another native machine.
   const laptopInvitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Native laptop', backend: 'native' })
   const laptop = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: laptopInvitation.code,
       name: 'Native laptop',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: nativeCapabilities,
     },
@@ -766,7 +812,6 @@ test('native enrollment requires explicit people and native agent grants', async
     data: {
       code,
       name: 'Native desktop',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: nativeCapabilities,
     },
@@ -783,13 +828,13 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog.getByLabel('Enable native execution')).not.toBeChecked()
   await expect(dialog.getByRole('group', { name: 'Trusted people', exact: true })).toBeVisible()
   await expect(dialog).toContainText('All slots share these budgets.')
-  // Older native runtimes need an update before the exclusive grant can be used.
-  await expect(dialog).toContainText('needs an update before exclusive reservations')
   const callers = await workspace.api('/api/nodes/native-callers')
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
   await dialog.getByLabel('Enable native execution').check()
+  const saving = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}`))
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  expect((await saving).ok()).toBe(true)
   await expect(dialog).toHaveCount(0)
   const configured = (await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop)
   expect(configured).toMatchObject({ nativeEnabled: true, nativeAccounts: [callers[0].id], slots: 6 })
@@ -799,17 +844,16 @@ test('native enrollment requires explicit people and native agent grants', async
   const main = grant.getByRole('checkbox', { name: /^Main agent/ })
   await expect(main).toBeDisabled()
   await expect(grant.locator('label').filter({ hasText: 'Main agent' })).toContainText('Runs in a Firecracker VM: set it to native execution on its page first')
-  const finishing = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.endsWith(`/nodes/${desktop}/agents`))
+  const finishing = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}/agents`))
   await grant.getByRole('checkbox', { name: /^Native worker/ }).check()
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
+  const granted = await finishing
+  expect(granted.ok()).toBe(true)
   await expect(grant).toHaveCount(0)
-  expect((await finishing).postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
-  await expect(nodeRow(page, 'Native desktop')).toContainText('ublk is unavailable')
+  expect(granted.request().postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
   const node = await openNode(page, 'Native desktop')
   await expect(node).toContainText('Native process')
-  await expect(node.getByRole('list', { name: 'Why Native desktop cannot take new work' })).toContainText('ublk is unavailable')
-  await expect(figure(node, 'Platform')).toContainText('ublk unavailable')
-  // Native ublk disks honor the node storage policy like VM disks.
+  // Native directories honor the node storage policy.
   await showSection(node, 'Storage')
   await expect(node.getByRole('button', { name: 'Edit storage settings', exact: true })).toBeVisible()
   await showSection(node, 'Settings')
@@ -845,14 +889,12 @@ test('switching a machine to native enrolls it again and retires the previous no
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Inspect the fixture' })
   // Only its placement matters here: earlier journeys may leave the main agent without a free node.
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.id, { timeout: 20000 }).toBeTruthy()
-  const detail = await workspace.api(`/api/chats/${chat.id}`)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.chatId, { timeout: 20000 }).toBeTruthy()
   const enroll = async (code: string, capabilities: Record<string, unknown>) => {
     const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
       data: {
         code,
         name: 'Workstation',
-        protocol: 1,
         runtimeId: 'development',
         capabilities,
       },
@@ -864,14 +906,16 @@ test('switching a machine to native enrolls it again and retires the previous no
   const machine = {
     os: 'linux',
     arch: 'x86_64',
+    backend: 'firecracker',
     cpu: 8,
     memoryMiB: 16384,
     diskMiB: 65536,
+    diskTotalMiB: 65536,
   }
   const vm = await enroll((await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Workstation' })).code, { ...machine, kvm: true })
   const main = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === MAIN_AGENT_ID)
   await workspace.api(`/api/agents/${MAIN_AGENT_ID}`, 'PUT', { ...main, access: { ...main.access, nodes: [...main.access.nodes, vm] } })
-  await workspace.api(`/api/nodes/placement/${detail.run.id}`, 'PUT', { selection: { pinnedNodeId: vm, preferredNodeId: null } })
+  await workspace.api(`/api/nodes/placement/${chat.id}`, 'PUT', { selection: { pinnedNodeId: vm, preferredNodeId: null } })
 
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/nodes'))
@@ -932,7 +976,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   const nodes = await workspace.api('/api/nodes')
   expect(nodes.find((node: { id: string }) => node.id === vm).revoked).toBe(true)
   expect(nodes.find((node: { id: string }) => node.id === native).capabilities.backend).toBe('native')
-  expect((await workspace.api(`/api/nodes/placement/${detail.run.id}`)).pinnedNodeId).toBeNull()
+  expect((await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBeNull()
 })
 
 for (const { automatic, expired } of [{ automatic: false, expired: false }, { automatic: true, expired: false }, { automatic: false, expired: true }]) {
@@ -943,7 +987,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     const agent = workspace.service.agent({ name: 'Migration source', provider: 'codex' })
     const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep this conversation' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
     await page.route('**/nodes/placement/*', route => route.fulfill({ json: { nodes: [{ id: 'native-fixture', name: 'Desktop GPU', capabilities: { backend: 'native' } }], pinnedNodeId: null, preferredNodeId: null } }))
     let phase = 'ready'
     let requestBody: unknown
@@ -982,6 +1026,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     }
     else {
       await expect(confirm).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
+      await expect(confirm).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
     }
 
     expect(requestBody).toBeUndefined()
@@ -1027,12 +1072,11 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      ublk: true,
-      nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
@@ -1127,7 +1171,6 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1142,12 +1185,11 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      ublk: true,
-      nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
     nativeModeProposal: { previewId: 'proposal', mode: 'administrator', status: 'pending' },
@@ -1161,6 +1203,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     staleDisks: { count: 1, diskMiB: 1024 },
   })
@@ -1217,7 +1260,6 @@ test('a silent built-in runner needs attention, and rows open and return focus f
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1230,6 +1272,7 @@ test('a silent built-in runner needs attention, and rows open and return focus f
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
   }
   // Server time comes from the online machine: the device clock does not matter.
@@ -1273,7 +1316,6 @@ test('a silent built-in runner needs attention, and rows open and return focus f
 })
 
 test('slow listings still show the machines, and an older answer never replaces a newer one', async ({ page, workspace: _workspace }) => {
-  test.setTimeout(90000)
   await useRelayForHttpMocks(page)
   const machine = {
     id: randomUUID(),
@@ -1293,7 +1335,6 @@ test('slow listings still show the machines, and an older answer never replaces 
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1306,31 +1347,66 @@ test('slow listings still show the machines, and an older answer never replaces 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     lastSeen: Date.now(),
   }
-  // Each answer arrives after the next poll has started.
+
+  await page.clock.install()
+  const first = Promise.withResolvers<string>()
+  const second = Promise.withResolvers<string>()
+  const third = Promise.withResolvers<string>()
+  const later = Promise.withResolvers<string>()
+  const answers = [first.promise, second.promise, third.promise, Promise.resolve('Latest host')]
   let listings = 0
   await page.route('**/api/nodes', async (route) => {
-    const listing = ++listings
-    // The third answer lands after the fourth: it must not win. Later listings stay pending, so a
-    // wrongly applied older answer would remain visible.
-    const delay = listing === 3 ? 15000 : listing === 4 ? 0 : listing >= 5 ? 60000 : 11000
-    await new Promise(resolve => setTimeout(resolve, delay))
-    await route.fulfill({ json: [{ ...machine, name: listing === 3 ? 'Old answer' : 'Slow host' }] }).catch(() => {})
+    const answer = answers[listings++] ?? later.promise
+    const name = await answer
+    await route.fulfill({ json: [{ ...machine, name }] })
   })
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
-  await expect(nodeRow(page, 'Slow host')).toBeVisible({ timeout: 30000 })
-  await expect.poll(() => listings, { timeout: 30000 }).toBeGreaterThanOrEqual(4)
-  // Long enough for the delayed third answer to land.
-  await page.waitForTimeout(16000)
-  await expect(nodeRow(page, 'Old answer')).toHaveCount(0)
-  await expect(nodeRow(page, 'Slow host')).toBeVisible()
+
+  async function nextPoll(expected: number) {
+    await page.clock.fastForward(10_000)
+    await expect.poll(() => listings).toBe(expected)
+  }
+
+  try {
+    await page.goto(workspacePath('/nodes'))
+    await authenticateWorkspace(page)
+    await expect.poll(() => listings).toBe(1)
+
+    // Each slow answer must still render while the next poll is pending.
+    await nextPoll(2)
+    first.resolve('Slow host')
+    await expect(nodeRow(page, 'Slow host')).toBeVisible()
+
+    await nextPoll(3)
+    second.resolve('Updated host')
+    await expect(nodeRow(page, 'Updated host')).toBeVisible()
+
+    // Wait for the fourth answer to render before delivering the older third.
+    await nextPoll(4)
+    await expect(nodeRow(page, 'Latest host')).toBeVisible()
+
+    const oldResponse = page.waitForResponse('**/api/nodes')
+    third.resolve('Old answer')
+    const response = await oldResponse
+    expect(await response.finished()).toBeNull()
+    // Let the browser render any stale update before checking the unchanged row.
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+
+    // Later polls cannot mask a stale overwrite. Release them before route teardown.
+    await nextPoll(5)
+    await expect(nodeRow(page, 'Old answer')).toHaveCount(0)
+    await expect(nodeRow(page, 'Latest host')).toBeVisible()
+  }
+  finally {
+    for (const pending of [first, second, third, later])
+      pending.resolve('Slow host')
+  }
 })
 
 test('a failed refresh is reported on the page and in the panel, then clears', async ({ page, workspace: _workspace }) => {
-  test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const machine = {
     id: randomUUID(),
@@ -1350,7 +1426,6 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
     exclusiveAgents: [],
     staleDisks: { count: 1, diskMiB: 2048 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1363,9 +1438,12 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     lastSeen: Date.now(),
   }
+
+  await page.clock.install()
   let failing = false
   await page.route('**/api/nodes', route => failing
     ? route.fulfill({ status: 503, json: { error: 'The manager is restarting.' } })
@@ -1377,11 +1455,18 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
   await panel.getByRole('button', { name: 'Open storage', exact: true }).click()
   await expect(panel.getByRole('heading', { name: 'Storage settings' })).toBeFocused()
   await expect(panel.getByRole('button', { name: 'Free old disks', exact: true })).toBeVisible()
+
+  const warning = panel.getByRole('status').filter({ hasText: 'figures may be out of date' })
   failing = true
-  await expect(panel.getByRole('status').filter({ hasText: 'figures may be out of date' })).toContainText('The manager is restarting.', { timeout: 20000 })
+  await page.clock.fastForward(10_000)
+  await expect(warning).toContainText('The manager is restarting.')
   await expect(panel.getByRole('alert')).toHaveCount(0)
+  await expect(page.getByRole('alert', { includeHidden: true })).toContainText('The manager is restarting.')
+
   failing = false
-  await expect(panel.getByRole('status').filter({ hasText: 'figures may be out of date' })).toHaveCount(0, { timeout: 20000 })
+  await page.clock.fastForward(10_000)
+  await expect(warning).toHaveCount(0)
   await page.keyboard.press('Escape')
+  await expect(panel).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
 })

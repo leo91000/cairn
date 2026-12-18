@@ -114,7 +114,7 @@ async function toggle() {
       Sign in to your Cairn account to manage push notifications on this device.
     </p>
     <div v-else-if="installationHost">
-      <UiButton size="small" @click="redirect(accountSettingsUrl(installationHost))">
+      <UiButton size="small" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))">
         Manage notifications
       </UiButton>
     </div>

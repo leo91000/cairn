@@ -5,6 +5,7 @@ import { computed, ref } from 'vue'
 import { deleteSkill } from '../../../../packages/contracts/generated/deleteSkill'
 import {
   api,
+  listStatus,
   notify,
   refresh,
   state,
@@ -12,6 +13,7 @@ import {
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import SkillImport from '../components/SkillImport.vue'
 import SkillWorkbench from '../components/SkillWorkbench.vue'
 import UiAlert from '../components/UiAlert.vue'
@@ -131,6 +133,7 @@ async function remove() {
   <UiAlert v-if="error">
     {{ error }}
   </UiAlert>
+  <ResourceListStatus kind="skills" />
   <div v-if="items.length" class="skill-grid grid grid-cols-3 gap-x-5 gap-y-2 compact:grid-cols-2 phone:grid-cols-1!">
     <article
       v-for="skill in items"
@@ -183,7 +186,7 @@ async function remove() {
     </article>
   </div>
   <Empty
-    v-else
+    v-else-if="listStatus.skills.phase === 'ready'"
     :title="query || scopeFilter !== 'all' ? 'No matching skills' : 'Your playbook starts here'"
     :description="query || scopeFilter !== 'all' ? 'Try another search or scope.' : 'Add repeatable instructions, scripts and references for reviews, releases, research, and the work you do often.'"
   >

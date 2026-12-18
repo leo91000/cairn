@@ -53,15 +53,54 @@ impl Flow {
     }
 }
 
+/// A provider may consume the previous refresh token before the local
+/// revision check fails. Keep only sealed values until a fresh caller can
+/// authorize publication for this exact instance, package and vault entry.
+struct PendingRotation {
+    instance_revision: String,
+    package_digest: String,
+    previous: Value,
+    replacement: Value,
+    expires: i64,
+}
+
 #[derive(Default)]
 pub struct Flows {
     flows: Mutex<HashMap<String, Flow>>,
+    rotations: Mutex<HashMap<String, PendingRotation>>,
     refresh: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl Flows {
     pub(crate) fn expire(&self) {
         Self::prune(&mut self.flows.lock().unwrap());
+        self.rotations
+            .lock()
+            .unwrap()
+            .retain(|_, rotation| rotation.expires > now());
+    }
+
+    fn rotated_credential(
+        &self,
+        connection: &connections::Connection,
+        digest: &str,
+        previous: &Value,
+    ) -> Option<Value> {
+        self.rotations
+            .lock()
+            .unwrap()
+            .get(&connection.id)
+            .filter(|rotation| {
+                rotation.expires > now()
+                    && rotation.instance_revision == connection.revision
+                    && rotation.package_digest == digest
+                    && &rotation.previous == previous
+            })
+            .map(|rotation| rotation.replacement.clone())
+    }
+
+    pub(crate) fn forget_rotation(&self, instance: &str) {
+        self.rotations.lock().unwrap().remove(instance);
     }
 
     fn prune(flows: &mut HashMap<String, Flow>) {
@@ -560,9 +599,11 @@ async fn access_token_with(
         })
         .await?;
     let key = connections::credential_key(&connection.id);
-    let Some(saved) = s.vault.get(&key).await? else {
+    let storage_key = format!("mcp-secret:{key}");
+    let Some(previous) = s.store.kv(&storage_key).await? else {
         return Ok(None);
     };
+    let saved = s.vault.decrypt(&key, &previous)?;
     if saved.get("oauth").is_none()
         || saved["oauth"]["expiresAt"]
             .as_i64()
@@ -577,6 +618,17 @@ async fn access_token_with(
         .as_ref()
         .and_then(|c| c.oauth.as_ref())
         .ok_or_else(expired)?;
+    let pending = if editing {
+        None
+    } else {
+        s.plugins
+            .oauth_flows
+            .rotated_credential(connection, &package.digest, &previous)
+    };
+    let saved = match &pending {
+        Some(replacement) => s.vault.decrypt(&key, replacement)?,
+        None => saved,
+    };
     let metadata = &saved["oauth"];
     if metadata["tokenUrl"] != oauth.token_url {
         return Err(expired());
@@ -603,9 +655,6 @@ async fn access_token_with(
         )
     });
     let authorize_refresh = Arc::new(move |db: &crate::store::Db<'_>| -> Result<()> {
-        if let Some(authority) = &local_authority {
-            authority.authorize(db)?;
-        }
         authorize_token(db, &expected, editing)?;
         if let Some((id, version, digest)) = &selected_package {
             let current = db.plugin_package(id)?;
@@ -626,41 +675,88 @@ async fn access_token_with(
         authority.recheck_member(s).await?;
     }
     let before_send = authorize_refresh.clone();
-    s.store.read(move |db| before_send(db)).await?;
-    let response = post(s, &package.manifest, &oauth.token_url, &fields).await?;
-    let flow = Flow {
-        id: id(),
-        plugin: connection.plugin_id.clone(),
-        package_digest: package.digest,
-        binding: String::new(),
-        instance: Some(connection.id.clone()),
-        revision: Some(connection.revision.clone()),
-        settings: connection.settings.clone(),
-        url: String::new(),
-        redirect: String::new(),
-        verifier: String::new(),
-        client_id: text(metadata, "clientId").to_owned(),
-        client_secret: metadata["clientSecret"].as_str().map(str::to_owned),
-        scopes: text(metadata, "scope")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
-        expires: 0,
-        state: "completed",
-        credential: None,
-        message: None,
+    let sending = local_authority.clone();
+    s.store
+        .read(move |db| {
+            before_send(db)?;
+            if let Some(authority) = sending {
+                authority.authorize(db)?;
+            }
+            Ok(())
+        })
+        .await?;
+    let refreshed = if pending.is_some()
+        && metadata["expiresAt"]
+            .as_i64()
+            .is_some_and(|until| until > now())
+    {
+        saved.clone()
+    } else {
+        let response = post(s, &package.manifest, &oauth.token_url, &fields).await?;
+        let flow = Flow {
+            id: id(),
+            plugin: connection.plugin_id.clone(),
+            package_digest: package.digest.clone(),
+            binding: String::new(),
+            instance: Some(connection.id.clone()),
+            revision: Some(connection.revision.clone()),
+            settings: connection.settings.clone(),
+            url: String::new(),
+            redirect: String::new(),
+            verifier: String::new(),
+            client_id: text(metadata, "clientId").to_owned(),
+            client_secret: metadata["clientSecret"].as_str().map(str::to_owned),
+            scopes: text(metadata, "scope")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            expires: 0,
+            state: "completed",
+            credential: None,
+            message: None,
+        };
+        credentials(&response, &flow, oauth, Some(&saved))?
     };
-    let refreshed = credentials(&response, &flow, oauth, Some(&saved))?;
     let encrypted = s.vault.encrypt(&key, &refreshed)?;
     if let Some(authority) = management {
         authority.recheck_member(s).await?;
     }
+    let plugins = s.plugins.clone();
+    let instance = connection.id.clone();
+    let revision = connection.revision.clone();
+    let rotated = !editing && refreshed["oauth"]["refreshToken"] != metadata["refreshToken"];
     s.store
         .transaction(move |db| {
             authorize_refresh(db)?;
-            db.set(&format!("mcp-secret:{key}"), &encrypted, None)
+            if db.kv(&storage_key)?.as_ref() != Some(&previous) {
+                return Err(Error::conflict(
+                    "The account credential changed during OAuth refresh.",
+                ));
+            }
+            if let Some(authority) = local_authority
+                && let Err(error) = authority.authorize(db)
+            {
+                // The account still matches, but the caller may have lost
+                // access before its revision guard ran. Deny that caller and
+                // reserve the sealed rotation for a new authorization or revoke.
+                if rotated && (error.stale_agent_revision || error.status == 403) {
+                    plugins.oauth_flows.rotations.lock().unwrap().insert(
+                        instance,
+                        PendingRotation {
+                            instance_revision: revision,
+                            package_digest: package.digest,
+                            previous,
+                            replacement: encrypted,
+                            expires: now() + TTL,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+            db.set(&storage_key, &encrypted, None)
         })
         .await?;
+    s.plugins.oauth_flows.forget_rotation(&connection.id);
     Ok(refreshed["token"].as_str().map(str::to_owned))
 }
 
@@ -722,19 +818,28 @@ where
         Ok(current)
     });
     let read = check.clone();
-    let vault = s.vault.clone();
     let saved = s
         .store
         .read(move |db| {
             let current = read(db)?;
-            let key = connections::credential_key(&current.id);
-            db.kv(&format!("mcp-secret:{key}"))?
-                .map(|value| vault.decrypt(&key, &value))
-                .transpose()
+            db.kv(&format!(
+                "mcp-secret:{}",
+                connections::credential_key(&current.id)
+            ))
         })
         .await?;
     let mut revoked = None;
-    if let (Some(endpoint), Some(saved)) = (&oauth.revocation_url, saved) {
+    if let (Some(endpoint), Some(previous)) = (&oauth.revocation_url, saved) {
+        // The provider may already have consumed the vault's refresh token.
+        // Revoke its exact replacement under the same disconnect proof and lock.
+        let sealed = s
+            .plugins
+            .oauth_flows
+            .rotated_credential(&connection, &package.digest, &previous)
+            .unwrap_or(previous);
+        let saved = s
+            .vault
+            .decrypt(&connections::credential_key(instance), &sealed)?;
         let token = saved["oauth"]["refreshToken"]
             .as_str()
             .or_else(|| saved["token"].as_str());
@@ -793,6 +898,7 @@ where
             Ok(())
         })
         .await?;
+    s.plugins.oauth_flows.forget_rotation(instance);
     drop(guard);
     s.plugins.changed.notify_one();
     s.plugins.files.forget(instance);

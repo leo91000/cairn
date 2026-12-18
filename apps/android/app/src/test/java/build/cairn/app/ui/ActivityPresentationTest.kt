@@ -16,7 +16,7 @@ class ActivityPresentationTest {
             )) {
             val presentation =
                 presentActivity(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = 1,
                         type = "diagnostic",
@@ -42,7 +42,7 @@ class ActivityPresentationTest {
         val original =
             corpus.take(15).mapIndexed { index, value ->
                 val data = value.jsonObject
-                RunEvent(
+                ChatEvent(
                     id = index.toLong() + 1,
                     createdAt = index.toLong(),
                     type = data.string("type"),
@@ -75,13 +75,13 @@ class ActivityPresentationTest {
 
         val immediate = listOf(true, false)
         val condition = buildJsonObject {
-            put("type", "run_finished")
-            put("runId", "dependency")
+            put("type", "task_finished")
+            put("chatId", "dependency")
         }
         val wakeup =
             wakeupFixture("wake", "message", "Pending", 60, 0, 60_000, condition = condition)
         val scheduled =
-            RunEvent(
+            ChatEvent(
                 id = 1,
                 createdAt = 1,
                 type = "chat.wait",
@@ -94,7 +94,7 @@ class ActivityPresentationTest {
         corpus.drop(15).forEachIndexed { index, value ->
             val data = value.jsonObject
             val ready =
-                RunEvent(
+                ChatEvent(
                     id = 2,
                     createdAt = 2,
                     type = data.string("type"),
@@ -127,7 +127,7 @@ class ActivityPresentationTest {
     }
 
     private fun event(type: String, text: String) =
-        RunEvent(
+        ChatEvent(
             id = 1,
             createdAt = 1000,
             type = type,
@@ -135,7 +135,7 @@ class ActivityPresentationTest {
         )
 
     private fun tool(command: String, code: Int = 0) =
-        RunEvent(
+        ChatEvent(
             id = 1,
             createdAt = 1000,
             type = "item.completed",
@@ -222,7 +222,7 @@ class ActivityPresentationTest {
         }
         val p =
             presentActivity(
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1000,
                     type = "item.completed",

@@ -28,13 +28,13 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('coding-agent model catalogs', () => {
-  it('preserves legacy picker behavior when the availability route is absent', async () => {
+  it('reports a missing availability route as a failed check', async () => {
     const { modelCatalogs } = await import('../src/models')
     const models = modelCatalogs.opencode
     request.mockRejectedValueOnce(new FixtureApiError('Not found', 404))
     await models.checkConnection()
     expect(request.mock.calls[0][0]).toBe('/opencode/model-availability')
-    expect(models.connection).toMatchObject({ loaded: true, failed: false })
+    expect(models.connection).toMatchObject({ loaded: true, failed: true })
     expect(models.catalog.connected).toBeUndefined()
 
     request.mockRejectedValueOnce(new FixtureApiError('Installation not found.', 404))
@@ -122,7 +122,7 @@ describe('coding-agent model catalogs', () => {
     expect(modelCatalogs.opencode.catalog.nativeDefaults).toBeUndefined()
   })
 
-  it('keeps whether an agent is connected across reloads and forgets it for an older installation', async () => {
+  it('keeps whether an agent is connected across reloads', async () => {
     const response = {
       models: [],
       checkedAt: null,
@@ -138,9 +138,6 @@ describe('coding-agent model catalogs', () => {
     vi.resetModules()
     ;({ modelCatalogs } = await import('../src/models'))
     expect(modelCatalogs.opencode.catalog.connected).toBe(false)
-    request.mockResolvedValueOnce(response)
-    await modelCatalogs.opencode.load()
-    expect(modelCatalogs.opencode.catalog.connected).toBeUndefined()
   })
 
   it('loads the Antigravity catalog with its reasoning levels from its own endpoint', async () => {
@@ -197,7 +194,7 @@ describe('coding-agent model catalogs', () => {
   })
 
   it('preserves saved model labels after a failed refresh and allows retry', async () => {
-    localStorage.setItem('fixture-installation:cairn-models:claude', JSON.stringify({ models: [{ model: 'saved-claude' }] }))
+    localStorage.setItem('fixture-installation:cairn-models:claude', JSON.stringify({ models: [{ model: 'saved-claude' }], connected: true }))
     request.mockRejectedValueOnce(new Error('Fixture unavailable'))
     const { modelCatalogs } = await import('../src/models')
     await modelCatalogs.claude.load()
@@ -206,6 +203,7 @@ describe('coding-agent model catalogs', () => {
     expect(modelCatalogs.codex.catalog.models).toEqual([])
     request.mockResolvedValueOnce({
       models: [{ model: 'new-claude' }],
+      connected: true,
       checkedAt: 3,
       stale: false,
       error: '',
@@ -217,7 +215,7 @@ describe('coding-agent model catalogs', () => {
 
   it('keeps and persists inventory when a connection is confirmed but model discovery is stale', async () => {
     const saved = [{ model: 'opencode/saved-model' }]
-    localStorage.setItem('fixture-installation:cairn-models:opencode', JSON.stringify({ models: saved }))
+    localStorage.setItem('fixture-installation:cairn-models:opencode', JSON.stringify({ models: saved, connected: true }))
     const { modelCatalogs } = await import('../src/models')
     const catalog = modelCatalogs.opencode.catalog
     request.mockResolvedValueOnce({

@@ -39,7 +39,7 @@ it('compares another installation\'s lists only with its own', async () => {
     version: 2,
     cursor: 0,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),

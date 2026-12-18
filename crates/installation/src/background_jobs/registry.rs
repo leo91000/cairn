@@ -13,7 +13,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{Receipt, Request};
+use super::{Receipt, Request, process::ProcessReceipt};
 use crate::{
     error::{Error, Result},
     process::Environment,
@@ -28,12 +28,83 @@ pub enum Outcome {
     Running,
     Finished {
         receipt: Receipt,
+        #[serde(rename = "diskError", default, skip_serializing_if = "Option::is_none")]
+        disk_error: Option<bool>,
+        #[serde(
+            rename = "diskRecovery",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        disk_recovery: Option<DiskRecovery>,
     },
     /// Helper failure cannot prove that its descendants have stopped. The
     /// environment still owns and must fence the workload before releasing it.
     Unknown {
         message: String,
     },
+}
+
+/// Controller evidence accompanying the original native job result.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum DiskRecovery {
+    Pending,
+    QuotaApplied { quota_bytes: u64 },
+    QuotaHasRoom { quota_bytes: u64 },
+    PoolFull,
+    Unconfirmed,
+    TaskLimit,
+    ExecutionEnded,
+    CapacityUnavailable,
+    GrantNotApplied,
+    ObservationTimedOut,
+}
+
+impl DiskRecovery {
+    pub(crate) fn message(self) -> String {
+        let detail = match self {
+            Self::Pending => "Cairn is checking the workspace quota. Wait for confirmation before retrying the command.".into(),
+            Self::QuotaApplied { quota_bytes } => format!(
+                "The workspace quota has increased to {:.2} GiB. Check the failed command's partial output before retrying it.",
+                quota_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+            Self::QuotaHasRoom { quota_bytes } => format!(
+                "The workspace is currently below its verified {:.2} GiB quota. Check available space at the failing path and inspect partial output before retrying.",
+                quota_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+            Self::PoolFull => "The node's shared work volume has reached its usable space or file-entry limit. Additional workspace quota cannot free space on the shared volume.".into(),
+            Self::Unconfirmed => "Cairn could not confirm that the workspace quota or the node's shared work volume caused the error. Check which path the command was writing to.".into(),
+            Self::TaskLimit => "The workspace has reached the installation's quota limit. Free confirmed regenerable build output or obsolete temporary files before retrying.".into(),
+            Self::ExecutionEnded => "The workspace reached its quota and the execution has ended. Check current space and partial output before retrying.".into(),
+            Self::CapacityUnavailable => "Cairn did not verify extra usable quota. Check available space and free confirmed regenerable output if needed.".into(),
+            Self::GrantNotApplied => "Additional quota was reserved but the node has not confirmed that it is usable. Check the workspace's current capacity before retrying.".into(),
+            Self::ObservationTimedOut => "Cairn did not verify recovery in time. Check available space before retrying.".into(),
+        };
+        format!(
+            "Cairn runtime disk notice (operational information): An execution process reported a disk-space or disk-quota error. {detail}"
+        )
+    }
+}
+
+/// Keep a bounded, typed diagnostic separate from untrusted workload output.
+/// Publication precedes cancellation, including when a job interrupts a turn.
+#[derive(Clone, Default)]
+pub(super) struct Poison {
+    pub stop: CancellationToken,
+    pub uid: std::sync::Arc<std::sync::OnceLock<u32>>,
+}
+
+impl Poison {
+    pub fn report(&self, bytes: &[u8]) {
+        if let Ok(failure) = serde_json::from_slice::<super::process::Unstopped>(bytes) {
+            let _ = self.uid.set(failure.uid);
+        }
+        self.stop.cancel();
+    }
 }
 
 struct Job {
@@ -48,12 +119,13 @@ struct Job {
 /// This value must be retained through provider detach and environment fencing.
 pub struct Registry {
     executable: PathBuf,
+    pub(super) allow_sudo: bool,
     cwd: PathBuf,
     environment: Environment,
     deadline_boot_ms: u64,
     jobs: HashMap<String, Job>,
     stopped: CancellationToken,
-    poisoned: CancellationToken,
+    poisoned: Poison,
 }
 
 impl Registry {
@@ -65,12 +137,13 @@ impl Registry {
     ) -> Self {
         Self {
             executable: executable.to_owned(),
+            allow_sudo: false,
             cwd: cwd.to_owned(),
             environment,
             deadline_boot_ms,
             jobs: HashMap::new(),
             stopped: CancellationToken::new(),
-            poisoned: CancellationToken::new(),
+            poisoned: Poison::default(),
         }
     }
 
@@ -112,6 +185,9 @@ impl Registry {
             command: command.into(),
             program: None,
             environment: self.environment.clone(),
+            start_before_boot_ms: None,
+            startup_project: None,
+            native_startup_space: None,
             deadline_boot_ms: self.deadline_boot_ms.min(now.saturating_add(86_400_000)),
         })?;
         if request.len() > super::process::MAX_REQUEST {
@@ -134,6 +210,9 @@ impl Registry {
             ]),
             Some(&self.cwd),
         );
+        if self.allow_sudo {
+            process.env(super::process::SUDO_FALLBACK, "1");
+        }
         process
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -167,16 +246,23 @@ impl Registry {
         let admission = self.stopped.clone();
         let poisoned = self.poisoned.clone();
         tokio::spawn(async move {
-            let observed = observe(child, &mut control, &request, stop).await;
+            let observed = observe(child, &mut control, &request, stop, &poisoned).await;
             let outcome = match observed {
-                Ok(receipt) => Outcome::Finished { receipt },
+                Ok(ProcessReceipt {
+                    receipt,
+                    disk_error,
+                }) => Outcome::Finished {
+                    receipt,
+                    disk_error,
+                    disk_recovery: None,
+                },
                 Err(error) => Outcome::Unknown {
                     message: error.message,
                 },
             };
             if matches!(outcome, Outcome::Unknown { .. }) {
                 admission.cancel();
-                poisoned.cancel();
+                poisoned.stop.cancel();
             }
             let _ = sender.send(outcome);
         });
@@ -209,7 +295,7 @@ impl Registry {
         &self.executable
     }
 
-    pub(crate) fn poisoned(&self) -> CancellationToken {
+    pub(super) fn poisoned(&self) -> Poison {
         self.poisoned.clone()
     }
 
@@ -269,7 +355,8 @@ async fn observe(
     control: &mut UnixStream,
     request: &[u8],
     stop: CancellationToken,
-) -> Result<Receipt> {
+    poisoned: &Poison,
+) -> Result<ProcessReceipt> {
     if stop.is_cancelled() {
         control.shutdown().await?;
         let _ = child.wait().await;
@@ -281,7 +368,8 @@ async fn observe(
             timed_out: false,
             log_tail: String::new(),
             log_truncated: false,
-        });
+        }
+        .into());
     }
     let delivery = async {
         control.write_all(request).await?;
@@ -312,13 +400,21 @@ async fn observe(
     }
     let status = child.wait().await?;
     if !status.success() || bytes.len() as u64 > RECEIPT_LIMIT {
+        poisoned.report(&bytes);
+        if let Some(&uid) = poisoned.uid.get() {
+            return Err(Error::unavailable(
+                super::process::Unstopped { uid }.to_string(),
+            ));
+        }
         return Err(Error::unavailable(
             "The job supervisor did not confirm process termination.",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
-        Error::unavailable("The job supervisor returned an invalid completion receipt.")
-    })
+    serde_json::from_slice(&bytes)
+        .or_else(|_| serde_json::from_slice::<Receipt>(&bytes).map(ProcessReceipt::from))
+        .map_err(|_| {
+            Error::unavailable("The job supervisor returned an invalid completion receipt.")
+        })
 }
 
 #[cfg(test)]
@@ -371,12 +467,12 @@ mod tests {
         stop.cancel();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            observe(child, &mut parent, b"execute", stop),
+            observe(child, &mut parent, b"execute", stop, &Poison::default()),
         )
         .await
         .unwrap()
         .unwrap();
-        assert!(result.stopped);
+        assert!(result.receipt.stopped);
         assert!(!marker.exists());
     }
 

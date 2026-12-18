@@ -51,6 +51,9 @@ pub async fn maintain(s: Arc<Service>) {
             _ = timer.tick() => false,
         };
         // Packages change with approvals and uninstalls, which notify.
+        if changed {
+            s.plugins.provider_sources_changed.notify_one();
+        }
         if changed || !patterns_loaded {
             patterns_loaded = load_secret_patterns(&s).await;
         }
@@ -225,33 +228,102 @@ pub async fn begin(s: &Service, connection: &Connection, session: &mut Session) 
 /// worker must be replaced; individual handler failures are retried with backoff.
 pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -> Result<()> {
     release_timers(s, connection).await?;
-    let events = s.store.plugin_events(&connection.id, now()).await?;
+    let expected = connection.clone();
+    let events = s
+        .store
+        .read(move |db| {
+            connections::check_revision(db, &expected)?;
+            db.plugin_events(&expected.id, now())
+        })
+        .await?;
     for mut event in events {
-        if event.revision != connection.revision {
-            remove_event(s, &event.id).await?;
-            continue;
+        let provider_event = matches!(event.name.as_str(), "provider-ready" | "provider-webhook");
+        let revision_changed = event.revision != connection.revision;
+        if revision_changed || (provider_event && event.payload["sourceId"].is_string()) {
+            if !provider_event
+                || !super::provider_webhooks::still_configured(s, connection, &event.payload)
+                    .await?
+            {
+                let expected = connection.clone();
+                s.store
+                    .transaction(move |db| {
+                        connections::check_revision(db, &expected)?;
+                        if provider_event {
+                            super::provider_webhooks::release_receipt(db, &event.payload)?;
+                        }
+                        db.remove_plugin_event(&event.id)
+                    })
+                    .await?;
+                continue;
+            }
+            event.revision.clone_from(&connection.revision);
         }
         let name = event.name.clone();
+        let gmail_watch_timer = name == "timer"
+            && connection.plugin_id == "gmail"
+            && matches!(
+                event.payload["name"].as_str(),
+                Some("renew-watch" | "reconcile-history" | "read-history")
+            );
+        if gmail_watch_timer && !super::provider_webhooks::owns_gmail_watch(s, connection).await? {
+            remove_event(s, connection, &event.id).await?;
+            continue;
+        }
+        let mut payload = event.payload.clone();
+        if name == "provider-webhook" && connection.plugin_id == "github" && payload.is_object() {
+            let instance = connection.id.clone();
+            let listeners = s
+                .store
+                .read(move |db| db.listened_hook_names(&instance))
+                .await?;
+            payload["listeningHooks"] = json!(listeners);
+        }
         let result = dispatch(
             s,
             connection,
             session,
             &serde_json::to_value(&event)?,
             &name,
-            event.payload.clone(),
+            payload,
         )
         .await;
         match result {
-            Ok(_) => remove_event(s, &event.id).await?,
+            Ok(_) => remove_event(s, connection, &event.id).await?,
             Err(_) => {
-                if event.attempts + 1 >= ATTEMPTS {
-                    remove_event(s, &event.id).await?;
-                    audit_failure(s, connection, &name).await?;
-                } else {
-                    event.attempts += 1;
-                    event.next_attempt_at = now() + 5000 * i64::from(event.attempts);
+                let webhook = provider_event;
+                // The timer is already consumed. Keep watch work until it can persist
+                // a successor or a configuration change invalidates this generation.
+                if (webhook && now() - event.created_at > 86_400_000)
+                    || (!webhook && !gmail_watch_timer && event.attempts + 1 >= ATTEMPTS)
+                {
+                    let expected = connection.clone();
                     s.store
-                        .transaction(move |db| db.save_plugin_event(&event))
+                        .transaction(move |db| {
+                            connections::check_revision(db, &expected)?;
+                            if webhook {
+                                super::provider_webhooks::release_receipt(db, &event.payload)?;
+                            }
+                            db.remove_plugin_event(&event.id)?;
+                            db.audit(
+                                "plugin.event.failed",
+                                &json!({"connectionId":event.instance_id,"event":name}),
+                            )
+                        })
+                        .await?;
+                } else {
+                    event.attempts = (event.attempts + 1).min(ATTEMPTS - 1);
+                    let delay = if webhook || gmail_watch_timer {
+                        5_000 * (1 << event.attempts)
+                    } else {
+                        5_000 * i64::from(event.attempts)
+                    };
+                    event.next_attempt_at = now() + delay;
+                    let expected = connection.clone();
+                    s.store
+                        .transaction(move |db| {
+                            connections::check_revision(db, &expected)?;
+                            db.retry_plugin_event(&event)
+                        })
                         .await?;
                 }
             }
@@ -434,15 +506,19 @@ async fn dispatch(
     let context = &context;
     session
         .dispatch(name, payload, |method, args| async move {
-            capabilities::call(s, context, &method, args).await
+            // Keep nested OAuth and host effects off the plugin pump polling stack.
+            Box::pin(capabilities::call(s, context, &method, args)).await
         })
         .await
 }
 
-async fn remove_event(s: &Service, id: &str) -> Result<()> {
-    let id = id.to_owned();
+async fn remove_event(s: &Service, connection: &Connection, id: &str) -> Result<()> {
+    let (connection, id) = (connection.clone(), id.to_owned());
     s.store
-        .transaction(move |db| db.remove_plugin_event(&id))
+        .transaction(move |db| {
+            connections::check_revision(db, &connection)?;
+            db.remove_plugin_event(&id)
+        })
         .await
 }
 
@@ -456,18 +532,12 @@ async fn retry_delivery(s: &Service, delivery: &mut Delivery) -> Result<bool> {
     Ok(false)
 }
 
-async fn audit_failure(s: &Service, connection: &Connection, name: &str) -> Result<()> {
-    let detail = json!({ "connectionId": connection.id, "event": name });
-    s.store
-        .transaction(move |db| db.audit("plugin.event.failed", &detail))
-        .await
-}
-
 /// Moves due timers into the event queue in one transaction.
 async fn release_timers(s: &Service, connection: &Connection) -> Result<()> {
     let connection = connection.clone();
     s.store
         .transaction(move |db| {
+            connections::check_revision(db, &connection)?;
             for timer in db.plugin_timers(&connection.id, now())? {
                 db.remove_plugin_timer(&timer.id)?;
                 if timer.revision == connection.revision {

@@ -145,4 +145,25 @@ class HookRulesTest {
         val decoded = json.decodeFromJsonElement<CreateHookRuleInput>(wire)
         assertEquals(wire, json.encodeToJsonElement(decoded))
     }
+
+    @Test
+    fun startOrSteerSettingsRoundTripAndRefuseAnUnknownMode() {
+        val wire =
+            json.parseToJsonElement(
+                """
+                {"type":"startAgent","agentId":"00000000-0000-4000-8000-000000000010",
+                 "prompt":{"type":"literal","value":"Resolve it"},
+                 "key":{"type":"template","text":"github:{{pr.repository}}#{{pr.number}}"},
+                 "ifBound":"steer",
+                 "deduplicationKey":{"type":"template","text":"{{pr.headSha}}:{{pr.baseSha}}"}}
+                """
+                    .trimIndent()
+            )
+        val decoded = assertIs<RuleAction.B>(json.decodeFromJsonElement<RuleAction>(wire))
+        assertEquals("steer", decoded.ifBound)
+        assertEquals(wire, json.encodeToJsonElement<RuleAction>(decoded))
+        assertFails {
+            json.decodeFromString<RuleAction>(wire.toString().replace("\"steer\"", "\"merge\""))
+        }
+    }
 }

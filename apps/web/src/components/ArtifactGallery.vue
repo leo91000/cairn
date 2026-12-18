@@ -6,8 +6,9 @@ import { artifactUrl } from '../deliverables'
 import { FileCode, FileText, Play } from '../icons'
 import Icon from './Icon.vue'
 
-const props = defineProps<{ items: Deliverable[] }>()
+const props = defineProps<{ items: Deliverable[], selecting: boolean }>()
 defineEmits<{ open: [item: Deliverable] }>()
+const checked = defineModel<string[]>('checked', { required: true })
 const groups = computed(() => {
   const groups = new Map<string, Deliverable[]>()
   for (const item of props.items) {
@@ -27,8 +28,22 @@ const groups = computed(() => {
         {{ group.title }}
       </p>
       <ul class="m-0! grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,150px),1fr))] gap-3 p-0!" aria-label="Deliverables">
-        <li v-for="item in group.items" :key="item.id" class="min-w-0">
-          <button class="group flex h-full w-full flex-col overflow-hidden rounded-xl bg-surface text-left ring-1 ring-line/50 transition hover:bg-hover hover:ring-accent/50 focus-visible:outline-2 focus-visible:outline-accent" :aria-label="`Open ${item.title}`" @click="$emit('open', item)">
+        <li v-for="item in group.items" :key="item.id" class="relative min-w-0">
+          <label v-if="selecting" class="absolute inset-0 z-10 cursor-pointer rounded-xl ring-accent has-checked:ring-2">
+            <input
+              v-model="checked"
+              type="checkbox"
+              :value="item.id"
+              :aria-label="`Select ${item.title}`"
+              class="m-2 size-6 cursor-pointer accent-accent"
+            >
+          </label>
+          <button
+            :disabled="selecting"
+            class="group flex h-full w-full flex-col overflow-hidden rounded-xl bg-surface text-left ring-1 ring-line/50 transition hover:bg-hover hover:ring-accent/50 focus-visible:outline-2 focus-visible:outline-accent"
+            :aria-label="`Open ${item.title}`"
+            @click="$emit('open', item)"
+          >
             <div class="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-soft">
               <img
                 v-if="item.previewStatus === 'ready' || item.kind === 'image'"

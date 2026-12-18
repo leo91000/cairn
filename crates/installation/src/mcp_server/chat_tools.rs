@@ -2,7 +2,7 @@
 use crate::{
     chats,
     config::now,
-    conversation_lifecycle::{in_view, require_active},
+    conversation_lifecycle::{is_active, require_active},
     error::{Error, Result, required},
     installation_mcp::management_authorization,
     service::Service,
@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const PAGE_BYTES: usize = 256 * 1024;
+const WAIT_PREVIEW_BYTES: usize = 8 * 1024;
+const WAIT_OUTCOME_BYTES: usize = 1024;
 
-/// Stable, small metadata: never include the run snapshot, wakeup payload or answers.
+/// Conversation metadata with a revalidated outcome for a retired wait.
 fn summary(chat: &Value) -> Result<Value> {
     let mut result = json!({});
     for key in [
@@ -27,7 +29,6 @@ fn summary(chat: &Value) -> Result<Value> {
         "projectId",
         "projectName",
         "provider",
-        "runId",
         "paused",
         "status",
         "accountWaitReason",
@@ -42,14 +43,12 @@ fn summary(chat: &Value) -> Result<Value> {
         "requester",
         "contextUsage",
         "compaction",
-        "environmentState",
+        "environmentExpired",
         "environmentExpiredAt",
         "environmentExpirationCause",
         "environmentError",
         "error",
         "lastActivityAt",
-        "sessionRestartRequested",
-        "canRequestNewSession",
         "pendingSideQuestions",
         "canAskSideQuestion",
         "sideQuestionReason",
@@ -60,19 +59,95 @@ fn summary(chat: &Value) -> Result<Value> {
         "snoozedUntil",
         "unread",
         "preview",
+        "waitResume",
+        "resolvedDeliveryIds",
     ] {
         result[key] = chat[key].clone();
+    }
+    if chat["waitResume"]["state"] == "environment_lost"
+        && let Some(wakeup) = wakeup_summary(chat)
+    {
+        result["wakeup"] = wakeup;
     }
     Ok(serde_json::to_value(serde_json::from_value::<
         cairn_contracts::Chat,
     >(result)?)?)
 }
 
+fn wakeup_summary(chat: &Value) -> Option<Value> {
+    let wakeup = &chat["wakeup"];
+    if !wakeup.is_object() {
+        return None;
+    }
+    let mut result = json!({
+        "id": wakeup["id"],
+        "messageId": wakeup["messageId"],
+        "reason": text(wakeup, "reason").chars().take(300).collect::<String>(),
+        "seconds": wakeup["seconds"],
+        "createdAt": wakeup["createdAt"],
+        "wakeAt": wakeup["wakeAt"],
+    });
+    if chat["waitResume"]["state"] == "environment_lost" {
+        result["observation"] = wait_outcome_preview(&wakeup["observation"]);
+        if let Some(members) = wakeup["members"].as_array() {
+            let mut previews = Vec::new();
+            let mut bytes = 2;
+            for member in members {
+                let preview =
+                    json!({ "observation": wait_outcome_preview(&member["observation"]) });
+                let size = super::encoded_size(&preview).unwrap_or(WAIT_PREVIEW_BYTES);
+                if size + bytes + 1 > WAIT_PREVIEW_BYTES {
+                    break;
+                }
+                bytes += size + 1;
+                previews.push(preview);
+            }
+            result["members"] = previews.into();
+        }
+    }
+    Some(result)
+}
+
+/// Group members are previewed once on the wakeup. Complete authorized results
+/// remain readable through the run, including its chunked metadata operation.
+fn wait_outcome_preview(outcome: &Value) -> Value {
+    let Some(fields) = outcome.as_object() else {
+        return Value::Null;
+    };
+    if outcome["members"].is_null()
+        && super::encoded_size(outcome).is_ok_and(|bytes| bytes <= WAIT_OUTCOME_BYTES)
+    {
+        return outcome.clone();
+    }
+    let mut preview = serde_json::Map::new();
+    for key in [
+        "state",
+        "type",
+        "status",
+        "mode",
+        "outcomeStatus",
+        "chatId",
+        "jobId",
+        "finishedAt",
+        "wakeAt",
+    ] {
+        if let Some(value) = fields.get(key) {
+            let value = match value {
+                Value::String(value) => value.chars().take(80).collect::<String>().into(),
+                Value::Number(_) | Value::Bool(_) => value.clone(),
+                _ => continue,
+            };
+            preview.insert(key.to_owned(), value);
+        }
+    }
+    Value::Object(preview)
+}
+
 /// Unread state and previews describe `reader`, the account that authorized the call.
 fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     let mut chats = chats::list_all(db)?;
     chats.retain(|chat| {
-        in_view(chat, text(args, "view"))
+        is_active(chat)
             && (args["agentId"].is_null() || chat["agentId"] == args["agentId"])
             && (args["projectId"].is_null() || chat["projectId"] == args["projectId"])
     });
@@ -91,10 +166,20 @@ fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
         .cloned()
         .collect::<Vec<_>>();
     crate::reads::Reads::load_for(db, reader)?.chats(db, &mut page)?;
-    let page = page.iter().map(summary).collect::<Result<Vec<_>>>()?;
-    let next = offset + page.len();
+    let mut summaries = Vec::new();
+    let mut bytes = 2;
+    for chat in &page {
+        let item = summary(chat)?;
+        let size = super::encoded_size(&item)? + usize::from(!summaries.is_empty());
+        if !summaries.is_empty() && bytes + size > PAGE_BYTES {
+            break;
+        }
+        bytes += size;
+        summaries.push(item);
+    }
+    let next = offset + summaries.len();
     Ok(json!({
-        "chats": page,
+        "chats": summaries,
         "nextOffset": (next < chats.len()).then_some(next),
         "hasMore": next < chats.len(),
     }))
@@ -103,18 +188,13 @@ fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
 fn readable(db: &Db<'_>, id: &str) -> Result<Value> {
     let detail = chats::public_detail(db, id)?;
     let mut chat = summary(&detail)?;
-    let wakeup = &detail["wakeup"];
-    if wakeup.is_object() {
-        // The id and deadline support cancellation and the conversation display.
-        // Full condition inputs and observations belong to run detail.
-        chat["wakeup"] = json!({
-            "id": wakeup["id"],
-            "messageId": wakeup["messageId"],
-            "reason": text(wakeup, "reason").chars().take(300).collect::<String>(),
-            "seconds": wakeup["seconds"],
-            "createdAt": wakeup["createdAt"],
-            "wakeAt": wakeup["wakeAt"],
-        });
+    if chat["wakeup"].is_null()
+        && let Some(wakeup) = wakeup_summary(&detail)
+    {
+        chat["wakeup"] = wakeup;
+    }
+    if detail["execution"].is_object() {
+        chat["execution"] = detail["execution"].clone();
     }
     Ok(json!({
         "chat": chat,
@@ -125,9 +205,21 @@ fn readable(db: &Db<'_>, id: &str) -> Result<Value> {
 
 fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     use cairn_contracts::{ChatMessagePage, ChatMessagePreview, GetChatOutput};
-    let mut detail = readable(db, text(args, "chatId"))?;
+    let chat_id = text(args, "chatId");
+    let mut detail = readable(db, chat_id)?;
+    if detail["chat"]["execution"].is_object()
+        && super::encoded_size(&detail["chat"]["execution"]).unwrap_or(PAGE_BYTES) > PAGE_BYTES / 2
+    {
+        detail["chat"]["execution"] = Value::Null;
+    }
     crate::reads::Reads::load_for(db, reader)?
         .chats(db, std::slice::from_mut(&mut detail["chat"]))?;
+    let history = if !chats::history_run(db, chat_id)?.is_empty() {
+        let (first, _) = crate::live::event_bounds(db, chat_id)?;
+        Some(crate::live::history_token(db, chat_id, first)?)
+    } else {
+        None
+    };
     let offset = args["offset"].as_u64().unwrap() as usize;
     let limit = args["limit"].as_u64().unwrap() as usize;
     let values = detail["messages"].as_array().unwrap();
@@ -164,6 +256,7 @@ fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     Ok(serde_json::to_value(GetChatOutput {
         chat: serde_json::from_value(detail["chat"].clone())?,
         messages,
+        history,
         next_offset: (next < values.len()).then_some(next as u32),
         has_more: next < values.len(),
     })?)
@@ -253,7 +346,7 @@ pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
     for value in values.iter().skip(offset).take(limit) {
         let (value, size) = record_preview(
             value.clone(),
-            &["id", "chatId", "runId", "status", "createdAt", "blocking"],
+            &["id", "chatId", "status", "createdAt", "blocking"],
         )?;
         if !items.is_empty() && bytes + size > PAGE_BYTES {
             break;
@@ -271,30 +364,49 @@ pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
 }
 
 fn content(db: &Db<'_>, args: &Value) -> Result<Value> {
-    let data = readable(db, text(args, "chatId"))?.to_string();
-    let digest = crate::auth::hex_digest(&data);
-    let offset = args["offset"].as_u64().unwrap() as usize;
-    if (offset > 0 || args["sha256"].is_string()) && text(args, "sha256") != digest {
-        return Err(Error::conflict(
-            "Content changed or checksum missing. Restart at offset 0 and pass the returned sha256.",
-        ));
+    let input: cairn_contracts::ReadChatContentInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    if input.event_id.is_some() || input.entry_id.is_some() || input.timeline_snapshot.is_some() {
+        let chat_id = input.chat_id.to_string();
+        let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+        require_active(&chat)?;
+        return super::read_chat_event_content(db, &input);
     }
-    if offset > data.len() || !data.is_char_boundary(offset) {
-        return Err(Error::bad(
-            "Use the UTF-8 byte offset returned as nextOffset.",
-        ));
-    }
-    let end = data.floor_char_boundary((offset + PAGE_BYTES).min(data.len()));
-    Ok(json!({
-        "chatId": args["chatId"],
-        "encoding": "utf-8",
-        "format": "json",
-        "offset": offset,
-        "totalBytes": data.len(),
-        "sha256": digest,
-        "data": &data[offset..end],
-        "nextOffset": (end < data.len()).then_some(end),
-    }))
+    let data = readable(db, &input.chat_id.to_string())?.to_string();
+    super::chunk_chat_content(&data, &input)
+}
+
+fn history(db: &Db<'_>, args: &Value) -> Result<Value> {
+    let input: cairn_contracts::ReadChatHistoryInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    let chat_id = input.chat_id.to_string();
+    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+    require_active(&chat)?;
+    let page = crate::live::history_page(db, &chat_id, input.before, &input.history, false)?;
+    Ok(serde_json::to_value(super::bounded_history_window(page)?)?)
+}
+
+fn activity(db: &Db<'_>, args: &Value) -> Result<Value> {
+    let input: cairn_contracts::ReadChatActivityInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    input.validate().map_err(Error::bad)?;
+    let chat_id = input.chat_id.to_string();
+    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+    require_active(&chat)?;
+    Ok(serde_json::to_value(crate::live::activity_page(
+        db, &input,
+    )?)?)
+}
+
+fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
+    let input: cairn_contracts::ReadChatTimelineInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    let chat_id = input.chat_id.to_string();
+    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+    require_active(&chat)?;
+    Ok(serde_json::to_value(super::chat_timeline(
+        db, &chat_id, &input,
+    )?)?)
 }
 
 pub(crate) async fn invoke(
@@ -304,18 +416,19 @@ pub(crate) async fn invoke(
     bearer: Option<&str>,
     reader: Option<String>,
     member_account: Option<String>,
+    delivery: chats::Delivery,
 ) -> Result<Value> {
     let origin = crate::native::policy::origin();
     let control = matches!(
         name,
-        "restore_chat" | "resume_chat" | "restart_chat_session" | "switch_chat_coding_agent"
+        "resume_chat" | "resume_chat_wait" | "switch_chat_coding_agent"
     ) || (name == "set_chat_paused" && args["paused"] != true);
     if origin.known() {
         match name {
             "create_chat" => {
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
-            "send_chat_message" | "edit_chat_message" => {
+            "fork_chat" | "send_chat_message" | "edit_chat_message" | "resolve_chat_delivery" => {
                 crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
             }
             _ if control => {
@@ -346,20 +459,21 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_agent_in(db, &account, &agent)
                 })
             }
-            "delete_chat" | "restore_chat" => {
+            "delete_chat" | "fork_chat" => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
                 })
             }
             "send_chat_message"
+            | "resolve_chat_delivery"
             | "ask_chat_side_question"
             | "edit_chat_message"
             | "answer_chat_question"
             | "cancel_chat_question"
-            | "restart_chat_session"
             | "switch_chat_coding_agent"
             | "resume_chat"
+            | "resume_chat_wait"
             | "compact_chat" => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
@@ -400,6 +514,9 @@ pub(crate) async fn invoke(
             | "get_chat"
             | "list_chat_questions"
             | "list_chat_side_questions"
+            | "read_chat_history"
+            | "read_chat_activity"
+            | "read_chat_timeline"
             | "read_chat_content"
     ) {
         let operation = name.to_owned();
@@ -418,6 +535,9 @@ pub(crate) async fn invoke(
                 let result = match operation.as_str() {
                     "list_chats" => list(db, &args, reader.as_deref())?,
                     "get_chat" => detail(db, &args, reader.as_deref())?,
+                    "read_chat_history" => history(db, &args)?,
+                    "read_chat_activity" => activity(db, &args)?,
+                    "read_chat_timeline" => timeline(db, &args)?,
                     "read_chat_content" => content(db, &args)?,
                     "list_chat_side_questions" => {
                         let detail = chats::detail(db, text(&args, "chatId"))?;
@@ -447,36 +567,22 @@ pub(crate) async fn invoke(
                     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
                         return Err(Error::conflict("This conversation has been deleted."));
                     }
-                    let waiting = match chat
-                        .run_id
-                        .as_deref()
-                        .map(|run| db.run(run))
-                        .transpose()?
-                        .flatten()
-                    {
+                    let waiting = match db.run(&chat_id)? {
                         Some(run) => chats::skips_replay(db, &chat_id, &run)?,
                         None => false,
                     };
-                    Ok((
-                        chat.clone(),
-                        match chat.run_id.as_deref() {
-                            Some(run) => Some(required(db.run_state(run)?, "Run not found")?),
-                            None => None,
-                        },
-                        waiting,
-                    ))
+                    Ok((chat, db.run_state(&chat_id)?, waiting))
                 }
             })
             .await?;
         // A message written since the turn stopped starts the next turn instead of a replay.
         if !paused
             && !record.0.cancelled_by_deletion
-            && !record.0.session_restart_requested
             && !record.2
             && let Some(run) = record.1.filter(|run| run.status.is_resumable())
         {
             s.worker
-                .resume_live(s, &run.id, commit_authority.clone())
+                .resume_live(s, &run.chat_id, commit_authority.clone())
                 .await?;
         }
         let result = s
@@ -490,17 +596,11 @@ pub(crate) async fn invoke(
         s.worker.notify();
         return Ok(result);
     }
-    if name == "restore_chat" {
-        return s
-            .chat_restore_live(text(&args, "chatId"), commit_authority)
-            .await;
-    }
     if name == "resume_chat" {
         let input: cairn_contracts::ResumeChatInput =
             serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
         let chat_id = input.chat_id.to_string();
         let commit_chat_id = chat_id.clone();
-        let expected_run_id = input.run_id.map(|expected| expected.to_string());
         let expected_turn_id = input.turn_id;
         let mut selection = input.selection;
         if expected_turn_id
@@ -509,37 +609,27 @@ pub(crate) async fn invoke(
         {
             return Err(Error::bad("Invalid turn identifier."));
         }
-        if selection.is_some() && expected_run_id.is_none() {
-            return Err(Error::bad(
-                "A run identifier is required when selecting a model for resume.",
-            ));
-        }
         if selection.is_some() && expected_turn_id.is_none() {
             return Err(Error::bad(
                 "A turn identifier is required when selecting a model for resume.",
             ));
         }
         let check = authorize.clone();
-        let run_id = s
-            .store
+        let check_chat_id = chat_id.clone();
+        s.store
             .read(move |db| {
                 check.authorize(db)?;
-                let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+                let chat = required(db.conversation_boundary(&check_chat_id)?, "Chat not found")?;
                 require_active(&chat)?;
-                let run_id = required(chat["runId"].as_str().map(str::to_owned), "Run not found")?;
-                if expected_run_id.as_ref().is_some_and(|expected| expected != &run_id) {
-                    return Err(Error::conflict(
-                        "This conversation's run changed before it could be resumed. Refresh the conversation.",
-                    ));
-                }
-                Ok(run_id)
+                required(db.run_state(&check_chat_id)?, "Run not found")?;
+                Ok(())
             })
             .await?;
         let selected_resume = selection.is_some();
-        let mut run = s.store.run(&run_id).await?;
+        let mut run = s.store.run(&chat_id).await?;
         let saved_auto_catalog =
             if !selected_resume && crate::resume_selection::has_saved_opencode_auto(&run) {
-                let preflight_id = run_id.clone();
+                let preflight_id = chat_id.clone();
                 let preflight_authority = authorize.clone();
                 run = s
                     .store
@@ -560,25 +650,16 @@ pub(crate) async fn invoke(
         } else {
             None
         };
-        let committed_run_id = run_id.clone();
         let resume_authority = commit_authority.with_publication(move |db| {
-            let chat = required(
-                db.conversation_boundary(&commit_chat_id)?,
-                "Chat not found",
-            )?;
+            let chat = required(db.conversation_boundary(&commit_chat_id)?, "Chat not found")?;
             require_active(&chat)?;
-            if chat["runId"] != committed_run_id {
-                return Err(Error::conflict(
-                    "This conversation's run changed before it could be resumed. Refresh the conversation.",
-                ));
-            }
             Ok(())
         });
         return s
             .worker
             .resume_selected_live(
                 s,
-                &run_id,
+                &chat_id,
                 crate::worker::ResumeSelectionContext {
                     expected_turn_id,
                     selection,
@@ -626,7 +707,7 @@ pub(crate) async fn invoke(
     }
     if name == "delete_chat" {
         return s
-            .chat_trash_live(
+            .chat_delete_live(
                 text(&args, "chatId"),
                 args["confirm"] == true,
                 commit_authority,
@@ -645,11 +726,27 @@ pub(crate) async fn invoke(
             .stop_chat_live(s, text(&args, "chatId"), commit_authority)
             .await;
     }
+    if name == "resume_chat_wait" {
+        let mut accepted = s
+            .worker
+            .resume_chat_wait_live(
+                s,
+                text(&args, "chatId"),
+                text(&args, "wakeupId"),
+                commit_authority,
+            )
+            .await?;
+        accepted["wakeup"] = wakeup_summary(&accepted).unwrap_or(Value::Null);
+        return Ok(accepted);
+    }
 
     if origin.known() {
         if name == "create_chat" {
             crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
-        } else if matches!(name, "send_chat_message" | "edit_chat_message") {
+        } else if matches!(
+            name,
+            "send_chat_message" | "edit_chat_message" | "resolve_chat_delivery"
+        ) {
             crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
         }
     }
@@ -660,21 +757,32 @@ pub(crate) async fn invoke(
             commit_authority.authorize(db)?;
             let id = text(&args, "chatId");
             match name.as_str() {
-                "restart_chat_session" => {
-                    if args["confirm"] != true {
-                        return Err(Error::conflict("Confirm starting a fresh agent session using the preserved history and files."));
-                    }
-                    crate::conversation_lifecycle::request_new_session(db, id)
-                }
+                "fork_chat" => chats::fork(db, &args, &origin),
                 "create_chat" => chats::create_as(db, args, &origin),
-                "send_chat_message" => chats::send(db, id, chats::parse_message(args["message"].clone())?, None, &origin),
+                "send_chat_message" => chats::send_with_delivery(
+                    db,
+                    id,
+                    chats::parse_message(args["message"].clone())?,
+                    None,
+                    &origin,
+                    delivery,
+                ),
                 "edit_chat_message" => {
                     let mut message = args["message"].clone();
                     message["id"] = args["messageId"].clone();
                     let message = chats::parse_edit(message)?;
                     chats::edit_as(db, id, text(&args, "messageId"), Some(message), &origin)
                 }
-                "delete_chat_message" => chats::edit_as(db, id, text(&args, "messageId"), None, &origin),
+                "resolve_chat_delivery" => chats::resolve_delivery(
+                    db,
+                    id,
+                    text(&args, "messageId"),
+                    args["resend"] == true,
+                    &origin,
+                ),
+                "delete_chat_message" => {
+                    chats::edit_as(db, id, text(&args, "messageId"), None, &origin)
+                }
                 "set_chat_paused" => chats::pause_in(db, id, args["paused"] == true),
                 "rename_chat" => {
                     let title = text(&args, "title").trim();
@@ -683,11 +791,21 @@ pub(crate) async fn invoke(
                             "Choose a nonempty title without control characters.",
                         ));
                     }
-                    if title.chars().count() > 90 { return Err(Error::bad("Choose a title of at most 90 characters.")); }
+                    if title.chars().count() > 90 {
+                        return Err(Error::bad("Choose a title of at most 90 characters."));
+                    }
                     let mut chat = required(db.conversation(id)?, "Chat not found")?;
-                    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active { return Err(Error::conflict("This conversation has been deleted.")); }
-                    if chat.revision != text(&args, "revision") { return Err(Error::conflict("This conversation changed. Reload before renaming.")); }
-                    if chat.last_activity_at.is_none() { chat.last_activity_at = Some(chat.updated_at); }
+                    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                        return Err(Error::conflict("This conversation has been deleted."));
+                    }
+                    if chat.revision != text(&args, "revision") {
+                        return Err(Error::conflict(
+                            "This conversation changed. Reload before renaming.",
+                        ));
+                    }
+                    if chat.last_activity_at.is_none() {
+                        chat.last_activity_at = Some(chat.updated_at);
+                    }
                     chat.title = title.to_owned();
                     chat.updated_at = now();
                     let saved = db.save_conversation(&chat)?;
@@ -701,4 +819,46 @@ pub(crate) async fn invoke(
         .await?;
     s.worker.notify();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_wait_preview_stays_bounded_with_large_plugin_observations() {
+        let plugin = json!({
+            "state": "completed", "type": "github_workflow",
+            "pluginResult": { "payload": "\"".repeat(60_000) },
+        });
+        let job = json!({
+            "state": "completed", "type": "job_finished", "jobId": "job",
+            "jobResult": { "receipt": { "exitCode": 0 } },
+        });
+        let mut outcomes = vec![plugin; 4];
+        outcomes.push(job.clone());
+        let chat = json!({
+            "waitResume": { "state": "environment_lost" },
+            "wakeup": {
+                "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                "createdAt": 1, "wakeAt": 2,
+                "observation": {
+                    "state": "completed", "type": "group", "mode": "all",
+                    "members": outcomes.iter().map(|result| json!({ "result": result })).collect::<Vec<_>>(),
+                },
+                "members": outcomes.iter().map(|result| json!({ "observation": result })).collect::<Vec<_>>(),
+            },
+        });
+        let preview = wakeup_summary(&chat).unwrap();
+        let envelope = json!({
+            "content": [{ "type": "text", "text": serde_json::to_string(&preview).unwrap() }],
+            "structuredContent": { "chat": { "wakeup": preview, "waitResume": chat["waitResume"] } },
+        });
+        assert!(super::super::encoded_size(&envelope).unwrap() < WAIT_PREVIEW_BYTES);
+        let wakeup: cairn_contracts::ChatWakeup = serde_json::from_value(preview.clone()).unwrap();
+        assert_eq!(wakeup.progress.observation.unwrap().state, "completed");
+        assert!(preview["observation"]["members"].is_null());
+        assert!(preview["members"][0]["observation"]["pluginResult"].is_null());
+        assert_eq!(preview["members"][4]["observation"], job);
+    }
 }

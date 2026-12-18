@@ -21,11 +21,20 @@ use crate::{
     process::Environment,
     provider::Provider,
     service::Service,
+    skills::private_dir,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn stopped(status: u16, message: &str) -> Error {
+    Error::coded(
+        status,
+        crate::background_jobs::environment::ADAPTER_STOPPED,
+        message,
+    )
+}
 
 pub(crate) async fn read_model_catalog(
     s: &Service,
@@ -35,7 +44,7 @@ pub(crate) async fn read_model_catalog(
     if availability_only {
         s.accounts.initialize(s).await?;
         return Ok(serde_json::to_value(cairn_contracts::ModelCatalog {
-            connected: Some(connection_available(s, provider).await?),
+            connected: connection_available(s, provider).await?,
             ..cairn_contracts::ModelCatalog::default()
         })?);
     }
@@ -78,7 +87,9 @@ pub trait ExecutionAdapter: Send + Sync {
 
     fn state_directory(&self) -> &'static str;
 
-    fn state_home(&self, directory: &Path, isolated: bool) -> PathBuf;
+    fn state_home(&self, directory: &Path, _isolated: bool) -> PathBuf {
+        directory.join("home").join(self.state_directory())
+    }
 
     /// Isolates state and inherited credentials even when this CLI is invoked as a tool.
     fn isolate_environment(&self, env: &mut Environment, home: &Path);
@@ -99,31 +110,34 @@ pub trait ExecutionAdapter: Send + Sync {
 
     fn mcp_configuration(&self, configuration: &mcp::Configuration) -> Result<Value>;
 
-    /// Whether access-only credential files need reimporting on a retained disk.
-    fn refresh_state_on_resume(&self) -> bool;
-
     async fn prepare_isolated_home(
         &self,
-        config: &Config,
+        _config: &Config,
         home: &Path,
-        account_home: Option<&Path>,
-    ) -> Result<()>;
+        _account_home: Option<&Path>,
+    ) -> Result<()> {
+        private_dir(&home.join(self.state_directory())).await
+    }
 
     async fn prepare_home(
         &self,
-        s: &Service,
+        _s: &Service,
         home: &Path,
-        isolated: bool,
-        account: Option<&mut Lease>,
-    ) -> Result<()>;
+        _isolated: bool,
+        _account: Option<&mut Lease>,
+    ) -> Result<()> {
+        private_dir(home).await
+    }
 
     async fn rotate_account(
         &self,
         s: &Service,
         account: &mut Lease,
         previous_home: &Path,
-        isolated: bool,
-    ) -> Result<()>;
+        _isolated: bool,
+    ) -> Result<()> {
+        s.accounts.relocate(s, account, previous_home).await
+    }
 
     async fn configure_plan(
         &self,

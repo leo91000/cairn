@@ -234,16 +234,19 @@ async fn finish_drain(s: &Service, node: &str, generation: String, error: Value)
 
 async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
     let mut failure = None;
-    for attempt in s.store.attempts().await?.into_iter().filter(|a| {
-        a.node_id == node
-            && super::is_active_attempt(a)
-            && a.role == super::placement::AttemptRole::Execution
-    }) {
+    let mut retiring = Vec::new();
+    for attempt in s
+        .store
+        .attempts()
+        .await?
+        .into_iter()
+        .filter(|a| a.node_id == node && super::is_active_attempt(a))
+    {
         diagnostic.counters.attempts += 1;
         diagnostic.next(Phase::Preparation);
         let run = s.store.run(&attempt.run_id).await?;
         let native = crate::native::policy::native(&run["snapshot"]["agent"]);
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         let checkpoint = super::checkpoint(s, run_id).await?;
         if checkpoint["nodeId"] != node || checkpoint["runnerId"] != attempt.id {
             diagnostic.counters.stale_attempts += 1;
@@ -268,8 +271,21 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
                 None,
             )
             .await?;
+        // Every slot shares the same drain deadline. Signal all current
+        // providers before waiting for a slow relay or environment deletion.
+        let pause = if native {
+            s.worker.pause_native_turn(&attempt.id).await
+        } else {
+            None
+        };
+        retiring.push((attempt, native, pause));
+    }
+    for (attempt, native, pause) in retiring {
         diagnostic.next(Phase::PauseRequest);
         diagnostic.counters.pause_requests += 1;
+        if let Some(turn) = pause {
+            let _ = tokio::time::timeout(Duration::from_secs(10), turn.closed()).await;
+        }
         let stopped = s
             .http
             .delete(format!(

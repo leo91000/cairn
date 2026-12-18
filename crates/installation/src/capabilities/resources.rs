@@ -12,82 +12,34 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(crate) struct ResourceOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const RESOURCE_OPERATIONS: &[ResourceOperation] = &[
-    ResourceOperation {
-        name: "import_project",
-        scope: "manage",
-        description: "Import a project through an already authorized plugin instance. Does not grant project or plugin access to the caller. Returns an operation id; poll get_plugin_operation.",
-    },
-    ResourceOperation {
-        name: "list_source_projects",
-        scope: "manage",
-        description: "List a bounded page of projects from an already authorized plugin instance. Returns an operation id; poll get_plugin_operation.",
-    },
-    ResourceOperation {
-        name: "list_skills",
-        scope: "read",
-        description: "List skills, source metadata and usage. Optional scope is global or a project UUID; omit it to list all scopes.",
-    },
-    ResourceOperation {
-        name: "read_skill",
-        scope: "read",
-        description: "Read a skill bundle, or one file when path is supplied. Scope defaults to global.",
-    },
-    ResourceOperation {
-        name: "save_skill",
-        scope: "manage",
-        description: "Create or replace SKILL.md through the existing bundle writer. Scope defaults to global.",
-    },
-    ResourceOperation {
-        name: "edit_skill_files",
-        scope: "manage",
-        description: "Atomically edit a skill bundle against base revision (null to create). Stage large files first.",
-    },
-    ResourceOperation {
-        name: "stage_skill_upload",
-        scope: "manage",
-        description: "Stage base64 file/archive bytes (maximum 5 MiB) for import or edit_skill_files. Returns a private upload id expiring after one hour. Raw HTTP uploads are an equivalent transport.",
-    },
-    ResourceOperation {
-        name: "import_skill",
-        scope: "manage",
-        description: "Import a skill from a staged archive or an already authorized plugin instance. Multiple folders return bounded candidates without writing. Returns an operation id; poll get_plugin_operation.",
-    },
-    ResourceOperation {
-        name: "delete_skill",
-        scope: "manage",
-        description: "Delete a skill and forget its source.",
-    },
-    ResourceOperation {
-        name: "export_skill_archive",
-        scope: "read",
-        description: "Export one base64 ZIP chunk (512 KiB decoded). Repeat with the returned revision and offset plus decoded bytes until size is reached.",
-    },
-    ResourceOperation {
-        name: "get_skill_source_status",
-        scope: "manage",
-        description: "Compare an imported skill's source with its latest version through an already authorized plugin instance. Returns an operation id; poll get_plugin_operation.",
-    },
-    ResourceOperation {
-        name: "update_skill_source",
-        scope: "manage",
-        description: "Replace an imported skill from the chosen source version against its current base revision. Returns an operation id; poll get_plugin_operation.",
-    },
-    ResourceOperation {
-        name: "forget_skill_source",
-        scope: "manage",
-        description: "Forget a skill's source while retaining its files.",
-    },
-];
-
-pub(crate) fn resource_operation(name: &str) -> Option<&'static ResourceOperation> {
-    RESOURCE_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    ResourceOperation, RESOURCE_OPERATIONS, resource_operation;
+    "import_project", "manage", ImportProjectInput => PluginOperationStarted,
+        "Import a project through an already authorized plugin instance. Does not grant project or plugin access to the caller. Returns an operation id; poll get_plugin_operation.";
+    "list_source_projects", "manage", ListSourceProjectsInput => PluginOperationStarted,
+        "List a bounded page of projects from an already authorized plugin instance. Returns an operation id; poll get_plugin_operation.";
+    "list_skills", "read", ListSkillsInput => Vec<Skill>,
+        "List skills, source metadata and usage. Optional scope is global or a project UUID; omit it to list all scopes.";
+    "read_skill", "read", ReadSkillInput => ReadSkillOutput,
+        "Read a skill bundle, or one file when path is supplied. Scope defaults to global.";
+    "save_skill", "manage", SaveSkillInput => SkillMetadata,
+        "Create or replace SKILL.md through the existing bundle writer. Scope defaults to global.";
+    "edit_skill_files", "manage", EditSkillFilesInput => SkillBundle,
+        "Atomically edit a skill bundle against base revision (null to create). Stage large files first.";
+    "stage_skill_upload", "manage", StageSkillUploadInput => SkillUpload,
+        "Stage base64 file/archive bytes (maximum 5 MiB) for import or edit_skill_files. Returns a private upload id expiring after one hour. Raw HTTP uploads are an equivalent transport.";
+    "import_skill", "manage", ImportSkillInput => PluginOperationStarted,
+        "Import a skill from a staged archive or an already authorized plugin instance. Multiple folders return bounded candidates without writing. Returns an operation id; poll get_plugin_operation.";
+    "delete_skill", "manage", SkillInput => DeleteSkillOutput,
+        "Delete a skill and forget its source.";
+    "export_skill_archive", "read", ExportSkillArchiveInput => SkillArchiveChunk,
+        "Export one base64 ZIP chunk (512 KiB decoded). Repeat with the returned revision and offset plus decoded bytes until size is reached.";
+    "get_skill_source_status", "manage", SkillInput => PluginOperationStarted,
+        "Compare an imported skill's source with its latest version through an already authorized plugin instance. Returns an operation id; poll get_plugin_operation.";
+    "update_skill_source", "manage", UpdateSkillSourceInput => PluginOperationStarted,
+        "Replace an imported skill from the chosen source version against its current base revision. Returns an operation id; poll get_plugin_operation.";
+    "forget_skill_source", "manage", SkillInput => ForgetSkillSourceOutput,
+        "Forget a skill's source while retaining its files.";
 }
 
 fn output<T: DeserializeOwned + Serialize>(value: Value) -> Result<Value> {
@@ -107,45 +59,11 @@ impl ResourceOperation {
         )
     }
 
-    pub(crate) fn descriptor(&self) -> Value {
-        let input = match self.name {
-            "import_project" => schema_for::<ImportProjectInput>(Contract::Deserialize),
-            "list_source_projects" => schema_for::<ListSourceProjectsInput>(Contract::Deserialize),
-            "list_skills" => schema_for::<ListSkillsInput>(Contract::Deserialize),
-            "read_skill" => schema_for::<ReadSkillInput>(Contract::Deserialize),
-            "save_skill" => schema_for::<SaveSkillInput>(Contract::Deserialize),
-            "edit_skill_files" => schema_for::<EditSkillFilesInput>(Contract::Deserialize),
-            "stage_skill_upload" => schema_for::<StageSkillUploadInput>(Contract::Deserialize),
-            "import_skill" => schema_for::<ImportSkillInput>(Contract::Deserialize),
-            "export_skill_archive" => schema_for::<ExportSkillArchiveInput>(Contract::Deserialize),
-            "update_skill_source" => schema_for::<UpdateSkillSourceInput>(Contract::Deserialize),
-            _ => schema_for::<SkillInput>(Contract::Deserialize),
-        };
-        let result = if self.deferred() {
-            schema_for::<PluginOperationStarted>(Contract::Serialize)
-        } else {
-            match self.name {
-                "list_skills" => schema_for::<Vec<Skill>>(Contract::Serialize),
-                "read_skill" => schema_for::<ReadSkillOutput>(Contract::Serialize),
-                "save_skill" => schema_for::<SkillMetadata>(Contract::Serialize),
-                "stage_skill_upload" => schema_for::<SkillUpload>(Contract::Serialize),
-                "export_skill_archive" => schema_for::<SkillArchiveChunk>(Contract::Serialize),
-                "delete_skill" => schema_for::<DeleteSkillOutput>(Contract::Serialize),
-                "forget_skill_source" => schema_for::<ForgetSkillSourceOutput>(Contract::Serialize),
-                _ => schema_for::<SkillBundle>(Contract::Serialize),
-            }
-        };
-        json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": result,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
-            "annotations": {
-                "readOnlyHint": self.scope == "read" || matches!(self.name, "get_skill_source_status" | "list_source_projects"),
-                "destructiveHint": matches!(self.name, "delete_skill" | "update_skill_source" | "edit_skill_files" | "save_skill" | "forget_skill_source"),
-                "openWorldHint": true,
-            },
+    fn annotations(&self) -> Value {
+        serde_json::json!({
+            "readOnlyHint": self.scope == "read" || matches!(self.name, "get_skill_source_status" | "list_source_projects"),
+            "destructiveHint": matches!(self.name, "delete_skill" | "update_skill_source" | "edit_skill_files" | "save_skill" | "forget_skill_source"),
+            "openWorldHint": true,
         })
     }
 

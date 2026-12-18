@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { state } from '../api'
+import { beaconAccountFetch } from '../beacon-account-fetch'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
@@ -18,7 +19,7 @@ async function load() {
   busy.value = true
   error.value = ''
   try {
-    const response = await fetch('/api/account/invitations')
+    const response = await beaconAccountFetch('/api/account/invitations')
     if (!response.ok)
       throw new Error('Unable to load invitations.')
     invitations.value = await response.json()
@@ -35,7 +36,7 @@ async function accept(invitation: typeof invitations.value[number]) {
   busy.value = true
   error.value = ''
   try {
-    const response = await fetch(`/api/account/invitations/${encodeURIComponent(invitation.id)}/accept`, {
+    const response = await beaconAccountFetch(`/api/account/invitations/${encodeURIComponent(invitation.id)}/accept`, {
       method: 'POST',
       headers: { 'X-CSRF-Token': state.csrf },
     })

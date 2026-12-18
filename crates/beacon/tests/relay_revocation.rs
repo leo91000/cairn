@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use reqwest::StatusCode;
 use std::time::Duration;
@@ -7,7 +9,7 @@ use std::time::Duration;
 #[tokio::test]
 async fn an_idle_stream_is_closed_immediately_when_the_installation_is_detached() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
-    let mut response = relay.get("/chats/stream").send().await.unwrap();
+    let mut response = relay.get("/chats/stream").response().await;
     assert_eq!(response.status(), StatusCode::OK);
     response.chunk().await.unwrap().unwrap();
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
@@ -25,10 +27,10 @@ async fn an_idle_stream_is_closed_immediately_when_the_installation_is_detached(
     })
     .await
     .expect("an idle detached stream must end without waiting for a heartbeat");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     assert!(!relay.installation.shutdown.is_cancelled());
     relay.close().await;
 }
@@ -38,10 +40,10 @@ async fn access_revocation_targets_the_account_and_preserves_the_tunnel() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let account = relay.session["account"]["id"].as_str().unwrap();
-    let mut stream = relay.get("/chats/stream").send().await.unwrap();
+    let mut stream = relay.get("/chats/stream").response().await;
     stream.chunk().await.unwrap().unwrap();
     relay.app.relay.revoke_access(id, Some("unrelated-account"));
-    let response = relay
+    relay
         .app
         .client
         .post(format!("{}/chats", relay.base))
@@ -49,10 +51,8 @@ async fn access_revocation_targets_the_account_and_preserves_the_tunnel() {
         .header("origin", &relay.app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert!(
         tokio::time::timeout(Duration::from_secs(1), stream.chunk())
             .await
@@ -67,9 +67,6 @@ async fn access_revocation_targets_the_account_and_preserves_the_tunnel() {
     })
     .await
     .expect("revoked clients must immediately stop receiving even idle streams");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }

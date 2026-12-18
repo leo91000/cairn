@@ -7,6 +7,7 @@ use super::{
     registry::{self, Package},
 };
 use crate::{
+    capabilities::plugin_packages::{Authority, ExecutionGrants},
     error::{Error, Result, required},
     service::Service,
     validation::text,
@@ -76,6 +77,13 @@ pub(crate) struct Authorization {
     service: crate::service::Service,
     authority: crate::capabilities::plugin_packages::Authority,
     credentials: crate::plugins::run_credentials::RunCredentials,
+    relay: Option<std::sync::Arc<RelayProof>>,
+}
+
+struct RelayProof {
+    grants: std::sync::Arc<ExecutionGrants>,
+    owner: crate::worker::held::Observation,
+    admission_revision: Value,
 }
 
 impl Authorization {
@@ -87,11 +95,57 @@ impl Authorization {
         Self {
             service: service.clone(),
             authority,
+            relay: None,
             credentials: crate::plugins::run_credentials::RunCredentials {
                 authorizations: credentials.authorizations.clone(),
                 ..Default::default()
             },
         }
+    }
+
+    pub(crate) async fn for_retained_turn(
+        s: &Service,
+        run: &Value,
+        projects: &[Value],
+        owner: crate::worker::held::Observation,
+        admission_revision: Value,
+    ) -> Result<(Self, RunCredentials)> {
+        let (authority, grants) = Authority::for_run_with_grants(s, run).await?;
+        let proof = std::sync::Arc::new(RelayProof {
+            grants,
+            owner,
+            admission_revision,
+        });
+        let held = proof.clone();
+        let authority = authority.with_guard(move |db| {
+            held.owner
+                .authorize_current(db, Some(&held.admission_revision))
+        });
+        let credentials = for_execution_authorized(s, run, projects, authority.clone()).await?;
+        let mut authorization = Self::new(s, authority, &credentials);
+        authorization.relay = Some(proof);
+        Ok((authorization, credentials))
+    }
+
+    /// The controller has accepted this turn. Verify its existing proofs
+    /// against a fresh authority without rendering or publishing new secrets.
+    pub(crate) async fn recheck_relay(&self, run: &Value) -> Result<()> {
+        let proof = self
+            .relay
+            .clone()
+            .ok_or_else(|| Error::forbidden("Missing retained turn authorization."))?;
+        let (authority, current) = Authority::for_run_with_grants(&self.service, run).await?;
+        let revision = current.relay_revision(&proof.grants)?;
+        let authority = authority.with_guard(move |db| {
+            proof
+                .owner
+                .authorize_current(db, Some(&proof.admission_revision))
+        });
+        let mut refreshed = Self::new(&self.service, authority, &self.credentials);
+        for grant in &mut refreshed.credentials.authorizations {
+            revision.clone_into(&mut grant.agent_revision);
+        }
+        refreshed.recheck().await
     }
 
     pub(crate) fn authorize_in(&self, db: &crate::store::Db<'_>) -> Result<()> {
@@ -152,10 +206,17 @@ impl RunCredentials {
                             "",
                         )?
                         .is_some());
-            let unchanged = profile.revision == expected.agent_revision
-                && connection.revision == expected.instance_revision;
+            if profile.revision != expected.agent_revision {
+                return Err(Error::forbidden(
+                    "Run credential authorization changed during preparation. Retry the run.",
+                )
+                .with_stale_agent_revision());
+            }
 
-            if !unchanged || !connection.enabled || !still_supplies {
+            if connection.revision != expected.instance_revision
+                || !connection.enabled
+                || !still_supplies
+            {
                 return Err(Error::forbidden(
                     "Run credential authorization changed during preparation. Retry the run.",
                 ));
@@ -337,6 +398,11 @@ pub(crate) async fn for_environment_observation(
     .await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static AFTER_REVISION: std::cell::Cell<Option<futures_util::future::BoxFuture<'static, ()>>>;
+}
+
 async fn for_run_with(
     s: &Service,
     agent_id: &str,
@@ -350,6 +416,10 @@ async fn for_run_with(
     let fetch_authority = if let Some(run) = run {
         let profile = required(s.store.agent(agent_id).await?, "Agent not found")?;
         let (agent, revision) = (agent_id.to_owned(), profile.revision);
+        #[cfg(test)]
+        if let Ok(Some(action)) = AFTER_REVISION.try_with(std::cell::Cell::take) {
+            action.await;
+        }
         let expected_revision = revision.clone();
         let authority = caller
             .unwrap_or_else(|| crate::capabilities::plugin_packages::Authority::for_execution(run))
@@ -357,7 +427,8 @@ async fn for_run_with(
                 if required(db.agent(&agent)?, "Agent not found")?.revision != expected_revision {
                     return Err(Error::forbidden(
                         "Run permissions changed during fetch preparation.",
-                    ));
+                    )
+                    .with_stale_agent_revision());
                 }
                 Ok(())
             });

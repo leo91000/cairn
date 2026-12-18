@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
@@ -48,8 +50,7 @@ async fn incompatible_protocol_requires_update() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     relay.stop.cancel();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::SERVICE_UNAVAILABLE
-        {
+        while relay.get("/chats").response_status().await != StatusCode::SERVICE_UNAVAILABLE {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -79,18 +80,14 @@ async fn incompatible_protocol_requires_update() {
         .client
         .get(format!("{}/api/installations", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(installations[0]["updateRequired"], true);
     assert_eq!(installations[0]["online"], false);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::UPGRADE_REQUIRED
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::UPGRADE_REQUIRED)
+        .await;
 
     relay.close().await;
 }
@@ -103,21 +100,14 @@ async fn refusing_an_outdated_second_peer_keeps_the_current_tunnel_available() {
         panic!("expected protocol refusal")
     };
     assert!(close.reason.contains("Update required"));
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     let installations: Value = relay
         .app
         .client
         .get(format!("{}/api/installations", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(installations[0]["updateRequired"], false);
     assert_eq!(installations[0]["online"], true);
     relay.close().await;

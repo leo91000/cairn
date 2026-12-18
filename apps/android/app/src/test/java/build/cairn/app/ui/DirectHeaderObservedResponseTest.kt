@@ -55,7 +55,6 @@ class DirectHeaderObservedResponseTest {
         when (path.substringBefore('?').substringAfterLast('/')) {
             "agents" -> """{"agents":[]}"""
             "projects" -> """{"projects":[]}"""
-            "tasks" -> """{"tasks":[]}"""
             "mcps" -> """{"mcps":[]}"""
             "skills" -> "[]"
             else -> "{}"

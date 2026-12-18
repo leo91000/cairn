@@ -229,7 +229,7 @@ class DiagramDeviceTest {
 
     @Test
     fun artifactNodesUseTheSameInAppOpenerInCardAndViewer() {
-        val link = "https://example.test/api/runs/run-1/artifacts/file-1"
+        val link = "https://example.test/api/chats/chat-1/artifacts/file-1"
         val opened = CopyOnWriteArrayList<String>()
         val source = "flowchart TD\nA[Report]\nclick A \"$link\""
         show(

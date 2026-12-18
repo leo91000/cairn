@@ -18,7 +18,6 @@ export interface DelegatedTask {
   error: string | null
   pendingQuestions: number
   outcome: import('../../contracts').TaskOutcome | null
-  runId: string | null
   finishedAt: number | null
   report?: string
   preview?: string

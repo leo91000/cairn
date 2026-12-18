@@ -1,10 +1,12 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import type { RunEvent, RunListItem } from '../../../packages/contracts/contracts'
+import type { ChatEvent, ConversationExecution } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { exclusiveSuspensionLabel } from '../src/run-status'
 import {
   backgroundWait,
   filOf,
+  filReadShortcutItem,
+  filSections,
   filThread,
   filViews,
   identityColor,
@@ -19,21 +21,19 @@ import { fixtureEntries } from './timeline-fixture'
 function chat(id: string, values: Partial<ChatView> = {}): ChatView {
   return {
     questions: [],
-    run: null,
+    execution: null,
     messages: [],
     slug: '',
     revision: '',
     lifecycle: 'active',
     personParticipated: false,
-    sessionRestartRequested: false,
-    canRequestNewSession: false,
     unread: false,
+    environmentExpired: false,
 
     id,
     title: id,
     agentId: 'main',
     projectId: null,
-    runId: null,
     paused: false,
     createdAt: 1,
     updatedAt: 1,
@@ -48,10 +48,22 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
   }
 }
 
-function command(id: number, at: number, value: string, running = false): RunEvent {
+it('marks only a focused Fil row or the currently open conversation with E', () => {
+  const { all } = filViews(filOf([
+    chat('focused', { status: 'succeeded', unread: true }),
+    chat('open', { status: 'succeeded', unread: true }),
+    chat('read', { status: 'succeeded' }),
+  ]))
+  expect(filReadShortcutItem(all)).toBeUndefined()
+  expect(filReadShortcutItem(all, undefined, 'open')?.key).toBe('chat:open')
+  expect(filReadShortcutItem(all, 'chat:focused', 'open')?.key).toBe('chat:focused')
+  expect(filReadShortcutItem(all, 'chat:read', 'open')).toBeUndefined()
+})
+
+function command(id: number, at: number, value: string, running = false): ChatEvent {
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: at,
     type: running ? 'item.started' : 'item.completed',
     text: '',
@@ -66,10 +78,10 @@ function command(id: number, at: number, value: string, running = false): RunEve
   }
 }
 
-function user(id: number, at: number): RunEvent {
+function user(id: number, at: number): ChatEvent {
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: at,
     type: 'chat.user',
     text: 'Check the tests',
@@ -77,10 +89,10 @@ function user(id: number, at: number): RunEvent {
   }
 }
 
-function waiting(id: number, at: number, descriptions: string[]): RunEvent {
+function waiting(id: number, at: number, descriptions: string[]): ChatEvent {
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: at,
     type: 'turn.waiting',
     text: '',
@@ -89,10 +101,10 @@ function waiting(id: number, at: number, descriptions: string[]): RunEvent {
 }
 
 describe('the Fil', () => {
-  const reservation: NonNullable<RunListItem['suspendedByExclusive']> = {
+  const reservation: NonNullable<ConversationExecution['suspendedByExclusive']> = {
     id: 'reservation',
     nodeId: 'node',
-    ownerRunId: 'owner',
+    ownerChatId: 'owner',
     reason: 'Compile',
     state: 'acquired',
     renewalPending: false,
@@ -100,7 +112,7 @@ describe('the Fil', () => {
     createdAt: 1,
     expiresAt: 1000,
     waitUntil: 1000,
-    pausedRunIds: ['chat-run'],
+    pausedChatIds: ['chat-run'],
     minimumAvailableMemoryMiB: 0,
   }
 
@@ -142,7 +154,7 @@ describe('the Fil', () => {
       chat('failed', { status: 'failed', updatedAt: 4 }),
       chat('paused', { status: 'running', paused: true, updatedAt: 6 }),
       chat('queued', { status: 'queued', updatedAt: 7 }),
-      chat('deleted', { status: 'failed', lifecycle: 'trash' }),
+      chat('deleted', { status: 'failed', lifecycle: 'deleted' }),
     ])
     expect(fil.forYou.map(item => [item.title, item.kind])).toEqual([['failed', 'failed'], ['question', 'question']])
     expect(fil.live.map(item => [item.title, item.kind])).toEqual([['queued', 'queued'], ['working', 'running']])
@@ -251,10 +263,35 @@ describe('the Fil', () => {
     ])
     expect(fil.waiting.map(item => item.title)).toEqual(['dated', 'quota', 'admission'])
     expect(fil.waiting.slice(1).every(item => item.subtitle === 'Waiting for quota' && item.wakeAt === undefined)).toBe(true)
-    expect(fil.forYou.map(item => item.title)).toEqual(['question', 'failed'])
+    expect(fil.forYou.map(item => [item.title, item.kind])).toEqual([['question', 'question'], ['failed', 'failed'], ['reconnect', 'reconnect']])
+    expect(fil.forYou[2]).toMatchObject({ subtitle: 'Codex account needed' })
     expect(fil.recent.map(item => item.title)).toEqual(['paused'])
-    expect(fil.live.map(item => item.title)).toEqual(['reconnect', 'suspended', 'runner'])
+    expect(fil.live.map(item => item.title)).toEqual(['suspended', 'runner'])
     expect(filOf([chat('quota', { ...quota, accountWaitReason: null })]).live[0].kind).toBe('running')
+    const missing = filSections(filOf([chat('claude-missing', { status: 'queued', accountRequired: 'claude', accountWaitReason: 'Connect a Claude Code account in Connections before running this agent.' })]))
+    expect(missing.map(section => section.key)).toEqual(['needs'])
+    expect(missing[0]?.items[0]).toMatchObject({ kind: 'reconnect', subtitle: 'Claude Code account needed' })
+    const expiredSnooze = filSections(filOf([chat('claude-reminder', {
+      status: 'queued',
+      accountRequired: 'claude',
+      snoozedUntil: 50,
+      unread: true,
+      readAt: 100,
+    })], {}, 100))
+    expect(expiredSnooze.map(section => section.key)).toEqual(['needs'])
+    expect(expiredSnooze[0]?.items[0]).toMatchObject({
+      kind: 'reconnect',
+      subtitle: 'Claude Code account needed',
+      unread: true,
+    })
+  })
+
+  it.each(['queued', 'running'] as const)('keeps a paused %s chat that needs an account in Needs you', (status) => {
+    const fil = filOf([chat('paused-missing', { status, paused: true, accountRequired: 'claude' })])
+
+    expect(filSections(fil).map(section => section.key)).toEqual(['needs'])
+    expect(fil.forYou).toMatchObject([{ title: 'paused-missing', kind: 'reconnect' }])
+    expect(fil.recent).toEqual([])
   })
 
   it('treats work read on this page as read until the server catches up, but not a later turn', () => {
@@ -290,7 +327,7 @@ describe('the working indicator', () => {
   it('presents the server’s current background wait and local fallback labels', () => {
     const card = {
       id: 'notice:3',
-      runId: 'run',
+      chatId: 'chat',
       position: 3,
       revision: 3,
       source: 3,
@@ -361,6 +398,10 @@ describe('delegated conversations', () => {
       chat('proof', { updatedAt: 1, requester: { chatId: 'review', title: 'Review R51' } }),
     ])
     const rows = filThread(filViews(fil).all)
+    const depths = new Map(rows.map(({ item, depth }) => [item.key, depth]))
+    const proof = rows.find(row => row.item.chatId === 'proof')!.item
+    expect(filThread([proof], depths)).toEqual([{ item: proof, nested: false, depth: 2 }])
+    expect(rows.map(row => row.depth)).toEqual([0, 0, 1, 2, 0])
     expect(rows.map(({ item, nested }) => [item.title, nested])).toEqual([
       ['Other work', false],
       ['Ship PR 382', false],
@@ -380,7 +421,7 @@ describe('delegated conversations', () => {
         requester: { chatId: 'ship', title: 'Ship PR 382' },
       }),
     ])
-    expect(filThread(filViews(fil).ongoing)).toEqual([{ item: expect.objectContaining({ title: 'Review R51' }), nested: false }])
+    expect(filThread(filViews(fil).ongoing)).toEqual([{ item: expect.objectContaining({ title: 'Review R51' }), nested: false, depth: 0 }])
   })
 })
 
@@ -426,7 +467,7 @@ describe('compact reception tabs', () => {
       status: 'succeeded',
       unread: true,
       finishedAt: 30,
-      requestedBy: { chatId: 'parent', runId: 'run', requestId: null },
+      requestedBy: { chatId: 'parent', requestId: null },
 
     })]))
     expect(views.unread).toEqual([])
@@ -484,7 +525,7 @@ it('brings explicitly snoozed paused and delegated conversations back at their r
       snoozedUntil: 40,
     }),
     chat('delegated', {
-      requestedBy: { chatId: 'parent', runId: 'run', requestId: null },
+      requestedBy: { chatId: 'parent', requestId: null },
       status: 'succeeded',
       unread: true,
       finishedAt: 20,
@@ -496,4 +537,41 @@ it('brings explicitly snoozed paused and delegated conversations back at their r
   const read = { 'chat:delegated': 20 }
   expect(filViews(filOf(chats, read, 39)).unread.map(item => item.title)).toEqual(['paused', 'delegated'])
   expect(filViews(filOf(chats, { 'chat:paused': 40, 'chat:delegated': 40 }, 40)).unread).toEqual([])
+})
+
+describe('fil sections', () => {
+  it('orders the Fil by urgency and leaves empty sections out', () => {
+    const chats = [
+      chat('recent', { status: 'succeeded', updatedAt: 50 }),
+      chat('answer', { pendingQuestions: 1, unread: true, readAt: 10 }),
+      chat('failed', { status: 'failed', finishedAt: 20, updatedAt: 20 }),
+      chat('finished', {
+        status: 'succeeded',
+        unread: true,
+        finishedAt: 30,
+        readAt: 30,
+      }),
+      chat('working', { status: 'running' }),
+    ]
+    const sections = filSections(filOf(chats))
+    expect(sections.map(section => [section.key, section.label, section.items.map(item => item.title)])).toEqual([
+      ['needs', 'Needs you', ['failed', 'answer']],
+      ['unread', 'Unread', ['finished']],
+      ['running', 'Running', ['working']],
+      ['recent', 'Recent', ['recent']],
+    ])
+  })
+
+  it('keeps every active conversation in exactly one section', () => {
+    const chats = [
+      chat('snoozed', { snoozedUntil: 10_000, updatedAt: 5 }),
+      chat('queued', { status: 'queued' }),
+      chat('paused', { paused: true }),
+      chat('idle'),
+    ]
+    const fil = filOf(chats, {}, 100)
+    const titles = filSections(fil).flatMap(section => section.items.map(item => item.title))
+    expect(titles.sort()).toEqual(filViews(fil).all.map(item => item.title).sort())
+    expect(filSections(fil).find(section => section.key === 'waiting')?.items.map(item => item.title)).toEqual(['snoozed'])
+  })
 })

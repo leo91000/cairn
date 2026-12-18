@@ -14,7 +14,6 @@ use crate::{
         wire,
     },
     skills::atomic_write,
-    storage::runtime::AttemptStop,
     validation::{text, uuid},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -47,6 +46,7 @@ pub(super) struct Attempt {
     pub plan: Plan,
     pub imports: Arc<Mutex<()>>,
     pub control: Arc<Mutex<()>>,
+    pub paging: Arc<Mutex<()>>,
     pub environment: crate::background_jobs::controller::Control,
 }
 
@@ -207,7 +207,9 @@ impl Broker {
         self.allow_exclusive_admission(id).await?;
         let plan = self.load_plan(id).await?;
         if plan.node_lease_required() && !self.lease_valid(id).await {
-            return Err(Error::conflict(
+            return Err(Error::coded(
+                409,
+                crate::runner::START_LEASE_EXPIRED,
                 "Node execution lease is missing or expired.",
             ));
         }
@@ -241,6 +243,7 @@ impl Broker {
         // Keep the active attempt locked until this run is registered.
         let socket = Arc::new(OnceCell::new());
         let control = Arc::new(Mutex::new(()));
+        let paging = Arc::new(Mutex::new(()));
         let environment =
             crate::background_jobs::controller::Control::for_plan(plan.as_value().clone());
         let plan = plan.with_environment(environment.clone());
@@ -269,6 +272,7 @@ impl Broker {
                 plan: plan.clone(),
                 imports: Arc::default(),
                 control: control.clone(),
+                paging: paging.clone(),
                 environment,
             },
         );
@@ -278,6 +282,7 @@ impl Broker {
             plan,
             socket,
             control,
+            paging,
             stop,
             done,
         };
@@ -322,7 +327,10 @@ impl Broker {
         let socket = socket
             .get()
             .ok_or_else(|| Error::conflict("VM is still starting."))?;
-        let read_only = plan.sandbox() == Some(Sandbox::ReadOnly);
+        let read_only = plan.sandbox() == Some(Sandbox::ReadOnly)
+            || plan
+                .imports()
+                .any(|import| import.read_only && source.starts_with(import.target));
         let import = host::import_project(socket, source, &request.target, read_only);
         tokio::select! {
             () = stop.cancelled() => Err(Error::conflict("VM stopped during project import.")),
@@ -437,6 +445,7 @@ struct Execution {
     plan: Plan,
     socket: Arc<OnceCell<PathBuf>>,
     control: Arc<Mutex<()>>,
+    paging: Arc<Mutex<()>>,
     stop: CancellationToken,
     done: watch::Sender<bool>,
 }
@@ -444,7 +453,7 @@ struct Execution {
 impl Execution {
     async fn run(self, reservation: Reservation) {
         let lease_expired = Arc::new(AtomicBool::new(false));
-        let attempt_stop = Arc::new(AttemptStop::new(self.stop));
+        let attempt_stop = self.stop;
         let timer = tokio::spawn(enforce_limits(
             self.broker.clone(),
             self.id.clone(),
@@ -456,9 +465,19 @@ impl Execution {
         ));
         let environment = self.plan.environment().cloned();
         let result = reservation
-            .execute_attempt(self.plan, self.socket, self.control, attempt_stop)
+            .execute_attempt(
+                self.plan,
+                self.socket,
+                self.control,
+                self.paging,
+                attempt_stop,
+            )
             .await;
         timer.abort();
+        let unstopped = environment
+            .as_ref()
+            .and_then(|control| control.unstopped_uid.get().copied())
+            .map(crate::runner::TerminalReason::UnstoppedProcess);
         if let Some(environment) = environment {
             match &result {
                 Ok(_) => {
@@ -481,7 +500,13 @@ impl Execution {
             exit_code(result, lease_expired.load(Ordering::SeqCst))
         };
         let outcome = if finalization_failed {
-            serde_json::json!({ "StatusCode": code, "FinalizationFailed": true }).to_string()
+            super::flush_failure(code, unstopped).to_string()
+        } else if let Some(reason) = unstopped {
+            serde_json::json!({
+                "StatusCode": code,
+                "TerminalReason": reason,
+            })
+            .to_string()
         } else {
             code.to_string()
         };
@@ -559,10 +584,10 @@ async fn enforce_limits(
     plan: Plan,
     socket: Arc<OnceCell<PathBuf>>,
     control: Arc<Mutex<()>>,
-    attempt_stop: Arc<AttemptStop>,
+    stop: CancellationToken,
     lease_expired: Arc<AtomicBool>,
 ) {
-    let expiry = &attempt_stop.execution;
+    let expiry = &stop;
     let deadline = plan.deadline();
     let leased = plan.node_lease_required();
     loop {
@@ -583,7 +608,7 @@ async fn enforce_limits(
             lease_expired.store(lost_lease, Ordering::SeqCst);
             // Cancellation releases an in-flight guest thaw before waiting
             // for its control lock. The timer never waits unboundedly.
-            attempt_stop.cancel();
+            stop.cancel();
             if leased {
                 let _guard = tokio::time::timeout(Duration::from_secs(2), control.lock()).await;
                 if let Err(error) = host::pause_attempt(&broker.state, &attempt).await {
@@ -613,22 +638,8 @@ async fn enforce_limits(
                 crate::storage::image::enforce_limits(&broker.state, &attempt, expiry).await
         {
             tracing::error!(%attempt, message = %error.message, "VM storage protection failed; stopping execution");
-            attempt_stop.cancel();
+            stop.cancel();
             return;
-        }
-        if let Some(volume) = directory.as_deref().and_then(crate::storage::runtime::live)
-            && let Ok(_guard) = control.try_lock()
-        {
-            if expiry.is_cancelled() {
-                return;
-            }
-            if volume
-                .enforce_limits(&broker.state, &attempt, expiry)
-                .await
-                .is_err()
-            {
-                return;
-            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -856,7 +867,6 @@ mod ownership_tests {
         let turn = crate::config::id();
         let mut plan = broker.load_plan(&id).await.unwrap().as_value().clone();
         plan["turnId"] = turn.clone().into();
-        plan["environmentProtocol"] = 1.into();
         plan["chat"]["provider"] = "antigravity".into();
         let plan_path = broker.data.join("runner-plans").join(format!("{id}.json"));
         atomic_write(&plan_path, &serde_json::to_vec(&plan).unwrap())
@@ -924,82 +934,6 @@ mod ownership_tests {
         broker.start(&id).await.unwrap();
         assert_eq!(tokio::fs::read(&path).await.unwrap(), previous);
         cancel_startup_fixture(&broker, &id, owner).await;
-    }
-
-    #[tokio::test]
-    async fn deadline_stops_its_volume_while_the_registry_is_contended() {
-        use crate::storage::{Disk, policy::Policy, runtime};
-
-        let root = tempfile::tempdir().unwrap();
-        let (broker, _) = pending_claim(root.path()).await;
-        let run = crate::config::id();
-        let directory = broker.state.join("disks").join(&run);
-        let policy = Policy {
-            reserve_mi_b: 64,
-            reserve_percent: 1,
-            ..Policy::default()
-        };
-
-        drop(
-            runtime::create(
-                &directory.join("lazy"),
-                &json!({
-                    "version": 1,
-                    "size": 4096,
-                    "blockSize": 4_194_304,
-                    "blocks": [{ "offset": 0, "size": 4096, "hash": null }],
-                }),
-                &json!({
-                    "master": "http://127.0.0.1:1/",
-                    "grant": "fixture",
-                    "policy": policy,
-                }),
-            )
-            .await
-            .unwrap(),
-        );
-        let volume = runtime::load(&directory).await.unwrap();
-        let expiry = CancellationToken::new();
-        let attempt_stop = Arc::new(AttemptStop::new(expiry.clone()));
-        attempt_stop.bind(&volume).unwrap();
-        let (locked, ready) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let contention = std::thread::spawn(move || {
-            runtime::with_registry_locked(|| {
-                if locked.send(()).is_ok() {
-                    let _ = released.recv_timeout(Duration::from_secs(30));
-                }
-            });
-        });
-        ready.recv_timeout(Duration::from_secs(30)).unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            enforce_limits(
-                broker,
-                crate::config::id(),
-                Plan::new(json!({ "runId": run, "expires": now() })),
-                Arc::default(),
-                Arc::default(),
-                attempt_stop,
-                Arc::default(),
-            ),
-        )
-        .await;
-        let volume_stopped = volume.stop.is_cancelled();
-        release.send(()).unwrap();
-        contention.join().unwrap();
-
-        result.unwrap();
-        assert!(expiry.is_cancelled());
-        assert!(
-            volume_stopped,
-            "expiration must stop the acquired volume before registry contention clears"
-        );
-        assert_eq!(
-            volume.write_at(0, b"expired").unwrap_err().kind(),
-            std::io::ErrorKind::Interrupted
-        );
     }
 
     async fn pending_claim(root: &Path) -> (Broker, String) {
@@ -1070,7 +1004,7 @@ mod ownership_tests {
             Plan::new(json!({ "runId": run })),
             socket.clone(),
             Arc::default(),
-            Arc::new(AttemptStop::new(stop.clone())),
+            stop.clone(),
             Arc::default(),
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1098,7 +1032,7 @@ mod ownership_tests {
                 Plan::new(json!({ "runId": run, "expires": now() })),
                 Arc::default(),
                 Arc::default(),
-                Arc::new(AttemptStop::new(stop.clone())),
+                stop.clone(),
                 Arc::default(),
             ),
         )
@@ -1128,6 +1062,7 @@ mod ownership_tests {
                 plan: Plan::new(json!({ "runId": run })),
                 imports: Arc::default(),
                 control: Arc::default(),
+                paging: Arc::default(),
                 environment: crate::background_jobs::controller::Control::default(),
             },
         );
@@ -1186,13 +1121,7 @@ pub(super) async fn erase_attempt_content(
     broker: &Broker,
     run: &str,
     permanent: bool,
-    known: &[String],
-    only_known: bool,
 ) -> Result<()> {
-    if only_known && known.is_empty() {
-        return Ok(());
-    }
-    crate::storage::retirement::seed_attempts(&broker.state, &broker.data, run, known).await?;
     let mut attempts = HashSet::new();
     let mut identities = Vec::new();
     let plans = broker.data.join("runner-plans");
@@ -1203,9 +1132,6 @@ pub(super) async fn erase_attempt_content(
             let Some(attempt) = name.strip_suffix(".json").filter(|v| uuid(v).is_ok()) else {
                 continue;
             };
-            if only_known && !known.iter().any(|id| id == attempt) {
-                continue;
-            }
             if vm_plan_run_id(&entry.path()).await?.as_deref() != Some(run) {
                 continue;
             }
@@ -1217,8 +1143,7 @@ pub(super) async fn erase_attempt_content(
             if !permanent && !owned {
                 continue;
             }
-            // Legacy attempts can have only a shared plan and a log. Persist
-            // independent ownership before a manager can remove that plan.
+            // Persist independent ownership before removing the shared plan.
             atomic_write(&broker.state_file(attempt, "run"), run.as_bytes()).await?;
             tokio::fs::File::open(&broker.state)
                 .await?
@@ -1234,9 +1159,6 @@ pub(super) async fn erase_attempt_content(
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(attempt) = name.strip_suffix(".run").filter(|v| uuid(v).is_ok()) {
-            if only_known && !known.iter().any(|id| id == attempt) {
-                continue;
-            }
             if tokio::fs::read_to_string(entry.path()).await? == run {
                 atomic_write(&broker.state_file(attempt, "stopped"), b"").await?;
                 attempts.insert(attempt.to_owned());
@@ -1247,9 +1169,6 @@ pub(super) async fn erase_attempt_content(
         let Some(attempt) = name.strip_suffix(".vm.json").filter(|v| uuid(v).is_ok()) else {
             continue;
         };
-        if only_known && !known.iter().any(|id| id == attempt) {
-            continue;
-        }
         let record: AttemptRecord = serde_json::from_slice(&tokio::fs::read(entry.path()).await?)?;
         if record.run_id != run {
             continue;
@@ -1333,18 +1252,10 @@ mod tests {
     fn manager_environment_deadlines_obey_the_controller_contract() {
         use crate::microvm::plan::execution_deadline;
         let clock = now();
-        assert_eq!(execution_deadline(None, false, clock), None);
-        for retained in [false, true] {
-            for budget in [None, Some(clock + 60_000)] {
-                let deadline = execution_deadline(budget, retained, clock);
-                let expires = deadline.map_or(Value::Null, Value::from);
-                assert!(valid(&plan(&expires)));
-                if retained {
-                    assert!(deadline.unwrap() <= clock + MAX_ATTEMPT_MS);
-                } else {
-                    assert_eq!(deadline, budget);
-                }
-            }
+        for budget in [None, Some(clock + 60_000)] {
+            let deadline = execution_deadline(budget, clock);
+            assert!(valid(&plan(&json!(deadline))));
+            assert!(deadline <= clock + MAX_ATTEMPT_MS);
         }
         assert!(!valid(&plan(&json!(clock + MAX_ATTEMPT_MS + 60_000))));
     }

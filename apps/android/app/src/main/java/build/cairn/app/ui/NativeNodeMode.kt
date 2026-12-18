@@ -48,17 +48,18 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             if (node.nativeModeObserved != null) nativeModeLabel(node.nativeModeObserved.mode)
-            else if (node.nativeModeRequest != null) "Mode effectif non confirmé"
-            else "Natif protégé",
+            else "Mode effectif non confirmé",
             style = MaterialTheme.typography.titleSmall,
         )
         if (
-            node.nativeModeObserved != null &&
-                (node.nativeModeStatus in listOf("pending", "failed") ||
-                    node.nativeModeObserved.status != "applied")
+            node.nativeModeStatus in listOf("pending", "failed") ||
+                node.nativeModeObserved?.status != "applied"
         )
             Text(
-                "Dernier mode confirmé ci-dessus ; privilèges actuels non confirmés, nouveaux placements bloqués."
+                if (node.nativeModeObserved == null)
+                    "Privilèges actuels non confirmés. Les nouveaux placements sont bloqués."
+                else
+                    "Dernier mode confirmé ci-dessus ; privilèges actuels non confirmés, nouveaux placements bloqués."
             )
         if (node.nativeModeStatus == "pending")
             Text(
@@ -71,21 +72,16 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
             )
         if (node.nativeModeProposal != null)
             Text("Un agent demande ${nativeModeLabel(target)}. Le propriétaire doit confirmer.")
-        if (node.capabilities.nativeModeProtocol == 1L)
-            TextButton(
-                onClick = { preview() },
-                enabled = !busy && !node.revoked && node.nativeModeStatus != "pending",
-            ) {
-                Text(
-                    if (node.nativeModeProposal != null) "Examiner la demande"
-                    else if (node.nativeModeStatus == "failed") "Réessayer le basculement"
-                    else "Passer en ${nativeModeLabel(target)}"
-                )
-            }
-        else
+        TextButton(
+            onClick = { preview() },
+            enabled = !busy && !node.revoked && node.nativeModeStatus != "pending",
+        ) {
             Text(
-                "Mettez à jour le superviseur et installez sudo avec sa configuration sudoers.d standard pour changer de mode."
+                if (node.nativeModeProposal != null) "Examiner la demande"
+                else if (node.nativeModeStatus == "failed") "Réessayer le basculement"
+                else "Passer en ${nativeModeLabel(target)}"
             )
+        }
         if (node.nativeModeStatus == "failed" && node.nativeModeRequest?.mode == "administrator")
             TextButton(onClick = { preview("protected") }, enabled = !busy) {
                 Text("Revenir en Natif protégé")

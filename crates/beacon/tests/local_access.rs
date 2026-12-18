@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use cairn_installation::{auth::digest, config::now};
 use common::RelayedInstallation;
 use reqwest::StatusCode;
@@ -95,27 +97,18 @@ async fn installation_browser_routes_refuse_local_credentials_and_forged_identit
                 "password": "legacy-password-long-enough",
                 "setupToken": "old-local-setup-token",
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     // Readiness and machine channels do not depend on a browser account.
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(format!("{local}/health"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    relay
+        .app
+        .client
+        .get(format!("{local}/health"))
+        .expect_status(StatusCode::OK)
+        .await;
     server.abort();
     relay.close().await;
 }

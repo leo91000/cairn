@@ -450,15 +450,7 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
     let receipt = std::fs::read_to_string(&receipt_path).unwrap();
     assert!(!receipt.contains(KEY));
 
-    // A completed receipt from the original schema still replays without agy.
-    let mut legacy: Value = serde_json::from_str(&receipt).unwrap();
-    let answer_id = legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("answerItemId")
-        .unwrap();
-    legacy["items"] = json!([{ "id": answer_id, "type": "agent_message", "text": answer }]);
-    std::fs::write(receipt_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    // A completed receipt replays without agy.
     let (tx, mut rx) = mpsc::channel(128);
     let config = Config {
         antigravity_bin: "/nonexistent-agy".into(),
@@ -509,6 +501,83 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
         std::fs::read_to_string(root.path().join("follow-up.md")).unwrap(),
         "I prepared a compact status panel. You asked: \"Now add the project status.\". Earlier steps in this conversation: 2."
     );
+}
+
+#[tokio::test]
+async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-closed-output");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.path().join("agy-closed-output").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+    };
+    let ((result, events), ()) = tokio::join!(
+        run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+        stop
+    );
+    assert!(delivered(&events, "initial"));
+    assert_ne!(
+        result.unwrap_err().code.as_deref(),
+        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+    );
+}
+
+#[tokio::test]
+async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
+    for steer in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s, "gemini", KEY).await;
+        let pending = "fixture:agy-hold-user-step";
+        let initial = if steer {
+            "fixture:agy-slow=1000"
+        } else {
+            pending
+        };
+        let mut input = plan(&root, "gemini-4-neon-high", initial);
+        input["backend"] = "native".into();
+        input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+        let cancel = CancellationToken::new();
+        let stop = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !root.path().join("agy-before-user-step").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.cancel();
+        };
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+                if steer && event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+                    write_inbox(&root, &json!([{ "id": "steer", "text": pending }]));
+                }
+            }),
+            stop
+        );
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        assert_eq!(delivered(&events, "initial"), steer);
+        assert!(events.iter().any(
+            |e| e["type"] == "antigravity.stop_disposition" && e["requiresFreshInput"] == true
+        ));
+        input["sessionId"] = thread(&events).into();
+        input["execution"]["recovery"] = true.into();
+        let sent = records(&native_home(&s), "message").len();
+        let (result, _) = run(&s, input).await;
+        assert!(result.is_err());
+        assert_eq!(records(&native_home(&s), "message").len(), sent);
+    }
 }
 
 #[tokio::test]
@@ -1750,6 +1819,15 @@ async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
                 }]),
             );
         }
+
+        if event["sideQuestionId"] == "side-1"
+            && matches!(
+                text(event, "type"),
+                "chat.side.failed" | "chat.side.answered"
+            )
+        {
+            std::fs::write(root.path().join("acp-side-settled"), "").unwrap();
+        }
     })
     .await;
 
@@ -1757,14 +1835,42 @@ async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
     let failure = events
         .iter()
         .find(|e| e["type"] == "chat.side.failed")
-        .unwrap();
+        .unwrap_or_else(|| panic!("no side failure: {events:?}"));
     assert_eq!(failure["sideQuestionId"], "side-1");
-    assert!(text(failure, "error").contains("could not answer"));
+    assert!(
+        text(failure, "error").contains("could not answer"),
+        "{failure}"
+    );
+    assert_eq!(
+        completed(&events, "agent_message")[0]["text"],
+        "Main answer"
+    );
     assert!(
         !events
             .iter()
             .any(|e| e["type"] == "chat.side.answered" || e["type"] == "turn.failed")
     );
+}
+
+#[tokio::test]
+async fn native_acp_keeps_disk_evidence_from_a_long_local_write_failure() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:acp-long-disk-error");
+    input["backend"] = json!("native");
+
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    let failed = events
+        .iter()
+        .find(|event| event["type"] == "item.completed" && event["item"]["tool"] == "write_file")
+        .unwrap();
+    assert!(cairn_installation::run_output::native_disk_failure_hint(
+        failed
+    ));
+    assert!(!failed.to_string().contains("PRIVATE FILE DIAGNOSTIC"));
+    assert!(failed["item"]["result"].is_null());
 }
 
 #[tokio::test]
@@ -2540,7 +2646,20 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
             stopped
         );
-        assert!(result.unwrap_err().message.contains("execution stopped"));
+        let stopped = result.unwrap_err();
+        assert!(stopped.message.contains("execution stopped"));
+        let terminal = marker.contains("late-acp-completion") || marker.contains("late-acp-stop=");
+        if terminal || marker.contains("without-reply") {
+            assert_ne!(
+                stopped.code.as_deref(),
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+            );
+        } else if marker == "fixture:late-acp-step" {
+            assert_eq!(
+                stopped.code.as_deref(),
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+            );
+        }
         let notice = events
             .iter()
             .find(|e| e["type"] == "antigravity.stop_disposition")
@@ -2644,11 +2763,29 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
 
         input["sessionId"] = thread(&events).into();
         input["execution"]["recovery"] = true.into();
+        if !steering && marker == "fixture:late-acp-step" {
+            // A plain restart lacks the manager's one-shot admission, even
+            // if the interrupted ACP conversation is present on disk.
+            let (refused, _) = run(&s, input.clone()).await;
+            let error = refused.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("antigravity_acp_unconfirmed"));
+            assert!(
+                error.message.contains(
+                    "could not confirm what happened in the interrupted Antigravity turn"
+                ),
+                "{}",
+                error.message
+            );
+        }
         input["antigravityManualResume"] = true.into();
         let (result, events) = run(&s, input).await;
 
         if admitted {
             result.unwrap();
+            assert!(
+                delivered(&events, "initial"),
+                "the resumed prompt must enable steering"
+            );
             assert!(events.iter().any(|e| e["type"] == "turn.completed"));
         } else {
             assert_eq!(
@@ -3629,6 +3766,45 @@ async fn expired_google_tokens_are_renewed_by_the_manager_and_the_turn_relaunche
             .unwrap()
             .contains("Earlier steps in this conversation: 1.")
     );
+}
+
+#[tokio::test]
+async fn native_headless_disk_result_preserves_the_acknowledged_input() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:agy-disk-result Apply the edit",
+    );
+    input["backend"] = json!("native");
+
+    let (result, events) = run(&s, input).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("native_disk_failure"));
+    assert!(!error.message.contains("PRIVATE WORKSPACE"));
+    assert!(delivered(&events, "initial"));
+    assert_eq!(records(&native_home(&s), "launch").len(), 1);
+}
+
+#[tokio::test]
+async fn native_acp_corroborated_disk_warning_remains_a_disk_failure() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:verified-acp-disk-warning Apply the edit",
+    );
+    input["backend"] = json!("native");
+
+    let (result, events) = run(&s, input).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("native_disk_failure"));
+    assert!(!error.message.contains("PRIVATE ACP WORKSPACE"));
+    assert!(delivered(&events, "initial"));
 }
 
 #[tokio::test]

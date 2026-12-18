@@ -179,6 +179,35 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
             .into_response();
     }
 
+    if path == "graphql" && state["graphqlSecondaryLimited"] == true {
+        return json_response(
+            StatusCode::OK,
+            &json!({ "errors": [{ "message": "You have exceeded a secondary rate limit." }] }),
+        );
+    }
+
+    if path == "graphql" && state["graphqlPrimaryLimited"] == true {
+        let reset = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 900;
+        let mut response = json_response(
+            StatusCode::OK,
+            &json!({"errors": [{"type": "RATE_LIMITED"}]}),
+        );
+        response
+            .headers_mut()
+            .insert("x-ratelimit-remaining", "0".parse().unwrap());
+        response
+            .headers_mut()
+            .insert("x-ratelimit-reset", reset.into());
+        response
+            .headers_mut()
+            .insert("retry-after", "5".parse().unwrap());
+        return response;
+    }
+
     // Device sign-in.
     if path == "login/device/code" {
         return json_response(
@@ -201,6 +230,34 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
             _ => json!({ "error": "authorization_pending" }),
         };
         return json_response(StatusCode::OK, &answer);
+    }
+
+    if path == state["denyPullConfirmation"].as_str().unwrap_or("!") {
+        return json_response(StatusCode::FORBIDDEN, &json!({}));
+    }
+    if path
+        == state["secondaryPullConfirmationLimit"]
+            .as_str()
+            .unwrap_or("!")
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "message": "You have exceeded a secondary rate limit." }),
+        );
+    }
+    if path
+        == state["throttleFirstPullConfirmation"]
+            .as_str()
+            .unwrap_or("!")
+        && calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["path"] == path.as_str())
+            .count()
+            == 1
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response();
     }
 
     let file = root
@@ -274,6 +331,172 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
     }
     if path == "user/repos" {
         return json_response(StatusCode::OK, state.get("repos").unwrap_or(&json!([])));
+    }
+    if path == "graphql" && text(&body, "query").contains("CairnPullRequestRefs") {
+        let variables = &body["variables"];
+        let repository = format!("{}/{}", text(variables, "owner"), text(variables, "name"));
+        let mut pr = state["myPulls"]
+            .as_array()
+            .and_then(|nodes| {
+                nodes.iter().find(|node| {
+                    node["number"] == variables["number"]
+                        && node["repository"]["nameWithOwner"] == repository
+                })
+            })
+            .cloned()
+            .unwrap_or_default();
+        if state["removeLiveHead"] == variables["number"] {
+            pr["headRef"] = Value::Null;
+        }
+        if state["liveClean"] == variables["number"] {
+            pr["mergeable"] = json!("MERGEABLE");
+        }
+        if state["liveConflict"] == variables["number"] {
+            pr["mergeable"] = json!("CONFLICTING");
+        }
+        return json_response(
+            StatusCode::OK,
+            &json!({ "data": {
+                "viewer": state["user"],
+                "repository": { "isArchived": pr["repository"]["isArchived"], "pullRequest": pr },
+            } }),
+        );
+    }
+    // GitHub preserves the index of nodes with partially withheld fields in its error path.
+    let withhold = |mut pull: Value, mut path: Vec<Value>, errors: &mut Vec<Value>| {
+        if pull == "unreadable" {
+            pull = Value::Null;
+        } else if let Some(field) = pull
+            .as_object_mut()
+            .and_then(|fields| fields.remove("$withheld"))
+        {
+            let field = field.as_str().unwrap().to_owned();
+            pull[&field] = Value::Null;
+            path.push(field.into());
+        } else {
+            return pull;
+        }
+        errors.push(json!({
+            "type": "FORBIDDEN", "path": path,
+            "message": "Resource protected by organization SAML enforcement.",
+        }));
+        pull
+    };
+    if path == "graphql" && text(&body, "query").contains("CairnMyPullRequests") {
+        let variables = &body["variables"];
+        let nodes = state["myPulls"].as_array().unwrap();
+        let start = variables["after"]
+            .as_str()
+            .map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+        if state["myPullDeferCursor"].as_u64() == Some(start as u64) {
+            return json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({}));
+        }
+        let page_size = variables["first"].as_u64().unwrap() as usize;
+        let end = (start + page_size).min(nodes.len());
+        let mut errors = Vec::new();
+        let page: Vec<_> = nodes[start..end]
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                withhold(
+                    node.clone(),
+                    vec![
+                        json!("viewer"),
+                        json!("pullRequests"),
+                        json!("nodes"),
+                        json!(index),
+                    ],
+                    &mut errors,
+                )
+            })
+            .collect();
+        return json_response(
+            StatusCode::OK,
+            &json!({"data": {"viewer": {
+                "login": state["user"]["login"],
+                "pullRequests": {
+                    "nodes": page,
+                    "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
+                },
+            }}, "errors": errors }),
+        );
+    }
+    // Pull request reads answer from `pulls` ("owner/name#number": successive answers)
+    // and `openPulls` ("owner/name:base": successive lists), the last answer repeating.
+    if path == "graphql" && text(&body, "query").contains("CairnP") {
+        let variables = &body["variables"];
+        let repository = format!("{}/{}", text(variables, "owner"), text(variables, "name"));
+        let earlier = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| {
+                call["path"] == "graphql"
+                    && call["body"]["variables"]["owner"] == variables["owner"]
+                    && call["body"]["variables"]["name"] == variables["name"]
+                    && call["body"]["variables"]["number"] == variables["number"]
+                    && call["body"]["variables"]["base"] == variables["base"]
+                    && call["body"]["variables"]["after"].is_null()
+            })
+            .count();
+        let answer = |answers: &Value| {
+            let answers = answers.as_array().cloned().unwrap_or_default();
+            answers
+                .get(
+                    earlier
+                        .saturating_sub(1)
+                        .min(answers.len().saturating_sub(1)),
+                )
+                .cloned()
+        };
+        let mut errors = Vec::new();
+        let data = if let Some(number) = variables["number"].as_u64() {
+            answer(&state["pulls"][format!("{repository}#{number}")]).map(|pull| {
+                let pull = withhold(
+                    pull,
+                    vec![json!("repository"), json!("pullRequest")],
+                    &mut errors,
+                );
+                json!({ "repository": { "nameWithOwner": repository, "pullRequest": pull } })
+            })
+        } else {
+            let key = format!("{repository}:{}", variables["base"].as_str().unwrap_or("*"));
+            answer(&state["openPulls"][key]).map(|nodes| {
+                let nodes = nodes.as_array().cloned().unwrap_or_default();
+                let start: usize = variables["after"]
+                    .as_str()
+                    .map_or(0, |cursor| cursor.parse().unwrap());
+                let first = variables["first"].as_u64().unwrap() as usize;
+                let end = (start + first).min(nodes.len());
+                let page: Vec<Value> = nodes[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| {
+                        let path = vec![
+                            json!("repository"),
+                            json!("pullRequests"),
+                            json!("nodes"),
+                            json!(index),
+                        ];
+                        withhold(node.clone(), path, &mut errors)
+                    })
+                    .collect();
+                json!({ "repository": { "nameWithOwner": repository, "pullRequests": {
+                    "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
+                    "nodes": page,
+                } } })
+            })
+        };
+        return match data {
+            Some(data) if errors.is_empty() => {
+                json_response(StatusCode::OK, &json!({ "data": data }))
+            }
+            Some(data) => json_response(StatusCode::OK, &json!({ "data": data, "errors": errors })),
+            None => json_response(
+                StatusCode::OK,
+                &json!({ "data": { "repository": null }, "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository." }] }),
+            ),
+        };
     }
     if path == "graphql" && state.get("pr").is_some() {
         if state["graphqlError"] == true {

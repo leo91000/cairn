@@ -37,7 +37,6 @@ import build.cairn.contracts.TestMcpAtRevisionInput
 import build.cairn.contracts.beginMcpConnection
 import build.cairn.contracts.cancelMcpConnection
 import build.cairn.contracts.mcpConnectionStatus
-import build.cairn.contracts.testMcp
 import build.cairn.contracts.testMcpAtRevision
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -231,30 +230,16 @@ internal fun McpHealth.tone(): Color =
 internal fun Mcp.signInLabel() =
     if (transport == "stdio") "VM de l’agent" else MCP_AUTH_LABELS[auth] ?: auth
 
-internal fun Throwable.isMissingMcpRevisionTest() =
-    this is ApiException && status == 404 && message == "Not found"
-
-/** Previous managers omit signedIn and use the original direct action routes. */
-internal fun Mcp.actionRevision() = revision.takeIf { signedIn != null }
-
 /** Tests a connection, refreshes the workspace and says what it found. */
-internal suspend fun CairnViewModel.testConnection(id: String, revision: Long? = null): Mcp {
+internal suspend fun CairnViewModel.testConnection(id: String, revision: Long): Mcp {
     val target = api
-    val result =
-        try {
-            if (revision == null) target.testMcp(McpIdInput(id))
-            else target.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
-        } catch (e: ApiException) {
-            if (isCurrentMcpTarget(target) && revision != null && e.isMissingMcpRevisionTest())
-                notify("MCP enregistré. Utilisez Tester pour vérifier sa connexion.")
-            throw e
-        }
+    val result = target.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
     if (!isCurrentMcpTarget(target)) return result
     if (result.id == id) rememberMcpView(target, result)
     try {
         refresh()
     } catch (e: Exception) {
-        if (revision == null || e is kotlinx.coroutines.CancellationException) throw e
+        if (e is kotlinx.coroutines.CancellationException) throw e
     }
     if (!isCurrentMcpTarget(target) || state.value.mcps.none { it.id == id }) return result
     notify(
@@ -275,18 +260,17 @@ internal fun CairnViewModel.isCurrentMcpTarget(target: CairnApi): Boolean =
 internal suspend fun CairnViewModel.beginSignIn(
     browser: McpBrowserTarget,
     id: String,
-    revision: Long? = null,
+    revision: Long,
 ): Boolean = coroutineScope {
     if (!browser.isCurrent()) return@coroutineScope false
     check(mcpSignIn.value?.id == null) { "Terminez la connexion OAuth en cours." }
     val connection = api
     val original = state.value.mcps.find { it.id == id }
-    val expectedRevision = revision ?: original?.revision
     var observed = original != null
     fun obsolete(item: Mcp?): Boolean {
         if (item == null) return observed
         observed = true
-        return expectedRevision != null && item.revision > expectedRevision
+        return item.revision > revision
     }
     val invalidation =
         async(start = CoroutineStart.UNDISPATCHED) {
@@ -300,12 +284,6 @@ internal suspend fun CairnViewModel.beginSignIn(
                 )
             } catch (e: ApiException) {
                 if (!browser.isCurrent()) return@coroutineScope false
-                if (
-                    revision != null &&
-                        e.status == 400 &&
-                        e.message?.startsWith("unknown field `revision`") == true
-                )
-                    error("MCP enregistré. Connectez-vous depuis la page du serveur.")
                 throw e
             }
         if (!isCurrentMcpTarget(connection)) return@coroutineScope false
@@ -313,7 +291,7 @@ internal suspend fun CairnViewModel.beginSignIn(
         if (!browser.isCurrent() || !isCurrentMcpTarget(connection)) return@coroutineScope false
         val item = state.value.mcps.find { it.id == id }
         if (invalidation.isCompleted || obsolete(item)) return@coroutineScope false
-        if (item != null && item.revision == expectedRevision) fenceMcpRefresh()
+        if (item != null && item.revision == revision) fenceMcpRefresh()
         browse(context, result.url)
         mcpSignIn.value = McpSignIn(id)
         true
@@ -457,8 +435,7 @@ internal fun PollMcpConnections(
         val outcome = vm.takeMcpSignInOutcome(settled) ?: return@Poll
         if (outcome.result != McpSignIn.Result.MISSING) {
             val current = vm.state.value.mcps.find { it.id == outcome.connectionId } ?: return@Poll
-            val signedIn = current.signedIn ?: (current.state == "connected")
-            if (outcome.result == McpSignIn.Result.CONNECTED && !signedIn) return@Poll
+            if (outcome.result == McpSignIn.Result.CONNECTED && !current.signedIn) return@Poll
         }
 
         val notice = outcome.notice()
@@ -596,12 +573,12 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
         oauthNotice = outcome
     }
 
-    fun test(item: Mcp) = vm.perform { testConnection(item.id, item.actionRevision()) }
+    fun test(item: Mcp) = vm.perform { testConnection(item.id, item.revision) }
 
     fun signIn(item: Mcp) {
         val browser = captureBrowser()
         vm.perform {
-            if (beginSignIn(browser, item.id, item.actionRevision())) oauthNotice = null
+            if (beginSignIn(browser, item.id, item.revision)) oauthNotice = null
         }
     }
 

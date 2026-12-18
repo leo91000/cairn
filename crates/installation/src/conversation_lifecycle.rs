@@ -1,4 +1,5 @@
-//! Conversation deletion is independent from execution status and task archival.
+//! Conversation deletion is immediate and irreversible (ADR-0041, ADR-0096): it hides
+//! the conversation at once, and cleanup purges it once its agent has stopped.
 use crate::chats::storage::{Conversation, Message};
 use crate::{
     chats::{MessageStatus, Question, QuestionStatus},
@@ -7,9 +8,8 @@ use crate::{
     run_status::RunStatus,
     service::Service,
     store::Db,
-    validation::{string_enum, text},
+    validation::text,
 };
-use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
 use serde_json::{Value, json};
 
 pub type StorageLock = crate::file_lock::Guard;
@@ -37,47 +37,17 @@ fn cutoff(policy: &Retention) -> Option<i64> {
 /// Only work recorded by the current writer advances inactivity; reads do not count.
 fn inactive_due(chat: &Conversation, cutoff: Option<i64>) -> bool {
     chat.lifecycle == Lifecycle::Active
-        && chat.environment_state.is_none()
+        && !chat.environment_expired
         && cutoff
             .zip(chat.last_activity_at)
             .is_some_and(|(cutoff, activity)| activity <= cutoff)
 }
 
-fn activity_for_retention(
-    db: &Db<'_>,
-    chat: &Conversation,
-    cutoff: Option<i64>,
-) -> Result<Option<i64>> {
-    let Some(cutoff) = cutoff.filter(|_| inactive_due(chat, cutoff)) else {
-        return Ok(None);
-    };
-    // Missions were outside conversation retention in v38. Preserve their
-    // activity timestamp and let retention start at the upgrade instead.
-    let retention_started_at: Option<i64> = db.0.query_row(
-        "SELECT MAX(json_extract(origin,'$.retentionStartedAt'))
-         FROM hook_rule_conversations WHERE chat_id=?1",
-        [&chat.id],
-        |row| row.get(0),
-    )?;
-    Ok(chat
-        .last_activity_at
-        .max(retention_started_at)
-        .filter(|at| *at <= cutoff))
-}
-
-fn expiration_due(db: &Db<'_>, chat: &Conversation, cutoff: Option<i64>) -> Result<bool> {
-    Ok(activity_for_retention(db, chat, cutoff)?.is_some())
+fn activity_for_retention(chat: &Conversation, cutoff: Option<i64>) -> Option<i64> {
+    chat.last_activity_at.filter(|_| inactive_due(chat, cutoff))
 }
 
 pub use cairn_contracts::ConversationLifecycle as Lifecycle;
-
-string_enum! {
-    /// Conversation list filter accepted by `GET /api/chats?view=`.
-    pub enum View {
-        Active => "active",
-        Trash => "trash",
-    }
-}
 
 pub fn state(chat: &Value) -> &str {
     chat["lifecycle"]
@@ -89,13 +59,6 @@ pub fn is_active(chat: &Value) -> bool {
     state(chat) == Lifecycle::Active.as_str()
 }
 
-fn in_trash(chat: &Value) -> bool {
-    matches!(
-        Lifecycle::parse(state(chat)),
-        Some(Lifecycle::Trash | Lifecycle::Purging)
-    )
-}
-
 pub fn require_active(chat: &Value) -> Result<()> {
     if !is_active(chat) {
         return Err(Error::conflict("This conversation has been deleted."));
@@ -103,21 +66,13 @@ pub fn require_active(chat: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn require_active_run(db: &Db<'_>, run: &str) -> Result<()> {
-    if let Some(chat) = db.conversation_for_run(run)?
-        && chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
+pub fn require_active_run(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    if let Some(chat) = db.conversation(chat_id)?
+        && chat.lifecycle != Lifecycle::Active
     {
         return Err(Error::conflict("This conversation has been deleted."));
     }
     Ok(())
-}
-
-pub fn in_view(chat: &Value, view: &str) -> bool {
-    match View::parse(view) {
-        Some(View::Active) => is_active(chat),
-        Some(View::Trash) => in_trash(chat),
-        None => false,
-    }
 }
 
 fn run_is_active(run: Option<&Value>) -> bool {
@@ -151,20 +106,17 @@ fn cancel_pending_input(
     Ok(())
 }
 
-/// Trashed conversations must not stay reachable through public artifact links.
+/// Deleted conversations must not stay reachable through public artifact links.
 fn unshare_artifacts(db: &Db<'_>, run: &str) -> Result<()> {
     db.unshare_artifacts(run)
 }
 
-/// Drops pending push notifications and MCP grants tied to the chat or its run.
-fn revoke_chat_access(db: &Db<'_>, chat: &Value, id: &str) -> Result<()> {
-    if let Some(run) = chat["runId"].as_str() {
-        db.revoke_mcp_run(run)?;
-    }
+/// Drops pending push notifications and MCP grants tied to the conversation.
+fn revoke_chat_access(db: &Db<'_>, id: &str) -> Result<()> {
+    db.revoke_mcp_run(id)?;
     for prefix in ["push-outbox:"] {
         for (key, value) in db.keys(prefix)? {
-            let same_run = chat["runId"].is_string() && value["runId"] == chat["runId"];
-            if value["chatId"] == id || same_run {
+            if value["chatId"] == id || value["runId"] == id {
                 db.delete(&key)?;
             }
         }
@@ -172,32 +124,62 @@ fn revoke_chat_access(db: &Db<'_>, chat: &Value, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn trash(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
+pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+    if chat.lifecycle != Lifecycle::Active {
         return Ok((serde_json::to_value(chat)?, Vec::new()));
     }
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     let messages = db.conversation_messages(id)?;
     let questions = db.questions(id)?;
     let mut delegated_turns = Vec::new();
     let mut delegated_busy = false;
     let mut delegated_chats = Vec::new();
-    for mut child in db.delegated_conversations(id)? {
-        let run = child
-            .run_id
-            .as_deref()
-            .map(|id| db.run(id))
-            .transpose()?
-            .flatten();
-        let has_turn = run_is_active(run.as_ref()) || child.wakeup.is_some();
-        if has_turn || crate::chats::continuation::has_pending_input(db, &child)? {
+    for child_id in crate::delegation::tree::descendants(db, id)? {
+        let Some(mut child) = db
+            .conversation(&child_id)?
+            .filter(|c| c.lifecycle == Lifecycle::Active)
+        else {
+            continue;
+        };
+        let run = db.run(&child.id)?;
+        let has_turn = run_is_active(run.as_ref())
+            || child.wakeup.is_some()
+            || run
+                .as_ref()
+                .is_some_and(|run| run["recoveryPending"] == true)
+            || crate::worker::checkpoint::RunCheckpoint::load_in(db, &child.id)?
+                .is_some_and(|saved| saved.held_environment.is_some());
+        if has_turn
+            || crate::worker::control::pending_continuation(db, &child.id)?
+            || crate::chats::continuation::has_pending_input(db, &child)?
+        {
             delegated_busy = true;
+            crate::chats::hold_queued_answers(db, &child.id)?;
             child.paused = true;
             child.cancelled_by_deletion = true;
-            if has_turn && let Some(run_id) = &child.run_id {
-                delegated_turns.push(run_id.clone());
+            if has_turn && run.is_some() {
+                delegated_turns.push(child.id.clone());
             }
+            crate::worker::control::cancel_automatic_continuation(db, &child.id)?;
+            child.wakeup = None;
+            crate::chats::continuation::clear_takeover(db, &child.id)?;
+        }
+        // A fresh turn may use the child's own agent after requester deletion.
+        // Keep native provenance and permanent ineligibility to write rules.
+        let direct = child
+            .requested_by
+            .as_ref()
+            .is_some_and(|parent| parent.chat_id == id);
+        if direct {
+            child.requested_by = None;
+            db.set(
+                &crate::delegation::tree::key(&child.id),
+                &json!({"formerTask": true}),
+                None,
+            )?;
+        }
+        if direct || child.cancelled_by_deletion {
             delegated_chats.push(child);
         }
     }
@@ -220,68 +202,30 @@ fn trash(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)>
     for run_id in &delegated_turns {
         db.change_run(
             run_id,
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )?;
         db.revoke_mcp_run(run_id)?;
     }
-    unshare_artifacts(db, chat.run_id.as_deref().unwrap_or(""))?;
+    unshare_artifacts(db, &chat.id)?;
     crate::conversation_sharing::revoke(db, &chat.id)?;
     db.delete(&format!("chat-title-pending:{id}"))?;
     if let Some(run) = run.filter(|run| run_is_active(Some(run))) {
         db.change_run(
-            text(&run, "id"),
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            text(&run, "chatId"),
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )?;
     }
     chat.cancelled_by_deletion = busy;
     chat.wakeup = None;
-    revoke_chat_access(db, &serde_json::to_value(&chat)?, id)?;
-    chat.previous_lifecycle = Some(chat.lifecycle);
-    chat.lifecycle = cairn_contracts::ConversationLifecycle::Trash;
-    let trashed_at = now();
-    chat.trashed_at = Some(trashed_at);
-    chat.purge_at = Some(trashed_at);
+    crate::chats::continuation::clear_takeover(db, &chat.id)?;
+    revoke_chat_access(db, id)?;
+    chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
-    // Clients predating compact streams drop every saved conversation on this change.
-    // Compact clients drop the copies of conversations that leave their list instead,
-    // and follow `historyRevision`, which trashing leaves unchanged (see `live::read_page`).
-    db.set(
-        "conversation-cache-revision",
-        &crate::config::id().into(),
-        None,
-    )?;
-    db.audit("chat.trashed", &json!({ "id": id }))?;
+    db.audit("chat.deleted", &json!({ "id": id }))?;
     Ok((
         serde_json::to_value(db.save_conversation(&chat)?)?,
         delegated_turns,
     ))
-}
-
-fn restore(db: &Db<'_>, id: &str) -> Result<Value> {
-    let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Trash {
-        return Err(Error::conflict("This conversation is not in the trash."));
-    }
-    if chat.purge_at.is_none_or(|at| at <= now()) {
-        return Err(Error::new(410, "This conversation has expired."));
-    }
-    if run_is_active(db.run(chat.run_id.as_deref().unwrap_or(""))?.as_ref()) {
-        return Err(Error::conflict("Wait for the agent to finish stopping."));
-    }
-    chat.lifecycle = cairn_contracts::ConversationLifecycle::Active;
-    chat.trashed_at = None;
-    chat.purge_at = None;
-    chat.previous_lifecycle = None;
-    chat.retry_after = None;
-    chat.lifecycle_error = None;
-    db.audit("chat.recovered", &json!({ "id": id }))?;
-    Ok(serde_json::to_value(db.save_conversation(&chat)?)?)
 }
 
 impl Service {
@@ -360,18 +304,15 @@ impl Service {
         Ok(result)
     }
 
-    /// Conversations in `view`, with those `account` has not read since their agent finished.
-    pub async fn chat_list_view(&self, view: &str, account: &str) -> Result<Vec<Value>> {
-        if View::parse(view).is_none() {
-            return Err(Error::bad("Choose active or trash."));
-        }
+    /// Active conversations, with those `account` has not read since their agent finished.
+    pub async fn active_chat_list(&self, account: &str) -> Result<Vec<Value>> {
         crate::reads::begin(self, account).await?;
-        let (view, account) = (view.to_owned(), account.to_owned());
+        let account = account.to_owned();
         self.store
-            .read(move |db| {
+            .read_snapshot(move |db| {
                 let mut chats = crate::chats::list_all(db)?
                     .into_iter()
-                    .filter(|chat| in_view(chat, &view))
+                    .filter(is_active)
                     .collect::<Vec<_>>();
                 crate::reads::Reads::load(db, &account)?.chats(db, &mut chats)?;
                 Ok(chats)
@@ -379,11 +320,11 @@ impl Service {
             .await
     }
 
-    pub async fn chat_trash(&self, id: &str, confirmed: bool) -> Result<Value> {
-        self.chat_trash_authorized(id, confirmed, |_| Ok(())).await
+    pub async fn chat_delete(&self, id: &str, confirmed: bool) -> Result<Value> {
+        self.chat_delete_authorized(id, confirmed, |_| Ok(())).await
     }
 
-    pub(crate) async fn chat_trash_authorized<F>(
+    pub(crate) async fn chat_delete_authorized<F>(
         &self,
         id: &str,
         confirmed: bool,
@@ -392,7 +333,7 @@ impl Service {
     where
         F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
     {
-        self.chat_trash_live(
+        self.chat_delete_live(
             id,
             confirmed,
             crate::authorization::Authorization::once(authorize),
@@ -400,82 +341,33 @@ impl Service {
         .await
     }
 
-    pub(crate) async fn chat_trash_live(
+    pub(crate) async fn chat_delete_live(
         &self,
         id: &str,
         confirmed: bool,
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
-        authorize.recheck().await?;
         crate::validation::uuid(id)?;
-        let id = id.to_owned();
-        let (result, mut cancel) = self
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                trash(db, &id, confirmed)
-            })
-            .await?;
-        self.accepted_jobs.revoke_chat(text(&result, "id"));
-        if let Some(run) = result["runId"].as_str() {
-            cancel.push(run.to_owned());
-        }
-        for run in cancel {
-            match self.worker.cancel(self, &run).await {
-                // Cleanup may have already removed a finished run after deletion committed.
-                Err(error) if error.status != 404 && !error.is_conflict() => return Err(error),
-                _ => {}
-            }
-        }
-        self.worker.notify_conversation_cleanup();
-        Ok(result)
-    }
-
-    pub async fn chat_restore(&self, id: &str) -> Result<Value> {
-        self.chat_restore_authorized(id, |_| Ok(())).await
-    }
-
-    pub(crate) async fn chat_restore_authorized<F>(&self, id: &str, authorize: F) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.chat_restore_live(id, crate::authorization::Authorization::once(authorize))
-            .await
-    }
-
-    pub(crate) async fn chat_restore_live(
-        &self,
-        id: &str,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        let _process_lock = storage_lock(&self.config.data_dir)?;
-        crate::validation::uuid(id)?;
-        let _guard = self
-            .conversation_storage_lock
-            .try_lock()
-            .map_err(|_| Error::conflict("A storage operation is in progress. Retry shortly."))?;
-        let id = id.to_owned();
-        self.store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                restore(db, &id)
-            })
+        self.worker
+            .commit_chat_stop(
+                self,
+                id,
+                authorize,
+                crate::worker::control::ChatStop::Delete { confirmed },
+            )
             .await
     }
 }
 
 fn purge_due(chat: &Conversation) -> bool {
-    chat.retry_after.unwrap_or(0) <= now()
-        && chat.lifecycle != Lifecycle::Active
-        && chat.purge_at.unwrap_or(i64::MAX) <= now()
+    chat.lifecycle != Lifecycle::Active && chat.retry_after.unwrap_or(0) <= now()
 }
 
 fn mark_purging(db: &Db<'_>, id: &str) -> Result<Option<Conversation>> {
     let Some(mut current) = db.conversation(id)? else {
         return Ok(None);
     };
-    let run = db.run(current.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&current.id)?;
     if run_is_active(run.as_ref()) || !purge_due(&current) {
         return Ok(None);
     }
@@ -489,10 +381,9 @@ fn mark_purging(db: &Db<'_>, id: &str) -> Result<Option<Conversation>> {
 fn environment_idle(
     db: &Db<'_>,
     chat: &Conversation,
-    run: Option<&RunState>,
+    run: Option<&cairn_contracts::ExecutionState>,
     cutoff: Option<i64>,
 ) -> Result<bool> {
-    let run_id = chat.run_id.as_deref().unwrap_or("");
     let run_busy = run.is_some_and(|run| {
         run.status.is_active()
             || run.recovery_pending
@@ -505,38 +396,36 @@ fn environment_idle(
         && chat.wakeup.is_none()
         && !db.has_pending_messages(&chat.id)?
         && !db.has_open_questions(&chat.id)?
-        && !crate::environment_expiration::pending(db, run_id)?
-        && !crate::chats::coding_agent::pending_for_run(db, run_id)?)
+        && !crate::environment_expiration::pending(db, &chat.id)?
+        && !crate::chats::coding_agent::pending_for_run(db, &chat.id)?)
 }
 
 /// Returns the last activity only for an inactive, still-local conversation.
 pub(crate) fn pressure_victim(
     db: &Db<'_>,
-    run_id: &str,
+    chat_id: &str,
     node: &str,
     sampled_at: i64,
 ) -> Result<Option<i64>> {
-    let Some(chat) = db.conversation_for_run(run_id)? else {
+    let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
     };
     let cutoff = Some(sampled_at);
-    let Some(activity) = activity_for_retention(db, &chat, cutoff)? else {
+    let Some(activity) = activity_for_retention(&chat, cutoff) else {
         return Ok(None);
     };
-    let Some(run) = db.run_state(run_id)? else {
+    let Some(run) = db.run_state(chat_id)? else {
         return Ok(None);
     };
-    if db.run_placement(run_id)?.node_id.as_deref() != Some(node)
+    if db.run_placement(chat_id)?.node_id.as_deref() != Some(node)
         || !environment_idle(db, &chat, Some(&run), cutoff)?
     {
         return Ok(None);
     }
     // A stopped turn can still offer an explicit resume from its saved work.
     if run.status.is_resumable()
-        && run.workspace_cleaned_at.is_none()
         && !chat.cancelled_by_deletion
-        && !chat.session_restart_requested
-        && let Some(current) = db.run(run_id)?
+        && let Some(current) = db.run(chat_id)?
         && crate::worker::control::has_saved_work_resume(db, &current, &run)?
     {
         return Ok(None);
@@ -551,23 +440,22 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
         return Ok(false);
     };
     let cutoff = cutoff(&retention(db)?);
-    if !expiration_due(db, &chat, cutoff)? {
+    if !inactive_due(&chat, cutoff) {
         return Ok(false);
     }
-    let run_id = chat.run_id.as_deref().unwrap_or("");
-    let run = db.run_state(run_id)?;
+    let run = db.run_state(&chat.id)?;
     if !environment_idle(db, &chat, run.as_ref(), cutoff)? {
         return Ok(false);
     }
     if run.is_none() {
-        chat.environment_state = Some(EnvironmentState::Expired);
+        chat.environment_expired = true;
         chat.environment_expired_at = Some(now());
         db.save_conversation(&chat)?;
         return Ok(true);
     }
     crate::environment_expiration::request_in(
         db,
-        run_id,
+        &chat.id,
         &crate::environment_expiration::Expiration::new(
             cairn_contracts::EnvironmentExpirationCause::Inactivity,
         ),
@@ -590,6 +478,11 @@ impl Service {
         let Ok(_guard) = self.conversation_storage_lock.try_lock() else {
             return Ok(());
         };
+        // Also finish deletions whose request ended after the metadata commit.
+        if let Err(error) = crate::artifacts::deletion::recover(self).await {
+            tracing::warn!(%error, "artifact cleanup recovery failed");
+        }
+
         let (mut chats, reserve_enabled) = self
             .store
             .read(|db| {
@@ -599,7 +492,7 @@ impl Service {
                     cutoff.is_some() && policy.native_start_reserve.unwrap_or_default() > 0;
                 let mut due = Vec::new();
                 for chat in db.conversations()? {
-                    if purge_due(&chat) || expiration_due(db, &chat, cutoff)? {
+                    if purge_due(&chat) || inactive_due(&chat, cutoff) {
                         due.push(chat);
                     }
                 }
@@ -614,17 +507,14 @@ impl Service {
             return Ok(());
         }
         for chat in &chats {
-            // Preparation can create run files before execution is registered as active.
-            let preparation = self
-                .worker
-                .run_preparation_lock(chat.run_id.as_deref().unwrap_or(""))
-                .await;
+            // Preparation can create execution files before execution is registered as active.
+            let preparation = self.worker.run_preparation_lock(&chat.id).await;
             let Ok(_preparation) = preparation.try_lock_owned() else {
                 continue;
             };
             // Terminal status precedes final checkpoint publication and resource release.
             let active = self.worker.active.lock().await;
-            if active.contains_key(chat.run_id.as_deref().unwrap_or("")) {
+            if active.contains_key(&chat.id) {
                 continue;
             }
             let id = chat.id.clone();
@@ -669,109 +559,11 @@ impl Service {
                     current.lifecycle_error = Some(error.message);
                     current.retry_after = Some(now() + PURGE_RETRY_MS);
                     db.save_conversation(&current)?;
-                    if let Some(run) = &current.run_id {
-                        crate::environment_expiration::defer_purge_releases(db, run)?;
+                    if db.run_state(&current.id)?.is_some() {
+                        crate::environment_expiration::defer_purge_releases(db, &current.id)?;
                     }
                 }
                 Ok(())
-            })
-            .await
-    }
-}
-
-/// A restoration keeps the historical offer lifetime: any later failed or
-/// interrupted turn can offer a fresh session, even after an intervening success.
-/// Both clients consume this availability rather than duplicating the rule.
-pub(crate) fn can_request_new_session(
-    chat: &crate::chats::Conversation,
-    run: Option<&Value>,
-) -> bool {
-    chat.lifecycle == Lifecycle::Active
-        && !chat.session_restart_requested
-        && run.is_some_and(|run| {
-            !run["restoredAt"].is_null()
-                && matches!(
-                    RunStatus::of(run),
-                    Some(RunStatus::Failed | RunStatus::Interrupted)
-                )
-        })
-}
-
-pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
-    let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
-        return Err(Error::conflict("This conversation has been deleted."));
-    }
-    let run = required(
-        db.run(chat.run_id.as_deref().unwrap_or(""))?,
-        "Run not found",
-    )?;
-    // A confirmation retried after a lost response keeps the already recorded intention.
-    if chat.session_restart_requested {
-        return Ok(serde_json::to_value(chat)?);
-    }
-
-    if !can_request_new_session(&chat, Some(&run)) {
-        return Err(Error::conflict(
-            "A fresh session is available after a restored session fails.",
-        ));
-    }
-    db.change_run(
-        text(&run, "id"),
-        crate::runs::RunChanges {
-            session_id: Some(None),
-            resume_available: Some(false),
-            ..Default::default()
-        },
-    )?;
-    chat.session_restart_requested = true;
-    chat.wakeup = None;
-    chat.paused = true;
-    let saved = serde_json::to_value(db.save_conversation(&chat)?)?;
-    // A person asked for a new session: rules wait until they resume it.
-    Ok(saved)
-}
-
-impl Service {
-    pub async fn chat_new_session(&self, id: &str, confirmed: bool) -> Result<Value> {
-        self.chat_new_session_authorized(id, confirmed, |_| Ok(()))
-            .await
-    }
-
-    pub(crate) async fn chat_new_session_authorized<F>(
-        &self,
-        id: &str,
-        confirmed: bool,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.chat_new_session_live(
-            id,
-            confirmed,
-            crate::authorization::Authorization::once(authorize),
-        )
-        .await
-    }
-
-    pub(crate) async fn chat_new_session_live(
-        &self,
-        id: &str,
-        confirmed: bool,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        if !confirmed {
-            return Err(Error::conflict(
-                "Confirm starting a fresh agent session using the preserved history and files.",
-            ));
-        }
-        let id = id.to_owned();
-        self.store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                request_new_session(db, &id)
             })
             .await
     }
@@ -783,6 +575,65 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn requester_deletion_commits_invalidation_of_a_delegated_wait() {
+        use crate::config::MAIN_AGENT_ID;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let parent = crate::config::id();
+                let child = crate::config::id();
+                let time = now();
+                db.save_conversation_boundary(&json!({ "id": parent }))?;
+                db.save_conversation_boundary(&json!({
+                    "id": child, "agentId": MAIN_AGENT_ID,
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 800_000, "wakeAt": time - 799_000,
+                    },
+                }))?;
+                let active = db.add_run_fixture(&json!({
+                    "chatId": child, "status": "running", "createdAt": time - 900_000,
+                    "chatExecution": { "messageId": "turn", "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
+                }))?;
+                db.save_agent(&serde_json::from_value(
+                    active["snapshot"]["agent"].clone(),
+                )?)?;
+                db.save_lineage(
+                    &child,
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: parent.clone(),
+                        request_id: None,
+                    }),
+                )?;
+                crate::worker::control::resume_chat_wait_in(
+                    db,
+                    &child,
+                    "wake",
+                    &std::collections::HashSet::from([child.clone()]),
+                )?;
+
+                // Inspect the deletion transaction without running its worker signals.
+                let (_, delegated) = delete(db, &parent, true)?;
+                assert_eq!(delegated.as_slice(), std::slice::from_ref(&child));
+                let chat = db.conversation(&child)?.unwrap();
+                assert!(chat.cancelled_by_deletion);
+                assert!(chat.paused);
+                assert!(chat.wakeup.is_none());
+                let stopped = db.run(&child)?.unwrap();
+                assert!(stopped["cancelRequestedAt"].is_number());
+                assert!(!crate::chats::continuation::preserves_queue(
+                    db, &chat, &stopped
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     fn inactive_due(value: &Value, cutoff: Option<i64>) -> bool {
         let mut value = value.clone();
@@ -800,15 +651,14 @@ mod tests {
             .await
             .unwrap();
         let (chat, run, nodes) = service.store.transaction(|db| {
-            let run = crate::config::id();
             let chat = crate::config::id();
-            db.add_run_fixture(
-                &json!({"id": run, "taskId": chat, "createdAt": 0, "status": "succeeded"}),
-                None,
-            )?;
+            let run = chat.clone();
             db.save_conversation_boundary(&json!({
-                "id": chat, "runId": run, "lifecycle": "trash", "purgeAt": now() - 1,
+                "id": chat, "lifecycle": "deleted",
             }))?;
+            db.add_run_fixture(
+                &json!({"chatId": chat, "createdAt": 0, "status": "succeeded"}),
+            )?;
             let nodes = [crate::config::id(), crate::config::id()];
             for node in &nodes {
                 db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
@@ -849,67 +699,6 @@ mod tests {
         service.shutdown.cancel();
     }
 
-    #[tokio::test]
-    async fn fresh_session_intent_survives_a_live_checkpoint_persist() {
-        use crate::{
-            store::Store,
-            worker::checkpoint::{Checkpoint, RunCheckpoint},
-        };
-
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "createdAt": 0,
-                        "status": "failed",
-                        "sessionId": "old-native",
-                        "restoredAt": 10,
-                    }),
-                    None,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let state = RunCheckpoint::from_value(json!({
-            "launched": true,
-            "completed": true,
-            "controllerRecoveries": 2,
-            "prepared": { "workspace": "preserved" },
-        }))
-        .unwrap();
-        let checkpoint = Checkpoint::new(store.clone(), "run".into(), state);
-        checkpoint.persist().await.unwrap();
-        let before = store.checkpoint_boundary("run").await.unwrap();
-        store
-            .transaction(|db| {
-                db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "wakeup": crate::run_fixture::complete_wakeup_fixture(&json!({ "wakeAt": 100 })),
-                }))?;
-                request_new_session(db, "chat")
-            })
-            .await
-            .unwrap();
-        assert_eq!(store.checkpoint_boundary("run").await.unwrap(), before);
-
-        // Force the old worker's late write with the real checkpoint owner.
-        // This is an isolated non-VM interleaving, not production frequency evidence.
-        checkpoint.persist().await.unwrap();
-        let chat = store.conversation_boundary("chat").await.unwrap().unwrap();
-        assert_eq!(chat["sessionRestartRequested"], true);
-        assert_eq!(chat["paused"], true);
-        assert!(chat["wakeup"].is_null());
-        let run = store.run("run").await.unwrap();
-        assert!(run["sessionId"].is_null());
-        assert_eq!(run["resumeAvailable"], false);
-    }
-
     #[test]
     fn inactivity_boundary_is_inclusive_and_missing_timestamps_are_preserved() {
         let chat = json!({ "lastActivityAt": 100, "updatedAt": 1 });
@@ -918,7 +707,7 @@ mod tests {
         assert!(!inactive_due(&chat, None));
         assert!(!inactive_due(&json!({}), Some(100)));
         assert!(!inactive_due(
-            &json!({ "lifecycle": "trash", "updatedAt": 1 }),
+            &json!({ "lifecycle": "deleted", "updatedAt": 1 }),
             Some(100)
         ));
         assert!(!inactive_due(&json!({ "createdAt": 1 }), Some(100)));
@@ -931,18 +720,18 @@ mod tests {
         store
             .transaction(|db| {
                 let node = crate::config::id();
-                let run = crate::config::id();
                 let chat = crate::config::id();
+                let run = chat.clone();
                 let sampled = now();
                 let activity = sampled - DAY;
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
-                        "resumeAvailable": true, "sessionId": "saved-session",
-                        "createdAt": activity, "finishedAt": activity,
-                    }),
-                    None,
-                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "lastActivityAt": activity,
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "failed",
+                    "resumeAvailable": true, "sessionId": "saved-session",
+                    "createdAt": activity, "finishedAt": activity,
+                }))?;
                 db.update_run_placement(
                     &run,
                     crate::nodes::run_placement::PlacementChanges {
@@ -950,9 +739,6 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run, "lastActivityAt": activity,
-                }))?;
                 assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
 
                 crate::worker::checkpoint::RunCheckpoint::from_value(json!({
@@ -964,22 +750,10 @@ mod tests {
                     RunStatus::Interrupted,
                     RunStatus::Cancelled,
                 ] {
-                    db.change_run(
-                        &run,
-                        crate::runs::RunChanges {
-                            status: Some(status),
-                            ..Default::default()
-                        },
-                    )?;
+                    db.change_run(&run, crate::runs::RunChanges::status(status))?;
                     assert_eq!(pressure_victim(db, &run, &node, sampled)?, None);
                 }
-                db.change_run(
-                    &run,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Succeeded),
-                        ..Default::default()
-                    },
-                )?;
+                db.change_run(&run, crate::runs::RunChanges::status(RunStatus::Succeeded))?;
                 assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
 
                 // A provider restart can retain an initialized workspace while
@@ -1013,77 +787,5 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn pressure_ranks_a_migrated_mission_from_the_upgrade() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let node = crate::config::id();
-            let upgrade = now();
-            let mut runs = Vec::new();
-            for days in [8, 2] {
-                let run = crate::config::id();
-                let chat = crate::config::id();
-                let activity = upgrade - days * DAY;
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": chat, "status": "succeeded",
-                        "createdAt": activity, "finishedAt": activity,
-                    }),
-                    None,
-                )?;
-                db.update_run_placement(
-                    &run,
-                    crate::nodes::run_placement::PlacementChanges {
-                        node_id: Some(Some(node.clone())),
-                        ..Default::default()
-                    },
-                )?;
-                db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run, "lastActivityAt": activity,
-                }))?;
-                if days == 8 {
-                    db.0.execute(
-                        "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
-                         VALUES(?1,'fixture-owner',?2,?3,?4,?5)",
-                        rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(),
-                            json!({ "retentionStartedAt": upgrade }).to_string(), activity],
-                    )?;
-                }
-                runs.push(run);
-            }
-            assert_eq!(pressure_victim(db, &runs[0], &node, upgrade - 1)?, None);
-            assert_eq!(pressure_victim(db, &runs[0], &node, upgrade)?, Some(upgrade));
-            assert_eq!(pressure_victim(db, &runs[1], &node, upgrade)?, Some(upgrade - 2 * DAY));
-            Ok(())
-        }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn inactivity_for_a_migrated_mission_starts_at_the_upgrade() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let chat = crate::config::id();
-            let upgrade = now();
-            let activity = upgrade - 8 * DAY;
-            db.save_conversation_boundary(&json!({ "id": chat, "lastActivityAt": activity }))?;
-            db.0.execute(
-                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
-                 VALUES(?1,'fixture-owner',?2,?3,?4,?5)",
-                rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(),
-                    json!({ "retentionStartedAt": upgrade }).to_string(), activity],
-            )?;
-            assert!(!expire_inactive(db, &chat)?);
-            assert_eq!(db.conversation(&chat)?.unwrap().last_activity_at, Some(activity));
-            db.0.execute(
-                "UPDATE hook_rule_conversations SET origin=json_set(origin,'$.retentionStartedAt',?2) WHERE chat_id=?1",
-                rusqlite::params![chat, activity],
-            )?;
-            assert!(expire_inactive(db, &chat)?);
-            Ok(())
-        }).await.unwrap();
     }
 }

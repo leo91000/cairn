@@ -9,6 +9,10 @@ data class ChatContentOutput(
     val chatId: String,
     val data: String,
     val encoding: String,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val entryId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val eventId: Long? = null,
     val format: String,
     val nextOffset: Long?,
     val offset: Long,

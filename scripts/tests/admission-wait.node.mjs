@@ -121,7 +121,7 @@ test('account/recovery/other waits and known nonqueued statuses end only the cap
 })
 
 test('attempt and logical turn changes cannot inherit the old age', () => {
-  for (const extra of [{ attemptId: 'attempt-two' }, { activeMessageId: 'input-two' }, { missionTurnId: 'turn-two' }]) {
+  for (const extra of [{ attemptId: 'attempt-two' }, { activeMessageId: 'input-two' }]) {
     const old = mature()
     const result = observeAdmissionWaits(sample(origin + 12 * 60000, [capacity('run-one', extra)]), old.state)
     assert.equal(observation(result).status, 'unknown')
@@ -320,7 +320,7 @@ test('bounded state is independent of conversation content and cannot grow with 
 })
 
 test('bounded long technical identities survive persisted scope parsing', () => {
-  const run = capacity('r'.repeat(256), { attemptId: 'a'.repeat(256), activeMessageId: 'b'.repeat(256), missionTurnId: 'c'.repeat(256) })
+  const run = capacity('r'.repeat(256), { attemptId: 'a'.repeat(256), activeMessageId: 'b'.repeat(256) })
   const old = mature(run)
   assert.equal(observation(old, run.id).status, 'bad')
   assert(Buffer.byteLength(JSON.stringify(old.state)) < 2000)
@@ -345,7 +345,7 @@ test('scope-checked retained identity restores history without borrowing its age
   assert.equal(observation(result).occurrence, occurrence)
   assert.equal(observation(result).observedSince, origin + 12 * 60000)
   assert.equal(observation(result).status, 'unknown')
-  for (const retained of ['unsupported', JSON.stringify(['other-run', JSON.stringify(['attempt-one', 'input-one', null]), origin])]) {
+  for (const retained of ['unsupported', JSON.stringify(['other-run', JSON.stringify(['attempt-one', 'input-one']), origin])]) {
     const unknown = observeAdmissionWaits(sample(origin + 12 * 60000, [capacity()]), previous, () => ({ occurrence: retained }))
     assert.equal(observation(unknown).occurrence, undefined)
     assert.equal(observation(unknown).status, 'unknown')
@@ -377,10 +377,10 @@ test('retained occurrence decoding is bounded, canonical and metadata-only', () 
   const occurrence = observation(mature()).occurrence
   const decoded = readAdmissionOccurrence(occurrence)
   assert.equal(decoded.runId, 'run-one')
-  assert.equal(decoded.scope, JSON.stringify(['attempt-one', 'input-one', null]))
+  assert.equal(decoded.scope, JSON.stringify(['attempt-one', 'input-one']))
   assert.equal(decoded.firstObservedAt, origin)
   assert.match(decoded.episodeId, /^[\w-]{36}$/)
-  for (const value of [null, {}, 'x'.repeat(1201), '[]', '["run", "unsupported", 0]', JSON.stringify(['run', JSON.stringify([null, null, null]), 0])])
+  for (const value of [null, {}, 'x'.repeat(1201), '[]', '["run", "unsupported", 0]', JSON.stringify(['run', JSON.stringify([null, null]), 0])])
     assert.equal(readAdmissionOccurrence(value), null)
 })
 
@@ -429,7 +429,7 @@ test('a known-ended recurrence has a distinct nonce even when the clock repeats'
 })
 
 test('unresolved legacy occurrence remains exact until a positive new episode', () => {
-  const legacy = JSON.stringify(['run-one', JSON.stringify(['attempt-one', 'input-one', null]), origin])
+  const legacy = JSON.stringify(['run-one', JSON.stringify(['attempt-one', 'input-one']), origin])
   let count = 0
   const create = () => {
     count++
@@ -469,7 +469,7 @@ test('valid scope transition survives allocation failure and cannot revive the e
     }
 
     const changed = observeAdmissionWaits(sample(origin + 60000, [capacity('run-one', { activeMessageId: 'input-two' })]), first.state, undefined, fail)
-    assert.equal(changed.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two', null]))
+    assert.equal(changed.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two']))
     assert.equal(observation(changed).occurrence, undefined)
     const returned = observeAdmissionWaits(sample(origin + 120000, [capacity()]), JSON.parse(JSON.stringify(changed.state)), undefined, create)
     assert.notEqual(observation(returned).occurrence, observation(first).occurrence)
@@ -492,10 +492,10 @@ test('unallocated transition retries on the current scope and is not an occurren
   const changed = capacity('run-one', { activeMessageId: 'input-two' })
   const unallocated = observeAdmissionWaits(sample(origin + 60000, [changed]), first.state, undefined, () => null)
   const marker = observation(unallocated).transition
-  assert.deepEqual(readAdmissionTransition(marker), { runId: 'run-one', scope: JSON.stringify(['attempt-one', 'input-two', null]) })
+  assert.deepEqual(readAdmissionTransition(marker), { runId: 'run-one', scope: JSON.stringify(['attempt-one', 'input-two']) })
   assert.equal(readAdmissionOccurrence(marker), null)
   assert.equal(readAdmissionTransition(observation(first).occurrence), null)
-  for (const value of [null, '[]', `${marker} `, JSON.stringify(['run-one', 'unsupported', null]), JSON.stringify(['run-one', JSON.stringify(['attempt-one', null, null]), 1])])
+  for (const value of [null, '[]', `${marker} `, JSON.stringify(['run-one', 'unsupported', null]), JSON.stringify(['run-one', JSON.stringify(['attempt-one', null]), 1])])
     assert.equal(readAdmissionTransition(value), null)
   const retry = observeAdmissionWaits(sample(origin + 120000, [changed]), JSON.parse(JSON.stringify(unallocated.state)))
   assert.equal(observation(retry).status, 'unknown')
@@ -508,7 +508,7 @@ test('invalid clock preserves positive scope and known-end facts without measuri
   const first = observeAdmissionWaits(sample(origin, [capacity()]))
   const changed = capacity('run-one', { activeMessageId: 'input-two' })
   const invalid = observeAdmissionWaits(sample(Number.NaN, [changed]), first.state)
-  assert.equal(invalid.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two', null]))
+  assert.equal(invalid.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two']))
   assert.equal(invalid.state.waits[0].since, null)
   assert(readAdmissionTransition(observation(invalid).transition))
   const returned = observeAdmissionWaits(sample(origin + 60000, [capacity()]), JSON.parse(JSON.stringify(invalid.state)))
@@ -526,7 +526,7 @@ test('validated scope transitions survive an unknown gate independently from tim
   for (const waitClass of [null, 'unsupported']) {
     const unknown = observeAdmissionWaits(sample(origin + 60000, [capacity('run-one', { activeMessageId: 'input-two', waitClass })]), first.state)
     assert.equal(observation(unknown).status, 'unknown')
-    assert.equal(unknown.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two', null]))
+    assert.equal(unknown.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two']))
     assert(readAdmissionTransition(observation(unknown).transition))
     const returned = observeAdmissionWaits(sample(origin + 120000, [capacity()]), JSON.parse(JSON.stringify(unknown.state)))
     assert.notEqual(observation(returned).occurrence, observation(first).occurrence)
@@ -563,7 +563,7 @@ test('unavailable reconciliation preserves validated scope facts without inventi
     limited: true,
   }
   const unknown = observeAdmissionWaits(sample(origin + 60000, [capacity('run-one', { activeMessageId: 'input-two', waitClass: null })]), lost, () => ({ unknown: true }))
-  assert.equal(unknown.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two', null]))
+  assert.equal(unknown.state.waits[0].scope, JSON.stringify(['attempt-one', 'input-two']))
   assert.equal(observation(unknown).occurrence, undefined)
   const returned = observeAdmissionWaits(sample(origin + 120000, [capacity()]), JSON.parse(JSON.stringify(unknown.state)), () => ({ unknown: true }))
   assert(readAdmissionOccurrence(observation(returned).occurrence))

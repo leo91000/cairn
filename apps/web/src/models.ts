@@ -4,23 +4,24 @@ import { reactive } from 'vue'
 import { providers } from '../../../packages/contracts/accounts'
 import { listModelAvailability } from '../../../packages/contracts/generated/listModelAvailability'
 import { listModels } from '../../../packages/contracts/generated/listModels'
-import { api, ApiError, state } from './api'
+import { api, state } from './api'
 
 // The last catalog is kept locally so pickers can label saved models without
 // fetching on every page load; opening a picker refreshes it.
 const installationScope = state.installationId ? `${state.installationId}:` : ''
 
-function stored(key: string): Pick<ModelCatalog, 'models' | 'connected'> {
+function stored(key: string): { models: ModelCatalog['models'], connected?: boolean } {
   try {
     const value = JSON.parse(localStorage.getItem(`${installationScope}${key}`) || 'null')
-    return { models: value?.models ?? [], connected: typeof value?.connected === 'boolean' ? value.connected : undefined }
+    if (Array.isArray(value?.models) && typeof value.connected === 'boolean')
+      return { models: value.models, connected: value.connected }
   }
-  catch {
-    return { models: [] }
-  }
+  catch {}
+
+  return { models: [] }
 }
 
-function store(key: string, catalog: ModelCatalog) {
+function store(key: string, catalog: ReturnType<typeof stored>) {
   try {
     localStorage.setItem(`${installationScope}${key}`, JSON.stringify({ models: catalog.models, connected: catalog.connected }))
   }
@@ -32,7 +33,7 @@ function createCatalog(provider: Provider) {
   const saved = stored(key)
   const catalog = reactive({
     models: saved.models,
-    // Unknown until a listing says so, or from an installation that predates it.
+    // Unknown until the installation reports availability.
     connected: saved.connected as boolean | undefined,
     checkedAt: null as number | null,
     stale: false,
@@ -67,16 +68,8 @@ function createCatalog(provider: Provider) {
         connection.failed = false
         store(key, catalog)
       })
-      .catch((error: unknown) => {
-        if (error instanceof ApiError && error.status === 404 && error.message === 'Not found') {
-          // Older servers have no lightweight route. Keep their picker behavior.
-          applyConnection(undefined, request)
-          connection.failed = false
-          store(key, catalog)
-        }
-        else {
-          connection.failed = true
-        }
+      .catch(() => {
+        connection.failed = true
       })
       .finally(() => {
         connection.loading = false

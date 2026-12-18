@@ -27,9 +27,7 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     systemTags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
-      nativeModeProtocol: 1,
       diskTotalMiB: 0,
       cpu: 8,
       memoryMiB: 16384,
@@ -43,7 +41,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     nativeEnabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
-    exclusiveReservations: true,
     exclusiveReservation: null,
     exclusiveAgents: [],
     executionReady: true,
@@ -51,7 +48,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     lastSeen: 0,
     createdAt: 0,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -99,12 +95,10 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
       },
       nativeEnabled: true,
       nativeAccounts: ['person'],
     })
-    expect(nodeHealth({ ...native, capabilities: { ...native.capabilities, nativeModeProtocol: 0 }, nativeModeStatus: 'pending' })).toMatchObject({ state: 'attention', detail: 'Update the supervisor to confirm privileges' })
     expect(nodeHealth({ ...native, nativeModeProposal: { mode: 'administrator' } as ExecutionNode['nativeModeProposal'] })).toMatchObject({ state: 'attention', detail: 'An agent requested Native administrator' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'pending', executionReady: false })).toMatchObject({ state: 'updating', detail: 'Privilege change in progress' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'failed', executionReady: false })).toMatchObject({ state: 'attention', detail: 'The privilege change failed' })
@@ -116,6 +110,38 @@ describe('node health', () => {
       executionReady: false,
     }).state).toBe('updating')
     expect(nodeHealth(node({ maintenance: 'draining', maintenanceError: 'disk full' }))).toMatchObject({ state: 'attention', detail: 'Update preparation failed' })
+  })
+
+  it('shows native supervisor recovery directly on the node', () => {
+    const updateError = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+    const native = node({
+      executionReady: false,
+      capabilities: { ...node().capabilities, backend: 'native', kvm: false },
+      nativeEnabled: true,
+      nativeAccounts: ['person'],
+      updateError,
+    })
+    for (const warning of [{}, { budgetError: 'cgroup' }, { nativeModeStatus: 'pending' }, { maintenance: 'draining' }] as const)
+      expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: updateError })
+    expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining(updateError))
+    expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(updateError)
+    expect(nodeHealth({ ...native, revoked: true }).state).toBe('revoked')
+  })
+
+  it('retains the supervisor recovery instruction beside an older readiness warning', () => {
+    const updateError = 'Rerun the install command, then restart cairn-native-node.'
+    const native = node({
+      executionReady: false,
+      capabilities: { ...node().capabilities, backend: 'native', kvm: false },
+      nativeEnabled: true,
+      nativeAccounts: ['person'],
+      updateError,
+    })
+    for (const warning of [{ nativeModeStatus: 'pending' }, { budgetError: 'cgroup' }] as const) {
+      const reasons = nodeDiagnostics({ ...native, ...warning })
+      expect(reasons[0]).not.toContain(updateError)
+      expect(reasons[1]).toContain(updateError)
+    }
   })
 
   it('reads a missing free-slot count as none, like the generated Kotlin contract', () => {
@@ -191,12 +217,10 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
       },
     })
     expect(nodeHealth(native)).toMatchObject({ state: 'setup', detail: 'Enable native execution and choose trusted people' })
     expect(nodeHealth({ ...native, nativeEnabled: true, nativeAccounts: ['person'] }).state).toBe('ready')
-    expect(nodeHealth({ ...native, capabilities: { ...native.capabilities, ublk: false } })).toMatchObject({ state: 'attention', detail: 'ublk is unavailable' })
   })
 
   it('names administrator nodes from the confirmed mode, or the request until confirmation', () => {
@@ -249,8 +273,6 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
-        nativeModeProtocol: 1,
       },
       nativeEnabled: true,
       nativeAccounts: ['person'],
@@ -283,8 +305,6 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
-        nativeModeProtocol: 1,
       },
       nativeEnabled: false,
       nativeAccounts: ['person'],

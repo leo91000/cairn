@@ -58,12 +58,12 @@ class RecentWindowResumeTest {
                             Chat(id = "aa61a476-87e5-5034-b813-8a63564107d7", title = "Diagnostic")
                     )
                 fun message(n: Int) =
-                    RunEvent(
+                    ChatEvent(
                         id = n.toLong(),
                         createdAt = n.toLong(),
                         type = "chat.user",
                         text = "Message %03d".format(n),
-                        runId = "fixture",
+                        chatId = "fixture",
                     )
                 fun stream(cursor: Int, batch: LiveBatch): MockResponse {
                     val frame =
@@ -143,7 +143,6 @@ class RecentWindowResumeTest {
                             }
                             val body =
                                 when (request.path?.substringBefore('?')) {
-                                    "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                                     "/api/installations" -> beaconInstallationsFixture()
                                     "/api/account/session" -> beaconAccountFixture("fixture")
                                     "/api/installations/fixture/api/projects" ->
@@ -181,7 +180,6 @@ class RecentWindowResumeTest {
                                         workspace,
                                         "aa61a476-87e5-5034-b813-8a63564107d7",
                                         openChat = {},
-                                        openRun = {},
                                     )
                                 }
                             }
@@ -216,7 +214,7 @@ class RecentWindowResumeTest {
                         olderRequests.size == 2
                     }
                     assertEquals(
-                        "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=60&history=v2%3Afixture%3A1&window=1&recent=1&compact=1",
+                        "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=60&history=v2%3Afixture%3A1&window=1&recent=1",
                         streams[1],
                     )
                     // Pages loaded above the replaced events are dropped: paging resumes at

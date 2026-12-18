@@ -61,9 +61,7 @@ Previously deleted conversations cannot be recovered by this policy change.
 
 Inactivity starts at `lastActivityAt` or the last run's `finishedAt`, whichever is
 later. Reading does not extend the delay. New conversations initialize their
-activity at creation. For newly migrated mission workspaces, the upload and
-run history retain their original dates and inactivity starts at the upgrade
-or later activity. Queued/running agents, pending input,
+activity at creation. Queued/running agents, pending input,
 open questions (including nonblocking questions), scheduled wakeups, recovery,
 node movement, backend migration, coding-agent switches, run preparation and
 worker finalization protect the environment. Pausing alone does not protect it.
@@ -72,8 +70,8 @@ The worker checks every 15 seconds and processes at most one eligible conversati
 per pass. It rechecks policy, activity and pending work atomically before claiming
 expiration, under the existing process, storage, preparation and worker locks.
 Once claimed, expiration is irreversible. The conversation immediately reports
-`environmentState: "expired"` and detaches its old environment in the writer
-transaction. Older `cleaning` environments are expired idempotently on startup.
+`environmentExpired: true` and detaches its old environment in the writer
+transaction.
 After the old execution stops (or its unreachable node's lease lapses), the
 manager moves its run files and local publication files into
 `retired-environments/<retirementId>/`. A writer transaction detaches the old
@@ -92,26 +90,20 @@ before acknowledging it. Receipts survive subsequent environments and controller
 restarts, so delayed duplicates are harmless. They remain permanently (one small
 receipt per retired environment on that node).
 
-The manager checks `diskRetirementProtocol: 2` before sending deletion and requires
-the matching acknowledgement. Fresh environments require a compatible controller;
-legacy controllers cannot silently ignore the request identity. The bundled VM
-controller shares the manager volume, so its verified upgrade is also required
-before manager namespace reuse. That proof survives temporary controller outages.
+The manager requires the acknowledgement that matches the retirement identity.
 Controller deletion without an identity requires `permanentlyDeleted: true` and is
 reserved for irreversible conversation purge. Manual whole stale-disk cleanup uses
 the same durable queue and rechecks current ownership in its writer transaction.
-Revocation also expires retained environments in legacy, restorable Trash. It
-keeps those conversations trashed and paused without extending their restoration
-deadline. New conversation deletion retains ADR-0041 behavior with no recovery
-window.
+Revocation also expires the environment of a deleted conversation that cleanup
+has not yet claimed, and keeps it deleted and paused. Deletion follows ADR-0041:
+it is immediate and irreversible.
 
 After expiration, send a new message to recreate the environment, and resume the
 queue if it is still paused after a successful turn. The same conversation and run retain their history and artifacts;
 the old checkpoint, session and disk pointers are not reused. The fresh native
 session receives the bounded visible transcript, and uploaded attachments are
 copied back into its input directory. Every subsequent agent turn carries the
-expiration date and cause (inactivity, node change, node revocation or storage
-migration), and warns that older files and unpushed changes were removed.
+expiration date and cause (inactivity, node change or node revocation), and warns that older files and unpushed changes were removed.
 The agent must inspect current files and verify external effects before repeating
 actions; environment expiration does not undo commits, messages or deployments.
 Web and Android show the expiration in the conversation.
@@ -143,13 +135,13 @@ provenance grants still apply. No old disk is read, transferred or converted.
 authorization is unchanged. Public MCP and `cairn_installation` expose
 `get_conversation_retention` (`read`) and `set_conversation_retention` (`manage`),
 with revocable installation grants rechecked at the database boundary.
-`list_chats` / `get_chat` expose `environmentState`, `environmentExpiredAt`,
+`list_chats` / `get_chat` expose `environmentExpired`, `environmentExpiredAt`,
 `environmentExpirationCause` and `environmentError`; normal chat and artifact tools keep their authorization.
 
 Working disks have no remote copy. Expiration and conversation deletion remove no
 S3 object, including objects whose deletion was queued before the local-disk
-upgrade. Only local consolidation, environment expiration and explicit deletion
-release environment backing. See [local disk operations](CONVERSATION-STORAGE-OPERATIONS.md).
+upgrade. Only environment expiration and explicit deletion release environment
+backing. See [local disk operations](CONVERSATION-STORAGE-OPERATIONS.md).
 
 Expiration metadata uses the existing `records` store: `environment-expirations`
 holds the detached environment while its interrupted worker finishes stopping;

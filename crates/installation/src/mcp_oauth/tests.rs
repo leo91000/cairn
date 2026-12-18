@@ -29,32 +29,70 @@ fn slack_oauth_fixture() -> (McpServer, OAuthDiscovery) {
 }
 
 #[test]
-fn slack_resource_alias_requires_the_official_endpoint_and_metadata_url() {
-    let (server, discovery) = slack_oauth_fixture();
-    assert_eq!(
-        advertised_resource_alias(&server.url, &discovery.resource_metadata_url),
-        Some(discovery.resource())
-    );
-    for (endpoint, metadata_url) in [
+fn resource_covers_enclosing_locations_on_the_same_origin() {
+    for (resource, endpoint) in [
+        ("https://mcp.slack.com", "https://mcp.slack.com/mcp"),
+        ("https://mcp.slack.com/", "https://mcp.slack.com/mcp"),
+        ("https://ai-api.weweb.io", "https://ai-api.weweb.io/v1/mcp"),
         (
-            "https://mcp.slack.com/another-mcp",
-            discovery.resource_metadata_url.as_str(),
+            "https://api.example.com/v1",
+            "https://api.example.com/v1/mcp",
         ),
         (
-            "https://mcp.slack.com/mcp?tenant=other",
-            discovery.resource_metadata_url.as_str(),
+            "https://api.example.com/v1/",
+            "https://api.example.com/v1/mcp",
         ),
         (
-            "https://elsewhere.example/mcp",
-            discovery.resource_metadata_url.as_str(),
+            "https://api.example.com/mcp",
+            "https://api.example.com/mcp/",
         ),
         (
-            server.url.as_str(),
-            "https://mcp.slack.com/another-metadata",
+            "https://api.example.com",
+            "https://api.example.com/mcp?tenant=one",
         ),
-        (server.url.as_str(), "https://elsewhere.example/metadata"),
     ] {
-        assert_eq!(advertised_resource_alias(endpoint, metadata_url), None);
+        assert!(
+            resource_covers(resource, endpoint),
+            "{resource} for {endpoint}"
+        );
+    }
+
+    for (resource, endpoint) in [
+        (
+            "https://api.example.com/mcp",
+            "https://api.example.com/mcp-other",
+        ),
+        (
+            "https://api.example.com/v1/mcp",
+            "https://api.example.com/v1",
+        ),
+        (
+            "https://api.example.com/v2",
+            "https://api.example.com/v1/mcp",
+        ),
+        ("https://other.example.com", "https://api.example.com/mcp"),
+        ("https://example.com", "https://api.example.com/mcp"),
+        ("http://api.example.com", "https://api.example.com/mcp"),
+        (
+            "https://api.example.com:8443",
+            "https://api.example.com/mcp",
+        ),
+        (
+            "https://api.example.com/x/../mcp",
+            "https://api.example.com/mcp",
+        ),
+        ("https://API.example.com", "https://api.example.com/mcp"),
+        (
+            "https://api.example.com?tenant=one",
+            "https://api.example.com/mcp?tenant=one",
+        ),
+        ("https://api.example.com#mcp", "https://api.example.com/mcp"),
+        ("not a url", "https://api.example.com/mcp"),
+    ] {
+        assert!(
+            !resource_covers(resource, endpoint),
+            "{resource} for {endpoint}"
+        );
     }
 }
 

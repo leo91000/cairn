@@ -112,7 +112,7 @@ pub(crate) async fn preparation_run<'a>(
     let Some(marker) = run.get("delegatedProject") else {
         return Ok(Cow::Borrowed(run));
     };
-    let chat = crate::validation::text(run, "taskId");
+    let chat = crate::validation::text(run, "chatId");
     uuid(chat)?;
     let seed: Seed = store.kv_as(&key(chat)).await?.ok_or_else(invalid)?;
     if marker["project"] != seed.project {
@@ -612,15 +612,12 @@ pub(crate) async fn materialize(
         return Ok(None);
     };
     let seed: Seed = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-    if project["id"] != seed.project
-        || project["revision"] != seed.revision
-        || run["trigger"] != "chat"
-    {
+    if project["id"] != seed.project || project["revision"] != seed.revision {
         return Err(Error::conflict(
             "The selected project changed since this task was delegated.",
         ));
     }
-    let chat = crate::validation::text(run, "taskId");
+    let chat = crate::validation::text(run, "chatId");
     uuid(chat)?;
     let file = File::open(directory(config).join(chat)).map_err(|_| invalid())?;
     if file.metadata()?.len() != seed.bytes || seed.bytes > MAX_BYTES {

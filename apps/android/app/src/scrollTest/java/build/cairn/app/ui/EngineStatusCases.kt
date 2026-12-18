@@ -24,9 +24,9 @@ abstract class EngineStatusCases {
 
     private var serial = 0L
 
-    private fun event(type: String, body: JsonObjectBuilder.() -> Unit = {}): RunEvent {
+    private fun event(type: String, body: JsonObjectBuilder.() -> Unit = {}): ChatEvent {
         val id = ++serial
-        return RunEvent(
+        return ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
@@ -38,7 +38,7 @@ abstract class EngineStatusCases {
                         body()
                     }
                 ),
-            runId = "run",
+            chatId = "chat",
         )
     }
 

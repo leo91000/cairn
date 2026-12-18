@@ -2,16 +2,15 @@ import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
 import { managePlugin } from '../../../packages/contracts/generated/managePlugin'
-import inputSchema from '../../../packages/contracts/generated/ManagePluginInput.json'
-import outputSchema from '../../../packages/contracts/generated/ManagePluginOutput.json'
 import wire from '../../../packages/contracts/generated/plugin-wire.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/plugin-contracts.json'
 
 it('qualifies typed plugin envelopes without losing manifest-defined JSON', () => {
   const ajv = new Ajv({ strict: false })
   addFormats(ajv)
-  const input = ajv.compile(inputSchema)
-  const output = ajv.compile(outputSchema)
+  const input = ajv.compile(contractSchema('ManagePluginInput'))
+  const output = ajv.compile(contractSchema('ManagePluginOutput'))
   for (const value of [...corpus.inputs, ...wire.inputs])
     expect(input(value), JSON.stringify(input.errors)).toBe(true)
   for (const value of corpus.invalidInputs)

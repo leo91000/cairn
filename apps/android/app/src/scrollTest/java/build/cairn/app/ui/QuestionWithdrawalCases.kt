@@ -68,7 +68,7 @@ abstract class QuestionWithdrawalCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -81,11 +81,6 @@ abstract class QuestionWithdrawalCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -223,10 +218,9 @@ abstract class QuestionWithdrawalCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/projects") -> """{"projects":[]}"""
                                 path.endsWith("/agents") -> """{"agents":[]}"""
-                                path.endsWith("/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }

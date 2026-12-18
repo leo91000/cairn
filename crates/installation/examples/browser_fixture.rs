@@ -219,31 +219,45 @@ async fn main() -> Result<()> {
                 }
                 "put" => db.put(string(0), &arg(1))?,
                 "run" => db.run(string(0))?.unwrap_or(Value::Null),
-                "runs" => db.runs(None, None, 10000, 0, true)?.into(),
+                "runs" => db
+                    .conversations()?
+                    .into_iter()
+                    .filter_map(|chat| db.run(&chat.id).transpose())
+                    .collect::<cairn_installation::error::Result<Vec<_>>>()?
+                    .into(),
+                "seedConversations" => {
+                    let count = args[0].as_u64().unwrap_or_default().min(10000);
+                    let now = cairn_installation::config::now();
+                    for i in 0..count {
+                        let time = now - (i as i64 + 1) * 60000;
+                        db.save_conversation_boundary(&json!({
+                            "id": cairn_installation::config::id(),
+                            "agentId": cairn_installation::config::MAIN_AGENT_ID,
+                            "title": format!("Performance fixture {i:05}"),
+                            "createdAt": time,
+                            "updatedAt": time,
+                        }))?;
+                    }
+                    Value::Null
+                }
                 "chatRun" => {
                     let chat_id = string(0);
-                    let mut chat = db
+                    let chat = db
                         .conversation(chat_id)?
                         .ok_or_else(|| Error::bad("Fixture conversation not found."))?;
                     let agent = db
                         .agent_snapshot(&chat.agent_id)?
                         .ok_or_else(|| Error::bad("Fixture agent not found."))?;
-                    let run_id = cairn_installation::config::id();
                     let time = cairn_installation::config::now();
-                    let run = db.add_run_fixture(&json!({
-                        "id": run_id,
-                        "taskId": chat_id,
-                        "trigger": "chat",
+                    db.add_run_fixture(&json!({
+                        "chatId": chat_id,
                         "status": "succeeded",
                         "createdAt": time,
                         "finishedAt": time,
                         "snapshot": { "agent": agent, "task": { "name": string(1) }, "project": null }
-                    }), None)?;
-                    chat.run_id = Some(run_id);
-                    db.save_conversation(&chat)?;
-                    run
+                    }))?
                 }
-                "addRun" => db.add_run_fixture(&arg(0), None)?,
+                "addRun" => db.add_run_fixture(&arg(0))?,
                 "updateRun" => run_fixture::change_run_fixture(&db, string(0), &arg(1))?,
                 "deferNativeCleanup" => {
                     let id = string(0);
@@ -289,6 +303,15 @@ async fn main() -> Result<()> {
                         arg(2).as_i64().unwrap_or(10000),
                     )?
                     .into(),
+                "unconfirmedDelivery" => {
+                    let mut message = db
+                        .messages(string(0))?
+                        .into_iter()
+                        .find(|message| message["id"] == string(1))
+                        .unwrap();
+                    message["status"] = "cancelled".into();
+                    db.put_message(&message)?
+                }
                 "chatMessages" => db.messages(string(0))?.into(),
                 "event" => {
                     db.event(
@@ -296,6 +319,62 @@ async fn main() -> Result<()> {
                         &EventKind::from_adapter(string(1)),
                         string(2),
                         args.get(3).filter(|v| !v.is_null()),
+                    )?;
+                    Value::Null
+                }
+                "waitObservationSource" => {
+                    let run = db
+                        .run(string(0))?
+                        .ok_or_else(|| Error::not_found("Run not found"))?;
+                    let agent = text(&run["snapshot"]["agent"], "id");
+                    let condition: cairn_contracts::WaitCondition = serde_json::from_value(arg(2))?;
+                    let cairn_contracts::WaitCondition::Plugin {
+                        plugin_id,
+                        condition_type,
+                        ..
+                    } = &condition
+                    else {
+                        return Err(Error::bad("Expected a plugin condition"));
+                    };
+                    let name = condition_type
+                        .strip_prefix(&format!("{plugin_id}_"))
+                        .ok_or_else(|| Error::bad("Invalid condition type"))?;
+                    let instance_id = cairn_installation::config::id();
+                    let mut instance = cairn_installation::plugins::connections::Connection::draft(
+                        &instance_id,
+                        plugin_id,
+                        json!({}),
+                        Vec::new(),
+                    );
+                    instance.name = "Wait observation fixture".into();
+                    instance.enabled = true;
+                    instance.revision = cairn_installation::config::id();
+                    db.save_plugin_instance(&instance)?;
+                    db.0.execute(
+                        "INSERT INTO instance_grants(agent_id,instance_id,position)
+                         SELECT ?1,?2,coalesce(max(position),-1)+1 FROM instance_grants WHERE agent_id=?1",
+                        [agent, &instance_id],
+                    )?;
+                    let grant = cairn_contracts::PluginContributionGrant {
+                        kind: cairn_contracts::PluginContributionKind::Condition,
+                        name: name.to_owned(),
+                        resources: Vec::new(),
+                    };
+                    let digest = cairn_installation::auth::hex_digest(&serde_json::to_string(&(
+                        condition,
+                        arg(3),
+                    ))?);
+                    let source = json!({
+                        "agent": agent, "project_origin": null, "package": null,
+                        "instances": [{
+                            "id": instance_id, "revision": instance.revision,
+                            "grant": cairn_installation::auth::hex_digest(&serde_json::to_string(&grant)?),
+                        }],
+                    });
+                    db.0.execute(
+                        "INSERT INTO wait_observation_sources(chat_id,wakeup_id,observation_digest,source,resumed_display_source)
+                         VALUES(?1,?2,?3,?4,?4)",
+                        rusqlite::params![string(0), string(1), digest, source.to_string()],
                     )?;
                     Value::Null
                 }
@@ -329,7 +408,7 @@ async fn main() -> Result<()> {
                     Value::Null
                 }
                 "clearEvents" => {
-                    db.0.execute("DELETE FROM events WHERE run_id=?", [string(0)])?;
+                    db.0.execute("DELETE FROM events WHERE chat_id=?", [string(0)])?;
                     Value::Null
                 }
                 _ => return Err(Error::bad("Unknown browser fixture operation")),

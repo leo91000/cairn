@@ -12,15 +12,16 @@ import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import { buildVersions, engines } from '../release/cli-updates.mjs'
 
-const claudeVersion = '2.1.311'
-const claudeRelease = `https://registry.npmjs.org/@anthropic-ai/claude-code/${claudeVersion}`
+// Claude Code's stable channel trails its latest channel.
+const claudeVersion = '2.1.323'
+const claudeRelease = 'https://registry.npmjs.org/@anthropic-ai/claude-code/stable'
 const antigravityManifest = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json'
 const antigravityUrl = version => `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-5302690847260672/linux-x64/cli_linux_x64.tar.gz`
 const antigravitySha512 = 'a'.repeat(128)
 const registry = {
   'https://registry.npmjs.org/@openai/codex/latest': { version: '0.159.0' },
   [claudeRelease]: { version: claudeVersion },
-  'https://registry.npmjs.org/@anthropic-ai/claude-code/stable': { version: '2.1.323' },
+  'https://registry.npmjs.org/@anthropic-ai/claude-code/latest': { version: '2.1.330' },
   'https://registry.npmjs.org/opencode-ai/latest': { version: '1.19.4' },
   'https://api.github.com/repos/cli/cli/releases/latest': { tag_name: 'v2.101.0', draft: false, prerelease: false },
   [antigravityManifest]: { version: '1.5.14', url: antigravityUrl('1.5.14'), sha512: antigravitySha512 },
@@ -74,9 +75,10 @@ describe('application image tool versions', () => {
     expect(adapter).toContain(`pub const MINIMUM: &str = "${engines.antigravity.minimum}";`)
   })
 
-  it('pins the Claude Code release that fits in the native tool bundle', async () => {
+  it('follows Claude Code\'s stable channel, never its newer latest channel', async () => {
     const versions = await buildVersions({ request: fixture() })
     expect(versions.claude).toBe(claudeVersion)
+    expect(engines.claude).toMatchObject({ package: '@anthropic-ai/claude-code', channel: 'stable' })
   })
 
   it('shares the oldest OpenCode release its adapter supports', () => {
@@ -193,6 +195,9 @@ describe('application image tool versions', () => {
     engines.opencode.channel = '1.19.3'
     try {
       expect((await buildVersions({ request: fixture({ 'https://registry.npmjs.org/opencode-ai/1.19.3': { version: '1.19.3' } }) })).opencode).toBe('1.19.3')
+      await expect(buildVersions({
+        request: fixture({ 'https://registry.npmjs.org/opencode-ai/1.19.3': { version: '1.19.4' } }),
+      })).rejects.toThrow('resolved 1.19.4 instead of pinned version 1.19.3')
     }
     finally {
       engines.opencode.channel = channel
@@ -248,12 +253,12 @@ describe('application image tool versions', () => {
   })
 
   it.each([
-    ['a prerelease', { version: '2.2.0-beta.1' }, `Claude Code ${claudeVersion} channel is not a stable release.`],
+    ['a prerelease', { version: '2.2.0-beta.1' }, 'Claude Code stable channel is not a stable release.'],
     ['missing', new Error(`Request to ${claudeRelease} failed: HTTP 404`), 'failed: HTTP 404'],
-    ['malformed', { name: '@anthropic-ai/claude-code' }, `Claude Code ${claudeVersion} channel is not a stable release.`],
-    ['a different release', { version: '2.1.323' }, `Claude Code resolved 2.1.323 instead of pinned version ${claudeVersion}.`],
-    ['deprecated', { version: claudeVersion, deprecated: 'Use 2.1.323' }, `Claude Code ${claudeVersion} on the ${claudeVersion} channel is deprecated.`],
-  ])('fails when the pinned Claude Code release is %s', async (_, response, message) => {
+    ['malformed', { name: '@anthropic-ai/claude-code' }, 'Claude Code stable channel is not a stable release.'],
+    ['deprecated', { version: claudeVersion, deprecated: 'Use 2.1.324' }, `Claude Code ${claudeVersion} on the stable channel is deprecated.`],
+    ['older than its adapter supports', { version: '2.1.279' }, 'Claude Code 2.1.279 on the stable channel is older than 2.1.280, the oldest release its adapter supports.'],
+  ])('fails when the Claude Code stable channel is %s', async (_, response, message) => {
     await expect(buildVersions({ request: fixture({ [claudeRelease]: response }) })).rejects.toThrow(message)
   })
 

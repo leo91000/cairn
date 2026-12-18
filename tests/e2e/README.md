@@ -25,7 +25,7 @@ pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts \
 
 ## Rules in the native Android app
 
-`rules.spec.ts` and `rules-editor.spec.ts` exercise the visual editor, history,
+`rules.spec.ts` and `rules-editor.spec.ts` exercise the JavaScript editor, history,
 creator controls and member visibility against the real services on Chromium and
 WebKit. Each scenario starts its own installation, disposable Beacon schema
 and account, so earlier scenarios cannot consume its authenticated request
@@ -92,3 +92,60 @@ disposable Postgres 17 service before the browser shard, covering raw multi-quer
 batches, options, rollback, explicit commits and private failure output. Run
 `pnpm exec tsx scripts/ci/qualify-beacon-sql-fixture.ts` against a disposable database
 after building the fixtures to exercise that same contract locally.
+
+## Web latency budgets
+
+Build the native fixtures and production web bundle as above. Run on an idle
+machine using one Chromium worker with a disposable Postgres database.
+
+```sh
+CAIRN_MEASURE_WEB=1 pnpm exec playwright test --project=measure-web --workers=1 --reporter=list
+```
+
+The functional cases run in `journeys-web-latency` during browser CI.
+The timing test seeds 100, 1,000 and 10,000 conversations in separate workspaces.
+For each size it takes 20 samples per action and checks nearest-rank percentiles.
+Each test writes raw samples to `latency.json` in its Playwright output directory.
+Use the same hardware, browser and Rust build profile for comparisons.
+
+| Action | P50 | P95 |
+| --- | ---: | ---: |
+| Open search, show a matching result, filter, clear filter, open composer, Rules or Settings (each) | < 30 ms | < 100 ms |
+| Reopen a cached conversation | | < 100 ms |
+| Open an uncached conversation | | < 300 ms |
+| Open a conversation URL in a fresh browser context | | < 800 ms |
+
+The browser times each click or input through the task following the first
+frame with a visible, nontransparent destination whose on-screen center
+is not obscured. This approximates paint and excludes
+Playwright polling. Conversation timings require the target message. A
+performance mark verifies the actual cache hit or miss. Cold timing starts at
+navigation with a signed-in test account, empty browser caches and no service
+worker. The full Fil must load before starting the next trial. Its completion
+is separate from time to the first message. The local worker supplies short
+completed turns. This workload excludes provider inference, remote network
+latency, large histories and interactive sign-in.
+
+### Transcript scroll
+
+For a high refresh rate run, place headed Chromium on the intended display
+and keep it visible. On Wayland the command below selects native Wayland
+and the window class `cairn-web-benchmark`.
+
+```sh
+CAIRN_MEASURE_WEB=1 CAIRN_SCROLL_FPS=120 pnpm exec playwright test --project=measure-web --workers=1 --headed --trace off -g 'transcript scroll'
+```
+
+Each width starts with a partial history. The test samples 90 idle frames,
+scrolls up by up to 180 CSS pixels per frame until all 480 replies and 480
+action groups render, then scrolls back down. In `scroll.json` the top-level
+timings cover the ascent. `idle` and `down` report the other phases. Heap
+sizes follow forced collection before the test and at the top. Stationary
+waits for older pages count toward elapsed time and are reported separately
+from active FPS. Frames inserting older replies count toward active FPS.
+
+`CAIRN_SCROLL_FPS` sets a minimum average for each phase. Omit it on a
+refresh-limited machine to collect measurements without that threshold.
+These are animation callback intervals. Inspect p95, worst frame and frames
+over 50 ms for stalls that averages can hide. The narrow viewport measures
+desktop Chromium at phone width.

@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use axum::{Router, body::Body, routing::get};
 use common::RelayedInstallation;
 use reqwest::StatusCode;
@@ -24,10 +26,8 @@ async fn a_full_size_attachment_streams_without_the_buffered_response_limit() {
         .unwrap();
     let response = relay
         .get(&format!("/chats/{chat_id}/attachments/{id}/stream"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         response.headers()["content-type"],
         "application/octet-stream"
@@ -39,7 +39,7 @@ async fn a_full_size_attachment_streams_without_the_buffered_response_limit() {
 #[tokio::test]
 async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() {
     let routes = Router::new().route(
-        "/api/runs/{run}/artifacts/{artifact}",
+        "/api/chats/{chat}/artifacts/{artifact}",
         get(|| async {
             let partial =
                 futures_util::stream::once(async { Ok::<_, std::io::Error>(b"partial".to_vec()) });
@@ -52,11 +52,9 @@ async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() 
     let relay = RelayedInstallation::new(routes).await;
     let run = uuid::Uuid::new_v4();
     let response = relay
-        .get(&format!("/runs/{run}/artifacts/{}", uuid::Uuid::new_v4()))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .get(&format!("/chats/{run}/artifacts/{}", uuid::Uuid::new_v4()))
+        .expect_status(StatusCode::OK)
+        .await;
     assert!(!response.headers().contains_key("content-length"));
 
     // The installation stops making progress, so the Beacon's file deadline ends
@@ -65,10 +63,7 @@ async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() 
         .await
         .expect("The file deadline must end the transfer");
     assert!(body.is_err(), "A truncated file must not look complete");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -76,7 +71,7 @@ async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() 
 async fn private_files_queue_within_the_request_deadline_behind_progressing_transfers() {
     // A file of unknown length streams; this one makes progress forever.
     let routes = Router::new().route(
-        "/api/runs/{run}/artifacts/{artifact}",
+        "/api/chats/{chat}/artifacts/{artifact}",
         get(|| async {
             let progress = futures_util::stream::unfold((), |()| async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -87,7 +82,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
     );
     let relay = RelayedInstallation::new(routes).await;
     let file = format!(
-        "/runs/{}/artifacts/{}",
+        "/chats/{}/artifacts/{}",
         uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4()
     );
@@ -98,8 +93,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
     // Fill the account's four concurrent file transfers on this installation.
     let mut transfers = Vec::new();
     for _ in 0..4 {
-        let response = relay.get(&file).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = relay.get(&file).expect_status(StatusCode::OK).await;
         transfers.push(read(response));
     }
 
@@ -127,10 +121,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(started.elapsed() >= Duration::from_secs(25));
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
 
     for transfer in transfers {
         transfer.abort();
@@ -142,7 +133,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
 async fn an_error_on_a_file_route_stays_finite_without_a_length() {
     // Compression removes an error body's Content-Length, as this body has none.
     let routes = Router::new().route(
-        "/api/runs/{run}/artifacts/{artifact}",
+        "/api/chats/{chat}/artifacts/{artifact}",
         get(|| async {
             let body = futures_util::stream::once(async {
                 Ok::<_, std::io::Error>(
@@ -155,14 +146,12 @@ async fn an_error_on_a_file_route_stays_finite_without_a_length() {
     let relay = RelayedInstallation::new(routes).await;
     let response = relay
         .get(&format!(
-            "/runs/{}/artifacts/{}",
+            "/chats/{}/artifacts/{}",
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4()
         ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     assert!(
         !response.headers().contains_key("x-accel-buffering"),
         "An older Beacon cancels an unexpected stream, so errors must stay finite"
@@ -181,12 +170,11 @@ async fn an_oversized_response_fails_only_its_request() {
         get(|| async { Body::from(vec![0_u8; cairn_protocol::MAX_BODY + 1]) }),
     );
     let relay = RelayedInstallation::new(routes).await;
-    let response = relay.get("/fixture/oversized").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay
+        .get("/fixture/oversized")
+        .expect_status(StatusCode::PAYLOAD_TOO_LARGE)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -226,17 +214,14 @@ async fn a_panicking_handler_leaves_another_in_flight_request_and_the_tunnel_ali
         .unwrap()
         .unwrap()
         .forget();
-    assert_eq!(
-        relay.get("/fixture/panic").send().await.unwrap().status(),
-        StatusCode::BAD_GATEWAY
-    );
+    relay
+        .get("/fixture/panic")
+        .expect_status(StatusCode::BAD_GATEWAY)
+        .await;
     release.add_permits(1);
     let response = held.await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.text().await.unwrap(), "completed");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }

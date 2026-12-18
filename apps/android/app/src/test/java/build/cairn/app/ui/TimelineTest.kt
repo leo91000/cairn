@@ -1,6 +1,6 @@
 package build.cairn.app.ui
 
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import build.cairn.app.data.TimelineCard
 import build.cairn.contracts.TimelineChange
 import build.cairn.contracts.TimelineContent
@@ -181,7 +181,7 @@ class TimelineTest {
         itemType: String = "command_execution",
         status: String = "in_progress",
     ) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
@@ -211,7 +211,7 @@ class TimelineTest {
                 id = "message:$turn:answer",
                 position = position,
                 revision = revision,
-                runId = "",
+                chatId = "",
                 source = revision,
                 turn = turn,
                 updatedAt = revision,
@@ -345,7 +345,7 @@ class TimelineTest {
         fun file(id: String, message: String, version: Long, time: Long) =
             build.cairn.app.data.Deliverable(
                 id = id,
-                runId = "run",
+                chatId = "chat",
                 messageId = message,
                 key = "report",
                 version = version,
@@ -378,7 +378,7 @@ class TimelineTest {
         val file =
             build.cairn.app.data.Deliverable(
                 id = "file",
-                runId = "run",
+                chatId = "chat",
                 key = "report",
                 createdAt = 500,
             )
@@ -436,17 +436,39 @@ class TimelineTest {
         assertEquals(group, extended.first().key)
     }
 
+    @Test
+    fun `the shared corpus carries calls as summaries the timeline presents`() {
+        val calls =
+            timelineCorpus()
+                .flatMap { it.first }
+                .filter { it.item().string("type") == "command_execution" }
+        assertTrue(calls.isNotEmpty())
+        for (call in calls) {
+            val item = call.item()
+            // Summaries never carry a command's whole output.
+            assertNull(item?.get("aggregated_output"))
+            val p = presentActivity(call)
+            assertEquals(item?.get("detail_omitted") == JsonPrimitive(true), p.omitted)
+            assertEquals(item.string("output_tail"), p.outputTail)
+            // A summary that replaced earlier snapshots starts at the first of them.
+            val startedAt = (item?.get("started_at") as? JsonPrimitive)?.longOrNull
+            assertEquals(startedAt ?: call.createdAt, p.startedAt)
+        }
+        assertTrue(calls.any { presentActivity(it).omitted })
+    }
+
     /** The server's UI events and cards for the corpus web renders too. */
-    private fun timelineCorpus(): List<Pair<List<RunEvent>, List<TimelineCard>>> {
+    private fun timelineCorpus(): List<Pair<List<ChatEvent>, List<TimelineCard>>> {
         val corpus =
             build.cairn.app.data.wireJson
                 .parseToJsonElement(
                     java.io.File(System.getProperty("cairn.timelineCorpus")).readText()
                 )
                 .jsonObject
-        return corpus.getValue("runs").jsonArray.map { run ->
-            val value = run.jsonObject
-            build.cairn.app.data.wireJson.decodeFromJsonElement<List<RunEvent>>(
+        val items = (corpus["chats"] ?: corpus.getValue("runs")).jsonArray
+        return items.map { item ->
+            val value = item.jsonObject
+            build.cairn.app.data.wireJson.decodeFromJsonElement<List<ChatEvent>>(
                 value.getValue("events")
             ) to
                 build.cairn.app.data.wireJson.decodeFromJsonElement<List<TimelineCard>>(

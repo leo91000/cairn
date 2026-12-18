@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -32,28 +33,27 @@ abstract class SavedConversationCases {
 
     private fun select(fromCache: Boolean = false, wasSelected: Boolean = false) {
         MockWebServer().use { server ->
-            val run =
-                Run(
-                    id = "run",
+            val chatId = "2a8c541e-da31-5626-abc9-62a7fb054a7b"
+            val execution =
+                ConversationExecution(
+                    chatId = chatId,
                     status = "succeeded",
                     finishedAt = 20,
-                    taskId = "",
                 )
             val chat =
                 Chat(
-                    id = "2a8c541e-da31-5626-abc9-62a7fb054a7b",
-                    runId = run.id,
+                    id = chatId,
                     updatedAt = 10,
-                    status = run.status,
+                    status = execution.status,
                 )
-            val oldState = LiveState(chat = chat, run = run)
+            val oldState = LiveState(chat = chat, execution = execution)
             val event =
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1,
                     type = "chat.user",
                     text = "Saved output",
-                    runId = run.id,
+                    chatId = chatId,
                 )
             val history = "v2:run:1"
             val path = "/chats/2a8c541e-da31-5626-abc9-62a7fb054a7b/stream"
@@ -65,7 +65,8 @@ abstract class SavedConversationCases {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val endpoint = request.requestUrl!!.encodedPath
                         if (endpoint.endsWith(path)) {
-                            val fresh = fromCache || requests.getAndIncrement() > 0
+                            val firstRequest = requests.getAndIncrement() == 0
+                            val fresh = fromCache || !firstRequest
                             if (fresh) {
                                 requested.countDown()
                                 check(release.await(30, TimeUnit.SECONDS))
@@ -79,7 +80,7 @@ abstract class SavedConversationCases {
                                     if (fresh)
                                         LiveState(
                                             chat = chat.copy(updatedAt = 11),
-                                            run = run.copy(finishedAt = 30),
+                                            execution = execution.copy(finishedAt = 30),
                                         )
                                     else oldState,
                                     false,
@@ -115,11 +116,6 @@ abstract class SavedConversationCases {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -185,6 +181,8 @@ abstract class SavedConversationCases {
                 compose.waitForIdle()
                 compose.waitUntil(10000) { vm.api.streamCalls.isEmpty() }
                 compose.runOnIdle {
+                    if (fromCache) assertEquals("Cached preview opened a stream", 0, requests.get())
+
                     known = known.copy(finishedAt = 30, updatedAt = 11)
                     selected = true
                 }
@@ -200,6 +198,8 @@ abstract class SavedConversationCases {
                     compose.onAllNodesWithText("Current output").fetchSemanticsNodes().isNotEmpty()
                 }
                 compose.onNodeWithText("Current output").assertIsDisplayed()
+                if (fromCache)
+                    assertEquals("Only selection should open a stream", 1, requests.get())
                 compose
                     .onNodeWithText("Updating saved output", substring = true)
                     .assertDoesNotExist()

@@ -14,6 +14,7 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -59,6 +60,7 @@ class ContextCompactionJourneyTest {
             val chatId = "00000000-0000-4000-8000-000000000099"
             val calls = CopyOnWriteArrayList<Pair<String, String>>()
             val renames = CopyOnWriteArrayList<String>()
+            val deleted = AtomicBoolean()
             // The title the installation holds, which another client may have changed.
             val serverTitle = java.util.concurrent.atomic.AtomicReference<String?>(null)
             val chat =
@@ -69,8 +71,7 @@ class ContextCompactionJourneyTest {
                     agentName = "Cairn",
                     status = "succeeded",
                     provider = "claude",
-                    runId = "run",
-                    run = Run(id = "run", taskId = chatId, status = "succeeded", trigger = "chat"),
+                    execution = ConversationExecution(chatId = chatId, status = "succeeded"),
                     contextUsage =
                         ContextUsage(
                             contextTokens = 150_000,
@@ -83,13 +84,13 @@ class ContextCompactionJourneyTest {
                 )
             val events =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = 1789315189000,
                         type = "chat.user",
                         text = "Refactorise le module de paiement",
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 2,
                         createdAt = 1789315190000,
                         type = "context.usage",
@@ -99,7 +100,7 @@ class ContextCompactionJourneyTest {
                                 mapOf("usage" to item("contextTokens" to 150_000))
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 3,
                         createdAt = 1789315190100,
                         type = "item.started",
@@ -116,7 +117,7 @@ class ContextCompactionJourneyTest {
                                 )
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 4,
                         createdAt = 1789315190200,
                         type = "item.completed",
@@ -136,7 +137,7 @@ class ContextCompactionJourneyTest {
                                 )
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 5,
                         createdAt = 1789315190300,
                         type = "item.completed",
@@ -154,7 +155,7 @@ class ContextCompactionJourneyTest {
                             ),
                     ),
                 )
-            fun stream(state: LiveState, events: List<RunEvent> = emptyList()): MockResponse {
+            fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
                 val body =
                     "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events, state, false, false))}\n\n"
                 return MockResponse()
@@ -171,6 +172,14 @@ class ContextCompactionJourneyTest {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path.orEmpty().substringBefore('?')
                         val method = request.method.orEmpty()
+                        if (
+                            deleted.get() &&
+                                path == "/api/installations/fixture/api/chats/$chatId/stream"
+                        )
+                            return MockResponse()
+                                .setResponseCode(404)
+                                .setHeader("Content-Type", "application/json")
+                                .setBody("""{"error":"Chat not found"}""")
                         if (method in listOf("POST", "PUT", "DELETE")) calls += method to path
                         if (
                             method == "GET" &&
@@ -236,8 +245,6 @@ class ContextCompactionJourneyTest {
                                         )
                                     )
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                                "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
-                                "/api/installations/fixture/api/tasks/activity",
                                 "/api/installations/fixture/api/skills" -> "[]"
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                                 "/api/installations/fixture/api/overview" ->
@@ -245,7 +252,10 @@ class ContextCompactionJourneyTest {
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return stream(LiveState(chats = listOf(chat)))
                                 "/api/installations/fixture/api/chats/$chatId/stream" ->
-                                    return stream(LiveState(chat = chat, run = chat.run), events)
+                                    return stream(
+                                        LiveState(chat = chat, execution = chat.execution),
+                                        events,
+                                    )
                                 "/api/installations/fixture/api/chats/$chatId/compact" ->
                                     wireJson.encodeToString(
                                         chat.copy(
@@ -279,13 +289,14 @@ class ContextCompactionJourneyTest {
                     beaconOrigin = "",
                 )
             var accessRevoked by mutableStateOf(false)
+            var chatOpen by mutableStateOf(true)
             compose.setContent {
                 val workspace by vm.state.collectAsStateWithLifecycle()
                 LaunchedEffect(Unit) {
                     vm.state.first { it.ready }
                     vm.connect(server.url("/").toString())
                 }
-                if (workspace.session.authenticated)
+                if (workspace.session.authenticated && chatOpen)
                     CairnTheme("light") {
                         Surface(Modifier.fillMaxWidth().height(915.dp)) {
                             ChatScreen(
@@ -296,7 +307,6 @@ class ContextCompactionJourneyTest {
                                 ),
                                 chatId,
                                 openChat = {},
-                                openRun = {},
                             )
                         }
                     }
@@ -469,6 +479,21 @@ class ContextCompactionJourneyTest {
                         .content,
                 )
                 assertEquals(1, calls.count { it.second.endsWith("/compact") })
+
+                // A chat purged by another client may first be observed as a 404.
+                compose.runOnIdle { accessRevoked = false }
+                compose
+                    .onNode(hasSetTextAction())
+                    .performClick()
+                    .performTextInput("Brouillon de la conversation")
+                compose.runOnIdle {
+                    assertEquals("Brouillon de la conversation", vm.chatDrafts[chatId]?.text)
+                    deleted.set(true)
+                }
+                compose.waitUntil(10000) { !vm.chatDrafts.containsKey(chatId) }
+                compose.runOnIdle { chatOpen = false }
+                compose.waitForIdle()
+                compose.runOnIdle { assertFalse(vm.chatDrafts.containsKey(chatId)) }
             } finally {
                 vm.api.closeStreams()
             }

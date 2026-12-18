@@ -3,9 +3,22 @@ import { watch } from 'vue'
 import { apiUrl, installationTransport, state } from './api'
 import { ProtocolMismatch } from './direct-channel'
 import { documentLifetime } from './document-lifetime'
+import { liveDelivery } from './live-delivery'
+import { LiveFrames } from './live-frames'
 import { observeTransport } from './transport-observation'
 
 export type LiveStatus = 'connecting' | 'live' | 'reconnecting' | 'offline'
+
+type Connection
+  = | { kind: 'idle' | 'closed' }
+    | { kind: 'opening' }
+    | { kind: 'backoff', timer: ReturnType<typeof setTimeout> }
+    | {
+      kind: 'connected'
+      source: EventSource
+      controller: AbortController
+      delivery: ReturnType<typeof liveDelivery>
+    }
 
 // The cursor advances only after the consumer accepts a complete batch. Every
 // connection owns its cursor, optionally restored with a matching cached snapshot.
@@ -16,58 +29,68 @@ export type LiveStatus = 'connecting' | 'live' | 'reconnecting' | 'offline'
 export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: number, signal?: AbortSignal) => void | Promise<void>, status: (value: LiveStatus, opening?: boolean) => void, initial?: { cursor: number, history: string }, followsLatest?: () => boolean, query = '') {
   let cursor = String(initial?.cursor ?? 0)
   let history = initial?.history
-  let source: EventSource | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let watchdog: ReturnType<typeof setTimeout> | undefined
-  let stopped = false
+  const pagedList = query.includes('&listPages=1')
+  let connection: Connection = { kind: 'idle' }
+  let afterStall = false
   let failures = 0
   let resetConsumer = false
-  let abort: AbortController | undefined
 
-  function disconnect() {
-    abort?.abort()
-    abort = undefined
-    source?.close()
-    source = undefined
-    clearTimeout(timer)
-    clearTimeout(watchdog)
+  function disconnect(next: 'closed' | 'idle' = 'idle') {
+    const previous = connection
+    if (previous.kind === 'closed')
+      return
+    // Revoke ownership before aborting: callbacks can run synchronously.
+    connection = { kind: next }
+    if (previous.kind === 'backoff')
+      clearTimeout(previous.timer)
+    if (previous.kind === 'connected') {
+      previous.delivery.close()
+      previous.controller.abort()
+      previous.source.close()
+    }
   }
 
   function retry() {
     disconnect()
-    if (stopped || documentLifetime.value.signal.aborted)
-      return
-    status(navigator.onLine ? 'reconnecting' : 'offline')
-    if (navigator.onLine)
-      timer = setTimeout(connect, Math.min(15000, 500 * 2 ** Math.min(failures++, 5)))
-  }
-
-  function alive() {
-    clearTimeout(watchdog)
-    watchdog = setTimeout(retry, 45000)
-  }
-
-  function connect() {
-    disconnect()
-    if (stopped || state.redirecting || documentLifetime.value.signal.aborted)
+    if (connection.kind !== 'idle' || documentLifetime.value.signal.aborted)
       return
     if (!navigator.onLine) {
       status('offline')
       return
     }
 
+    const delay = Math.min(15000, 500 * 2 ** Math.min(failures++, 5))
+    connection = { kind: 'backoff', timer: setTimeout(connect, delay) }
+    status('reconnecting')
+  }
+
+  function connect() {
+    disconnect()
+    if (connection.kind !== 'idle' || state.redirecting || documentLifetime.value.signal.aborted)
+      return
+    if (!navigator.onLine) {
+      status('offline')
+      return
+    }
+
+    const opening = { kind: 'opening' } as const
+    connection = opening
     status(failures ? 'reconnecting' : 'connecting', true)
+    if (connection !== opening)
+      return
     const windowed = path !== '/chats/stream'
     const recent = windowed && cursor !== '0' && followsLatest?.()
     // Compact: the list once, then only the conversations that changed (see `nextLiveState`).
-    const route = `${path}?after=${cursor}${history ? `&history=${encodeURIComponent(history)}` : ''}${windowed ? '&window=1' : ''}${recent ? '&recent=1' : ''}&compact=1${query}`
+    const route = `${path}?after=${cursor}${history ? `&history=${encodeURIComponent(history)}` : ''}${windowed ? '&window=1' : ''}${recent ? '&recent=1' : ''}${query}`
     let current: EventSource
     try {
       current = installationTransport.source(route, apiUrl(route))
     }
     catch (error) {
+      if (connection !== opening)
+        return
       if (error instanceof ProtocolMismatch) {
-        stopped = true
+        disconnect('closed')
         status('offline')
         return
       }
@@ -76,73 +99,115 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       return
     }
 
-    source = current
+    if (connection !== opening) {
+      current.close()
+      return
+    }
+
     const controller = new AbortController()
-    abort = controller
-    let pending: Promise<void> | undefined
-    alive()
-    current.addEventListener('ping', () => {
-      if (source === current && !stopped)
-        alive()
+    const active = () => !controller.signal.aborted
+    const frames = new LiveFrames()
+    const delivery = liveDelivery(pagedList, afterStall, (reason) => {
+      if (!active())
+        return
+      if (reason === 'stalled')
+        afterStall = true
+      retry()
     })
-    const process = (event: MessageEvent): void | Promise<void> => {
-      if (source !== current || stopped)
+    connection = {
+      kind: 'connected',
+      source: current,
+      controller,
+      delivery,
+    }
+    let pending: Promise<void> | undefined
+    current.addEventListener('ping', () => {
+      if (active())
+        delivery.alive()
+    })
+    current.addEventListener('list-page', (event) => {
+      if (!active())
         return
       try {
-        if (!/^\d+$/.test(event.lastEventId))
-          throw new Error('Invalid stream cursor')
-        const batch = JSON.parse(event.data) as LiveBatch
-        if (!Array.isArray(batch.events) || typeof batch.reset !== 'boolean' || typeof batch.more !== 'boolean')
-          throw new Error('Invalid stream batch')
-        if (history && !batch.history) {
-          cursor = '0'
-          history = undefined
-          throw new Error('Server no longer supports history validation')
-        }
+        frames.page((event as MessageEvent).data)
+        delivery.page()
+      }
+      catch { retry() }
+    })
 
-        const accepted = () => {
-          if (source !== current || stopped)
-            return
-          resetConsumer = false
-          const transport = (current as EventSource & { transportRoute?: 'direct' | 'relay' }).transportRoute
-          if (transport)
-            observeTransport(transport, path, 'STREAM', Number(event.lastEventId))
-          cursor = event.lastEventId
-          history = batch.history
+    // Apply history and cursor changes in order, even when earlier content
+    // needs a separate download before it can be accepted.
+    const process = (id: string, batch: LiveBatch): void | Promise<void> => {
+      if (!active())
+        return
+      if (history && !batch.history) {
+        cursor = '0'
+        history = undefined
+        retry()
+        return
+      }
+
+      const accepted = () => {
+        if (!active())
+          return
+        const upgrade = delivery.accepted(batch)
+        if (batch.state?.chats)
+          afterStall = false
+
+        resetConsumer = false
+        const transport = (current as EventSource & { transportRoute?: 'direct' | 'relay' }).transportRoute
+        if (transport)
+          observeTransport(transport, path, 'STREAM', Number(id))
+        cursor = id
+        history = batch.history
+        // A conversation can arrive on every attempt while its list fails.
+        if (!pagedList || batch.state?.chats)
           failures = 0
-          status('live')
-          alive()
-        }
+        status('live')
+        if (!active())
+          return
+        delivery.alive()
+        if (upgrade)
+          connect()
+      }
 
-        const rejected = () => {
-          if (source !== current || stopped)
-            return
-          cursor = '0'
-          history = undefined
-          resetConsumer = true
-          retry()
-        }
+      const rejected = () => {
+        if (!active())
+          return
+        cursor = '0'
+        history = undefined
+        resetConsumer = true
+        retry()
+      }
 
-        try {
-          const result = accept(resetConsumer ? { ...batch, reset: true } : batch, Number(event.lastEventId), controller.signal)
-          if (result)
-            return result.then(accepted).catch(rejected)
-          accepted()
-        }
-        catch {
-          rejected()
-        }
+      try {
+        const result = accept(resetConsumer ? { ...batch, reset: true } : batch, Number(id), controller.signal)
+        if (result)
+          return result.then(accepted).catch(rejected)
+        accepted()
       }
       catch {
-        if (source === current && !stopped)
-          retry()
+        rejected()
       }
     }
 
     current.addEventListener('batch', (event) => {
-      if (source !== current || stopped)
+      if (!active())
         return
-      const result = pending ? pending.then(() => process(event)) : process(event)
+      const id = event.lastEventId
+      let batch: LiveBatch | undefined
+      try {
+        batch = frames.batch(event.data, id)
+        delivery.received(batch)
+      }
+      catch {
+        retry()
+        return
+      }
+
+      if (!batch)
+        return
+      const result = pending ? pending.then(() => process(id, batch)) : process(id, batch)
       if (result) {
         const task = Promise.resolve(result)
         pending = task
@@ -153,9 +218,19 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       }
     })
     current.onerror = () => {
-      if (source === current)
+      if (active())
         retry()
     }
+  }
+
+  // A direct connection may become ready during the initial relay snapshot.
+  // Finish that list before switching so a slow second read cannot leave
+  // the Fil empty. Failures and the delivery deadline still reconnect.
+  function transportChanged() {
+    if (connection.kind === 'connected' && state.transportRoute === 'direct' && connection.delivery.deferUpgrade())
+      return
+
+    connect()
   }
 
   function visible() {
@@ -169,7 +244,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
   }
 
   const stopNavigation = watch(() => [state.redirecting, documentLifetime.value.signal.aborted], connect, { flush: 'sync' })
-  window.addEventListener('cairn-transport-change', connect)
+  window.addEventListener('cairn-transport-change', transportChanged)
   window.addEventListener('online', connect)
   window.addEventListener('offline', offline)
   window.addEventListener('pageshow', visible)
@@ -178,10 +253,9 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
   return {
     reconnect: connect,
     close() {
-      stopped = true
-      disconnect()
+      disconnect('closed')
       stopNavigation()
-      window.removeEventListener('cairn-transport-change', connect)
+      window.removeEventListener('cairn-transport-change', transportChanged)
       window.removeEventListener('online', connect)
       window.removeEventListener('offline', offline)
       window.removeEventListener('pageshow', visible)

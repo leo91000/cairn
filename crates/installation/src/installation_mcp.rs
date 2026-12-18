@@ -7,7 +7,7 @@ use crate::{
     run_status::RunStatus,
     service::{Service, allowed, covers, policy},
     store::Db,
-    validation::{parse, text},
+    validation::text,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -184,23 +184,18 @@ async fn record_reading(s: &Service, run: &Value, name: &str, args: &Value) -> R
         name,
         "list_chat_side_questions" | "ask_chat_side_question" | "cancel_chat_side_question"
     );
-    let run_id = text(run, "id").to_owned();
-    let (chat, target_run) = (
-        args["chatId"].as_str().map(str::to_owned),
-        args["runId"].as_str().map(str::to_owned),
-    );
+    let run_id = text(run, "chatId").to_owned();
+    let chat = args["chatId"].as_str().map(str::to_owned);
     s.store
         .transaction(move |db| {
-            let Some(own) = db.conversation_for_run(&run_id)? else {
+            let Some(own) = db.conversation(&run_id)? else {
                 return Ok(());
             };
             // Side questions have no writer attestation, even in this conversation.
             // Listing, cancellation and idempotent asks can return retained text or
             // answers from another person or an agent.
-            let only_own = !unattested_side_questions
-                && (chat.is_some() || target_run.is_some())
-                && chat.as_ref().is_none_or(|chat| *chat == own.id)
-                && target_run.as_ref().is_none_or(|run| *run == run_id);
+            let only_own =
+                !unattested_side_questions && chat.as_ref().is_some_and(|chat| *chat == own.id);
             if !only_own {
                 crate::conversation_writers::record_entry(
                     db,
@@ -295,29 +290,18 @@ fn has_read_scope(operation: &Value) -> bool {
         })
 }
 
-fn allowed_in_turn(run: &Value, operation: &Value) -> bool {
+pub(super) fn allowed_in_turn(run: &Value, operation: &Value) -> bool {
     !crate::chats::planning(run) || has_read_scope(operation)
 }
 
-pub(crate) async fn operations(s: &Service, bearer: &str) -> Result<Vec<Value>> {
-    let run = authorize(s, bearer).await?;
-    let agent_id = &run["snapshot"]["agent"]["id"];
-    let tools = crate::mcp_server::operations()
-        .into_iter()
-        .filter(|tool| allowed_in_turn(&run, tool))
-        .map(|mut tool| {
-            tool.as_object_mut().unwrap().remove("_meta");
-            let properties = match text(&tool, "name") {
-                "create_chat" => Some(&mut tool["inputSchema"]["properties"]),
-                _ => None,
-            };
-            if let Some(properties) = properties {
-                properties["agentId"]["default"] = agent_id.clone();
-            }
-            tool
-        })
-        .collect();
-    Ok(tools)
+/// Apply execution defaults to the returned page only. The shared catalogue
+/// must never acquire a caller's agent id or lose public authorization metadata.
+pub(super) fn describe(run: &Value, tool: &mut Value) {
+    tool.as_object_mut().unwrap().remove("_meta");
+    if tool["name"] == "create_chat" {
+        tool["inputSchema"]["properties"]["agentId"]["default"] =
+            run["snapshot"]["agent"]["id"].clone();
+    }
 }
 
 pub(crate) async fn operation(
@@ -337,88 +321,6 @@ pub(crate) async fn operation(
         ));
     }
     record_reading(s, &run, name, &args).await?;
-    if let Some(op) = crate::capabilities::artifact_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(operation) = crate::capabilities::plugin_package_operation(name) {
-        return operation
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if name == "manage_plugin" {
-        return crate::capabilities::MANAGE_PLUGIN
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::mcp_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-                None,
-            )
-            .await;
-    }
-    if let Some(op) = crate::rules::rule_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::agent_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::account_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::personal_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::settings_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
     if name == "create_chat"
         && let Some(input) = args.as_object_mut()
     {
@@ -426,92 +328,28 @@ pub(crate) async fn operation(
             .entry("agentId")
             .or_insert_with(|| run["snapshot"]["agent"]["id"].clone());
     }
-    if let Some(op) = crate::capabilities::chat_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-                None,
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::node_operation(name) {
-        // Bound the shared RPC frame while placement can await nested node work.
+
+    let context = crate::capabilities::ResumeContext::Installation(bearer.to_owned());
+    let call = crate::mcp_server::operation(s, context, name, args);
+    if crate::capabilities::node_operation(name).is_some() {
         return crate::native::policy::PARENT
-            .scope(
-                crate::validation::text(&run, "id").to_owned(),
-                Box::pin(op.invoke(
-                    s,
-                    args,
-                    crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-                )),
-            )
+            .scope(text(&run, "chatId").to_owned(), Box::pin(call))
             .await;
     }
-    if let Some(op) = crate::capabilities::resource_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::project_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::run_operation(name) {
-        let origin = crate::validation::text(&run, "id").to_owned();
-        return crate::native::policy::PARENT
-            .scope(
-                origin,
-                op.invoke(
-                    s,
-                    args,
-                    crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-                    None,
-                ),
-            )
-            .await;
-    }
-    if name == cairn_contracts::RESUME_RUN_ID {
-        let input = crate::capabilities::RESUME_RUN.decode(args)?;
-        let context = crate::capabilities::ResumeContext::Installation(bearer.to_owned());
-        let output = crate::capabilities::RESUME_RUN
-            .invoke(s, input, context, None)
-            .await?;
-        return Ok(serde_json::to_value(output)?);
-    }
-    let input = match name {
-        "create_chat" => Some(&mut args),
-        _ => None,
-    };
-    if let Some(input) = input.and_then(Value::as_object_mut) {
-        input
-            .entry("agentId")
-            .or_insert_with(|| run["snapshot"]["agent"]["id"].clone());
-    }
-    let args = parse(&format!("mcp:{name}"), args)?;
-    invoke(s, bearer, name, args).await
+    call.await
 }
 
-async fn invoke(s: &Arc<Service>, bearer: &str, name: &str, args: Value) -> Result<Value> {
+pub(crate) async fn invoke(
+    s: &Arc<Service>,
+    bearer: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
     let run = authorize(s, bearer).await?;
     crate::native::policy::PARENT
         .scope(
-            text(&run, "id").to_owned(),
-            invoke_inner(s, bearer, name, args),
+            text(&run, "chatId").to_owned(),
+            crate::mcp_server::invoke(s, name, args, Some(bearer)),
         )
         .await
-}
-
-async fn invoke_inner(s: &Arc<Service>, bearer: &str, name: &str, args: Value) -> Result<Value> {
-    crate::mcp_server::invoke(s, name, args, Some(bearer)).await
 }

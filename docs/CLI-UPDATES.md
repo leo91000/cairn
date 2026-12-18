@@ -10,7 +10,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 | Tool | Official source | Channel | Native check in CI |
 | --- | --- | --- | --- |
 | Codex | npm `@openai/codex` | dist-tag `latest` | plan-turn boundary, side questions |
-| Claude Code | npm `@anthropic-ai/claude-code` | exact `2.1.311` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
+| Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `opencode-ai` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
@@ -18,17 +18,15 @@ before deciding whether to reuse an image. It prints JSON and, when
 Tools configured with a dist-tag follow it into new minor and major releases.
 A release that breaks its adapter fails CI.
 
-Claude Code normally follows Anthropic's
+Claude Code follows Anthropic's
 [stable release channel](https://code.claude.com/docs/en/setup#configure-release-channel):
 a version "typically about one week old, skipping releases with major
 regressions", published as the npm `stable` dist-tag. Its `latest` channel is
 never used, even when it names a newer release. Anthropic notes that a newly
 launched model can require a version newer than the stable channel serves. Such
 a model becomes available to Cairn when it ships in a qualified stable release.
-Builds currently resolve `2.1.311`, the version shipped in Cairn v0.78.1.
-Anthropic's `2.1.323` puts the native tool archive above the installed
-supervisors' 1 GiB extraction limit. Return to `stable` after qualifying a
-bundle that fits the existing limits.
+The adapter supports Claude Code 2.1.280 and later (its `minimum`); a channel
+release older than that fails resolution.
 
 OpenCode documents its npm package `opencode-ai` as the install path and
 publishes releases on the `latest` dist-tag. Only that dist-tag is read; the
@@ -43,8 +41,8 @@ manifest per platform,
 with the current `version`, the `url` of its tarball and the tarball's `sha512`.
 The tarball holds a single executable, `antigravity`, which the image installs as
 `/usr/local/bin/agy`. The URL contains a build identifier, so only the current
-release can be downloaded: there is no channel to pin, no `legacy` release and no
-rollback qualification. Resolution accepts only a plain `MAJOR.MINOR.PATCH`
+release can be downloaded: there is no channel to pin and no rollback
+qualification. Resolution accepts only a plain `MAJOR.MINOR.PATCH`
 release at or after `antigravity::MINIMUM` (1.5.14). The URL must be the official
 `linux-x64` archive of that release in Google's `antigravity-public` bucket, and
 the digest must be a SHA-512. Anything else fails the `resolve` job. The image is
@@ -68,13 +66,13 @@ its SHA-512 first. The image records the versions as
 `APP_*_VERSION`. `/health` reports them under `tools`. The container smoke test
 checks that they equal the versions CI resolved. Native node bundles
 (`deploy/nodes/bundle-native-tools.mjs`) refuse an executable whose version
-differs from the image's resolved version. Antigravity ships in a second native
-bundle, `/opt/cairn-native-extra-tools.zip`, because the first one must stay
-within the 1 GiB extraction limit of installed supervisors. The second bundle has
-its own manifest (`"bundle": "extra"`, only `bin/agy`) and its own limits:
-512 MiB extracted, 256 MiB downloaded. Antigravity 1.5.14 is 261 MiB extracted
-and 97 MiB compressed. Only supervisors that know the second bundle install it;
-see [deployment](DEPLOYMENT.md). MicroVM guests are built from the same
+differs from the image's resolved version. One bundle,
+`/opt/cairn-native-tools.zip`, holds every engine with Node and GitHub CLI,
+within 1.5 GiB extracted and 768 MiB downloaded; the image build fails rather
+than publish a bigger one. With Claude Code 2.1.323 (the release that outgrew
+the former 1 GiB budget) and Antigravity 1.5.14, it is 1.26 GiB extracted
+(1,349,142,862 bytes) and 499 MiB compressed, leaving about 249 MiB for later
+releases. Native supervisors install it; see [deployment](DEPLOYMENT.md). MicroVM guests are built from the same
 runtime stage.
 Direct Docker builds must pass these build arguments too; see
 [deployment setup](DEPLOYMENT.md) and the [agent toolkit](TOOLKIT.md).
@@ -96,7 +94,7 @@ production, the CLIs may still contact their vendors' public endpoints:
   (`EFFORTS` in `claude.rs`). An account refresh reads its `auth status` JSON. It
   executes a turn through the adapter against a local Messages API with a
   synthetic API key, and its session resumes with its history. Sessions created by
-  its `legacy` release resume on the resolved one.
+  the oldest supported release resume on the resolved one.
 - For both engines, sessions move both ways between the resolved release and the
   release production serves, as after an update or a rollback.
 - Antigravity: the job downloads the resolved archive, checks its SHA-512 and
@@ -122,14 +120,13 @@ production, the CLIs may still contact their vendors' public endpoints:
 The `resolve` job reads the served versions from the configuration of the
 installation image production reports at `CAIRN_BEACON_ORIGIN/install/release`
 (`scripts/release/served-tools.mjs`), and checks registry content against its digest.
-Images built before an engine was resolved record no version; they shipped its
-`legacy` release in `scripts/release/cli-updates.mjs` (Claude Code 2.1.280, OpenCode
-1.19.0). When production or the registry cannot be read, no version is guessed:
-the rollback checks are skipped with a warning, and the evidence records
-`served: null`. Such evidence is never reused, and a tag fails at once, before
-building. Before deploying, the release job reads the served release again and
-stops unless it still matches the versions its rollback checks used, or already
-runs this release's own engines, as when a deploy is retried. The served release
+When production or the registry cannot be read, or the served image does not record
+its Claude Code or OpenCode version, no version is guessed: the rollback checks are
+skipped with a warning, and the evidence records `served: null`. Such evidence is
+never reused, and a tag fails at once, before building. Before deploying, the
+release job reads the served release again and stops unless it still matches the
+versions its rollback checks used, or already runs this release's own engines, as
+when a deploy is retried. The served release
 runs through the candidate's adapter, while a real rollback runs its own image's
 adapter. When an adapter change needs a newer
 engine release, set that engine's `minimum`: an older served release is then

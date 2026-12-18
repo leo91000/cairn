@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, MAIN_AGENT_ID, id, now},
+    config::{Config, MAIN_AGENT_ID, now},
     error::{Error, Result, required},
     run_status::RunStatus,
     skills::Skills,
@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub struct Service {
     pub(crate) accepted_jobs: Arc<crate::authorization::Jobs>,
+    pub(crate) wait_checks: Arc<crate::chats::continuation::WaitChecks>,
     pub(crate) node_move_operations: Arc<crate::nodes::move_operations::Operations>,
     pub memberships: Arc<crate::memberships::Memberships>,
     pub node_maintenance_tasks: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
@@ -63,6 +64,7 @@ impl Service {
         let vault = Vault::new(store.clone(), &config.data_dir)?;
         let service = Arc::new(Self {
             accepted_jobs: Arc::default(),
+            wait_checks: Arc::default(),
             node_move_operations: Arc::default(),
             memberships: Arc::default(),
             node_maintenance_tasks: Arc::default(),
@@ -100,11 +102,6 @@ impl Service {
             vault,
             shutdown: CancellationToken::new(),
         });
-        service
-            .worker
-            .recover_workspace_cleanup_reservations(&service)
-            .await?;
-        crate::chats::questions::retire_native(&service).await?;
         service.bootstrap_main_agent().await?;
         service.avatars.recover(&service).await?;
         service.reconcile_attachments().await?;
@@ -469,17 +466,12 @@ impl Service {
         Ok(available)
     }
 
-    pub async fn snapshot(&self, task: Value, trigger: &str) -> Result<Value> {
-        if task["archived"] == true {
-            return Err(Error::conflict(
-                "Restore this archived task before running it.",
-            ));
-        }
-        let agent = self.agent_snapshot(text(&task, "agentId")).await?;
+    pub async fn snapshot(&self, chat: Value) -> Result<Value> {
+        let agent = self.agent_snapshot(text(&chat, "agentId")).await?;
         let all_projects = self.store.projects().await?;
-        let projects = task_projects(&agent, &task, &all_projects)?;
+        let projects = chat_projects(&agent, &chat, &all_projects)?;
         let available_projects =
-            task_projects(&agent, &json!({ "projectId": null }), &all_projects)?;
+            chat_projects(&agent, &json!({ "projectId": null }), &all_projects)?;
         let project = if projects.len() == 1 {
             Some(projects[0].clone())
         } else {
@@ -515,7 +507,7 @@ impl Service {
             // Freezing keeps queued and restarted runs on the files they were created with.
             let (bundle, content) = self.skills.freeze(Path::new(text(skill, "path"))).await?;
             let frozen_metadata = crate::skills::parse(&content)?;
-            skills.push(cairn_contracts::RunSkill {
+            skills.push(cairn_contracts::ConversationSkill {
                 name: text(skill, "name").to_owned(),
                 description: text(&frozen_metadata, "description").to_owned(),
                 path: text(skill, "path").to_owned(),
@@ -523,11 +515,11 @@ impl Service {
                 bundle: Some(bundle),
             });
         }
-        let task_id = task["id"].clone();
+        let chat_id = chat["id"].clone();
         let project_id = project.as_ref().map(|p| p.id);
-        let snapshot = cairn_contracts::RunSnapshot {
+        let snapshot = cairn_contracts::ConversationSnapshot {
             native_configuration: None,
-            task: serde_json::from_value(task)?,
+            task: serde_json::from_value(chat)?,
             agent: serde_json::from_value(agent)?,
             project,
             projects,
@@ -536,11 +528,9 @@ impl Service {
             delegation: None,
         };
         let run = json!({
-            "id": id(),
-            "taskId": task_id,
+            "chatId": chat_id,
             "projectId": project_id,
             "status": RunStatus::Queued,
-            "trigger": trigger,
             "createdAt": now(),
             "startedAt": null,
             "finishedAt": null,
@@ -709,9 +699,9 @@ pub fn isolated(agent: &Value) -> bool {
         || a["mcpTools"].as_object().is_some_and(|a| !a.is_empty())
 }
 
-pub fn task_projects(
+pub fn chat_projects(
     agent: &Value,
-    task: &Value,
+    chat: &Value,
     projects: &[cairn_contracts::Project],
 ) -> Result<Vec<cairn_contracts::Project>> {
     let a = policy(agent);
@@ -720,10 +710,10 @@ pub fn task_projects(
         .filter(|p| allowed(&a["projects"], &p.id.to_string()))
         .cloned()
         .collect::<Vec<_>>();
-    if !task["projectId"].is_null() {
+    if !chat["projectId"].is_null() {
         return available
             .into_iter()
-            .find(|p| Some(p.id.to_string().as_str()) == task["projectId"].as_str())
+            .find(|p| Some(p.id.to_string().as_str()) == chat["projectId"].as_str())
             .map(|p| vec![p])
             .ok_or_else(|| Error::bad("This project is unavailable to the selected agent."));
     }

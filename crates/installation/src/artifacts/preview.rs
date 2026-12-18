@@ -159,9 +159,25 @@ pub(crate) async fn pdf_pages(path: &Path) -> Result<Option<u64>> {
 }
 
 /// Copies the preview fields onto the stored record, if it still exists.
-async fn store(s: &Service, artifact: Deliverable) -> Result<()> {
+async fn store(s: &Service, artifact: Deliverable, thumbnail: tempfile::TempPath) -> Result<()> {
+    let target = s
+        .config
+        .data_dir
+        .join("artifacts")
+        .join(format!("{}.jpg", artifact.id));
     s.store
-        .transaction(move |db| db.save_artifact_preview(&artifact))
+        .transaction(move |db| {
+            // Deletion and promotion are serialized by the same SQLite writer.
+            if db.artifact(&artifact.chat_id, &artifact.id)?.is_none() {
+                return Ok(());
+            }
+            if artifact.preview_status == PreviewStatus::Ready.as_str() {
+                thumbnail
+                    .persist(target)
+                    .map_err(|error| Error::internal(error.error))?;
+            }
+            db.save_artifact_preview(&artifact)
+        })
         .await
 }
 
@@ -170,7 +186,7 @@ pub async fn prepare(s: Service, mut artifact: Deliverable) -> Result<()> {
         return Ok(());
     }
     let _permit = JOBS.acquire().await.map_err(Error::internal)?;
-    let run = artifact.run_id.clone();
+    let run = artifact.chat_id.clone();
     let active = s
         .store
         .read(move |db| crate::conversation_lifecycle::require_active_run(db, &run))
@@ -180,7 +196,10 @@ pub async fn prepare(s: Service, mut artifact: Deliverable) -> Result<()> {
     }
     let directory = s.config.data_dir.join("artifacts");
     let path = directory.join(&artifact.id);
-    let target = directory.join(format!("{}.jpg", artifact.id));
+    let target = tempfile::Builder::new()
+        .suffix(".jpg")
+        .tempfile_in(&directory)?
+        .into_temp_path();
     let kind = artifact.kind.clone();
     let job = async {
         if kind != "pdf" {
@@ -197,10 +216,13 @@ pub async fn prepare(s: Service, mut artifact: Deliverable) -> Result<()> {
         _ => PreviewStatus::Unavailable,
     };
     artifact.preview_status = status.as_str().to_owned();
-    store(&s, artifact).await
+    store(&s, artifact, target).await
 }
 
 pub async fn recover(s: Arc<Service>) {
+    if let Err(error) = super::deletion::recover(&s).await {
+        tracing::warn!(%error, "artifact cleanup recovery failed");
+    }
     // A request/process can disappear between fsync and the SQLite commit. Only
     // collect unreferenced files older than any allowed transfer, under the commit
     // lock; recent in-flight publications and every committed version are retained.

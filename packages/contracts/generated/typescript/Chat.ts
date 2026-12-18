@@ -6,11 +6,11 @@ import type { ChatQuestion } from './ChatQuestion'
 import type { ChatRequester } from './ChatRequester'
 import type { ChatRuleOrigin } from './ChatRuleOrigin'
 import type { ChatSideQuestion } from './ChatSideQuestion'
+import type { ChatWaitResume } from './ChatWaitResume'
 import type { ChatWakeup } from './ChatWakeup'
 import type { CodingAgentPreferences } from './CodingAgentPreferences'
 import type { CodingAgentSwitch } from './CodingAgentSwitch'
 import type { ContextUsage } from './ContextUsage'
-import type { ConversationEnvironmentState } from './ConversationEnvironmentState'
 import type { ConversationLifecycle } from './ConversationLifecycle'
 import type { ConversationRequester } from './ConversationRequester'
 import type { ConversationStatus } from './ConversationStatus'
@@ -29,22 +29,16 @@ export interface Chat {
   title: string
   agentId: string
   projectId: string | null
-  runId: string | null
   paused: boolean
   lifecycle: ConversationLifecycle
   createdAt: number
   updatedAt: number
   lastActivityAt?: number | null
-  trashedAt?: number | null
-  purgeAt?: number | null
-  restoredAt?: number | null
   finishedAt?: number | null
   /**
    * Latest visible question or finished turn to acknowledge, independently of its status.
    */
   readAt?: number | null
-  sessionRestartRequested: boolean
-  canRequestNewSession: boolean
   /**
    * The last turn's own message went back to its author: that turn cannot be resumed,
    * and sending the message again continues the conversation (ADR-0091).
@@ -52,7 +46,11 @@ export interface Chat {
   turnReturned?: boolean
   unread: boolean
   lifecycleError?: string | null
-  environmentState?: ConversationEnvironmentState | null
+  /**
+   * The working environment expired; history and published files remain, and the
+   * next message starts a fresh environment.
+   */
+  environmentExpired: boolean
   environmentExpiredAt?: number | null
   environmentExpirationCause?: EnvironmentExpirationCause | null
   environmentError?: string | null
@@ -104,11 +102,19 @@ export interface Chat {
   status: ConversationStatus
   suspendedByExclusive?: ExclusiveReservation | null
   wakeup?: ChatWakeup | null
+  /**
+   * A wakeup whose result or deadline arrived while the turn that scheduled it still runs.
+   */
+  waitResume?: ChatWaitResume | null
   questions: Array<ChatQuestion>
   /**
    * Explanations asked beside the running reply, oldest first.
    */
   sideQuestions: Array<ChatSideQuestion>
-  run: import('../../contracts').Run | null
+  execution: import('../../contracts').ConversationExecution | null
   messages: Array<ChatMessage>
+  /**
+   * Retire local sends even when a client missed the whole unconfirmed delivery.
+   */
+  resolvedDeliveryIds?: Array<string>
 }

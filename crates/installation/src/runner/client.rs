@@ -9,7 +9,7 @@ use crate::{
     validation::uuid,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +29,14 @@ const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupte
 // Native startup can spend two minutes waiting for disk ownership before it
 // initializes the filesystem and starts the provider.
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
+const NATIVE_PREPARATION_LIMIT: Duration = Duration::from_secs(480);
+
+enum TurnStart {
+    Pending(Option<(u64, bool)>),
+    Started(u64),
+    NotAdmitted,
+}
+
 const TURN_RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const TURN_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const TURN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -40,10 +48,11 @@ const TURN_RECEIPT_UNAVAILABLE: &str = "Provider turn completion is unavailable.
 pub(crate) const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
 pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
+pub(crate) const NATIVE_START_OBSERVE_UNTIL_ENV: &str = "CAIRN_NATIVE_START_OBSERVE_UNTIL_MS";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
-pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
+pub(crate) const RETAINED_TURN_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
 // Stay inside the supervisor's two-second child grace period.
 pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 
@@ -58,17 +67,7 @@ fn native_preparation_refused(
     reason: Option<&str>,
     code: Option<&str>,
 ) -> bool {
-    (status == StatusCode::SERVICE_UNAVAILABLE
-        && (reason == Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED)
-            || code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)))
-        || status == StatusCode::INSUFFICIENT_STORAGE
-            && matches!(
-                reason,
-                Some(
-                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM
-                        | crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
-                )
-            )
+    crate::nodes::disk_capacity::native_preparation_refused(status.as_u16(), reason, code)
 }
 
 /// Normalize explicit controller capacity refusals into the manager's wait contract.
@@ -101,30 +100,56 @@ fn startup_rejection(
 }
 
 impl Controller {
-    async fn start(&self) -> Result<()> {
-        let mut response = self
+    async fn start(&self, mut events: impl tokio::io::AsyncWrite + Unpin) -> Result<()> {
+        let unconfirmed = || Error::unavailable("Could not confirm execution startup.");
+        let response = self
             .http
             .post(&self.url)
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(30))
             .send()
             .await
-            .map_err(|_| Error::unavailable("Execution controller could not start the run."))?;
+            .map_err(|_| unconfirmed())?;
         if !response.status().is_success() {
-            let status = response.status();
-            let mut body = Vec::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
-                if body.len() + chunk.len() > ERROR_BODY_LIMIT {
-                    body.clear();
-                    break;
-                }
-                body.extend_from_slice(&chunk);
+            if response
+                .headers()
+                .contains_key(crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER)
+            {
+                return Err(unconfirmed());
             }
-
-            let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-            let reason = error["error"].as_str();
-            let native_refusal = native_preparation_refused(status, reason, error["code"].as_str());
-            let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
+            let status = response.status();
+            let body = tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            );
+            let body = crate::process::read_bounded(body, ERROR_BODY_LIMIT)
+                .await
+                .map_err(|_| unconfirmed())?;
+            let error: Value = serde_json::from_slice(&body).map_err(|_| unconfirmed())?;
+            let reason = error["error"].as_str().ok_or_else(unconfirmed)?;
+            let code = error["code"].as_str();
+            let native_refusal = native_preparation_refused(status, Some(reason), code);
+            let reason = if native_refusal
+                && code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+            {
+                crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE
+            } else {
+                reason
+            };
+            let measured = (native_refusal && status == StatusCode::INSUFFICIENT_STORAGE)
+                .then(|| error["diskShortfallBytes"].as_u64())
+                .flatten();
+            let detail = crate::nodes::disk_capacity::preparation_detail(reason, measured);
+            let (message, capacity_rejection) =
+                startup_rejection(status, Some(&detail), native_refusal);
+            let input_not_dispatched = capacity_rejection
+                || (status == StatusCode::CONFLICT
+                    && matches!(
+                        code,
+                        Some(
+                            crate::runner::START_LEASE_EXPIRED
+                                | crate::nodes::transport::NODE_REVOKED
+                        )
+                    ));
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
             // Only an explicit rejection proves that the native agent never started.
@@ -134,11 +159,13 @@ impl Controller {
                 "message": message,
                 "capacityRejection": capacity_rejection,
                 "nativePreparationRefusal": native_refusal,
+                "nativeWorkspaceRefusal": native_refusal
+                    && error["code"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                "inputNotDispatched": input_not_dispatched,
             });
 
-            let mut stdout = tokio::io::stdout();
-            stdout.write_all(format!("{event}\n").as_bytes()).await?;
-            stdout.flush().await?;
+            events.write_all(format!("{event}\n").as_bytes()).await?;
+            events.flush().await?;
             return Err(Error::unavailable(message));
         }
         Ok(())
@@ -180,7 +207,7 @@ impl Controller {
         if let Some(turn) = turn {
             return self.run_turn(turn, started).await;
         }
-        self.start().await?;
+        self.start(tokio::io::stdout()).await?;
         if let Some(started) = started {
             started.store(true, Ordering::Relaxed);
         }
@@ -220,70 +247,128 @@ impl Controller {
 
     async fn run_turn(&self, turn: &str, started: Option<&AtomicBool>) -> Result<i32> {
         uuid(turn)?;
-        self.start().await?;
+        self.start(tokio::io::stdout()).await?;
         if let Some(started) = started {
             started.store(true, Ordering::Relaxed);
         }
         self.observe_turn(turn).await
     }
 
+    async fn poll_turn_start(&self, start_url: &str) -> Result<TurnStart> {
+        let response = self
+            .http
+            .get(start_url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|_| Error::unavailable("Provider turn start response was unavailable."))?;
+        match response.status() {
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
+                let progress = if response.status() == StatusCode::ACCEPTED {
+                    let stream = response
+                        .bytes_stream()
+                        .map(|result| result.map_err(std::io::Error::other));
+                    crate::process::read_bounded(tokio_util::io::StreamReader::new(stream), 1024)
+                        .await
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|value| {
+                            Some((
+                                value["nativePreparationProgress"].as_u64()?,
+                                value["nativePreparationPressure"] == true,
+                            ))
+                        })
+                } else {
+                    None
+                };
+                Ok(TurnStart::Pending(progress))
+            }
+            status if status.is_success() => {
+                let body = response.bytes().await.map_err(|_| {
+                    Error::unavailable("Provider turn start response body was interrupted.")
+                })?;
+                let started: Value = serde_json::from_slice(&body).map_err(Error::internal)?;
+                started["offset"]
+                    .as_u64()
+                    .map(TurnStart::Started)
+                    .ok_or_else(|| Error::bad("Invalid turn start cursor."))
+            }
+            status => {
+                if status == StatusCode::CONFLICT {
+                    let stream = response
+                        .bytes_stream()
+                        .map(|result| result.map_err(std::io::Error::other));
+                    let body = crate::process::read_bounded(
+                        tokio_util::io::StreamReader::new(stream),
+                        ERROR_BODY_LIMIT,
+                    )
+                    .await?;
+                    let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
+                        return Ok(TurnStart::NotAdmitted);
+                    }
+                }
+                Err(Error::unavailable(format!(
+                    "Provider turn did not start (HTTP {status})."
+                )))
+            }
+        }
+    }
+
     async fn observe_turn(&self, turn: &str) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
-        let offset = tokio::time::timeout(TURN_START_TIMEOUT, async {
-            loop {
-                let response = self
-                    .http
-                    .get(&start_url)
-                    .bearer_auth(&self.token)
-                    .timeout(Duration::from_secs(30))
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        Error::unavailable("Provider turn start response was unavailable.")
-                    })?;
-                match response.status() {
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
-                        // Observe the same attempt while its environment prepares.
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    status if status.is_success() => {
-                        let body = response.bytes().await.map_err(|_| {
-                            Error::unavailable("Provider turn start response body was interrupted.")
-                        })?;
-                        let started: Value =
-                            serde_json::from_slice(&body).map_err(Error::internal)?;
-                        return started["offset"]
-                            .as_u64()
-                            .map(Some)
-                            .ok_or_else(|| Error::bad("Invalid turn start cursor."));
-                    }
-                    status => {
-                        if status == StatusCode::CONFLICT {
-                            let stream = response
-                                .bytes_stream()
-                                .map(|result| result.map_err(std::io::Error::other));
-                            let body = crate::process::read_bounded(
-                                tokio_util::io::StreamReader::new(stream),
-                                ERROR_BODY_LIMIT,
-                            )
-                            .await?;
-                            let error: Value = serde_json::from_slice(&body).unwrap_or_default();
-                            if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
-                                return Ok(None);
-                            }
+        let fixed = std::env::var(NATIVE_START_OBSERVE_UNTIL_ENV)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .map(|until| {
+                Duration::from_millis(
+                    until
+                        .saturating_sub(crate::config::now())
+                        .clamp(0, crate::microvm::plan::MAX_ENVIRONMENT_MS)
+                        as u64,
+                )
+            });
+        let started = Instant::now();
+        let limit = started + fixed.unwrap_or(NATIVE_PREPARATION_LIMIT);
+        let mut deadline = started + fixed.unwrap_or(TURN_START_TIMEOUT);
+        let mut previous = None;
+        let timeout =
+            || Error::unavailable("Provider turn did not start before the preparation deadline.");
+        let offset = loop {
+            if Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            let poll = tokio::time::timeout_at(deadline, self.poll_turn_start(&start_url))
+                .await
+                .map_err(|_| timeout())??;
+            match poll {
+                TurnStart::Started(offset) => break Some(offset),
+                TurnStart::NotAdmitted => break None,
+                TurnStart::Pending(progress) => {
+                    // Establish a baseline first. A static receipt (or an older
+                    // controller) keeps the original timer. A recovery cutoff
+                    // can never move, even when preparation is progressing.
+                    if let Some((value, pressure)) = progress
+                        && fixed.is_none()
+                    {
+                        // Pressure alone buys one fixed grace, never a rolling lease.
+                        if pressure {
+                            deadline = deadline.max(started + Duration::from_secs(300));
                         }
-                        return Err(Error::unavailable(format!(
-                            "Provider turn did not start (HTTP {status})."
-                        )));
+                        if previous.is_some_and(|last| value > last) {
+                            deadline = deadline.max(limit.min(Instant::now() + TURN_START_TIMEOUT));
+                        }
+                        previous = Some(previous.unwrap_or(0).max(value));
                     }
+                    tokio::time::sleep_until(
+                        deadline.min(Instant::now() + Duration::from_millis(250)),
+                    )
+                    .await;
                 }
             }
-        })
-        .await
-        .map_err(|_| {
-            Error::unavailable("Provider turn did not start before the preparation deadline.")
-        })??;
+        };
         let Some(offset) = offset else {
             let event = json!({
                 "type": "antigravity.controller_unstarted",
@@ -687,12 +772,8 @@ where
             {
                 relay_cursor_output(logs, &mut offset, stdout, stderr, &mut progress).await
             }
-            // Old controllers cannot resume safely: use the legacy reader once.
-            Ok(logs) if offset == 0 => return relay_output(logs, stdout, stderr).await,
             Ok(_) => {
-                return Err(Error::unavailable(
-                    "Execution output cursor support changed.",
-                ));
+                return Err(Error::unavailable("Invalid execution output protocol."));
             }
             Err(error) => Err(error),
         };
@@ -742,17 +823,25 @@ async fn collect_completion<T>(
     }
 }
 
-/// Closed, payload-free reasons issued only by an authenticated controller.
+/// Closed reasons issued only by an authenticated controller. No free text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalReason {
     NativeOutputLimit,
+    NativeWorkspaceBusy,
+    UnstoppedProcess(u32),
 }
 
 impl TerminalReason {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> String {
         match self {
-            Self::NativeOutputLimit => "Native output exceeded its bounded log budget.",
+            Self::NativeOutputLimit => "Native output exceeded its bounded log budget.".into(),
+            Self::NativeWorkspaceBusy => {
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE.into()
+            }
+            Self::UnstoppedProcess(uid) => format!(
+                "Cairn could not confirm termination of a command or descendant associated with UID {uid}. Stop the service explicitly before ending the turn or job, then retry."
+            ),
         }
     }
 }
@@ -768,10 +857,8 @@ pub(crate) struct ControllerResult {
     pub native_cleanup: Option<String>,
 }
 
-pub(crate) fn cleanup_result(value: &Value, attempt: &str) -> Option<ControllerResult> {
-    if value["StatusCode"] != super::CONTROLLER_FAILED
-        || value["FinalizationFailed"] != true
-        || value["PhysicalFinalized"] == true
+pub(crate) fn native_cleanup_failure(value: &Value, attempt: &str) -> Option<ControllerResult> {
+    if value["PhysicalFinalized"] == true
         || value["NativeCleanup"]["attemptId"] != attempt
         || value["NativeCleanup"]["workloadFenced"] != true
     {
@@ -780,11 +867,18 @@ pub(crate) fn cleanup_result(value: &Value, attempt: &str) -> Option<ControllerR
     let message = value["NativeCleanup"]["message"]
         .as_str()
         .filter(|text| text.len() <= 8192)?;
+    let terminal_reason = serde_json::from_value(value["TerminalReason"].clone())
+        .ok()
+        .filter(|reason| matches!(reason, TerminalReason::UnstoppedProcess(_)));
+    let message = terminal_reason.map_or_else(
+        || message.to_owned(),
+        |reason| format!("{} {message}", reason.message()),
+    );
     Some(ControllerResult {
         code: super::CONTROLLER_FAILED,
         finalization_failed: true,
         physical_finalized: false,
-        terminal_reason: None,
+        terminal_reason,
         native_cleanup: Some(
             message
                 .chars()
@@ -826,32 +920,29 @@ pub(crate) async fn observe_cleanup_retirement(
     wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
 }
 
-pub(crate) async fn read_cleanup_retirement(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-) -> Result<Value> {
-    wait_value(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
-}
-
-/// Plain, attempt-scoped flush failure. A structured Native receipt must be
+/// Attempt-scoped flush or supervision failure. A structured Native receipt must be
 /// evaluated against current cleanup state by the controller's DELETE path.
-pub(crate) fn plain_finalization_failure(value: &Value) -> Option<ControllerResult> {
+pub(crate) fn fence_failure(value: &Value) -> Option<ControllerResult> {
     if !value["NativeCleanup"].is_null() {
         return None;
     }
-    terminal_result(value, "")
-        .ok()
-        .filter(|result| result.finalization_failed)
+    terminal_result(value, "").ok().filter(|result| {
+        result.finalization_failed
+            || matches!(
+                result.terminal_reason,
+                Some(TerminalReason::UnstoppedProcess(_))
+            )
+    })
 }
 
-pub(crate) async fn observe_plain_finalization_failure(
+pub(crate) async fn observe_fence_outcome(
     http: &reqwest::Client,
     url: &str,
     token: &str,
 ) -> Result<Option<ControllerResult>> {
     let value = wait_value(http, url, token, "", None).await?;
-    Ok(plain_finalization_failure(&value))
+    let attempt = url.rsplit('/').next().unwrap_or_default();
+    Ok(native_start_refusal(&value, attempt).or_else(|| fence_failure(&value)))
 }
 
 async fn wait_result(
@@ -909,30 +1000,61 @@ async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
         .map_err(|_| Error::unavailable("Execution completion connection was interrupted."))
 }
 
+pub(crate) fn native_start_refusal(value: &Value, attempt: &str) -> Option<ControllerResult> {
+    let refusal = &value["NativeStartupRefusal"];
+    (value["StatusCode"] == super::CONTROLLER_INTERRUPTED
+        && matches!(
+            value["FinalizationFailed"],
+            Value::Null | Value::Bool(false)
+        )
+        && matches!(value["PhysicalFinalized"], Value::Null | Value::Bool(false))
+        && value["NativeCleanup"].is_null()
+        && refusal["attemptId"].as_str() == Some(attempt)
+        && refusal["reason"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
+        .then_some(ControllerResult {
+            code: super::CONTROLLER_INTERRUPTED,
+            finalization_failed: false,
+            physical_finalized: false,
+            terminal_reason: Some(TerminalReason::NativeWorkspaceBusy),
+            native_cleanup: None,
+        })
+}
+
 fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
+    if let Some(refusal) = native_start_refusal(value, attempt) {
+        return Ok(refusal);
+    }
+    if let Some(mut cleanup) = native_cleanup_failure(value, attempt) {
+        if value["NativeCleanup"]["retired"] == true {
+            cleanup.finalization_failed = false;
+            cleanup.physical_finalized = true;
+            cleanup.native_cleanup = Some(cleanup.terminal_reason.map_or_else(
+                || "Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into(),
+                |reason| format!("Native disk cleanup completed. {}", reason.message()),
+            ));
+        }
+        return Ok(cleanup);
+    }
     let code = value["StatusCode"]
         .as_i64()
         .filter(|n| (0..=255).contains(n))
         .map(|n| n as i32)
         .ok_or_else(|| Error::bad("Invalid execution exit status."))?;
-    let cleanup = cleanup_result(value, attempt);
-    let retired = cleanup.is_some() && value["NativeCleanup"]["retired"] == true;
     let finalization_failed =
-        value["FinalizationFailed"] == true && code == super::CONTROLLER_FAILED && !retired;
+        value["FinalizationFailed"] == true && code == super::CONTROLLER_FAILED;
     let physical_finalized =
-        retired || (value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true);
-    let terminal_reason = if code == super::CONTROLLER_FAILED && physical_finalized && !retired {
-        serde_json::from_value(value["TerminalReason"].clone()).ok()
-    } else {
-        None
-    };
-    let native_cleanup = if retired {
-        Some("Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into())
-    } else {
-        cleanup.and_then(|result| result.native_cleanup)
-    };
+        value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true;
+    let terminal_reason = serde_json::from_value(value["TerminalReason"].clone())
+        .ok()
+        .filter(|reason| match reason {
+            TerminalReason::NativeOutputLimit => {
+                code == super::CONTROLLER_FAILED && physical_finalized
+            }
+            TerminalReason::NativeWorkspaceBusy => false,
+            TerminalReason::UnstoppedProcess(_) => code != 0,
+        });
     Ok(ControllerResult {
-        native_cleanup,
+        native_cleanup: None,
         code,
         finalization_failed,
         physical_finalized,
@@ -1014,50 +1136,6 @@ async fn relay_cursor_output(
     }
 }
 
-/// Writes attempt output to this process's stdout and stderr.
-async fn relay_output(
-    logs: reqwest::Response,
-    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
-    stderr: &mut (impl tokio::io::AsyncWrite + Unpin),
-) -> Result<()> {
-    let stream = logs
-        .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
-    let mut reader = BufReader::new(tokio_util::io::StreamReader::new(stream));
-    loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), wire::read(&mut reader))
-            .await
-            .map_err(|_| Error::unavailable("Execution output stopped making transport progress."))?
-            .map_err(|error| {
-                if error.status == 500 {
-                    Error::unavailable("Execution output connection was interrupted.")
-                } else {
-                    error
-                }
-            })?;
-        let Some(event) = event else {
-            stdout.flush().await?;
-            stderr.flush().await?;
-            return Ok(());
-        };
-        let Event::Output {
-            stderr: to_stderr,
-            data,
-        } = wire::decode(event, "Invalid execution output.")?
-        else {
-            continue;
-        };
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|_| Error::bad("Invalid execution output."))?;
-        if to_stderr {
-            stderr.write_all(&bytes).await?;
-        } else {
-            stdout.write_all(&bytes).await?;
-        }
-    }
-}
-
 pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
     uuid(id)?;
     let base = std::env::var("RUNNER_URL").map_err(|_| Error::bad("Missing runner URL."))?;
@@ -1073,10 +1151,10 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         token,
     };
     let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
-    let result = if std::env::var_os(RETAINED_ANTIGRAVITY_RELAY_ENV).is_some() {
+    let result = if std::env::var_os(RETAINED_TURN_RELAY_ENV).is_some() {
         let turn = turn
             .as_deref()
-            .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
+            .ok_or_else(|| Error::bad("Missing retained provider turn."))?;
         tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
             result = controller.observe_turn(turn) => result,
@@ -1175,18 +1253,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_finalization_failure_rejects_structured_cleanup_receipts() {
+    fn fence_failure_rejects_structured_cleanup_receipts() {
         let mut receipt = json!({
             "StatusCode": super::super::CONTROLLER_FAILED,
             "FinalizationFailed": true,
         });
-        assert!(plain_finalization_failure(&receipt).is_some());
+        assert!(fence_failure(&receipt).is_some());
         receipt["NativeCleanup"] = json!({
             "attemptId": "different-attempt",
             "workloadFenced": true,
             "message": "Pending Native cleanup",
         });
-        assert!(plain_finalization_failure(&receipt).is_none());
+        assert!(fence_failure(&receipt).is_none());
     }
 
     #[tokio::test]
@@ -1358,6 +1436,113 @@ mod tests {
         assert!(stdout.is_empty() && stderr.is_empty());
     }
 
+    #[tokio::test]
+    async fn startup_rejection_requires_a_complete_controller_response() {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+        };
+        let busy = || {
+            Error::coded(
+                503,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+            )
+        };
+        let app = Router::new()
+            .route("/relayed", post(|| async {
+                (StatusCode::SERVICE_UNAVAILABLE, [
+                    (crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER, "1"),
+                ], "{\"error\":\"VM controller unavailable\"}").into_response()
+            }))
+            .route("/malformed", post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "{") }))
+            .route("/interrupted", post(move || async move {
+                let json = Bytes::from(json!({
+                    "error": busy().message, "code": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                }).to_string());
+                let pieces = futures_util::stream::once(async { Ok::<_, std::io::Error>(json) })
+                    .chain(futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err(std::io::Error::other("simulated lost response frame"))
+                    }));
+                (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(pieces)).into_response()
+            }))
+            .route("/workspace", post(move || async move { busy() }))
+            .route("/shortfall", post(|| async {
+                crate::nodes::disk_capacity::preparation_refusal(0, 2 * 1024 * 1024 * 1024)
+            }))
+            .route("/retiring", post(|| async {
+                Error::coded(503, crate::nodes::disk_capacity::NATIVE_DISK_RETIRING, "Shared node resources are under pressure.")
+            }))
+            .route("/lease", post(|| async {
+                Error::coded(409, crate::runner::START_LEASE_EXPIRED, "Native execution lease is missing or expired.")
+            }))
+            .route("/revoked", post(|| async {
+                Error::coded(409, crate::nodes::transport::NODE_REVOKED, "Node revoked.")
+            }))
+            .route("/vm-capacity", post(|| async { Error::unavailable("All VM slots are occupied.") }))
+            .route("/conflict", post(|| async { Error::conflict("Execution already stopped.") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (path, expected_capacity) in [
+            ("relayed", None),
+            ("malformed", None),
+            ("interrupted", None),
+            ("workspace", Some(true)),
+            ("retiring", Some(true)),
+            ("shortfall", Some(true)),
+            ("vm-capacity", Some(true)),
+            ("lease", Some(false)),
+            ("revoked", Some(false)),
+            ("conflict", Some(false)),
+        ] {
+            let controller = Controller {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/{path}"),
+                token: "fixture".into(),
+            };
+            let mut events = Vec::new();
+            assert!(
+                controller
+                    .start(&mut events)
+                    .await
+                    .unwrap_err()
+                    .is_unavailable()
+            );
+            if let Some(capacity) = expected_capacity {
+                let event: Value = serde_json::from_slice(&events).unwrap();
+                assert_eq!(event["type"], "runner.start_rejected");
+                assert_eq!(event["capacityRejection"], capacity);
+                assert_eq!(event["nativeWorkspaceRefusal"], path == "workspace");
+                if path == "shortfall" {
+                    assert_eq!(event["nativePreparationRefusal"], true);
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("2.15 GB more disk space")
+                    );
+                }
+                if path == "retiring" {
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
+                    );
+                }
+                assert_eq!(event["inputNotDispatched"], path != "conflict");
+            } else {
+                assert!(events.is_empty(), "{path} produced startup evidence");
+            }
+        }
+        server.abort();
+    }
+
     #[test]
     fn startup_rejections_are_backend_neutral_and_preserve_capacity_detection() {
         let (message, capacity) = startup_rejection(
@@ -1428,18 +1613,18 @@ mod physical_result_tests {
     fn cleanup_evidence_is_attempt_bound_and_never_physical_finalization() {
         let attempt = crate::config::id();
         let mut value = json!({"StatusCode":70,"FinalizationFailed":true,"NativeCleanup":{"attemptId":attempt,"workloadFenced":true,"message":"disk held by valkey pid 42"}});
-        let result = cleanup_result(&value, &attempt).unwrap();
+        let result = native_cleanup_failure(&value, &attempt).unwrap();
         assert!(!result.physical_finalized);
         assert_eq!(
             result.native_cleanup.as_deref(),
             Some("disk held by valkey pid 42")
         );
-        assert!(cleanup_result(&value, &crate::config::id()).is_none());
+        assert!(native_cleanup_failure(&value, &crate::config::id()).is_none());
         value["PhysicalFinalized"] = true.into();
-        assert!(cleanup_result(&value, &attempt).is_none());
+        assert!(native_cleanup_failure(&value, &attempt).is_none());
         value["PhysicalFinalized"] = false.into();
         value["NativeCleanup"]["workloadFenced"] = false.into();
-        assert!(cleanup_result(&value, &attempt).is_none());
+        assert!(native_cleanup_failure(&value, &attempt).is_none());
     }
 
     #[tokio::test]
@@ -1702,6 +1887,81 @@ mod physical_result_tests {
             error.message,
             "Provider turn start response body was interrupted."
         );
+    }
+
+    #[tokio::test]
+    async fn native_preparation_deadline_follows_only_advancing_work_and_stays_bounded() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        for (advancing, pressure, ready_after, succeeds) in [
+            (false, false, 11, false),
+            (false, true, 11, true),
+            (false, true, 17, false),
+            (true, false, 11, true),
+            (true, true, 26, false),
+        ] {
+            let attempt = crate::config::id();
+            let turn = crate::config::id();
+            let receipt = json!({
+                "attemptId": attempt,
+                "generation": "fixture",
+                "turnId": turn,
+                "code": 0,
+                "logStart": 0,
+                "logEnd": 0,
+            });
+            let observed = Arc::new(AtomicU64::new(0));
+            let app = Router::new()
+                .route(
+                    "/runs/{attempt}/turn/{turn}/start",
+                    get(move || {
+                        let poll = observed.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            if poll >= ready_after {
+                                return Json(json!({ "offset": 0 })).into_response();
+                            }
+                            // One real controller long poll, accelerated on this test runtime.
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(20)).await;
+                            tokio::time::resume();
+                            let pending = json!({
+                                "pending": true,
+                                "nativePreparationProgress": if advancing { poll + 1 } else { 1 },
+                                "nativePreparationPressure": pressure,
+                            });
+                            (StatusCode::ACCEPTED, Json(pending)).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/runs/{attempt}/turn/{turn}",
+                    get(move || async move { Json(receipt) }),
+                )
+                .route(
+                    "/runs/{attempt}/logs",
+                    get(|| async {
+                        axum::body::Body::from_stream(futures_util::stream::pending::<
+                            std::io::Result<Vec<u8>>,
+                        >())
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let controller = Controller {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/runs/{attempt}"),
+                token: "fixture".into(),
+            };
+            let result = controller.observe_turn(&turn).await;
+            server.abort();
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result.unwrap_err().message.contains("preparation deadline"));
+            }
+        }
     }
 
     #[tokio::test]

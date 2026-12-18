@@ -94,8 +94,6 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(health({ auth: 'oauth' })).toBe('sign-in')
   // Saving resets the state; a signed-in connection only needs a new test.
   expect(health({ auth: 'oauth', signedIn: true })).toBe('untested')
-  expect(health({ auth: 'oauth', signedIn: undefined })).toBe('untested')
-  expect(health({ auth: 'oauth', signedIn: undefined, state: 'needs-auth' })).toBe('sign-in')
   expect(health({ auth: 'oauth', signedIn: true, state: 'needs-auth' })).toBe('sign-in')
   expect(health({ auth: 'bearer' })).toBe('untested')
   expect(health({ auth: 'bearer', hasToken: false })).toBe('credentials')
@@ -120,7 +118,6 @@ it('names connection health and endpoints the way the list shows them', () => {
   expect(fix({ auth: 'none' })).toBe('choose-sign-in')
   expect(fix({ auth: 'oauth' })).toBe('sign-in')
   expect(fix({ auth: 'oauth', state: 'error', error: 'OAuth discovery failed.' })).toBe('sign-in')
-  expect(fix({ auth: 'oauth', state: 'untested', signedIn: undefined })).toBe('sign-in')
   expect(fix({ auth: 'oauth', state: 'error', signedIn: true })).toBeNull()
   expect(fix({ auth: 'bearer', state: 'error' })).toBeNull()
   expect(fix({ auth: 'bearer', state: 'error', error: 'The MCP server refused access.' })).toBe('replace-token')

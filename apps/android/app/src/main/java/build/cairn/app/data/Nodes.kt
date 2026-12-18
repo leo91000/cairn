@@ -108,15 +108,6 @@ fun NodeAlert.localized(): Pair<String, String> =
         "waiting" ->
             "Conversation en attente de sa node" to
                 "Sa machine est indisponible et aucune autre ne peut la reprendre pour l’instant. Elle repartira dès que possible."
-        "resumed" ->
-            "Conversation reprise sur une autre node" to
-                "Sa machine est devenue indisponible ; elle a repris depuis son dernier point de reprise. Des fichiers récents peuvent manquer."
-        "move-failed" ->
-            "Échec du déplacement" to
-                "Le transfert de l’environnement a échoué. Le disque d’origine est conservé."
-        "backup-failed" ->
-            "Synchronisation en échec" to
-                "Le disque n’a pas pu être synchronisé avec S3. Ouvrez la conversation pour le détail."
         else -> title to body
     }
 
@@ -279,6 +270,16 @@ private fun runnerSilence(node: ExecutionNode, clock: Long?): String? {
     return if (lag >= HEARTBEAT_TIMEOUT_MS) relativeAge(node.lastSeen!!, clock!!) else null
 }
 
+// The first sentence also identifies the warning saved by the previous manager.
+private fun supervisorOutdated(node: ExecutionNode) =
+    node.capabilities.backend == NATIVE_BACKEND &&
+        node.updateError?.startsWith(
+            "The native supervisor on this node cannot install this Cairn release."
+        ) == true
+
+private const val SUPERVISOR_RECOVERY =
+    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque le node est inactif."
+
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins. Online
  * follows the server's 60-second heartbeat timeout; placement wants a heartbeat within 30 seconds,
@@ -309,10 +310,10 @@ fun nodeHealth(
                 ?: "Aucun rapport exploitable depuis plus d’une minute",
         )
     val native = node.capabilities.backend == NATIVE_BACKEND
+    if (supervisorOutdated(node))
+        return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", SUPERVISOR_RECOVERY)
     if (!native && !node.capabilities.kvm)
         return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", "KVM indisponible")
-    if (native && !node.capabilities.ublk)
-        return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", "ublk indisponible")
     // A privilege change blocks placements until the supervisor confirms it. The server reports
     // a failure only for the current request; an older failed attempt is still pending.
     if (native && node.nativeModeStatus == "failed")
@@ -320,13 +321,6 @@ fun nodeHealth(
             NodeHealthState.ATTENTION,
             "À vérifier",
             "Le changement de privilèges a échoué",
-        )
-    // Supervisors without the privilege protocol never confirm a mode: the status stays pending.
-    if (native && node.capabilities.nativeModeProtocol != 1L)
-        return NodeHealth(
-            NodeHealthState.ATTENTION,
-            "À vérifier",
-            "Mettez à jour le superviseur pour confirmer les privilèges",
         )
     if (native && node.nativeModeStatus == "pending")
         return NodeHealth(
@@ -481,10 +475,7 @@ private fun privilegeReason(node: ExecutionNode): String? {
     return when (node.nativeModeStatus) {
         "failed" ->
             "Le changement de privilèges a échoué : réessayez-le ou revenez en Natif protégé."
-        "pending" ->
-            if (node.capabilities.nativeModeProtocol == 1L)
-                "Un changement de privilèges attend la confirmation du superviseur."
-            else "Mettez à jour le superviseur pour confirmer les privilèges."
+        "pending" -> "Un changement de privilèges attend la confirmation du superviseur."
         else -> null
     }
 }
@@ -510,15 +501,19 @@ fun nodeDiagnostics(
     if (node.capabilities.backend != "native" && !node.capabilities.kvm)
         reasons +=
             "KVM indisponible : activez la virtualisation dans le BIOS et chargez le module kvm."
-    if (node.capabilities.backend == NATIVE_BACKEND && !node.capabilities.ublk)
-        reasons +=
-            "ublk indisponible : cette node a besoin d’un runtime natif à jour et du module noyau ublk_drv (/dev/ublk-control) pour monter les disques de conversation locaux."
-    if (node.status != "offline" && !node.executionReady)
-        reasons +=
+    if (node.status != "offline" && !node.executionReady) {
+        val readiness =
             privilegeReason(node)
                 ?: node.budgetError?.let { "Le budget partagé n’a pas pu être appliqué : $it" }
-                ?: node.updateError?.let { "Le runtime n’est pas prêt : $it" }
-                ?: "Le runtime n’est pas encore prêt ou ne correspond pas à la version approuvée par le master."
+        readiness?.let { reasons += it }
+        if (node.updateError != null && !supervisorOutdated(node))
+            reasons += "Le runtime n’est pas prêt : ${node.updateError}"
+        else if (readiness == null && node.updateError == null)
+            reasons +=
+                "Le runtime n’est pas encore prêt ou ne correspond pas à la version approuvée par le master."
+    } else if (node.status == "offline" && supervisorOutdated(node)) {
+        reasons += SUPERVISOR_RECOVERY
+    }
     if (node.maintenance != null)
         reasons += "Maintenance en cours : les nouveaux travaux attendent la fin de la mise à jour."
     if (node.pressure != null)

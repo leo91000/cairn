@@ -2,10 +2,79 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Outcome;
+use super::{DiskRecovery, Outcome};
 
 pub(crate) const CONTROL_INTERRUPTED: &str = "environment_control_interrupted";
 pub(crate) const INVALID_CONTROL_FRAME: &str = "environment_invalid_control_frame";
+
+pub(crate) const RESUME_ATTACHMENTS_UNAVAILABLE: &str =
+    "environment_resume_attachments_unavailable";
+
+pub(crate) const RESUME_PAUSED_BY_STORAGE: &str = "environment_resume_paused_by_storage";
+pub(crate) const RESUME_WAITING_FOR_QUOTA: &str = "environment_resume_waiting_for_quota";
+pub(crate) const RESUME_DEADLINE_ELAPSED: &str = "environment_resume_deadline_elapsed";
+pub(crate) const NATIVE_RECOVERY_ADMISSION_REFUSED: &str = "native_recovery_admission_refused";
+pub(crate) const NATIVE_RECOVERY_REFUSAL_PATH: &str = "native-recovery-refusal";
+pub(crate) const NATIVE_RESUME_READINESS_PATH: &str = "resume-readiness";
+pub(crate) const NATIVE_RESUME_CLOCK_PATH: &str = "resume-clock";
+pub(crate) const NATIVE_DISK_RECEIPTS_PATH: &str = "disk-receipts";
+pub(crate) const DISK_RECOVERY_WINDOW_MS: i64 = 30_000;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeStartupSpace {
+    pub pool_reserve: u64,
+    pub minimum_bytes: u64,
+    pub soft_quota_may_mask_headroom: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct NativeRecoveryRefusal {
+    pub attempt_id: String,
+    pub turn_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capacity: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskActivity {
+    pub pending: bool,
+    pub results: Vec<DiskActivityResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskActivityResult {
+    pub id: String,
+    pub recovery: DiskRecovery,
+}
+
+pub(crate) fn resume_deadline_elapsed() -> crate::error::Error {
+    crate::error::Error::coded(
+        502,
+        RESUME_DEADLINE_ELAPSED,
+        "The native continuation deadline, boot, or lease expired before dispatch.",
+    )
+}
+
+pub(crate) fn resume_paused_by_storage() -> crate::error::Error {
+    crate::error::Error::coded(
+        502,
+        RESUME_PAUSED_BY_STORAGE,
+        "Native storage protection has paused this workspace.",
+    )
+}
+
+pub(crate) fn resume_waiting_for_quota() -> crate::error::Error {
+    crate::error::Error::coded(
+        502,
+        RESUME_WAITING_FOR_QUOTA,
+        "The native workspace needs usable disk quota before resuming.",
+    )
+}
 
 pub(crate) fn invalid_control_frame() -> crate::error::Error {
     crate::error::Error::coded(
@@ -46,6 +115,10 @@ pub enum Request {
         turn_id: String,
         plan: Value,
     },
+    PauseTurn {
+        request_id: String,
+        turn_id: String,
+    },
     CancelTurn {
         request_id: String,
         turn_id: String,
@@ -78,6 +151,11 @@ pub enum Event {
     TurnFinished {
         turn_id: String,
         code: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        provider_never_started: bool,
+    },
+    ProcessUnstopped {
+        uid: u32,
     },
     TurnFailed {
         turn_id: String,
@@ -100,6 +178,8 @@ pub enum Event {
         request_id: String,
         jobs: bool,
         containers: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<DiskActivity>,
     },
     JobChanged {
         job_id: String,
@@ -107,6 +187,16 @@ pub enum Event {
     },
     Accepted {
         request_id: String,
+    },
+    // Emitted by the native controller only after durably refusing this request.
+    ResumeQuotaPending {
+        request_id: String,
+        retry_before_boot_ms: u64,
+    },
+    TurnRefused {
+        request_id: String,
+        turn_id: String,
+        message: String,
     },
     Refused {
         request_id: String,

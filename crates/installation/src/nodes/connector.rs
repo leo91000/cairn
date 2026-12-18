@@ -16,7 +16,6 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(3);
-const NODE_PROTOCOL: u64 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,7 +30,6 @@ struct Identity {
 struct EnrollRequest<'a> {
     code: &'a str,
     name: &'static str,
-    protocol: u32,
     capabilities: Value,
     runtime_id: String,
 }
@@ -50,16 +48,9 @@ struct HeartbeatRequest<'a> {
     shared_resources: bool,
     budget: &'a Value,
     budget_error: &'a Value,
-    exclusive_reservations: bool,
     backend: &'a Value,
-    node_protocol: &'a Value,
     native_mode: &'a Value,
     disk_growth: &'a Value,
-    native_capacity_report: bool,
-    #[serde(skip_serializing_if = "Value::is_null")]
-    native_disk_capacity: &'a Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    allowance_release_ack: Option<&'a AllowanceReleaseAck>,
 }
 
 pub(crate) fn master(input: &str) -> Result<url::Url> {
@@ -205,9 +196,6 @@ pub fn capabilities(path: &Path) -> Result<Value> {
             cairn_contracts::NodeBackend::Firecracker
         },
         kvm,
-        ublk: device_opens("/dev/ublk-control").is_some(),
-        vm_disks: false,
-        native_mode_protocol: u32::from(crate::native::enabled()),
         cpu: u32::try_from(cpu).unwrap_or(u32::MAX),
         memory_mi_b: memory,
         disk_mi_b: mi_b(stat.f_bavail, stat.f_frsize),
@@ -247,7 +235,6 @@ async fn register(origin: &url::Url, directory: &Path, file: &mut tokio::fs::Fil
     let request = EnrollRequest {
         code,
         name: "Linux node",
-        protocol: 1,
         capabilities: capabilities(directory)?,
         runtime_id: super::component_runtime(),
     };
@@ -369,11 +356,11 @@ pub async fn serve_gateway(
 }
 
 /// The local controller's health report, or `null` when it is unreachable.
-async fn local_health(client: &reqwest::Client, runner: &str, native_capacity: bool) -> Value {
+async fn local_health(client: &reqwest::Client, runner: &str) -> Value {
     if runner.is_empty() {
         return Value::Null;
     }
-    let path = if native_capacity {
+    let path = if crate::native::enabled() {
         "/health?nativeCapacity=1"
     } else {
         "/health"
@@ -382,8 +369,8 @@ async fn local_health(client: &reqwest::Client, runner: &str, native_capacity: b
         .get(format!("{}{path}", runner.trim_end_matches('/')))
         .timeout(Duration::from_secs(3));
     match request.send().await {
-        Ok(r) => r.json::<Value>().await.unwrap_or_default(),
-        Err(_) => Value::Null,
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_default(),
+        _ => Value::Null,
     }
 }
 
@@ -411,7 +398,6 @@ pub(super) async fn budget_error(
 fn controller_ready(health: &Value) -> bool {
     health["status"] == "ok"
         && health["pool"]["quarantined"] != true
-        && health["nodeProtocol"] == NODE_PROTOCOL
         && health["runtimeId"] == super::component_runtime()
         && health["dataRoot"] == super::node_data_dir().to_string_lossy().as_ref()
 }
@@ -439,23 +425,24 @@ async fn heartbeat(
         stop.clone(),
     ));
     let mut last_report = 0;
-    let mut send_native_capacity = false;
+    let mut supervisor_warning = false;
     let mut allowance_release_ack: Option<AllowanceReleaseAck> = None;
     loop {
         let started = super::boot_ms();
         let runner = std::env::var("RUNNER_URL").unwrap_or_default();
-        let health = local_health(&controller, &runner, send_native_capacity).await;
+        let health = local_health(&controller, &runner).await;
         let health_ms = super::boot_ms().saturating_sub(started);
-        if (health["runtimeId"].is_string() && health["runtimeId"] != super::component_runtime())
-            || (!health["nodeProtocol"].is_null() && health["nodeProtocol"] != NODE_PROTOCOL)
-        {
+        if !health.is_null() && health["runtimeId"] != super::component_runtime() {
             return Err(Error::conflict(
                 "Controller version mismatch; deploy all components at the same version.",
             ));
         }
         let ready = controller_ready(&health);
         let budget_error = budget_error_value.lock().await.clone();
-        let protocol = json!(NODE_PROTOCOL);
+        let mut disk_growth = health["diskGrowth"].clone();
+        if let (Some(report), Some(ack)) = (disk_growth.as_object_mut(), &allowance_release_ack) {
+            report.insert("allowanceReleaseAck".into(), serde_json::to_value(ack)?);
+        }
         let report = HeartbeatRequest {
             image_digest: std::env::var("CAIRN_NODE_IMAGE").ok(),
             runtime_id: super::component_runtime(),
@@ -468,20 +455,9 @@ async fn heartbeat(
             shared_resources: health["sharedResources"] == true,
             budget: &health["budget"],
             budget_error: &budget_error,
-            exclusive_reservations: health["exclusiveReservations"] == true,
             backend: &health["backend"],
-            node_protocol: &protocol,
             native_mode: &health["nativeMode"],
-            disk_growth: &health["diskGrowth"],
-            native_capacity_report: health["backend"] == "native",
-            native_disk_capacity: if send_native_capacity {
-                &health["nativeDiskCapacity"]
-            } else {
-                &Value::Null
-            },
-            allowance_release_ack: allowance_release_ack
-                .as_ref()
-                .filter(|_| send_native_capacity),
+            disk_growth: &disk_growth,
         };
         let request = client
             .post(
@@ -503,11 +479,11 @@ async fn heartbeat(
                 ));
             }
             Ok(response) if response.status().is_success() => {
+                supervisor_warning = false;
                 let value: Value = response
                     .json()
                     .await
                     .map_err(|_| Error::bad("Invalid master heartbeat."))?;
-                send_native_capacity = value["nativeCapacityReport"] == true;
                 let epoch = value["allowanceReleaseEpoch"].as_str();
                 if allowance_release_ack.as_ref().map(|ack| ack.epoch.as_str()) != epoch {
                     // A controller report may already be cached. The manager
@@ -543,8 +519,18 @@ async fn heartbeat(
                     last_report = finished;
                 }
             }
+            Ok(response) if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                if !supervisor_warning {
+                    tracing::warn!(
+                        status = response.status().as_u16(),
+                        "Node heartbeat rejected. {}",
+                        crate::native::releases::OUTDATED_SUPERVISOR
+                    );
+                    supervisor_warning = true;
+                }
+            }
             Ok(response) => {
-                send_native_capacity = false;
+                supervisor_warning = false;
                 tracing::warn!(
                     status = response.status().as_u16(),
                     elapsed_ms = super::boot_ms().saturating_sub(started),
@@ -552,7 +538,6 @@ async fn heartbeat(
                 );
             }
             Err(error) => {
-                send_native_capacity = false;
                 tracing::warn!(
                     timeout = error.is_timeout(),
                     connect = error.is_connect(),
@@ -643,7 +628,9 @@ async fn apply_configuration(
             .error_for_status()
             .map_err(|_| Error::unavailable("Controller configuration was rejected."))?;
     }
-    if health["diskGrowth"]["protocol"] == 1 && value["diskGrowth"]["protocol"] == 1 {
+    // Only native controllers measure disk growth, and only for native nodes
+    // does the manager reply with grants.
+    if health["diskGrowth"].is_object() && value["diskGrowth"].is_object() {
         controller
             .post(format!("{}/disk-growth", runner.trim_end_matches('/')))
             .bearer_auth(&credential)
@@ -792,7 +779,6 @@ mod capacity_tests {
     fn a_quarantined_controller_never_advertises_remote_execution_readiness() {
         let mut health = json!({
             "status": "ok",
-            "nodeProtocol": NODE_PROTOCOL,
             "runtimeId": super::super::component_runtime(),
             "dataRoot": super::super::node_data_dir(),
             "pool": { "quarantined": false },

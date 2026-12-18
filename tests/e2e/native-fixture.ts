@@ -1,9 +1,9 @@
 import type { ChatDetail } from '../../packages/contracts/chats'
 import type {
   Agent,
+  ChatEvent,
+  ConversationExecution,
   Project,
-  Run,
-  RunEvent,
 } from '../../packages/contracts/contracts'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
@@ -63,8 +63,10 @@ export class NativeFixture {
   project = (input: unknown): Project => this.call('project', input)
   queueChat = (input: { agentId?: string, projectId?: string }, title: string, text: string): ChatDetail => this.call('queueChat', input, title, text)
 
-  /** An existing conversation owns the synthetic run used to seed timeline and artifacts. */
-  chatRun = (chatId: string, title: string): Run => this.call('chatRun', chatId, title)
+  seedConversations = (count: number) => this.call('seedConversations', count)
+
+  /** An existing conversation owns the synthetic execution used to seed timeline and artifacts. */
+  chatRun = (chatId: string, title: string): ConversationExecution => this.call('chatRun', chatId, title)
   skills = { save: (name: string, content: string) => this.call('skill', name, content) }
   chats = { detail: (id: string): ChatDetail => this.call('detail', id) }
   questions = { list: (id: string) => this.chats.detail(id).questions }
@@ -82,8 +84,11 @@ export class NativeFixture {
     updateRun: (id: string, patch: unknown) => this.call('updateRun', id, patch),
     deferNativeCleanup: (id: string) => this.call('deferNativeCleanup', id),
     event: (id: string, type: string, text: string, payload?: unknown) => this.call('event', id, type, text, payload),
-    seedEvents: (id: string, events: Pick<RunEvent, 'type' | 'text' | 'payload'>[]) => this.call('seedEvents', id, events),
-    events: (id: string, after = 0, limit = 10000): RunEvent[] => this.call('events', id, after, limit),
+    waitObservationSource: (run: string, wakeup: string, condition: unknown, evidence: unknown) =>
+      this.call('waitObservationSource', run, wakeup, condition, evidence),
+    seedEvents: (id: string, events: Pick<ChatEvent, 'type' | 'text' | 'payload'>[]) => this.call('seedEvents', id, events),
+    events: (id: string, after = 0, limit = 10000): ChatEvent[] => this.call('events', id, after, limit),
+    unconfirmedDelivery: (chat: string, message: string) => this.call('unconfirmedDelivery', chat, message),
     chatMessages: (id: string): any[] => this.call('chatMessages', id),
     insertArtifact: (value: unknown) => this.call('insertArtifact', value),
     set: (key: string, value: unknown, expires?: number) => this.call('set', key, value, expires),

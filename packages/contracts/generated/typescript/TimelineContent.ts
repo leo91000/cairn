@@ -11,6 +11,10 @@ export type TimelineContent = {
    */
   plan?: boolean
   messageId?: string
+  /**
+   * The coding agent that acknowledged a steering message.
+   */
+  receivedBy?: string
   questionId?: string
   /**
    * When the person sent it, at or before its delivery.

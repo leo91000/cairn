@@ -74,7 +74,6 @@ pub struct QuestionField {
 pub struct ChatQuestion {
     pub id: String,
     pub chat_id: String,
-    pub run_id: String,
     pub blocking: bool,
     #[serde(default)]
     pub source: String,

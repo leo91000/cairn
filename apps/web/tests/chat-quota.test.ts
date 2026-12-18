@@ -1,21 +1,21 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { describe, expect, it } from 'vitest'
 import { chatQuota } from '../src/chat-quota'
 
 const message = 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)'
 const run = {
-  id: 'run',
+  chatId: 'chat',
   status: 'running',
   accountWaitReason: 'Usage exhausted. Waiting for an available Claude Code account to resume.',
   snapshot: { agent: { provider: 'claude' } },
-} as Run
+} as ConversationExecution
 
 /** The server's usage-limit failure card; `current` until the turn or execution moves on. */
 function failure(position: number, text: string, current = true): TimelineEntry {
   return {
     id: `notice:${position}`,
-    runId: 'run',
+    chatId: 'chat',
     position,
     revision: position,
     source: position,
@@ -63,7 +63,7 @@ describe('conversation quota presentation', () => {
     expect(chatQuota(failed, [])).toBeNull()
     expect(chatQuota({
       ...failed,
-      snapshot: { ...run.snapshot, agent: { ...run.snapshot.agent, provider: 'antigravity' } },
+      snapshot: { ...run.snapshot!, agent: { ...run.snapshot!.agent, provider: 'antigravity' } },
     }, [])).toMatchObject({
       refusalTitle: 'Antigravity refused the request (429)',
       canResumeRefusal: false,
@@ -73,11 +73,11 @@ describe('conversation quota presentation', () => {
   })
 
   it('keeps manual Antigravity recovery after the automatic retry window expires', () => {
-    const failed: Run = {
+    const failed: ConversationExecution = {
       ...run,
       status: 'failed',
       error: 'Automatic recovery reached its 10-minute limit. Your conversation and files are preserved.',
-      snapshot: { ...run.snapshot, agent: { ...run.snapshot.agent, provider: 'antigravity' } },
+      snapshot: { ...run.snapshot!, agent: { ...run.snapshot!.agent, provider: 'antigravity' } },
       resumeAvailable: true,
       retry: {
         attempt: 2,
@@ -101,11 +101,11 @@ describe('conversation quota presentation', () => {
 
   it('keeps confirmed quota visible after a steer and requires a new message', () => {
     const followUp = 'Usage limit reached for Antigravity. Send a new message to continue.'
-    const failed: Run = {
+    const failed: ConversationExecution = {
       ...run,
       status: 'failed',
       error: followUp,
-      snapshot: { ...run.snapshot, agent: { ...run.snapshot.agent, provider: 'antigravity' } },
+      snapshot: { ...run.snapshot!, agent: { ...run.snapshot!.agent, provider: 'antigravity' } },
     }
     expect(chatQuota(failed, [failure(4, followUp)])).toMatchObject({
       provider: 'Antigravity',
@@ -130,7 +130,7 @@ describe('conversation quota presentation', () => {
       ...run,
       status: 'queued' as const,
       accountWaitReason: 'Waiting for a Codex account with available usage.',
-      snapshot: { ...run.snapshot, agent: { ...run.snapshot.agent, provider: 'codex' as const } },
+      snapshot: { ...run.snapshot!, agent: { ...run.snapshot!.agent, provider: 'codex' as const } },
     }
     expect(chatQuota(admission, recovered)).toMatchObject({
       provider: 'Codex',

@@ -14,7 +14,10 @@ pub(super) async fn handler(
     State(controller): State<Controller>,
     request: Request,
 ) -> Result<Response> {
-    if request.method() == "GET" {
+    if request.method() == "GET"
+        || request.uri().path().rsplit('/').next()
+            == Some(crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH)
+    {
         return route(controller, request).await;
     }
     // A disconnected caller must not release physical ownership while a restore,
@@ -130,12 +133,6 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             json!({ "ready": true })
         }
-        ("POST", ["storage-policy", "probe"]) => {
-            let policy: crate::storage::policy::Policy =
-                serde_json::from_value(input(request, 16384).await?)?;
-            policy.validate().map_err(Error::bad)?;
-            json!({ "ready": true })
-        }
         ("POST", ["storage-policy"]) => {
             let configuration: crate::storage::policy::Configuration =
                 serde_json::from_value(input(request, 16384).await?)?;
@@ -184,12 +181,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
             controller.stop_attempt_turn(id, turn).await?;
-            let mut result = controller.stopped_result(id).await;
-            if crate::runner::client_cleanup_result(&result, id).is_some() {
-                result["NativeCleanup"]["cleanupStatusProtocol"] =
-                    crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL.into();
-            }
-            result
+            controller.stopped_result(id).await
         }
         ("GET", ["runs", id, "cleanup-status"]) => controller.cleanup_status(id).await?,
         ("POST", ["runs", id, "wait"]) => {
@@ -293,40 +285,27 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("POST", ["disks", run, "storage-status"]) => {
             uuid(run)?;
-            let mut status = block::status(&controller.state, run).await?;
+            let mut status = directory::status(&controller.state, run).await?;
             if let Some(mounted) = controller.mounted.lock().await.get(*run) {
-                status["paused"] = mounted.volume.paused().into();
-                status["waitingFor"] = mounted.volume.cpu_pause_reason()?.into();
+                status =
+                    status.suspended(mounted.volume.paused(), mounted.volume.cpu_pause_reason()?);
             }
-            status
+            serde_json::to_value(status)?
         }
-        ("POST", ["disks", run, action @ ("delete" | "prune")]) => {
+        ("POST", ["disks", run, "delete"]) => {
             uuid(run)?;
-            let operation = if *action == "delete" {
-                "native_storage_delete"
-            } else {
-                "native_storage_prune"
-            };
-            let _retirement = (*action == "delete")
-                .then(|| PendingDiskRetirement::begin(&controller.disk_retirements));
-            let _disk = disk::observed_lock(&controller.state, operation, run).await?;
-            let _staging = if *action == "delete" {
-                Some(disk::lock_staging(&controller.state, run).await?)
-            } else {
-                None
-            };
+            let _retirement = PendingDiskRetirement::begin(&controller.disk_retirements);
+            let _disk =
+                disk::observed_lock(&controller.state, "native_storage_delete", run).await?;
+            let _staging = disk::lock_staging(&controller.state, run).await?;
             super::super::cleanup::check(&controller.state, run)?;
             let value = input(request, 4096).await?;
-            let retirement = if *action == "delete" {
+            let retirement =
                 crate::storage::retirement::Retirement::begin(&controller.state, run, &value)
-                    .await?
-            } else {
-                None
-            };
+                    .await?;
             if let Some(retirement) = &retirement
                 && retirement.completed().await?
             {
-                erase_native_attempts(&controller, run, retirement.attempts(), true).await?;
                 return Ok(Json(json!({
                     "deleted": true,
                     "retirementId": retirement.id(),
@@ -340,69 +319,47 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 &root.join("owner.lock"),
                 "Native workspace is active.",
             )?;
-            let retired_grants = block::action(&controller.state, run, *action == "delete").await?;
-            let mut entries = tokio::fs::read_dir(&root).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                if entry.file_name().to_string_lossy().starts_with("stale-")
-                    && entry.file_type().await?.is_dir()
-                {
-                    tokio::fs::remove_dir_all(entry.path()).await?;
+            directory::delete(&controller.state, run).await?;
+            for entry in [
+                "data",
+                "workload",
+                "docker-runtime",
+                "initialized",
+                "resources.json",
+                "attempt",
+                "runtime.json",
+                "block-initialized",
+                "file-owner.json",
+                "block-seeding",
+                "directory.json",
+                "base.partial",
+                "view.json",
+            ] {
+                let path = root.join(entry);
+                match tokio::fs::symlink_metadata(&path).await {
+                    Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
+                    Ok(_) => tokio::fs::remove_file(path).await?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
-            if *action == "delete" {
-                for entry in [
-                    "data",
-                    "workload",
-                    "docker-runtime",
-                    "initialized",
-                    "resources.json",
-                    "attempt",
-                    "runtime.json",
-                    "block-initialized",
-                    "file-owner.json",
-                    "block-seeding",
-                    "block-restore.pending.json",
-                    "tmp",
-                    "directory.json",
-                    "directory-conversion",
-                    "directory-conversion-verified",
-                    "base.partial",
-                    "view.json",
-                ] {
-                    let path = root.join(entry);
-                    match tokio::fs::symlink_metadata(&path).await {
-                        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
-                        Ok(_) => tokio::fs::remove_file(path).await?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            if *action == "delete" {
-                controller.bootstrap.forget(run);
-                let staging = controller.data.join("runs");
-                let stage = staging.join(run);
-                if tokio::fs::try_exists(&stage).await?
-                    && !tokio::fs::try_exists(
-                        stage.join(crate::conversation_deletion::retired::MANAGER_NAMESPACE),
-                    )
-                    .await?
-                {
-                    tokio::fs::remove_dir_all(&stage).await?;
-                }
-                // A previous delete may have removed the entry before its
-                // directory sync failed. A successful retry must sync it too.
-                if tokio::fs::try_exists(&staging).await? {
-                    tokio::fs::File::open(&staging).await?.sync_all().await?;
-                }
-                erase_native_attempts(
-                    &controller,
-                    run,
-                    retirement.as_ref().map_or(&[], |value| value.attempts()),
-                    false,
+            controller.bootstrap.forget(run);
+            let staging = controller.data.join("runs");
+            let stage = staging.join(run);
+            if tokio::fs::try_exists(&stage).await?
+                && !tokio::fs::try_exists(
+                    stage.join(crate::conversation_deletion::retired::MANAGER_NAMESPACE),
                 )
-                .await?;
+                .await?
+            {
+                tokio::fs::remove_dir_all(&stage).await?;
             }
+            // A previous delete may have removed the entry before its
+            // directory sync failed. A successful retry must sync it too.
+            if tokio::fs::try_exists(&staging).await? {
+                tokio::fs::File::open(&staging).await?.sync_all().await?;
+            }
+            erase_native_attempts(&controller, run).await?;
             for directory in [
                 controller.state.join("roots"),
                 controller.data.join("runner-plans"),
@@ -413,16 +370,14 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             if let Some(retirement) = &retirement {
                 retirement.commit(&root).await?;
-            } else if *action == "delete" {
+            } else {
                 // A permanent purge also returns a physical-capacity receipt.
                 tokio::fs::File::open(&root).await?.sync_all().await?;
             }
             json!({
-                "deleted": *action == "delete",
-                "pruned": *action == "prune",
-                "retiredGrants": retired_grants,
+                "deleted": true,
                 "retirementId": retirement.as_ref().map(crate::storage::retirement::Retirement::id),
-                "poolStamp": (*action == "delete").then(crate::nodes::disk_capacity::PoolStamp::capture).flatten(),
+                "poolStamp": crate::nodes::disk_capacity::PoolStamp::capture(),
             })
         }
         ("POST", ["runs", id, "artifact"]) => {
@@ -444,22 +399,358 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             )
                 .into_response());
         }
+        (
+            "POST",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::{
+                Outcome,
+                protocol::{Event, Request as Operation},
+            };
+
+            // A distinct route keeps the read entirely outside the guest
+            // control channel.
+            let operation: Operation = serde_json::from_value(input(request, 16384).await?)?;
+            let mut capacity = controller.capacity.lock().await;
+            let response = match operation {
+                Operation::JobStatus { request_id, job_id } => Event::JobStatus {
+                    request_id,
+                    outcome: capacity
+                        .disk_failure_job(id, &job_id)
+                        .unwrap_or(Outcome::Running),
+                    job_id,
+                },
+                Operation::Activity { request_id } => Event::Activity {
+                    request_id,
+                    jobs: false,
+                    containers: false,
+                    disk: capacity.disk_activity(id),
+                },
+                _ => return Err(Error::bad("Unsupported disk receipt query.")),
+            };
+            return Ok(Json(response).into_response());
+        }
+        (
+            "POST",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::protocol::{Event, RESUME_WAITING_FOR_QUOTA, Request};
+            uuid(id)?;
+            let Request::ResumeTurn {
+                request_id,
+                turn_id,
+                plan,
+            } = serde_json::from_value(input(request, 4096).await?)?
+            else {
+                return Err(Error::bad(
+                    "Expected a native continuation readiness query.",
+                ));
+            };
+            uuid(&turn_id)?;
+            if request_id != turn_id {
+                return Err(Error::bad("Invalid native continuation request identity."));
+            }
+            let cutoff = plan["resumeBeforeBootMs"]
+                .as_u64()
+                .ok_or_else(|| Error::bad("Missing native continuation deadline."))?;
+            let storage = controller.attempt_storage(id).await;
+            let mut observed = None;
+            let result = controller
+                .verify_resume_quota(
+                    id,
+                    text(&plan, "resumeBootId"),
+                    cutoff,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    || {
+                        storage
+                            .as_ref()
+                            .is_some_and(|storage| storage.blocks_control())
+                    },
+                    &mut observed,
+                )
+                .await;
+            // A readiness query cannot reach the workload and creates no
+            // dispatch identity or durable refusal.
+            let reply = match result {
+                Ok(_) => Event::Accepted { request_id },
+                Err(error) if error.code.as_deref() == Some(RESUME_WAITING_FOR_QUOTA) => {
+                    let retry_before_boot_ms = observed.ok_or(error)?;
+                    Event::ResumeQuotaPending {
+                        request_id,
+                        retry_before_boot_ms,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            serde_json::to_value(reply)?
+        }
         ("POST", ["runs", id, "environment"]) => {
+            use super::super::disk_recovery::failed_job;
+            use crate::background_jobs::{
+                DiskRecovery, Outcome,
+                controller::{NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
+                protocol::{
+                    Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
+                    RESUME_WAITING_FOR_QUOTA, Request as Operation, resume_deadline_elapsed,
+                    resume_paused_by_storage,
+                },
+            };
+
             let value = input(request, 2_000_000).await?;
-            let operation = serde_json::from_value(value)?;
-            let control = controller
-                .environments
-                .lock()
-                .await
-                .get(*id)
-                .cloned()
+            let operation: Operation = serde_json::from_value(value)?;
+            if let Operation::JobStatus { request_id, job_id } = &operation
+                && let Some(outcome) = controller
+                    .capacity
+                    .lock()
+                    .await
+                    .disk_failure_job(id, job_id)
+            {
+                return Ok(Json(Event::JobStatus {
+                    request_id: request_id.clone(),
+                    job_id: job_id.clone(),
+                    outcome,
+                })
+                .into_response());
+            }
+            let activity = matches!(&operation, Operation::Activity { .. });
+            let disk_activity = if activity {
+                controller.capacity.lock().await.disk_activity(id)
+            } else {
+                None
+            };
+            let control = controller.environments.lock().await.get(*id).cloned();
+            // Continuations carry the node clock and exact wire identity.
+            let resume = match &operation {
+                Operation::ResumeTurn {
+                    request_id,
+                    turn_id,
+                    plan,
+                } => Some((
+                    text(plan, "resumeBootId").to_owned(),
+                    plan["resumeBeforeBootMs"]
+                        .as_u64()
+                        .ok_or_else(|| Error::bad("Missing native continuation deadline."))?,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    turn_id.clone(),
+                    request_id.clone(),
+                )),
+                _ => None,
+            };
+            let _turn_dispatch = if let Some((boot, deadline, _, turn, _)) = &resume {
+                uuid(id)?;
+                uuid(turn)?;
+                let gate = controller.starting.lock(&format!("{id}/{turn}")).await;
+                let control = control
+                    .as_ref()
+                    .ok_or_else(|| Error::unavailable("Execution environment is not active."))?;
+                if control.native_turn_was_forwarded(turn).await
+                    || native_recovery_refusal(
+                        &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                        id,
+                        turn,
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::conflict("This native dispatch was already decided."));
+                }
+                if controller
+                    .continuation_deadline(id, boot, *deadline)
+                    .await
+                    .is_none()
+                {
+                    controller.record_native_no_start(id, turn).await?;
+                    return Err(resume_deadline_elapsed());
+                }
+                Some(gate)
+            } else {
+                None
+            };
+            let gated_resume = resume.is_some();
+            let storage = if gated_resume
+                || matches!(
+                    operation,
+                    Operation::JobStatus { .. }
+                        | Operation::LookupJob { .. }
+                        | Operation::Activity { .. }
+                ) {
+                controller.attempt_storage(id).await
+            } else {
+                None
+            };
+            let storage_paused = || {
+                storage
+                    .as_ref()
+                    .is_some_and(|storage| storage.blocks_control())
+            };
+            let frozen = storage_paused();
+            let known_frozen = frozen && control.is_some();
+            if let Operation::Activity { request_id } = &operation
+                && (known_frozen
+                    || disk_activity
+                        .as_ref()
+                        .is_some_and(|disk| disk.pending || control.is_none()))
+            {
+                // A pending probe is a hold reason in its own right. While
+                // frozen, leave ownership intact until we can see guest jobs.
+                return Ok(Json(Event::Activity {
+                    request_id: request_id.clone(),
+                    jobs: known_frozen,
+                    containers: false,
+                    disk: disk_activity,
+                })
+                .into_response());
+            }
+            let control = control
                 .ok_or_else(|| Error::unavailable("Execution environment is not active."))?;
-            serde_json::to_value(control.request(operation).await?)?
+            if frozen {
+                // A frozen guest cannot confirm new completions or admissions.
+                // Keep both pending until the existing owner can observe them.
+                return match operation {
+                    Operation::JobStatus { request_id, job_id } => Ok(Json(Event::JobStatus {
+                        request_id,
+                        job_id,
+                        outcome: Outcome::Running,
+                    })
+                    .into_response()),
+                    Operation::LookupJob { request_id, .. } => Ok(Json(Event::JobLookup {
+                        request_id,
+                        job_id: None,
+                    })
+                    .into_response()),
+                    Operation::ResumeTurn { .. } => {
+                        if let Some((_, _, _, turn, _)) = &resume {
+                            controller.record_native_no_start(id, turn).await?;
+                        }
+                        Err(resume_paused_by_storage())
+                    }
+                    _ => Err(Error::coded(
+                        504,
+                        "environment_observation_delayed",
+                        "Native storage protection has paused this workspace.",
+                    )),
+                };
+            }
+            let mut response =
+                if let Some((boot, resume_before, quota_required, turn, request_id)) = resume {
+                    let mut quota_cutoff = None;
+                    let reply = control
+                        .resume_with_storage_gate(
+                            operation,
+                            &storage_paused,
+                            controller.verify_resume_quota(
+                                id,
+                                &boot,
+                                resume_before,
+                                quota_required,
+                                storage_paused,
+                                &mut quota_cutoff,
+                            ),
+                        )
+                        .await;
+                    if reply.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.code.as_deref(),
+                            Some(
+                                RESUME_PAUSED_BY_STORAGE
+                                    | RESUME_WAITING_FOR_QUOTA
+                                    | RESUME_DEADLINE_ELAPSED
+                            )
+                        )
+                    }) {
+                        controller.record_native_no_start(id, &turn).await?;
+                        if let Some(retry_before_boot_ms) = quota_cutoff {
+                            return Ok(Json(Event::ResumeQuotaPending {
+                                request_id,
+                                retry_before_boot_ms,
+                            })
+                            .into_response());
+                        }
+                    }
+                    controller
+                        .retain_native_resume_refusal(id, &turn, reply?)
+                        .await?
+                } else {
+                    control.request(operation).await?
+                };
+            if let Event::JobStatus {
+                job_id, outcome, ..
+            } = &mut response
+            {
+                let failed = failed_job(outcome);
+                let status = failed.is_some().then_some(DiskRecovery::Unconfirmed);
+                if let Some(receipt) = failed
+                    && let Some(observed) = controller
+                        .observe_disk_failure(id, Some((job_id, receipt)))
+                        .await
+                {
+                    *outcome = observed;
+                    return Ok(Json(response).into_response());
+                }
+                if let Outcome::Finished {
+                    disk_recovery,
+                    disk_error,
+                    ..
+                } = outcome
+                {
+                    *disk_error = None;
+                    *disk_recovery = status;
+                }
+            }
+            if let Event::Activity { disk, .. } = &mut response {
+                *disk = disk_activity;
+            }
+            serde_json::to_value(response)?
+        }
+        (
+            "GET",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH,
+            ],
+        ) => {
+            uuid(id)?;
+            let sample = crate::nodes::disk_capacity::PoolStamp::capture()
+                .ok_or_else(|| Error::unavailable("Native monotonic clock is unavailable."))?;
+            serde_json::to_value(sample)?
+        }
+        (
+            "GET",
+            [
+                "runs",
+                id,
+                "turn",
+                turn,
+                crate::background_jobs::protocol::NATIVE_RECOVERY_REFUSAL_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::controller::{
+                NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal,
+            };
+            uuid(id)?;
+            uuid(turn)?;
+            let refusal = native_recovery_refusal(
+                &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                id,
+                turn,
+            )
+            .await?
+            .ok_or_else(|| Error::not_found("No native recovery refusal for this turn."))?;
+            serde_json::to_value(refusal)?
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
             use crate::background_jobs::controller::{
-                STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
-                stopped_turn_receipt,
+                NATIVE_RECOVERY_REFUSAL_FILE, STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE,
+                check_unstarted_turn, native_recovery_refusal, stopped_turn_receipt,
             };
 
             uuid(id)?;
@@ -468,6 +759,19 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let control = controller.environments.lock().await.get(*id).cloned();
             let Some(control) = control else {
                 if starting {
+                    if let Some(refusal) = native_recovery_refusal(
+                        &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                        id,
+                        turn,
+                    )
+                    .await?
+                    {
+                        return Err(Error::coded(
+                            409,
+                            crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED,
+                            refusal.message,
+                        ));
+                    }
                     check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
                 }
                 if let Some(receipt) =
@@ -492,9 +796,15 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 {
                     Ok(offset) => json!({ "offset": offset? }),
                     Err(_) => {
+                        let progress = controller.bootstrap.preparation_progress(id);
+                        let pressure = progress.is_some() && bootstrap::under_pressure();
                         return Ok((
                             axum::http::StatusCode::ACCEPTED,
-                            Json(json!({"pending":true})),
+                            Json(json!({
+                                "pending": true,
+                                "nativePreparationProgress": progress,
+                                "nativePreparationPressure": pressure,
+                            })),
                         )
                             .into_response());
                     }

@@ -6,10 +6,10 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class ConfigurePlacementInput(
-    val runId: String,
+    val chatId: String,
     val selection: PlacementSelection,
 ) {
     init {
-        java.util.UUID.fromString(runId)
+        java.util.UUID.fromString(chatId)
     }
 }

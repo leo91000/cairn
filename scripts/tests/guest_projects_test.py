@@ -17,7 +17,14 @@ def main():
     )
     subprocess.run(
         ["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
-         'mount -t tmpfs tmpfs /var/lib && mount -t tmpfs tmpfs /tmp && umask 022 && export TMPDIR=/tmp CAIRN_PROJECT_MOUNT_TEST=1 && exec "$1" --ignored --nocapture --test-threads=1',
+         'set -eu; '
+         'mount -t tmpfs tmpfs /var/lib; mount -t tmpfs tmpfs /tmp; '
+         'umask 022; export TMPDIR=/tmp CAIRN_PROJECT_MOUNT_TEST=1; '
+         '"$1" --ignored --nocapture --test-threads=1 --skip policy_persistence_; '
+         'install -m 0755 "$1" /tmp/guest-project-test; cd /tmp; '
+         'exec setpriv --bounding-set=-dac_override,-dac_read_search '
+         '--inh-caps=-all --ambient-caps=-all '
+         '/tmp/guest-project-test --ignored --nocapture --test-threads=1 policy_persistence_',
          "guest-project-test", executable],
         cwd=root, check=True,
     )

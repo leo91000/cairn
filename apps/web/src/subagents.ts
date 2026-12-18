@@ -3,10 +3,12 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { ActivityArtifact, ActivityEntry, ActivitySubagent } from './activity'
 import { teamEntries } from './activity'
 import { identityColor, liveElapsed } from './signal'
+import { loadedSteps } from './subagent-steps'
 
-export type SubagentState = ActivitySubagent['state']
+export type SubagentState = ActivitySubagent['state'] | 'loading'
 
 export const subagentLabels: Record<SubagentState, string> = {
+  loading: 'Loading',
   running: 'Running',
   done: 'Done',
   failed: 'Failed',
@@ -14,6 +16,7 @@ export const subagentLabels: Record<SubagentState, string> = {
 }
 
 export const subagentPills: Record<SubagentState, string> = {
+  loading: 'bg-variant text-muted',
   running: 'bg-soft text-accent',
   done: 'bg-variant text-success',
   failed: 'bg-coral-soft text-coral',
@@ -21,6 +24,7 @@ export const subagentPills: Record<SubagentState, string> = {
 }
 
 export const subagentDots: Record<SubagentState, string> = {
+  loading: 'bg-subtle',
   running: 'subagent-pulse bg-accent',
   done: 'bg-success',
   failed: 'bg-coral',
@@ -30,8 +34,14 @@ export const subagentDots: Record<SubagentState, string> = {
 /** Opens a subagent's full activity beside the conversation, when the page offers it. */
 export const openSubagentKey: InjectionKey<(id: string, opener?: HTMLElement) => void> = Symbol('open-subagent')
 
-/** The conversations the page knows, by id: delegated tasks follow theirs. */
-export const delegatedChatsKey: InjectionKey<ComputedRef<Map<string, ChatView>>> = Symbol('delegated-chats')
+/** A missing row is only evidence of deletion once the full list arrives. */
+type DelegatedChats = ReadonlyMap<string, ChatView> & { pending?: boolean }
+
+export const delegatedChatsKey: InjectionKey<ComputedRef<DelegatedChats>> = Symbol('delegated-chats')
+
+export function indexDelegatedChats(chats: ChatView[], pending: boolean): DelegatedChats {
+  return Object.assign(new Map(chats.map(chat => [chat.id, chat])), { pending })
+}
 
 /** A delegated task, as its conversation shows it now. A missing conversation was deleted. */
 function delegatedState(chat: ChatView | undefined): SubagentState {
@@ -62,10 +72,13 @@ function delegatedSummary(chat: ChatView | undefined) {
 }
 
 // A subagent still marked as working once the run has ended will not report anymore.
-export function subagentState(agent: ActivityArtifact, active: boolean, chats?: Map<string, ChatView>): SubagentState {
+export function subagentState(agent: ActivityArtifact, active: boolean, chats?: DelegatedChats): SubagentState {
   const delegation = agent.subagent?.delegation
-  if (delegation)
-    return delegatedState(chats?.get(delegation.chatId))
+  if (delegation) {
+    const chat = chats?.get(delegation.chatId)
+    return !chat && chats?.pending ? 'loading' : delegatedState(chat)
+  }
+
   const state = agent.subagent?.state ?? 'running'
   return state === 'running' && !active ? 'stopped' : state
 }
@@ -84,13 +97,19 @@ function firstLine(value: string) {
 }
 
 /** What the subagent does now, or what it reported. */
-export function subagentSummary(agent: ActivityArtifact, active: boolean, chats?: Map<string, ChatView>) {
+export function subagentSummary(agent: ActivityArtifact, active: boolean, chats?: DelegatedChats) {
   const subagent = agent.subagent!
-  if (subagent.delegation)
-    return delegatedSummary(chats?.get(subagent.delegation.chatId))
+  if (subagent.delegation) {
+    const chat = chats?.get(subagent.delegation.chatId)
+    return !chat && chats?.pending ? 'Checking conversation status…' : delegatedSummary(chat)
+  }
+
   const state = subagentState(agent, active)
   if (state === 'running') {
-    const latest = subagent.steps.findLast(step => step.kind !== 'notice')
+    // The conversation delivers each subagent's latest step; steps read since may be newer.
+    const latest = [subagent.latestStep, ...loadedSteps(agent)?.steps.slice(-1) ?? []]
+      .filter(step => !!step && step.kind !== 'notice')
+      .sort((a, b) => b!.time - a!.time)[0]
     const step = latest && [latest.title, latest.command || latest.subtitle].filter(Boolean).join(' · ')
     return subagent.activity || step || 'Starting…'
   }
@@ -121,7 +140,10 @@ export function subagentDetails(subagent: ActivitySubagent) {
   ].filter(Boolean).join(' · ')
 }
 
-/** Teams include nested delegations so every visible subagent can open its own panel. */
+/**
+ * Teams include nested delegations so every visible subagent can open its own panel. A
+ * subagent's own subagents are among its steps, known once a reader opened it.
+ */
 export function subagentTeams(entries: { kind: string }[]): ActivityArtifact[][] {
   const teams: ActivityArtifact[][] = []
   for (const entry of entries) {
@@ -130,7 +152,7 @@ export function subagentTeams(entries: { kind: string }[]): ActivityArtifact[][]
     const agents = (entry as Extract<ActivityEntry, { kind: 'team' }>).agents
     teams.push(agents)
     for (const agent of agents) {
-      const steps = teamEntries([{ kind: 'group', id: agent.id, artifacts: agent.subagent?.steps ?? [] }])
+      const steps = teamEntries([{ kind: 'group', id: agent.id, artifacts: loadedSteps(agent)?.steps ?? [] }])
       teams.push(...subagentTeams(steps))
     }
   }

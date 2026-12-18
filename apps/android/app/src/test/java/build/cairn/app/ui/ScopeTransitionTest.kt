@@ -121,7 +121,6 @@ class ScopeTransitionTest {
                         "models" -> "{}"
                         "projects" -> """{"projects":[]}"""
                         "agents" -> """{"agents":[]}"""
-                        "tasks" -> """{"tasks":[]}"""
                         "mcps" -> """{"mcps":[]}"""
                         else -> "[]"
                     }
@@ -181,7 +180,7 @@ class ScopeTransitionTest {
                     "v2:r:1",
                     LiveState(),
                     listOf(
-                        RunEvent(
+                        ChatEvent(
                             id = 1,
                             createdAt = 1,
                             type = "chat.user",

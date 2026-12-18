@@ -47,13 +47,41 @@ retains the parent's revocable host authority. Native administrator admission
 reviews are part of that ceiling: a reviewed target cannot grant an unreviewed
 requester administrator access, and removing the requester's review revokes its
 delegated children's admission on that node. Turning delegation off is a reduction:
-live grants fail and queued work stops as for other powers. A delegated
-conversation cannot delegate further, a requester has at most five working tasks,
-and the requester's run is the native-policy origin of what it creates.
+live grants fail and queued work stops as for other powers. Each conversation can delegate whenever its own agent has the power. Cairn
+checks every parent edge through the root, including live plugin resources and
+node grants. A missing or cyclic requester chain fails authorization. The
+requester's run remains the native-policy origin of what it creates.
+
+There is no depth cap. Only the direct requester can use task status, cancellation
+and task waits for a child. Stop and task_cancel stop active descendants across
+the branch, including descendants of completed intermediates. Each delegated
+turn retains its reporting instructions and can use native subagents.
+
+The root sets maxConcurrentTasks on its first delegation (1–32, default 5).
+Its own execution is outside the budget. The worker serializes fresh and retained
+provider admissions across the tree. A parked wait releases a slot while the
+task still counts as unfinished. A delegated caller may queue a successor for its
+own slot and then park. Siblings and their descendants share the same budget.
+Existing trees default to five. A root KV entry holds the budget, and each new
+child retains a digest of its original task. Repeating an ancestor's task after
+case and whitespace normalization is refused, while retries with the same
+requestId return the existing child. This catches literal loops, not paraphrases.
+Deleting a requester stops the branch and cuts the direct links so a new,
+independently authorized turn can continue on each surviving agent. A former
+task retains its native provenance and remains ineligible to write rules.
+Earlier versions left links to deleted requesters. For these legacy tasks
+without a fingerprint, the missing requester ends the authority chain.
+A missing link on a fingerprinted task is an error. The records are purged
+with their conversations.
 Native lineage records `nativeParentAccess: "delegation"` for these parent edges;
-management-created and historical edges still require installation access. Both
-the saved and current parent permissions, caller authority and node ceiling are
-checked at admission and renewal.
+management-created and historical edges still require installation access.
+The destination and those installation edges count toward the 16-scope limit.
+Delegated edges neither consume nor reset that limit. Directing a task with
+a management message costs an installation scope even if the task retains
+its original parent. A backend migration by that parent records an installation
+edge. A VM with unknown native authority still retains its structural parent.
+All edges participate in cycle detection. Admission and renewal check the saved
+and current parent permissions, caller authority and node ceiling.
 
 Saved plugin bot approvals that predate `access.delegation` read its absence as
 `false`. They remain authorized with delegation off; enabling the power still

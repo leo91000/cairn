@@ -42,7 +42,7 @@ class ArtifactSwipeTest {
         (1..5).map { index ->
             Deliverable(
                 id = "$index",
-                runId = "fixture",
+                chatId = "fixture",
                 key = "$index",
                 name = "Image $index.png",
                 kind = "image",
@@ -344,9 +344,10 @@ class ArtifactSwipeTest {
                                             )
                                         )
                                     )
-                                "/api/installations/fixture/api/overview",
+                                "/api/installations/fixture/api/overview" -> "{}"
                                 "/api/installations/fixture/api/codex/models",
-                                "/api/installations/fixture/api/claude/models" -> "{}"
+                                "/api/installations/fixture/api/claude/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -359,11 +360,6 @@ class ArtifactSwipeTest {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true

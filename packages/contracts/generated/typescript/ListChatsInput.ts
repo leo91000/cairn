@@ -5,7 +5,6 @@ import type { ProjectId } from './ProjectId'
 export interface ListChatsInput {
   offset: number
   limit: number
-  view: string
   agentId: AgentId | null
   projectId: ProjectId | null
 }

@@ -10,6 +10,26 @@ monotonic deadline, bounded logs and a helper that adopts and reaps descendants.
 A completion receipt means the command tree stopped; it never means the disk
 was retired. Unknown termination requires the existing outer VM/cgroup fence.
 
+A change of UID inside a command does not change its owner. On cgroup v2
+the guest controller delegates a fresh subtree to the environment. Native
+administrator mode uses the existing systemd delegation. Each helper tries to
+place only its command in a fresh leaf before exec. After graceful termination,
+the helper uses the pinned `cgroup.kill` file for that leaf. Managed containers,
+other jobs and the helper itself remain outside. A successful kill still
+requires a complete inventory, reaping through `ECHILD` and an empty leaf.
+
+Without usable delegation or for a child outside that leaf, the subreaper
+signals only direct children, verifying parentage and start time around
+`pidfd_open`. If procfs hides both start-time samples, a non-consuming
+`waitid(P_PIDFD)` must also confirm the pinned process is still a child.
+A change of visibility or identity requires a fresh inventory. VM and native administrator helpers may use the workload's existing
+passwordless sudo permission to send SIGKILL through the verified pidfds.
+A private Unix socket transfers those descriptors in batches to one privileged
+reader per adoption pass, within the original forced-stop budget. Protected
+native execution never requests sudo. No command can request wider authority.
+An unconfirmed stop still requires the outer fence. The controller can carry
+the numeric UID to the final diagnostic without recording process arguments.
+
 A deferred wait releases the provider account and its turn credentials. While
 jobs or useful containers remain, the environment and disk lease remain owned
 by the same execution owner. The scheduler observes job state without starting

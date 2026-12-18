@@ -27,6 +27,11 @@ use streamed_text::StreamedText;
 
 const STOPPED: &str = "Conversation stopped.";
 const MAX_MESSAGE: usize = 5_000_000;
+/// Each history request costs a guest round trip on resume. Codex shortens each listed
+/// item to about 250 KB, so a page stays within about 25 MB; on a 1 GB rollout of
+/// 33,681 items the largest page was 7.7 MB. Codex frames have no size limit here: remeasure
+/// the largest page when upgrading Codex.
+const HISTORY_ITEM_PAGE: u32 = 100;
 const TEXT_IDLE_FLUSH: Duration = Duration::from_millis(250);
 /// How long Codex may take to answer one side question.
 const SIDE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -245,14 +250,22 @@ struct StartingItems {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct ChildTurns {
+    active: Option<String>,
+    seen: HashSet<String>,
+}
+
 struct Chat<'a> {
     session: &'a mut Session,
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
+    native: bool,
     thread: String,
     /// The model Codex reports for the thread, which a plan without one runs.
     thread_model: String,
     turn: String,
+    started_turns: HashSet<String>,
     completed: Option<Value>,
     last_message: String,
     seen: HashSet<String>,
@@ -265,6 +278,9 @@ struct Chat<'a> {
     subagents: HashMap<String, Value>,
     /// The subagent each spawned thread works for.
     children: HashMap<String, String>,
+    child_turns: HashMap<String, ChildTurns>,
+    child_activity_boundaries: HashSet<(String, String, String)>,
+    collaboration_boundaries: HashSet<(String, bool)>,
     /// The latest context usage shown, so unchanged reports are not repeated.
     context: Option<ContextUsage>,
     /// Whether Codex reported a completed compaction during this execution.
@@ -415,7 +431,20 @@ impl Chat<'_> {
     /// for or listing subagents only refreshes those statuses.
     async fn collaboration(&mut self, item: Value, kind: &str, parent: Option<&str>) -> Result<()> {
         let tool = text(&item, "tool");
-        let spawned = item["type"] == "collabAgentToolCall" && tool == "spawnAgent";
+        let tool_call = item["type"] == "collabAgentToolCall";
+        let id = text(&item, "id");
+        // The states attached to a tool item were observed when that item ran.
+        // Replaying them must not settle or reopen a later child turn.
+        if tool_call
+            && !id.is_empty()
+            && matches!(kind, "item.started" | "item.completed")
+            && !self
+                .collaboration_boundaries
+                .insert((id.to_owned(), kind == "item.completed"))
+        {
+            return Ok(());
+        }
+        let spawned = tool_call && tool == "spawnAgent";
         if spawned {
             // The spawned thread is known once the call completes; the call's ID names the
             // subagent throughout.
@@ -476,7 +505,19 @@ impl Chat<'_> {
                 return Ok(());
             }
 
-            let status = match text(&item, "kind") {
+            let activity = text(&item, "kind");
+            let id = text(&item, "id");
+            if !id.is_empty()
+                && matches!(activity, "started" | "completed" | "interrupted")
+                && !self.child_activity_boundaries.insert((
+                    thread.to_owned(),
+                    id.to_owned(),
+                    activity.to_owned(),
+                ))
+            {
+                return Ok(());
+            }
+            let status = match activity {
                 "completed" => "completed",
                 "interrupted" => "stopped",
                 _ => "in_progress",
@@ -484,12 +525,11 @@ impl Chat<'_> {
             let path = text(&item, "agentPath");
             if thread.is_empty() || self.children.contains_key(thread) {
                 return self
-                    .update_subagent(thread, |subagent| {
+                    .update_subagent(thread, activity == "started", |subagent| {
                         // An interaction can message an already finished agent without
                         // starting another turn; only a started activity reopens it.
-                        if text(&item, "kind") == "started"
-                            || (text(&item, "kind") != "interacted"
-                                && subagent["status"] == "in_progress")
+                        if activity == "started"
+                            || (activity != "interacted" && subagent["status"] == "in_progress")
                         {
                             subagent["status"] = status.into();
                         }
@@ -499,7 +539,7 @@ impl Chat<'_> {
                     })
                     .await;
             }
-            let id = text(&item, "id").to_owned();
+            let id = id.to_owned();
             let mut subagent = json!({
                 "id": id,
                 "type": "subagent",
@@ -523,11 +563,15 @@ impl Chat<'_> {
             .unwrap_or_default();
         for (thread, state) in &states {
             let status = subagent_status(text(state, "status"));
-            self.update_subagent(thread, |subagent| {
+            let started = kind == "item.completed" && matches!(tool, "resumeAgent" | "sendInput");
+            self.update_subagent(thread, started, |subagent| {
                 // Closing a finished subagent does not undo its completion.
                 let finished =
                     matches!(text(subagent, "status"), "completed" | "failed" | "stopped");
-                if !finished || status != "stopped" {
+                if !finished
+                    || (status == "in_progress" && started)
+                    || matches!(status, "completed" | "failed")
+                {
                     subagent["status"] = status.into();
                 }
                 if !text(state, "message").is_empty() {
@@ -550,26 +594,48 @@ impl Chat<'_> {
     async fn update_subagent(
         &mut self,
         thread: &str,
+        started: bool,
         change: impl FnOnce(&mut Value),
     ) -> Result<()> {
-        let Some(subagent) = self
-            .children
-            .get(thread)
-            .and_then(|id| self.subagents.get_mut(id))
-        else {
+        let Some(id) = self.children.get(thread).cloned() else {
+            return Ok(());
+        };
+        let Some(subagent) = self.subagents.get_mut(&id) else {
             return Ok(());
         };
         let before = subagent.clone();
         change(subagent);
-        if before["status"] != "in_progress" && subagent["status"] == "in_progress" {
+        let reopened = before["status"] != "in_progress" && subagent["status"] == "in_progress";
+        if reopened {
             subagent["result"] = "".into();
         }
         if *subagent == before {
             return Ok(());
         }
-        let subagent = subagent.clone();
+        let mut subagent = subagent.clone();
+        if reopened && started {
+            subagent["run_started"] = true.into();
+        }
+        if before["status"] == "in_progress" && subagent["status"] != "in_progress" {
+            self.settle_subagent_children(&id);
+        }
         self.emit(json!({ "type": "item.updated", "item": subagent }))
             .await
+    }
+
+    fn settle_subagent_children(&mut self, parent: &str) {
+        let mut settled = std::collections::HashSet::from([parent.to_owned()]);
+        let mut parents = vec![parent.to_owned()];
+        while let Some(parent) = parents.pop() {
+            for (id, child) in &mut self.subagents {
+                if text(child, "parent_id") == parent && settled.insert(id.clone()) {
+                    if child["status"] == "in_progress" {
+                        child["status"] = "stopped".into();
+                    }
+                    parents.push(id.clone());
+                }
+            }
+        }
     }
 
     /// Activity of a subagent's own thread, shown as its steps. Its messages never become the
@@ -636,18 +702,36 @@ impl Chat<'_> {
                     .await
             }
             "turn/started" | "turn/completed" => {
-                let status = if method == "turn/started" {
+                let thread = text(params, "threadId");
+                let turn = text(&params["turn"], "id");
+                if turn.is_empty() {
+                    return Ok(());
+                }
+                let lifecycle = self.child_turns.entry(thread.to_owned()).or_default();
+                let first = lifecycle.seen.insert(turn.to_owned());
+                let started = method == "turn/started";
+                let status = if started {
+                    if !first {
+                        return Ok(());
+                    }
+                    lifecycle.active = Some(turn.to_owned());
                     "in_progress"
                 } else {
+                    let current = lifecycle.active.as_deref();
+                    if current != Some(turn) && !(current.is_none() && first) {
+                        return Ok(());
+                    }
+                    lifecycle.active = None;
                     match text(&params["turn"], "status") {
                         "completed" => "completed",
                         "interrupted" => "stopped",
                         _ => "failed",
                     }
                 };
-                let thread = text(params, "threadId");
-                self.update_subagent(thread, |subagent| subagent["status"] = status.into())
-                    .await
+                self.update_subagent(thread, started, |subagent| {
+                    subagent["status"] = status.into();
+                })
+                .await
             }
             _ => Ok(()),
         }
@@ -746,8 +830,11 @@ impl Chat<'_> {
         match incoming.method.as_str() {
             "serverRequest/resolved" => {}
             "turn/started" => {
-                self.turn = text(&params["turn"], "id").to_owned();
-                self.emit(json!({ "type": "turn.started" })).await?;
+                let turn = text(&params["turn"], "id");
+                if !turn.is_empty() && self.started_turns.insert(turn.to_owned()) {
+                    self.turn = turn.to_owned();
+                    self.emit(json!({ "type": "turn.started" })).await?;
+                }
             }
             "item/started" | "item/completed" => {
                 if incoming.method == "item/completed" && params["item"]["type"] == "userMessage" {
@@ -791,7 +878,18 @@ impl Chat<'_> {
         loop {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => {
+                    // Codex can persist the user item and notify chat.delivered
+                    // before replying to turn/start. Finish only that already
+                    // recorded request. A rejection or missing reply cannot
+                    // authorize a pause. On acceptance wait() drains the queue.
+                    if self.native && method == "turn/start" && self.turn_recorded {
+                        return tokio::time::timeout(Duration::from_secs(1), &mut request)
+                            .await
+                            .map_err(|_| Error::conflict(STOPPED))?;
+                    }
+                    return Err(Error::conflict(STOPPED));
+                }
                 result = &mut request => return result,
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
@@ -906,9 +1004,10 @@ impl Chat<'_> {
         }
     }
 
-    // Read individual items, not full turns: one turn can contain megabytes of command
+    // Read item pages, not full turns: one turn can contain megabytes of command
     // output. Summary view omits steered user messages, whose client IDs are necessary to
-    // avoid delivering them twice after restart.
+    // avoid delivering them twice after restart. One item per request made every resume
+    // wait for thousands of guest round trips before the turn could start.
     async fn load_items(&mut self, turns: &mut Vec<Value>) -> Result<()> {
         let mut indices: HashMap<String, usize> = turns
             .iter()
@@ -921,7 +1020,7 @@ impl Chat<'_> {
         loop {
             let params = json!({
                 "threadId": self.thread,
-                "limit": 1,
+                "limit": HISTORY_ITEM_PAGE,
                 "sortDirection": "asc",
                 "cursor": cursor,
             });
@@ -997,6 +1096,10 @@ impl Chat<'_> {
         self.planning = plan["planning"] == true;
         let effort = self.effort(plan).await;
         let resume = plan["sessionId"].is_string();
+        let require_saved_input = plan["codexRequireSavedInput"] == true;
+        if require_saved_input && !resume {
+            return Err(Error::conflict("The paused Codex session is unavailable."));
+        }
         if compacting(plan) && !resume {
             return Err(Error::conflict(
                 "This conversation has no saved Codex session to compact.",
@@ -1011,21 +1114,35 @@ impl Chat<'_> {
         if paginated {
             chronological.reverse();
         }
+        // Open native steering only when this replacement accepts the input.
+        // Old history proves prior delivery but cannot establish admission.
+        let message_id = &plan["execution"]["messageId"];
+        let native_recovery = plan["backend"] == "native" && plan["execution"]["recovery"] == true;
         for turn in chronological {
             for item in turn["items"].as_array().into_iter().flatten() {
                 if item["type"] == "userMessage"
                     && let Some(id) = item["clientId"].as_str()
                 {
-                    self.acknowledge(id).await?;
+                    if native_recovery && message_id == id {
+                        if !id.starts_with(OPERATIONAL_ID) {
+                            self.proposal_request = Some(id.to_owned());
+                        }
+                    } else {
+                        self.acknowledge(id).await?;
+                    }
                 }
             }
         }
-        let message_id = &plan["execution"]["messageId"];
         let accepted = turns.iter().rev().find(|t| {
             t["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|i| i["clientId"] == *message_id))
         });
+        if require_saved_input && accepted.is_none() {
+            return Err(Error::conflict(
+                "The saved Codex session does not confirm the paused input. Check its partial output and send a new message to continue.",
+            ));
+        }
         let previous = if accepted.is_some() && plan["execution"]["recovery"] == true {
             if paginated {
                 turns.first()
@@ -1036,8 +1153,10 @@ impl Chat<'_> {
             accepted
         };
         if let Some(previous) = previous {
-            self.acknowledge(text(&plan["execution"], "messageId"))
-                .await?;
+            if !native_recovery || previous["status"] == "completed" {
+                self.acknowledge(text(&plan["execution"], "messageId"))
+                    .await?;
+            }
             if previous["status"] == "completed" {
                 // Native history can place the initial request block after its first
                 // output. Subsequent user blocks change only the items that follow them.
@@ -1139,8 +1258,14 @@ impl Chat<'_> {
         let started = self.request("turn/start", params).await?;
         self.turn = text(&started["turn"], "id").to_owned();
         let starting = self.starting_items.take();
+        // Admission of a continuation is not another user request. A
+        // clarification later in the saved history still owns the proposal.
+        let prior_request = self.proposal_request.clone();
         self.acknowledge(text(&plan["execution"], "messageId"))
             .await?;
+        if continuing && plan["backend"] == "native" && prior_request.is_some() {
+            self.proposal_request = prior_request;
+        }
         // The durable initial request must precede proposals that the server sent
         // before its acceptance reply. Rejected starts never flush these items.
         if let Some(starting) = starting {
@@ -1413,7 +1538,28 @@ impl Chat<'_> {
         while self.completed.is_none() {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => {
+                    // A queued terminal notification wins over interruption.
+                    // Never certify a closed or still backlogged RPC stream.
+                    // Include notifications arriving while we process the
+                    // first batch, bounded by one full channel of work.
+                    for _ in 0..self.session.incoming.max_capacity() {
+                        let Ok(incoming) = self.session.incoming.try_recv() else { break };
+                        self.incoming(incoming).await?;
+                        if self.completed.is_some() {
+                            break;
+                        }
+                    }
+                    if self.completed.is_some() {
+                        break;
+                    }
+                    if self.session.incoming.is_closed() || !self.session.incoming.is_empty()
+                        || self.session.rpc.is_closed()
+                    {
+                        return Err(Error::conflict(STOPPED));
+                    }
+                    return Err(crate::coding_agent::stopped(409, STOPPED));
+                }
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
                 }
@@ -1603,6 +1749,7 @@ async fn run_session(
     if let Some(auth) = &mut auth
         && let Err(error) = auth.login(session).await
     {
+        let error = session.classify_native_disk_failure(error, &cancel).await;
         if let Some(failure) = crate::run_retry::startup_failure(&error) {
             let _ = events.send(failure).await;
         }
@@ -1613,9 +1760,11 @@ async fn run_session(
         session,
         events,
         cancel,
+        native: plan["backend"] == "native",
         thread: String::new(),
         thread_model: String::new(),
         turn: String::new(),
+        started_turns: HashSet::new(),
         completed: None,
         last_message: String::new(),
         seen: HashSet::new(),
@@ -1625,6 +1774,9 @@ async fn run_session(
         pending_text: None,
         subagents: HashMap::new(),
         children: HashMap::new(),
+        child_turns: HashMap::new(),
+        child_activity_boundaries: HashSet::new(),
+        collaboration_boundaries: HashSet::new(),
         context: None,
         compacted: false,
         planning: false,
@@ -1645,14 +1797,20 @@ async fn run_session(
     {
         result = Err(error);
     }
-    if let Err(error) = &result
-        && !chat.turn_submitted
-        && let Some(failure) = crate::run_retry::startup_failure(error)
-    {
-        chat.emit(failure).await?;
+    if let Err(error) = result {
+        let error = chat
+            .session
+            .classify_native_disk_failure(error, &chat.cancel)
+            .await;
+        if !chat.turn_submitted
+            && let Some(failure) = crate::run_retry::startup_failure(&error)
+        {
+            chat.emit(failure).await?;
+        }
+        return Err(error);
     }
-    if result.is_ok() && reusable {
-        result = chat.release().await;
+    if reusable {
+        chat.release().await?;
     }
-    result
+    Ok(())
 }

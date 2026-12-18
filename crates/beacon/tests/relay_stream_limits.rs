@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -90,23 +92,16 @@ async fn a_slow_reader_backpressures_only_its_subscription_and_drop_cancels_it()
     let response = relay
         .get("/fixture/fast/stream")
         .timeout(Duration::from_secs(3))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     // HTTP/TCP buffers may accept several chunks. Once they fill, the actual
     // installation body must stop being polled; memory cannot grow with time.
     wait_for_backpressure(&polls).await;
-    assert_eq!(
-        relay
-            .get("/chats")
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    relay
+        .get("/chats")
+        .timeout(Duration::from_secs(1))
+        .expect_status(StatusCode::OK)
+        .await;
     drop(response);
     tokio::time::timeout(Duration::from_secs(1), async {
         while !dropped.load(Ordering::SeqCst) {
@@ -136,24 +131,21 @@ async fn a_failed_stream_and_a_panicking_request_leave_other_streams_and_request
         )
         .route("/api/fixture/panic", get(panicking_handler));
     let relay = RelayedInstallation::new(routes).await;
-    let mut healthy = relay.get("/chats/stream").send().await.unwrap();
+    let mut healthy = relay.get("/chats/stream").response().await;
     healthy.chunk().await.unwrap().unwrap();
-    let mut broken = relay.get("/fixture/broken/stream").send().await.unwrap();
+    let mut broken = relay.get("/fixture/broken/stream").response().await;
     assert_eq!(broken.status(), StatusCode::OK);
     tokio::time::timeout(Duration::from_secs(1), async {
         while let Ok(Some(_)) = broken.chunk().await {}
     })
     .await
     .expect("failed streams must close independently");
-    assert_eq!(
-        relay.get("/fixture/panic").send().await.unwrap().status(),
-        StatusCode::BAD_GATEWAY
-    );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
-    let response = relay
+    relay
+        .get("/fixture/panic")
+        .expect_status(StatusCode::BAD_GATEWAY)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
+    relay
         .app
         .client
         .post(format!("{}/chats", relay.base))
@@ -161,10 +153,8 @@ async fn a_failed_stream_and_a_panicking_request_leave_other_streams_and_request
         .header("origin", &relay.app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert!(
         tokio::time::timeout(Duration::from_secs(1), healthy.chunk())
             .await
@@ -196,7 +186,7 @@ async fn empty_body_chunks_do_not_consume_the_next_stream_credit() {
         }),
     );
     let relay = RelayedInstallation::new(routes).await;
-    let mut stream = relay.get("/fixture/empty/stream").send().await.unwrap();
+    let mut stream = relay.get("/fixture/empty/stream").response().await;
     assert_eq!(stream.status(), StatusCode::OK);
     let chunk = tokio::time::timeout(Duration::from_secs(1), stream.chunk())
         .await
@@ -229,7 +219,7 @@ async fn finite_response_headers_do_not_extend_the_request_deadline_or_hold_its_
     }
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if relay.get("/chats").send().await.unwrap().status() == StatusCode::OK {
+            if relay.get("/chats").response_status().await == StatusCode::OK {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -245,8 +235,10 @@ async fn revocation_cancels_a_backpressured_subscription_without_waiting_for_the
     let polls = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicBool::new(false));
     let relay = RelayedInstallation::new(fast_subscription(&polls, &dropped)).await;
-    let stalled = relay.get("/fixture/fast/stream").send().await.unwrap();
-    assert_eq!(stalled.status(), StatusCode::OK);
+    let stalled = relay
+        .get("/fixture/fast/stream")
+        .expect_status(StatusCode::OK)
+        .await;
     wait_for_backpressure(&polls).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let account = relay.session["account"]["id"].as_str().unwrap();
@@ -269,20 +261,15 @@ async fn revocation_cancels_a_backpressured_subscription_without_waiting_for_the
             .client
             .get(format!("{}/chats/stream", relay.base))
             .header("cookie", &cookies[index / 8])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         healthy.push(response);
     }
-    assert_eq!(
-        relay.get("/chats/stream").send().await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay
+        .get("/chats/stream")
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     drop(healthy);
     drop(stalled);
     relay.close().await;
@@ -300,9 +287,8 @@ async fn repeated_browser_cancellations_release_all_stream_capacity() {
                 .client
                 .get(format!("{}/chats/stream", relay.base))
                 .header("cookie", &cookies[index / 8])
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             assert_eq!(
                 response.status(),
                 StatusCode::OK,
@@ -310,23 +296,18 @@ async fn repeated_browser_cancellations_release_all_stream_capacity() {
             );
             streams.push(response);
         }
-        assert_eq!(
-            relay.get("/chats/stream").send().await.unwrap().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        relay
+            .get("/chats/stream")
+            .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+            .await;
         drop(streams);
         // A finite round trip lets cancellation reach the real installation,
         // while proving that a burst of stream closures preserves API traffic.
-        assert_eq!(
-            relay
-                .get("/chats")
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        relay
+            .get("/chats")
+            .timeout(Duration::from_secs(2))
+            .expect_status(StatusCode::OK)
+            .await;
     }
     relay.close().await;
 }

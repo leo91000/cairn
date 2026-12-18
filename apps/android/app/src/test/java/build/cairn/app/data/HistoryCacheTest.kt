@@ -18,7 +18,8 @@ import org.robolectric.annotation.Config
 class HistoryCacheTest {
     @get:Rule val directory = TemporaryFolder()
 
-    private fun cache() = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
+    private fun cache(root: File = directory.root) =
+        HistoryCache(root, { _, bytes -> bytes }, { _, bytes -> bytes })
 
     private fun record() =
         CachedHistory(
@@ -26,7 +27,7 @@ class HistoryCacheTest {
             "v2:r:1",
             LiveState(),
             listOf(
-                RunEvent(
+                ChatEvent(
                     id = 2,
                     createdAt = 1,
                     type = "item.completed",
@@ -36,63 +37,44 @@ class HistoryCacheTest {
         )
 
     @Test
-    fun `run logs of the session go while conversations, the list and other sessions stay`() =
-        runBlocking {
-            val run = Run(id = "r", status = "succeeded", taskId = "")
-            val cache = cache()
-            val conversation = cache.key("origin", "session", "/chats/c/stream")
-            val list = cache.key("origin", "session", "/chats/stream")
-            val log = cache.key("origin", "session", "/runs/r/stream")
-            val retained = cache.key("origin", "session", "/runs/s/stream")
-            val other = cache.key("origin", "other", "/runs/r/stream")
-            cache.save(
-                conversation,
-                record().copy(state = LiveState(run = run, chat = Chat(id = "c"))),
-                true,
-            )
-            cache.save(list, record().copy(state = LiveState(chats = listOf(Chat(id = "c")))), true)
-            cache.save(log, record().copy(state = LiveState(run = run)), true)
-            cache.save(other, record().copy(state = LiveState(run = run)), true)
-            cache.save(retained, record().copy(state = LiveState(run = run)), false)
-            cache.removeRunLogs("origin", "session")
-            assertNull(cache.read(retained))
-            val reopened = cache()
-            assertNull(reopened.read(log))
-            assertNotNull(reopened.read(conversation))
-            assertNotNull(reopened.read(list))
-            assertNotNull(reopened.read(other))
-        }
-
-    @Test
-    fun `run logs saved before they were named apart go once`() = runBlocking {
-        val run = Run(id = "r", status = "succeeded", taskId = "")
+    fun `previous cached shapes are discarded for conversation details and lists`() = runBlocking {
         val cache = cache()
-        // Saved under a bare digest, as before run logs were named apart.
-        cache.save("legacy", record().copy(state = LiveState(run = run)), true)
-        cache.save(
-            "conversation",
-            record().copy(state = LiveState(run = run, chat = Chat(id = "c"))),
-            true,
-        )
-        cache().removeRunLogs("origin", "session")
-        val reopened = cache()
-        assertNull(reopened.read("legacy"))
-        assertNotNull(reopened.read("conversation"))
-        // Later removals only drop files by name.
-        reopened.save("legacy", record().copy(state = LiveState(run = run)), true)
-        reopened.removeRunLogs("origin", "session")
-        assertNotNull(cache().read("legacy"))
+        val expiredChat = Chat(id = "c")
+        val execution = ConversationExecution(chatId = "c", status = "succeeded")
+        val states =
+            mapOf(
+                "/chats/c/stream" to LiveState(chat = expiredChat, execution = execution),
+                "/chats/stream" to LiveState(chats = listOf(expiredChat)),
+            )
+        for ((path, state) in states) {
+            val oldShape =
+                wireJson
+                    .encodeToString(record().copy(version = SAVED_HISTORY_SHAPE - 1, state = state))
+                    .replace("\"execution\":", "\"run\":")
+            val key = cache.key("origin", "session", path)
+            val file = File(directory.root, key)
+            file.writeText(oldShape)
+            assertNull(cache.read(key))
+            assertFalse(file.exists())
+        }
     }
 
     @Test
-    fun `a cleared cache never reads its files again to find older run logs`() = runBlocking {
-        val run = Run(id = "r", status = "succeeded", taskId = "")
-        val cache = cache()
-        cache.clear()
-        // Only a file from before the clear could be an unnamed run log; this one is not read.
-        cache.save("unnamed", record().copy(state = LiveState(run = run)), true)
-        cache.removeRunLogs("origin", "session")
-        assertNotNull(cache().read("unnamed"))
+    fun `copies saved with whole events before summarized activity are rejected`() = runBlocking {
+        assertEquals(5, SAVED_HISTORY_SHAPE)
+        for (oldVersion in listOf(3, SAVED_HISTORY_SHAPE - 1)) {
+            val previous = record().copy(version = oldVersion)
+            val key = cache().key("origin", "session", "/chats/c/stream")
+            val file = File(directory.root, key)
+            file.writeText(wireJson.encodeToString(previous))
+            assertNull(cache().read(key))
+            assertFalse(file.exists())
+        }
+
+        // The current format reads back.
+        val key = cache().key("origin", "session", "/chats/c/stream")
+        cache().save(key, record(), true)
+        assertEquals(SAVED_HISTORY_SHAPE, cache().read(key)?.version)
     }
 
     @Test
@@ -109,13 +91,21 @@ class HistoryCacheTest {
     }
 
     @Test
-    fun `a saved conversation stores its chat run once and reads it back`() = runBlocking {
-        val run = Run(id = "r", status = "succeeded", taskId = "")
-        val saved = record().copy(state = LiveState(run = run, chat = Chat(id = "c", run = run)))
-        cache().save("run", saved, true)
-        val file = directory.root.listFiles()!!.single { it.name == "run" }
-        assertEquals(1, Regex("\"id\":\"r\"").findAll(file.readText()).count())
-        assertEquals(run, cache().read("run")!!.state.chat?.run)
+    fun `a saved conversation stores its chat execution once and reads it back`() = runBlocking {
+        val execution = ConversationExecution(chatId = "c", status = "succeeded")
+        val saved =
+            record()
+                .copy(
+                    state =
+                        LiveState(
+                            execution = execution,
+                            chat = Chat(id = "c", execution = execution),
+                        )
+                )
+        cache().save("execution", saved, true)
+        val file = directory.root.listFiles()!!.single { it.name == "execution" }
+        assertEquals(1, Regex("\"chatId\":\"c\"").findAll(file.readText()).count())
+        assertEquals(execution, cache().read("execution")!!.state.chat?.execution)
     }
 
     @Test
@@ -137,7 +127,7 @@ class HistoryCacheTest {
                 .copy(
                     events =
                         listOf(
-                            RunEvent(
+                            ChatEvent(
                                 id = 2,
                                 createdAt = 1,
                                 type = "output",
@@ -167,7 +157,7 @@ class HistoryCacheTest {
         runBlocking {
             val events =
                 (1L..1250L).map {
-                    RunEvent(
+                    ChatEvent(
                         id = it,
                         createdAt = it,
                         type = "chat.user",
@@ -197,7 +187,7 @@ class HistoryCacheTest {
         runBlocking {
             val events =
                 (1L..4L).map {
-                    RunEvent(
+                    ChatEvent(
                         id = it,
                         createdAt = it,
                         type = "output",
@@ -227,12 +217,12 @@ class HistoryCacheTest {
     fun `timeline cards and source events are trimmed together to a bounded suffix`() =
         runBlocking {
             val events =
-                (1L..4L).map { RunEvent(id = it, createdAt = it, type = "output", text = "") }
+                (1L..4L).map { ChatEvent(id = it, createdAt = it, type = "output", text = "") }
             val cards =
                 (1L..4L).map {
                     TimelineCard(
                         id = "reply:$it",
-                        runId = "r",
+                        chatId = "c",
                         position = if (it == 4L) 1 else it,
                         source = it,
                         revision = it,
@@ -273,12 +263,12 @@ class HistoryCacheTest {
     fun `an older active background wait survives suffix trimming`() = runBlocking {
         val events =
             (1L..4L).map {
-                RunEvent(id = it, createdAt = it, type = "output", text = "x".repeat(1200 * 1024))
+                ChatEvent(id = it, createdAt = it, type = "output", text = "x".repeat(1200 * 1024))
             }
         val wait =
             TimelineCard(
                 id = "wait:1",
-                runId = "r",
+                chatId = "c",
                 position = 1,
                 source = 1,
                 revision = 1,
@@ -346,7 +336,7 @@ class HistoryCacheTest {
                 .copy(
                     events =
                         listOf(
-                            RunEvent(
+                            ChatEvent(
                                 id = 2,
                                 createdAt = 1,
                                 type = "item.completed",
@@ -363,5 +353,53 @@ class HistoryCacheTest {
         assertTrue(directory.root.listFiles()!!.size <= 60)
         assertNull(cache.read("key0"))
         assertNotNull(cache.read("key61"))
+    }
+
+    @Test
+    fun `disk eviction breaks timestamp ties by successful write order`() = runBlocking {
+        val sameTime = System.currentTimeMillis() / 1000 * 1000
+        val root =
+            object : File(directory.root.path) {
+                override fun listFiles(): Array<File> {
+                    val files = super.listFiles()!!
+                    files.forEach { assertTrue(it.setLastModified(sameTime)) }
+                    assertEquals(1, files.map { it.lastModified() }.distinct().size)
+                    return files.sortedBy { it.name }.toTypedArray()
+                }
+            }
+        val cache = cache(root)
+
+        val keys = (0..60).map { "key-${it.toString().padStart(2, '0')}" }
+        for (key in keys.take(60)) cache.save(key, record(), force = true)
+        cache.save(keys[0], record(), force = true)
+        assertNotNull(cache.read(keys[1]))
+        cache.save(keys[60], record(), force = true)
+
+        val reopened = cache()
+        assertNull(reopened.read(keys[1]))
+        assertNotNull(reopened.read(keys[0]))
+        assertNotNull(reopened.read(keys[60]))
+        assertEquals(60, directory.root.listFiles()!!.size)
+    }
+
+    @Test
+    fun `disk eviction preserves timestamp priority across cache instances`() = runBlocking {
+        val previous = cache()
+        val time = System.currentTimeMillis() / 1000 * 1000 - 10_000
+        repeat(59) {
+            val key = "previous-$it"
+            previous.save(key, record(), force = true)
+            assertTrue(directory.root.resolve(key).setLastModified(time))
+        }
+
+        val cache = cache()
+        cache.save("older", record(), force = true)
+        assertTrue(directory.root.resolve("older").setLastModified(time - 10_000))
+        cache.save("newest", record(), force = true)
+
+        val reopened = cache()
+        assertNull(reopened.read("older"))
+        assertNotNull(reopened.read("newest"))
+        repeat(59) { assertNotNull(reopened.read("previous-$it")) }
     }
 }

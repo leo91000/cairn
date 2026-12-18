@@ -216,7 +216,7 @@ impl Fixture {
                 Some(_) => "other_public_error",
             };
             let queued = db.0.query_row(
-                "SELECT COUNT(*) FROM runs WHERE status='queued' AND provider='codex'",
+                "SELECT COUNT(*) FROM conversation_executions WHERE status='queued' AND provider='codex'",
                 [],
                 |row| row.get::<_, i64>(0),
             )?;
@@ -836,7 +836,7 @@ async fn queued_conversation_interrupts_portrait_and_gets_the_single_account_slo
     let (_, reply) = f.next().await;
     f.s.store
         .transaction(|db| {
-            db.add_run_fixture(&foreground_run(), None)?;
+            db.add_run_fixture(&foreground_run())?;
             Ok(())
         })
         .await
@@ -867,7 +867,7 @@ async fn foreground_queue_and_deployment_prevent_starting_a_portrait() {
         } else {
             f.s.store
                 .transaction(|db| {
-                    db.add_run_fixture(&foreground_run(), None)?;
+                    db.add_run_fixture(&foreground_run())?;
                     Ok(())
                 })
                 .await
@@ -911,12 +911,12 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
         let caller = crate::installation_mcp::authorize(&f.s, &bearer)
             .await
             .unwrap();
-        let source = text(&caller, "id").to_owned();
+        let source = text(&caller, "chatId").to_owned();
         let chat =
             f.s.store
                 .read({
                     let source = source.clone();
-                    move |db| db.conversation_for_run(&source)
+                    move |db| db.conversation(&source)
                 })
                 .await
                 .unwrap()
@@ -945,10 +945,7 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
         f.s.store
             .change_run(
                 &source,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(RunStatus::Succeeded),
             )
             .await
             .unwrap();
@@ -961,7 +958,7 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
                     .await;
             }
             "delete" => {
-                f.s.chat_trash_live(
+                f.s.chat_delete_live(
                     &chat.requested_by.unwrap().chat_id,
                     true,
                     crate::authorization::Authorization::default(),
@@ -1021,10 +1018,10 @@ async fn revoked_portrait_waiting_for_a_slot_consumes_no_provider_quota() {
     let caller = crate::installation_mcp::authorize(&f.s, &bearer)
         .await
         .unwrap();
-    let source = text(&caller, "id").to_owned();
+    let source = text(&caller, "chatId").to_owned();
     let chat =
         f.s.store
-            .read(move |db| db.conversation_for_run(&source))
+            .read(move |db| db.conversation(&source))
             .await
             .unwrap()
             .unwrap();
@@ -1093,16 +1090,13 @@ async fn automatic_creation_portrait_keeps_its_initiating_ceiling_after_the_requ
         let (_, reply) = f.next().await;
         f.s.store
             .change_run(
-                text(&caller, "id"),
-                crate::runs::RunChanges {
-                    status: Some(crate::run_status::RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                text(&caller, "chatId"),
+                crate::runs::RunChanges::status(crate::run_status::RunStatus::Succeeded),
             )
             .await
             .unwrap();
         f.s.mcps
-            .revoke_run(&f.s, text(&caller, "id"))
+            .revoke_run(&f.s, text(&caller, "chatId"))
             .await
             .unwrap();
         if revoked {

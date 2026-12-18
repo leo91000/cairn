@@ -120,6 +120,11 @@ pub(crate) fn instantiate(
         substitute(&mut rule, values).map_err(|message| format!("Rule {number}: {message}"))?;
         let definition: HookRuleDefinition = serde_json::from_value(rule)
             .map_err(|error| format!("Rule {number} is not a valid hook rule: {error}"))?;
+        if definition.code.is_some() {
+            return Err(format!(
+                "Rule {number}: templates must supply steps, not JavaScript."
+            ));
+        }
         if let HookRuleTrigger::Plugin { hook, .. } = &definition.trigger
             && manifest.hook(hook).is_none()
         {

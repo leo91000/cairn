@@ -1,9 +1,6 @@
 <script setup lang="ts">
-import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
-import type { HookRuleDefinition } from '../../../../packages/contracts/generated/typescript/HookRuleDefinition'
 import type { HookRuleTriggering } from '../../../../packages/contracts/generated/typescript/HookRuleTriggering'
 import {
-  computed,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -15,17 +12,11 @@ import { api } from '../api'
 import { relativeTime, statusTitles, statusTone } from '../hook-rules'
 import { ChevronDown, ChevronRight, Lock } from '../icons'
 import Icon from './Icon.vue'
-import RuleFlow from './RuleFlow.vue'
 
 // Every member sees each triggering's state; its event and actions show only to those
 // the installation allows.
 const props = defineProps<{
   ruleId: string
-  // The current version's tree, shown with the steps that ran when the triggering kept it.
-  version: number
-  definition: HookRuleDefinition
-  catalog: HookRuleCatalog | null
-  agentName: (id: string) => string
 }>()
 
 const triggerings = ref<HookRuleTriggering[]>([])
@@ -100,11 +91,6 @@ async function toggle(triggering: HookRuleTriggering) {
   await loadDetail(triggering.id)
 }
 
-const ran = computed(() => Object.fromEntries((detail.value?.steps ?? []).map(step => [step.nodeId, step.status])))
-const migratedConversation = computed(() => {
-  const event = detail.value?.event
-  return event?.hook === 'clock' && event.instanceId == null ? event.payload?.migratedConversation : null
-})
 const tones: Record<string, string> = {
   success: 'bg-success',
   danger: 'bg-coral',
@@ -182,21 +168,6 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
             <Icon :name="Lock" :size="15" />Its event and actions are visible to the rule’s creator, the owner and the members who can use its execution agent.
           </p>
           <template v-else>
-            <RuleFlow
-              v-if="!migratedConversation && detail.version === version"
-              :nodes="definition.steps"
-              container="/steps"
-              :catalog="catalog"
-              :agent-name="agentName"
-              :ran="ran"
-            />
-            <RouterLink
-              v-if="migratedConversation?.slug"
-              :to="`/chats/${encodeURIComponent(migratedConversation.slug)}`"
-              class="text-sm font-semibold text-accent hover:underline"
-            >
-              Open conversation · {{ migratedConversation.title }}
-            </RouterLink>
             <section v-for="(step, index) in detail.steps ?? []" :key="`${step.nodeId}:${index}`" class="rounded-xl border border-line bg-surface p-3">
               <p class="m-0! flex items-center gap-2 text-sm font-semibold">
                 <span class="size-2 rounded-full" :class="step.status === 'completed' ? 'bg-success' : step.status === 'failed' ? 'bg-coral' : 'bg-accent'" />
@@ -227,7 +198,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
             </section>
             <details v-if="detail.event">
               <summary class="cursor-pointer text-xs font-semibold text-muted">
-                {{ migratedConversation ? 'Original execution' : `Event · ${detail.event.hook}` }} · {{ new Date(detail.event.receivedAt).toLocaleString() }}
+                {{ `Event · ${detail.event.hook}` }} · {{ new Date(detail.event.receivedAt).toLocaleString() }}
               </summary>
               <pre class="mt-1 max-h-72 overflow-auto rounded-lg bg-canvas p-2.5 text-2xs">{{ pretty(detail.event.payload) }}</pre>
             </details>

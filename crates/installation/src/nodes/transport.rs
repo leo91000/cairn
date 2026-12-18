@@ -24,6 +24,7 @@ const FRAME_BYTES: usize = 65536;
 const MAX_CALLS_PER_NODE: usize = 64;
 const MAX_REQUEST_BYTES: usize = 2_000_000;
 const NODE_TRANSPORT_UNAVAILABLE: &str = "node_transport_unavailable";
+pub(crate) const NODE_REVOKED: &str = "node_revoked";
 pub(crate) const NODE_TRANSPORT_UNAVAILABLE_HEADER: &str = "x-cairn-node-transport-unavailable";
 pub(crate) const RELAY_CONTROLLER_UNAVAILABLE: &[u8] = b"VM controller unavailable";
 
@@ -341,16 +342,26 @@ fn head_timeout(method: &str, path: &str, native: bool) -> Duration {
 }
 
 pub async fn authenticate(s: &Service, headers: &axum::http::HeaderMap) -> Result<String> {
+    let token_key = node_token_key(headers)?;
+    s.store
+        .read(move |db| authenticate_in(db, &token_key))
+        .await
+}
+
+pub(super) fn node_token_key(headers: &axum::http::HeaderMap) -> Result<String> {
     let credential = super::bearer(headers)
         .filter(|v| v.len() == 43)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
-    let node = s
-        .store
-        .kv(&format!("node-token:{}", crate::auth::digest(credential)))
-        .await?
+    Ok(format!("node-token:{}", crate::auth::digest(credential)))
+}
+
+pub(super) fn authenticate_in(db: &crate::store::Db<'_>, token_key: &str) -> Result<String> {
+    let node = db
+        .kv(token_key)?
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
-    if s.node_boundary(&node).await?["revoked"] == true {
+    let record = crate::error::required(db.node_boundary(&node)?, "Node not found.")?;
+    if record["revoked"] == true {
         return Err(Error::unauthorized("Node revoked."));
     }
     Ok(node)
@@ -374,7 +385,7 @@ pub async fn proxy(State(app): State<App>, request: Request) -> Result<Response>
     crate::validation::uuid(node)?;
     let record = s.node_boundary(node).await?;
     if record["revoked"] == true {
-        return Err(Error::conflict("Node revoked."));
+        return Err(Error::coded(409, NODE_REVOKED, "Node revoked."));
     }
     let (node, path, method) = (
         node.to_owned(),

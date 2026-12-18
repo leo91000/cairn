@@ -5,12 +5,12 @@ import addFormats from 'ajv-formats'
 import { createApp, h, shallowRef } from 'vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import ChatQuestions from '../../apps/web/src/components/ChatQuestions.vue'
-import questionSchema from '../../packages/contracts/generated/ChatQuestion.json'
+import { contractSchema } from '../../packages/contracts/schema'
 import '../../apps/web/src/styles/index.css'
 
 const ajv = new Ajv({ strict: false, useDefaults: true })
 addFormats(ajv)
-const validate = ajv.compile<ChatQuestion>(questionSchema)
+const validate = ajv.compile<ChatQuestion>(contractSchema('ChatQuestion'))
 const questions = shallowRef<ChatQuestion[]>([])
 const history = shallowRef<TimelineEntry[]>([])
 const readOnly = shallowRef(false)
@@ -27,7 +27,7 @@ window.questionnaireHistory = (text: string) => {
   // The server's card for the person's answer, as the conversation receives it.
   history.value = [{
     id: 'user:1',
-    runId: 'run',
+    chatId: 'chat',
     position: 1,
     revision: 1,
     source: 1,
@@ -49,7 +49,6 @@ window.questionnaireRaw = (fields: unknown) => {
   questions.value = [{
     id: 'question',
     chatId: 'chat',
-    runId: 'run',
     blocking: false,
     status: 'pending',
     source: 'cairn',
@@ -62,7 +61,6 @@ window.questionnaire = (fields: unknown) => {
   const value = {
     id: 'question',
     chatId: 'chat',
-    runId: 'run',
     blocking: false,
     status: 'pending',
     source: 'cairn',

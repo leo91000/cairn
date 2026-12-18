@@ -1,9 +1,10 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { workingStep } from '../src/signal'
 import {
   currentSubagents,
+  indexDelegatedChats,
   subagentState,
   subagentSummary,
   subagentTeams,
@@ -13,10 +14,10 @@ import { fixtureEntries } from './timeline-fixture'
 
 let serial = 0
 
-function event(type: string, payload: Record<string, unknown>, createdAt = ++serial * 1000): RunEvent {
+function event(type: string, payload: Record<string, unknown>, createdAt = ++serial * 1000): ChatEvent {
   return {
     id: ++serial,
-    runId: 'run',
+    chatId: 'chat',
     createdAt,
     type,
     text: '',
@@ -88,7 +89,7 @@ describe('subagents', () => {
     })
   })
 
-  it('folds early lifecycle activity into its spawn without losing metadata or steps', () => {
+  it('folds early lifecycle activity into its spawn without losing metadata or its latest step', () => {
     const entries = fixtureEntries([
       subagent('item.started', 'spawn'),
       item('item.started', {
@@ -112,7 +113,9 @@ describe('subagents', () => {
     expect(team.kind === 'team' && team.agents).toHaveLength(1)
     const agent = team.kind === 'team' ? team.agents[0]! : undefined
     expect(agent?.subagent).toMatchObject({ prompt: 'Prompt for spawn', result: 'Done', type: 'Explore' })
-    expect(agent?.subagent?.steps.map(step => step.command)).toEqual(['pwd'])
+    expect(agent?.subagent?.latestStep?.command).toBe('pwd')
+    // Its steps are read under its own ID and the one it replaced.
+    expect(agent?.subagent).toMatchObject({ chatId: 'chat', itemIds: ['spawn', 'early'] })
   })
 
   it('keeps child step identities stable across parent turns and separate between siblings', () => {
@@ -144,9 +147,9 @@ describe('subagents', () => {
       }),
     ], true)
     const team = entries[0]!
-    expect(team.kind === 'team' && team.agents.map(agent => agent.subagent?.steps.map(step => [step.command, step.status]))).toEqual([
-      [['pwd', 'done']],
-      [['ls', 'done']],
+    expect(team.kind === 'team' && team.agents.map(agent => [agent.subagent?.latestStep?.command, agent.subagent?.latestStep?.status])).toEqual([
+      ['pwd', 'done'],
+      ['ls', 'done'],
     ])
   })
 
@@ -161,12 +164,12 @@ describe('subagents', () => {
         status: 'in_progress',
       }),
       event('turn.failed', { type: 'turn.failed' }),
-      { ...event('turn.started', { type: 'turn.started' }), runId: 'next-run' },
-      { ...subagent('item.started', 'Previous'), runId: 'next-run' },
+      { ...event('turn.started', { type: 'turn.started' }), chatId: 'next-chat' },
+      { ...subagent('item.started', 'Previous'), chatId: 'next-chat' },
     ], true)
     const agents = entries.flatMap(entry => entry.kind === 'team' ? entry.agents : [])
     expect(agents.map(agent => agent.subagent?.state)).toEqual(['stopped', 'running'])
-    expect(agents[0]?.subagent?.steps[0]).toMatchObject({ status: 'info', statusLabel: 'Stopped' })
+    expect(agents[0]?.subagent?.latestStep).toMatchObject({ status: 'info', statusLabel: 'Stopped' })
   })
 
   it('groups subagents started together and keeps their steps and messages out of the reply', () => {
@@ -211,7 +214,9 @@ describe('subagents', () => {
       activity: 'Reading webhook.rs',
       message: 'Found three handlers.',
     })
-    expect(webhooks!.subagent!.steps.map(step => [step.kind, step.command])).toEqual([['search', 'rg -n webhook']])
+    // The conversation keeps only a subagent's latest step: its steps load when it is opened.
+    expect(webhooks!.subagent!.latestStep).toMatchObject({ kind: 'search', command: 'rg -n webhook' })
+    expect(subagentSummary(webhooks!, true)).toBe('Reading webhook.rs')
     expect(tests!.subagent).toMatchObject({ result: 'All billing tests pass.', tokens: 1510 })
     expect(tests!.durationMs).toBe(4200)
     expect(entries.filter(entry => entry.kind === 'message').map(entry => entry.text)).not.toContain('Found three handlers.')
@@ -315,7 +320,7 @@ describe('subagents', () => {
     expect(earlier[0]?.kind === 'team' && subagentSummary(earlier[0].agents[0]!, false)).toBe('Findings')
   })
 
-  it('keeps earlier workers and nested children reachable after another user message', () => {
+  it('keeps earlier workers reachable after another user message, nested ones once their parent is opened', () => {
     const entries = fixtureEntries([
       user('First'),
       subagent('item.started', 'Earlier'),
@@ -324,10 +329,9 @@ describe('subagents', () => {
       user('Keep going'),
       subagent('item.started', 'New'),
     ], true)
-    expect(currentSubagents(entries).map(agent => agent.title)).toEqual(['Earlier', 'Nested', 'New'])
+    expect(currentSubagents(entries).map(agent => agent.title)).toEqual(['Earlier', 'New'])
     expect(subagentTeams(entries).map(team => team.map(agent => agent.title))).toEqual([
       ['Earlier', 'Done'],
-      ['Nested'],
       ['New'],
     ])
   })
@@ -363,21 +367,19 @@ describe('delegated tasks', () => {
   })
   const view = (id: string, values: Partial<ChatView> = {}): ChatView => ({
     questions: [],
-    run: null,
+    execution: null,
     messages: [],
     slug: '',
     revision: '',
     lifecycle: 'active',
     personParticipated: false,
-    sessionRestartRequested: false,
-    canRequestNewSession: false,
     unread: false,
+    environmentExpired: false,
 
     id,
     title: id,
     agentId: 'main',
     projectId: null,
-    runId: 'child-run',
     paused: false,
     createdAt: 1,
     updatedAt: 1,
@@ -410,8 +412,8 @@ describe('delegated tasks', () => {
     }
 
     expect(state(view('a'))).toEqual(['running', 'Working'])
-    expect(state(view('a', { runId: null, status: 'queued' }))).toEqual(['running', 'Waiting for a runner'])
-    expect(state(view('a', { runId: null, status: 'idle' }))).toEqual(['stopped', 'Stopped'])
+    expect(state(view('a', { status: 'queued' }))).toEqual(['running', 'Waiting for a runner'])
+    expect(state(view('a', { status: 'idle' }))).toEqual(['stopped', 'Stopped'])
     expect(state(view('a', { status: 'succeeded', pendingQuestions: 1 }))).toEqual(['running', 'Asks a question'])
     expect(state(view('a', { status: 'succeeded', preview: '2 findings' }))).toEqual(['done', '2 findings'])
     expect(state(view('a', { status: 'succeeded' }))).toEqual(['done', 'Reported back'])
@@ -419,6 +421,10 @@ describe('delegated tasks', () => {
     expect(state(view('a', { status: 'succeeded', paused: true, pendingQuestions: 1 }))).toEqual(['stopped', 'Stopped'])
     expect(state(view('a', { status: 'running', paused: true, pendingQuestions: 2 }))).toEqual(['stopped', 'Stopped'])
     expect(state(view('a', { status: 'failed' }))).toEqual(['failed', 'Failed'])
+    const pending = indexDelegatedChats([], true)
+    expect(subagentState(agent!, false, pending)).toBe('loading')
+    expect(subagentSummary(agent!, false, pending)).toBe('Checking conversation status…')
+    expect(subagentState(agent!, false, indexDelegatedChats([view('a')], false))).toBe('running')
     expect(state()).toEqual(['stopped', 'Conversation deleted'])
   })
 

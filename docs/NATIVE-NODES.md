@@ -12,14 +12,11 @@ Use Linux x86-64 with systemd 255+, cgroup v2, Python 3, curl, useradd/usermod,
 e2fsprogs, rsync and a dedicated XFS or ext4 project-quota data pool. Protected
 XFS launch uses idmapped mounts with a compatible kernel and util-linux 2.39
 or later. A missing mount capability uses journaled host ownership.
-Legacy journal conversion also needs io_uring and a working `ublk_drv` driver.
 Host libraries must be
 compatible with the published coding engines. The installed GPU
 driver, render/video device permissions and application libraries must already
 work. Cairn does not install GPU drivers, detach a GPU or close a graphical session.
 Enrollment verifies the quota pool before starting or draining the controller.
-It loads/checks ublk only when legacy journals or attachment records require it;
-new directory environments do not require that driver.
 The installation manager must be configured; conversation disks require no S3 storage.
 
 As the installation owner, open Nodes, add a machine and choose Native process.
@@ -94,8 +91,7 @@ conversations before resuming them. An all-node grant does not replace that
 migration. Native execution still requires the node owner's opt-in, trust
 in every originating person, and fresh membership and delegation evidence.
 
-Native runtimes supporting exclusive reservations report `exclusiveReservations: true`.
-The owner grants “Reserve exclusively” on the agent's node access page, on web or
+Every node supports exclusive reservations. The owner grants “Reserve exclusively” on the agent's node access page, on web or
 Android. An authorized run uses `acquire_exclusive`, `exclusive_status`,
 `renew_exclusive` and `release_exclusive` through its workspace tools. The same
 agent profiles and node capabilities are exposed through public Cairn MCP and
@@ -111,7 +107,6 @@ the whole host. Frozen processes keep their RAM and GPU allocations. Optional RA
 headroom is checked against real shared cgroup usage and host availability; native
 reservations fail when it is unavailable rather than reclaiming peer memory.
 Administrator enforcement remains cooperative because root can escape cgroups.
-Older native runtimes require an update before the reservation can be used.
 
 The controller defaults to one slot and supports configurable concurrent executions.
 All slots share the configured CPU/RAM ceiling through a systemd workload slice,
@@ -151,11 +146,8 @@ that detached environment. The controller stores completion receipts in
 checks them under its storage lock before deletion. Receipts must survive disk
 recreation and controller restarts: delayed requests become no-ops. A manager
 requires the matching receipt acknowledgement before admitting a new environment
-of the same run on this node. Older controllers that ignore this identity must be
-upgraded before that readmission. Support is advertised as
-`diskRetirementProtocol: 2`; the manager checks it before issuing deletion as well
-as validating the identity in the acknowledgement. An unqualified deletion must
-explicitly declare permanent conversation deletion. A manager-owned run namespace
+of the same run on this node. Permanent conversation deletion carries an explicit
+permanent-deletion flag. A manager-owned run namespace
 is never erased as native node staging, and its marker is excluded from remote
 seeds.
 
@@ -166,24 +158,73 @@ its consumers, flushes work and removes managed temporary files; retained worksp
 home, Docker images and volumes stay in place for resume. Expiration removes that
 environment's directories and kernel quota limits after confirming all consumers
 are gone. See [local disk operations](CONVERSATION-STORAGE-OPERATIONS.md) for
-capacity, crash-prefix handling, format migration and intentionally retained metadata.
+capacity, crash-prefix handling, data-pool migration and intentionally retained metadata.
 
 Root-private data is under `/var/lib/cairn-native`. Transfer staging is in `data/`;
 new retained files are in `state/native-data/<run>/data/`, with managed temporary
 files in `state/native-data/<run>/tmp/`. The controller socket is
-`state/controller.sock`. Only legacy conversion temporarily opens the old journal
-and its ublk filesystem. Do not remove ownership/active markers to force a writer.
+`state/controller.sock`. Ownership and active markers fence writers.
 Missing retained data fails explicitly rather than recreating the original seed.
 
 CPU/RAM/process limits and read/write IO rates use per-execution and shared cgroups.
 Project quotas count allocated storage, including managed tmp and Docker data, and
-bound zero-length files with inode limits. Negotiated native work volumes reserve
-disk allowances for active executions and their in-flight setup. Admission uses
-a conservative bound when active ownership and total usage are sampled separately.
-Unnegotiated nodes and
-controller staging keep the configured free-space reserve. The native controller
-pauses workloads when physical work-volume space is exhausted. Administrator
-limits remain cooperative.
+bound zero-length files with inode limits. The native controller pauses workloads
+when physical work-volume space is exhausted. Administrator limits remain cooperative.
+
+### Capacity and admission
+
+The manager checks both the configured disk budget and the work volume's
+available blocks. The controller checks again under the storage lock for
+starts, growth and independent copies. A live grant can still be spent after
+the sample. For each grant, reserve its unwritten part and add the new
+allowance. A resume can reuse verified backing for the same retained generation.
+Charge work inside a live grant once. Charge staging and uncovered preparation
+separately, including pending manager reservations until the controller accounts
+for them. Off-pool staging consumes the shared budget and its own filesystem's
+operating reserve. Check inode limits independently.
+
+`unusedGrantedBytes` describes logical quota usage. A project can free and
+rewrite data between quota and pool reads. On XFS, overwriting a shared extent
+can consume another physical block without increasing the quota. Admission
+therefore bounds quota credit by an independent project inventory.
+
+- On XFS with reflink, the controller counts every other project in full,
+  including project zero, and reserves space for indexes, existing and future
+  inode chunks, and higher migrated inode limits. Only the space
+  left attributable to active grants in **both** the used and free space
+  observations can reduce their outstanding promises. For example, 266 GB of
+  grants with 191 GB of verified backing still need 75 GB. A 32 GiB start
+  adds about 34 GB before staging. Shared blocks and metadata can reduce the
+  credit below 191 GB.
+  For a new start or resume, the controller reports the fixed cost of
+  other projects, indexes, quota files, allocated inode chunks and exceptional
+  migrated limits. The manager bounds new inode chunks using the sum of all
+  live grants on the node and the full incoming grant. The controller repeats
+  the calculation under its storage lock. A missing breakdown or a combined
+  pre-deletion inventory keeps the pool-wide bound. Growth and independent
+  copies also retain that bound. Existing workspace quotas never shrink.
+  When no authorized node can start a queued conversation, early expiration
+  uses the same verified XFS backing as admission. A logical quota charge
+  alone cannot prove that shared blocks are already backed. This requires
+  consistent pool readings, every live grant acknowledged and matched, and
+  a current positive footprint for any nonempty workspace being resumed. Only
+  mandatory staging counts toward this pressure. The manager checks that
+  eligible inactive environments cover the peak, retires the oldest one
+  and waits for a new observation before deciding again. Background capacity
+  targets keep the more restrictive expiration policy.
+- A reconciled ext4 inventory partitions the pool into other usage and active
+  grants. Each grant counts once against usable capacity. The incoming bytes
+  must also fit in the currently free blocks.
+- Without a complete inventory, including older reports or a mismatched
+  attempt, keep the full grants. A standalone quota reading cannot establish
+  physical ownership. The optimistic physical pressure check is only used to
+  decide whether reclaiming an inactive environment can help. It never grants
+  capacity.
+
+The web and Android apps show the manager's waiting reason. Byte deficits are
+reported in decimal GB, rounded up to 0.01 GB. A pending measurement or disk
+retirement has no reliable byte deficit yet. Slot and memory waits do not
+imply a disk shortage.
 
 Generated runtime configuration, account credentials and frozen skills are bound
 from per-attempt staging instead of being copied into persisted blocks. Provider
@@ -193,7 +234,79 @@ files. Native conversations keep a distinct identity and subordinate ID range on
 their node. Changing nodes or backends starts an empty environment; existing
 container stores are not converted or transferred.
 
+## Startup and build concurrency
+
+The controller sets defaults for Cargo and Gradle in native provider turns and
+background jobs. It divides the node CPU budget by the configured slot count,
+rounds down, caps the result at the conversation CPU grant and allows at least
+one worker. A 32-CPU node with eight slots gives each build up to four workers
+by default, even when a slot is idle. The node records this value when it
+creates the environment. Later turns in that environment keep it.
+`CARGO_BUILD_JOBS` and `GRADLE_OPTS=-Dorg.gradle.workers.max=N` cover ordinary
+Cargo and Gradle wrapper invocations. Explicit `-j` or `--max-workers` options
+can override these defaults. Multiple builds in one conversation still share
+the same cgroup limits.
+
+On a base cache miss, the controller assigns workspace ownership while the
+initial seed is still disposable. The existing seed writeback barrier covers
+the assignment. An interruption before publication discards the staged copy.
+After a controller crash, recovery fences the workload and directory consumers,
+locks the environment and reclaims the unpublished seed before the next
+admission counts its replacement. An existing, unfinished directory still
+receives the original project archives and extraction allowance even if a
+prepared base has since become available. A completed seed stays in place.
+Retained files and interrupted ownership transitions still use the replayable
+journal with a filesystem sync per 32 changed entries. This avoids charging
+each new project the cost of repeatedly flushing a pool shared with busy builds.
+
+When preparation takes longer than one 20-second turn-start poll, look for
+`native_preparation_wait` in the controller performance log. Compare its
+attempt, phase, elapsed time, seed entries, visited and applied entries, and
+completed syncs across polls. For the individual operations and durations see
+[bootstrap observations](NATIVE-BOOTSTRAP-OBSERVATION.md). A long
+`IdentityReconcile` with applied entries ahead of completed batches can indicate
+a filesystem writeback wait. A storage lock log appears when its owner releases
+the lock, so the gap between `mount` and `release_base` can include this work.
+
 ## Updates and removal
+
+The native supervisor checks for an approved release every five minutes.
+The combined tool bundle requires native host protocol 3. If an authenticated
+supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
+**Nodes** shows “The native supervisor on this node cannot install this Cairn
+release” with recovery instructions. The same warning is available in
+`list_nodes` as `updateError`.
+
+1. On the affected host, rerun the native installation command shown by the
+   manager. If needed, use **Nodes → Add a machine → Native process** to display
+   the command for the same installation and connection route. The installer
+   detects the existing identity and refreshes the supervisor without enrolling
+   again. If it asks for a code, stop and check the identity and installation.
+2. When the node is idle, run `sudo systemctl restart cairn-native-node`.
+   Restarting while it is busy interrupts work.
+3. Check **Nodes**. The next protocol 3 request clears the supervisor warning.
+   The runtime still has to update and pass the normal readiness checks before
+   the node can take new work.
+
+For diagnosis, inspect `journalctl -u cairn-native-node`. Protocol 2 sends
+`{}` to `/internal/nodes/native-release` and expects both `nativeHostProtocol`
+and `executionProtocol` to equal 2. Earlier managers returned a protocol 3
+manifest, which these hosts logged as `Native update postponed: ValueError`.
+The manager now refuses the release with HTTP 422 and code
+`native_supervisor_incompatible`. It logs the node ID and required protocol.
+A mismatched runtime gets the same refusal on heartbeat once the manager has
+identified the supervisor. Before identification, or after the supervisor is
+refreshed, a runtime mismatch alone still returns 409. Old software logs only
+`HTTPError` on update and the numeric status on heartbeat. Look for
+`Node heartbeat rejected` with status 422. Neither refusal grants work.
+
+The protocol 2 updater only downloads runtime and tool artifacts after validating
+the manifest. It has no operation to fetch, verify or replace its own root-owned
+`host.py`. Adding a SHA-256 field to a release it rejects cannot change that.
+The installer downloads the supervisor from the configured manager, checks
+Python syntax and installs it. The SHA-256 checks on runtime artifacts do not
+cover that script. Loading the new supervisor therefore requires the manual
+restart above.
 
 Revoke the node in Cairn first, then stop/disable `cairn-native-node.service` on its
 host. Removing `/opt/cairn-native` and `/var/lib/cairn-native` deletes binaries and
@@ -247,7 +360,7 @@ Root can read local credentials and defeat its own supervisor and cooperative
 limits. See [privilege admission, APIs, recovery and limitations](NATIVE-ADMINISTRATOR.md).
 
 VM nodes provide a local image file directly to the VMM's block interface and
-use a single flat ext4 filesystem. Neither new backend needs ublk or FUSE. VM suspension and
+use a single flat ext4 filesystem. VM suspension and
 live memory reclamation preserve the running VMM; memory snapshots and the paired
 filesystem layout are no longer supported.
 
@@ -352,11 +465,85 @@ protocole de distribution 2. Avant le formatage et avant l’autorisation
 d’activation, l’outil vérifie que `/opt/cairn-native/host.py` correspond à la
 version de l’outil exécuté.
 
+### Agrandir une image XFS déjà migrée
+
+Utilisez cette procédure uniquement après activation et fin de migration
+(`phase` vaut `complete`). Désactivez les admissions, attendez la fin des
+exécutions et des copies, vérifiez la sauvegarde et arrêtez
+`cairn-native-node.service` depuis une session d’administration indépendante.
+Gardez le service `cairn-native-data-loop.service` actif et XFS monté en
+lecture-écriture. L’agrandissement XFS est irréversible.
+
+Dans un shell root, adaptez la **taille finale** et vérifiez le reçu, le
+montage et le stockage hôte avant toute écriture. L’exemple vise 700 Gio.
+Arrêtez-vous à la première erreur.
+
+```sh
+set -eu
+root=/var/lib/cairn-native
+pool=$root/state/native-data
+receipt=$root/native-pool-migration/state.json
+image=$(jq -er 'select(.phase == "complete") | .target.image' "$receipt")
+uuid=$(jq -er '.uuid' "$receipt")
+loop=$(readlink -e "/run/cairn-native-pool-$uuid/device")
+test "$(findmnt -rn -M "$pool" -o FSTYPE)" = xfs
+test "$(findmnt -rn -M "$pool" -o UUID)" = "$uuid"
+test "$(findmnt -rn -M "$pool" -o MAJ:MIN)" = "$(lsblk -dnro MAJ:MIN "$loop")"
+test "$(stat -c %i "$image")" = "$(jq -er '.imageLoop.inode' "$receipt")"
+test "$(losetup -j "$image" -nO NAME)" = "$loop"
+test "$(cat "/sys/class/block/${loop##*/}/queue/discard_max_bytes")" = 0
+losetup -lO NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN,DIO,OFFSET,SIZELIMIT "$loop"
+findmnt -M "$pool"
+df -B1 "$image" "$root" "$root/state" "$pool"
+old=$(stat -c %s "$image")
+new=$((700 * 1024 * 1024 * 1024))
+test "$new" -gt "$old"
+test "$(blockdev --getsize64 "$loop")" = "$old"
+```
+
+Vérifiez que le loop unique correspond au fichier du reçu sur le même système
+hôte, avec DIO actif, offset et limite à zéro, et que les quotas de projet
+sont appliqués. L’hôte doit pouvoir allouer entièrement la différence tout en
+gardant la réserve d’exploitation et `receiptReserveBytes` pour le contrôleur.
+Ne poursuivez pas si le chemin, le montage ou les droits ont changé.
+
+```sh
+fallocate -o "$old" -l "$((new - old))" "$image"
+sync "$image"
+test "$(stat -c %s "$image")" = "$new"
+test "$(stat -c %i "$image")" = "$(jq -er '.imageLoop.inode' "$receipt")"
+filefrag -v "$image"
+```
+
+Confirmez que toute la plage est allouée avec des blocs privés, sans trou ni
+extent partagé. Les nouveaux blocs préalloués peuvent être marqués `unwritten`.
+Conservez le fichier et son inode. Ne copiez ni ne tronquez l’image.
+
+```sh
+losetup -c "$loop"
+test "$(blockdev --getsize64 "$loop")" = "$new"
+test "$(cat "/sys/class/block/${loop##*/}/queue/discard_max_bytes")" = 0
+xfs_growfs -d "$pool"
+xfs_info "$pool"
+df -h "$pool"
+xfs_quota -x -c 'state -p' "$pool"
+```
+
+Vérifiez la capacité et les quotas avant de redémarrer le service du nœud.
+Contrôlez ensuite le rapport du manager et la limite disque configurée avant
+de rouvrir les admissions. Après interruption, vérifiez les trois tailles
+(fichier, loop, XFS) et reprenez à l’étape manquante sans réduire le fichier.
+
+Conservez le reçu et les unités systemd intacts. Dans
+`deploy/nodes/native-host.py`, `boot_image_loop` contrôle le chemin enregistré,
+l’identité du système hôte et de l’inode dans `imageLoop`, puis l’UUID XFS.
+Il rattache l’image entière et rétablit le direct I/O et la désactivation du
+discard. La taille `target.size` décrit la migration initiale. La vérification
+de taille de `check_migration_image` concerne la préparation de la migration.
+Ne relancez pas `migrate-pool` pour agrandir une image.
+
 Une reprise rouvre l’arbre existant. Une source manquante ou inconnue est refusée,
-sans recréation silencieuse. La compatibilité ublk n’est chargée que pour des
-journaux ou périphériques historiques ; un environnement neuf ne l’utilise pas.
-Après vérification et bascule durable, le nettoyage efface ces anciennes ressources.
-Le retour à l’ancien format exige une sauvegarde antérieure à la conversion.
+sans recréation silencieuse.
 
 La fin d’un tour clôt ses producteurs et son temporaire géré, mais retient ses
 fichiers de travail et données Docker privées. L’expiration selon la politique

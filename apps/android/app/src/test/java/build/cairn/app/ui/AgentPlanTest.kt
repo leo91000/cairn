@@ -1,6 +1,6 @@
 package build.cairn.app.ui
 
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -9,15 +9,15 @@ import org.junit.Test
 class AgentPlanTest {
     private var serial = 0L
 
-    private fun event(type: String, item: JsonObject? = null, text: String = ""): RunEvent {
+    private fun event(type: String, item: JsonObject? = null, text: String = ""): ChatEvent {
         val id = ++serial
-        return RunEvent(
+        return ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
             text = text,
             payload = item?.let { JsonObject(mapOf("item" to it)) },
-            runId = "chat",
+            chatId = "chat",
         )
     }
 
@@ -57,7 +57,7 @@ class AgentPlanTest {
         )
 
     private fun user(text: String) =
-        RunEvent(
+        ChatEvent(
             id = ++serial,
             createdAt = serial * 1000,
             type = "chat.user",
@@ -304,12 +304,13 @@ class AgentPlanTest {
     }
 
     @Test
-    fun `a child plan stays among tools when its parent is outside the loaded history`() {
+    fun `a child plan stays out of the agent's timeline when its parent is outside the loaded history`() {
+        // A subagent's step belongs to its subagent, even one the loaded history does not show:
+        // its steps load when it opens.
         val child = plan("child", "Review" to "in_progress") { put("parent_id", "older-parent") }
         val childOnly = fixtureEntries(listOf(child), chat = true)
 
-        assertEquals(listOf("group"), kinds(childOnly))
-        assertEquals(listOf(child), childOnly.single().events)
+        assertEquals(emptyList<String>(), kinds(childOnly))
         assertNull(currentPlan(childOnly))
 
         val timeline =
@@ -317,7 +318,7 @@ class AgentPlanTest {
                 listOf(plan("root", "Implement" to "in_progress"), child),
                 chat = true,
             )
-        assertEquals(listOf("plan", "group"), kinds(timeline))
+        assertEquals(listOf("plan"), kinds(timeline))
         assertEquals(listOf("Implement"), currentPlan(timeline)?.steps?.map { it.text })
     }
 

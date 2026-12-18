@@ -267,8 +267,17 @@ async function main() {
         }
       }
 
-      if (request.method === 'account/rateLimits/read' && process.env.CAIRN_FIXTURE_USAGE)
+      if (request.method === 'account/rateLimits/read' && process.env.CAIRN_FIXTURE_USAGE) {
         result = JSON.parse(readFileSync(process.env.CAIRN_FIXTURE_USAGE, 'utf8'))[id] ?? result
+        if (result.fixtureUsageGate) {
+          const socket = connect(result.fixtureUsageGate)
+          await once(socket, 'connect')
+          await once(socket, 'data')
+          socket.end()
+          delete result.fixtureUsageGate
+        }
+      }
+
       process.stdout.write(`${JSON.stringify({ id: request.id, result })}\n`)
     }
 

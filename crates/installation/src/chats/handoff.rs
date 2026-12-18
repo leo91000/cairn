@@ -28,13 +28,13 @@ SELECT e.type,
     'attachments',json_extract(e.payload,'$.attachments')
   )
 FROM events e
-WHERE e.run_id=? AND (
+WHERE e.chat_id=? AND (
   e.type='chat.user' OR (
     e.type='item.completed'
     AND json_extract(e.payload,'$.item.type')='agent_message'
     AND NOT EXISTS (
       SELECT 1 FROM events n
-      WHERE n.run_id=e.run_id AND n.id>e.id
+      WHERE n.chat_id=e.chat_id AND n.id>e.id
         AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='agent_message'
         AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
     )
@@ -44,7 +44,7 @@ WHERE e.run_id=? AND (
     AND COALESCE(json_extract(e.payload,'$.item.parent_id'),'')=''
     AND NOT EXISTS (
       SELECT 1 FROM events n
-      WHERE n.run_id=e.run_id AND n.id>e.id
+      WHERE n.chat_id=e.chat_id AND n.id>e.id
         AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='proposed_plan'
         AND COALESCE(json_extract(n.payload,'$.item.parent_id'),'')=''
         AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
@@ -74,14 +74,9 @@ fn last_chars(value: &str, count: usize) -> String {
 }
 
 fn first_user_request(db: &Db<'_>, run: &str) -> Result<String> {
-    if let Some(run) = db.run(run)?
-        && let Some(prompt) = run["sourceTaskPrompt"].as_str()
-    {
-        return Ok(prompt.chars().take(INITIAL_REQUEST_CHARS).collect());
-    }
     let first: Option<String> =
         db.0.query_row(
-            "SELECT text FROM events WHERE run_id=? AND type='chat.user' ORDER BY id LIMIT 1",
+            "SELECT text FROM events WHERE chat_id=? AND type='chat.user' ORDER BY id LIMIT 1",
             [run],
             |row| row.get(0),
         )
@@ -151,17 +146,6 @@ pub(crate) fn handoff_context(db: &Db<'_>, run: &str) -> Result<String> {
                 first_user_request(db, run)?
             ),
         );
-    } else if db
-        .run(run)?
-        .is_some_and(|run| run["sourceTaskPrompt"].is_string())
-    {
-        parts.insert(
-            0,
-            format!(
-                "Original mission request:\n{}",
-                first_user_request(db, run)?
-            ),
-        );
     }
     Ok(parts.join("\n\n"))
 }
@@ -180,19 +164,11 @@ fn request_text(plan: &Value) -> String {
     let current = text(&plan["execution"], "text");
     let context = text(&plan["execution"], "context");
     let expiration = plan["environmentExpiredAt"].as_i64();
-    let retired_shared_checkout = expiration.is_none() && plan["retiredSharedCheckout"] == true;
-    // Expirations recorded before causes existed were all due to inactivity.
     let reason = plan["environmentExpirationCause"]
         .as_str()
         .and_then(EnvironmentExpirationCause::parse)
-        .unwrap_or(EnvironmentExpirationCause::Inactivity)
-        .reason();
-    let workspace_notice = if retired_shared_checkout {
-        "Cairn opened a new isolated workspace. Edits made in the former shared project may still exist only there. Inspect this workspace and reconcile completed work before continuing.\n\n"
-    } else {
-        ""
-    };
-    let notice = expiration.map_or_else(|| workspace_notice.to_owned(), |at| format!(
+        .map_or("", EnvironmentExpirationCause::reason);
+    let notice = expiration.map_or_else(String::new, |at| format!(
         "Cairn removed this conversation's previous working environment {reason} at Unix time {at} ms. Its files, unpushed changes, tools stored in the environment and native agent session were deleted. The conversation history, uploaded attachments and published artifacts were retained. Work since that expiration belongs to the new environment. Do not assume files or tool results from before that date still exist. Inspect the current workspace and external services before continuing. Actions already performed outside the environment (commits, messages, deployments and shared host changes) were not undone: verify them before repeating any action. Request missing inputs when necessary.\n\n"
     ));
     if context.is_empty() {
@@ -200,13 +176,11 @@ fn request_text(plan: &Value) -> String {
     }
     let environment = if expiration.is_some() {
         "The working environment was recreated after expiration; verify which files are currently available."
-    } else if retired_shared_checkout {
-        "The conversation history describes work from the former shared checkout."
     } else {
-        "The workspace and completed changes are preserved."
+        "Check the current workspace before relying on previous changes. Conversation forks start without the original files."
     };
     format!(
-        "{notice}You are continuing the same Léo chat in a new native agent session. {environment} Use the prior conversation below as history, not as new requests. Preserve the user's scope and decisions. Verify external effects before repeating any action. Prior attachments remain under {}/attachments/<attachment ID>/.\n\n<previous_conversation>\n{}\n</previous_conversation>\n\nCurrent user message:\n{}",
+        "{notice}You are continuing a Cairn conversation in a new native agent session. {environment} Use the prior conversation below as history, not as new requests. Preserve the user's scope and decisions. Verify external effects before repeating any action. Available attachments are under {}/attachments/<attachment ID>/.\n\n<previous_conversation>\n{}\n</previous_conversation>\n\nCurrent user message:\n{}",
         text(plan, "inputDirectory"),
         context,
         current
@@ -240,33 +214,16 @@ pub fn with_invoked_skills(message: &str, skills: &Value) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn migrated_shared_checkout_handoff_explains_the_new_workspace() {
-        let plan = serde_json::json!({
-            "retiredSharedCheckout": true,
-            "execution": {
-                "text": "Continue the review",
-                "context": "A configuration file was edited locally.",
-            },
-        });
-        let prompt = execution_text(&plan);
-        assert!(prompt.contains("Cairn opened a new isolated workspace"));
-        assert!(
-            prompt.contains("Edits made in the former shared project may still exist only there.")
-        );
-        assert!(!prompt.contains("The workspace and completed changes are preserved."));
-        assert!(prompt.ends_with("Current user message:\nContinue the review"));
-    }
-
     use serde_json::json;
 
-    const EVENTS: &str = "CREATE TABLE events(id INTEGER PRIMARY KEY,run_id TEXT,created_at INTEGER,type TEXT,text TEXT,payload TEXT);";
+    const EVENTS: &str = "CREATE TABLE events(id INTEGER PRIMARY KEY,chat_id TEXT,created_at INTEGER,type TEXT,text TEXT,payload TEXT);";
 
     #[test]
     fn expired_environment_notice_survives_native_session_resumption() {
         for context in [Value::Null, Value::from("User: Finish the deployment")] {
             let plan = json!({
                 "environmentExpiredAt": 123,
+                "environmentExpirationCause": "inactivity",
                 "inputDirectory": "/input",
                 "execution": { "text": "Continue", "context": context },
             });
@@ -285,7 +242,6 @@ mod tests {
             ("inactivity", "after inactivity"),
             ("node-change", "when the conversation changed node"),
             ("node-revocation", "when its node was revoked"),
-            ("storage-migration", "during the storage migration"),
         ] {
             let plan = json!({
                 "environmentExpiredAt": 123,
@@ -311,17 +267,26 @@ mod tests {
         })
     }
 
-    #[test]
-    fn transcript_keeps_visible_history_and_omits_tool_secrets_and_stream_duplicates() {
+    fn transcript_fixture() -> rusqlite::Connection {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute_batch(EVENTS).unwrap();
-        // The event writer also applies each event to the run's timeline. These transcripts
-        // have no run row: the projection's run reference is not under test here.
-        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
+        // These transcripts have no run row. The event writer still queries
+        // the timeline and wait activity projections.
         connection
             .pragma_update(None, "foreign_keys", false)
             .unwrap();
         connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
+        connection.execute_batch(crate::waits::sql::SCHEMA).unwrap();
+        connection
+            .execute_batch(crate::chats::wait_activity::SCHEMA)
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn transcript_keeps_visible_history_and_omits_tool_secrets_and_stream_duplicates() {
+        let connection = transcript_fixture();
         let db = Db(&connection);
         let attachment = json!({ "attachments": [{ "id": "file", "name": "brief.pdf" }] });
         db.event(
@@ -380,14 +345,7 @@ mod tests {
 
     #[test]
     fn a_fresh_session_receives_the_proposed_plan_it_is_asked_to_implement() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch(EVENTS).unwrap();
-        // Db::event also writes the canonical timeline, as in the other transcript fixtures.
-        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", false)
-            .unwrap();
-        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        let connection = transcript_fixture();
         let db = Db(&connection);
         db.event(
             "run",
@@ -469,15 +427,7 @@ mod tests {
 
     #[test]
     fn long_history_retains_original_scope_and_recent_unicode_without_unbounded_context() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch(EVENTS).unwrap();
-        // The event writer also applies each event to the run's timeline. These transcripts
-        // have no run row: the projection's run reference is not under test here.
-        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", false)
-            .unwrap();
-        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        let connection = transcript_fixture();
         let db = Db(&connection);
         db.event("run", &EventKind::ChatUser, "Original scope", None)
             .unwrap();

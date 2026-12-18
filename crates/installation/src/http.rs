@@ -81,10 +81,6 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             any(crate::native::releases::download),
         )
         .route(
-            "/internal/nodes/native-extra-tools",
-            any(crate::native::releases::download),
-        )
-        .route(
             "/internal/nodes/native-host.py",
             any(crate::nodes::maintenance::downloads),
         )
@@ -262,12 +258,30 @@ fn general_limit(subject: &RateLimitSubject, method: &str, path: &str) -> (&'sta
     } else if matches!(subject, RateLimitSubject::Account(_)) {
         if matches!(method, "GET" | "HEAD") {
             ("reads", 300)
+        } else if content_read(path) {
+            // Opened activity polls while it runs; it must not use up the account's writes.
+            ("content", 1200)
         } else {
             ("writes", 300)
         }
     } else {
         ("", 300)
     }
+}
+
+/// A read-only POST of a conversation's content, which a reader opens.
+fn content_read(path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [
+            "",
+            "api",
+            "chats",
+            _,
+            "activity" | "event-content" | "timeline-content"
+        ]
+    )
 }
 
 fn too_many_requests() -> Error {
@@ -422,10 +436,12 @@ fn owner_operation(method: &str, path: &str) -> bool {
         ["skills", _, _, "source", ..] => true,
         ["skills" | "projects", ..] => !read,
         ["agents", ..] => true,
-        ["tasks", _] => method == "DELETE",
-        ["task-authors" | "notification-recipients", ..] => true,
-        ["runs", _, "artifacts", _, "visibility"] => !read,
-        ["chats", _, "share"] => true,
+        [
+            "task-authors" | "notification-recipients" | "provider-webhooks",
+            ..,
+        ] => true,
+        ["chats", _, "artifacts", _, "visibility"] => !read,
+        ["chats", _, "share" | "delete-artifacts" | "live"] => true,
         _ => false,
     }
 }
@@ -475,7 +491,7 @@ impl Input {
             } else if skill_batch
                 || path == "/api/skills/stage"
                 || path.ends_with("/avatar/upload")
-                || matches!(path, "/mcp" | "/api/mcp" | "/mcp-installation")
+                || matches!(path, "/api/mcp" | "/mcp-installation")
             {
                 // Batch skill moves and base64 avatar uploads use the existing bounded transport limit.
                 cairn_protocol::MAX_BODY
@@ -689,24 +705,6 @@ async fn raw_route(app: &App, path: &str, request: Request) -> Result<Route> {
         ["", "api", "shared-artifacts", token] => {
             crate::artifacts::sharing::http(s, token, request).await?
         }
-        ["", "api", "runs", run, rest @ ..] => {
-            let active = (*run).to_owned();
-            s.store
-                .read(move |db| crate::conversation_lifecycle::require_active_run(db, &active))
-                .await?;
-            match rest {
-                ["artifacts", artifact, "visibility"] => {
-                    set_artifact_visibility(s, run, artifact, request).await?
-                }
-                ["artifacts", rest @ ..] if rest.len() <= 1 => {
-                    crate::artifacts::http(s, run, rest.first().copied(), request).await?
-                }
-                ["stream"] => {
-                    crate::live::http(s.clone(), "runs", run, Input::read(request).await?).await?
-                }
-                _ => return Ok(Route::Next(request)),
-            }
-        }
         ["", "api", "skills", "uploads"] => {
             if request.method() != "POST" {
                 return Err(Error::method_not_allowed("Method not allowed."));
@@ -745,13 +743,61 @@ async fn raw_route(app: &App, path: &str, request: Request) -> Result<Route> {
             let chat = resolve_chat_id(s, chat).await?;
             s.attachment_http(&chat, id, request).await?
         }
+        ["", "api", "chats", chat, "live"] if request.method() == Method::POST => {
+            let input = Input::read(request).await?;
+            let chat = resolve_chat_id(s, chat).await?;
+            if input.body["chatId"] != chat {
+                return Err(Error::bad("The conversation ID must match the path."));
+            }
+            let context = crate::capabilities::ResumeContext::http(&input)?;
+            Json(crate::live_sessions::manage(s, context, input.body).await?).into_response()
+        }
+        // Like visibility, deletion manages stored files even when the
+        // conversation's agent or native execution node is no longer available.
+        ["", "api", "chats", chat, "delete-artifacts"] if request.method() == Method::POST => {
+            let input = Input::read(request).await?;
+            let chat = resolve_chat_id(s, chat).await?;
+            if input.body["chatId"] != chat {
+                return Err(Error::bad("The conversation ID must match the path."));
+            }
+            let context = crate::capabilities::ResumeContext::http(&input)?;
+            let result = crate::capabilities::artifact_operation("delete_chat_artifacts")
+                .unwrap()
+                .invoke(s, input.body, context)
+                .await?;
+            Json(result).into_response()
+        }
+        [
+            "",
+            "api",
+            "chats",
+            chat,
+            "artifacts",
+            artifact,
+            "visibility",
+        ] => {
+            let chat = resolve_chat_id(s, chat).await?;
+            let active = chat.clone();
+            s.store
+                .read(move |db| crate::conversation_lifecycle::require_active_run(db, &active))
+                .await?;
+            set_artifact_visibility(s, &chat, artifact, request).await?
+        }
+        ["", "api", "chats", chat, "artifacts", rest @ ..] if rest.len() <= 1 => {
+            let chat = resolve_chat_id(s, chat).await?;
+            let active = chat.clone();
+            s.store
+                .read(move |db| crate::conversation_lifecycle::require_active_run(db, &active))
+                .await?;
+            crate::artifacts::http(s, &chat, rest.first().copied(), request).await?
+        }
         ["", "api", "chats", "stream"] => {
-            crate::live::http(s.clone(), "chats", "", Input::read(request).await?).await?
+            crate::live::http(s.clone(), "", Input::read(request).await?).await?
         }
         ["", "api", "chats", id, "stream"] => {
             let input = Input::read(request).await?;
             let id = resolve_chat_id(s, id).await?;
-            crate::live::http(s.clone(), "chats", &id, input).await?
+            crate::live::http(s.clone(), &id, input).await?
         }
         _ => return Ok(Route::Next(request)),
     };
@@ -771,50 +817,6 @@ async fn set_artifact_visibility(
     let visibility = crate::artifacts::sharing::visibility(&input.body)?;
     let result = crate::artifacts::sharing::set(s, run, artifact, visibility, None).await?;
     Ok(Json(result).into_response())
-}
-
-fn json_bytes(bytes: Vec<u8>) -> Response {
-    ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
-}
-
-/// Large run listings, serialized from stored JSON without building `Value` trees.
-async fn run_pages(s: &Service, input: &Input) -> Result<Option<Response>> {
-    if input.method != "GET" {
-        return Ok(None);
-    }
-    if input.path == "/api/runs" {
-        let limit = input.number("limit", 40, 1, 100)?;
-        let offset = input.number("offset", 0, 0, i64::MAX)?;
-        let status = input.query.get("status").cloned();
-        let task = input.query.get("taskId").cloned();
-        let bytes = s
-            .store
-            .read(move |db| {
-                let page = db.run_page(status.as_deref(), task.as_deref(), limit, offset)?;
-                Ok(serde_json::to_vec(&page)?)
-            })
-            .await?;
-        return Ok(Some(json_bytes(bytes)));
-    }
-    let Some(id) = input
-        .path
-        .strip_prefix("/api/runs/")
-        .and_then(|path| path.strip_suffix("/events"))
-        .filter(|id| !id.contains('/'))
-    else {
-        return Ok(None);
-    };
-    let after = input.number("after", 0, 0, i64::MAX)?;
-    let limit = input.number("limit", 100, 1, 500)?;
-    let id = id.to_owned();
-    let bytes = s
-        .store
-        .read(move |db| {
-            db.require_run(&id)?;
-            Ok(serde_json::to_vec(&db.event_page(&id, after, limit)?)?)
-        })
-        .await?;
-    Ok(Some(json_bytes(bytes)))
 }
 
 /// Resolve conversation aliases without changing internal UUID identities.
@@ -849,8 +851,29 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
         }
     }
 
-    if let Some(response) = run_pages(s, &input).await? {
-        return Ok(response);
-    }
     Ok(Json(crate::api::dispatch(s, &input).await?).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_content_reads_do_not_use_the_accounts_writes() {
+        let account = RateLimitSubject::Account("account".into());
+        for path in [
+            "/api/chats/c/activity",
+            "/api/chats/c/event-content",
+            "/api/chats/c/timeline-content",
+        ] {
+            assert_eq!(general_limit(&account, "POST", path), ("content", 1200));
+        }
+        for path in [
+            "/api/chats/c/messages",
+            "/api/chats/c/activity/x",
+            "/api/x/c/activity",
+        ] {
+            assert_eq!(general_limit(&account, "POST", path), ("writes", 300));
+        }
+    }
 }

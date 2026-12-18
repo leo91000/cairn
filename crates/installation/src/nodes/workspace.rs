@@ -8,12 +8,14 @@ use crate::{
     http::{App, Input},
     run_status::RunStatus,
     service::Service,
+    store::Db,
     validation::text,
 };
 use axum::{
     Json,
     body::Body,
     extract::{Request, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -384,7 +386,6 @@ pub(crate) fn provider_home(plan: &Value) -> &'static str {
 struct AuthorizedWorkspace {
     run: Value,
     plan: Value,
-    held: bool,
 }
 
 async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
@@ -397,24 +398,39 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedW
     )
     .await?;
     let plan: Value = serde_json::from_slice(&bytes)?;
-    let run = s.store.run(text(&plan, "runId")).await?;
-    let checkpoint = super::checkpoint(s, text(&plan, "runId")).await?;
-    let agent = s.agent_snapshot(super::run_agent(&run)).await?;
-    let ownership = s
+    let (run_id, node, attempt) = (
+        text(&plan, "runId").to_owned(),
+        node.to_owned(),
+        attempt.to_owned(),
+    );
+    let run = s
         .store
-        .attempt(attempt)
-        .await?
+        .read(move |db| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                db.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let run = authorize_attempt(&Db(&tx), &run_id, &node, &attempt)?;
+            tx.commit()?;
+            Ok(run)
+        })
+        .await?;
+    Ok(AuthorizedWorkspace { run, plan })
+}
+
+fn authorize_attempt(db: &Db<'_>, run_id: &str, node: &str, attempt: &str) -> Result<Value> {
+    use crate::error::required;
+    let run = required(db.run(run_id)?, "Run not found")?;
+    let checkpoint = super::db_checkpoint(db, run_id)?;
+    let agent = required(
+        db.agent_snapshot(super::run_agent(&run))?,
+        "Agent not found",
+    )?;
+    let ownership = db
+        .attempt(attempt)?
         .ok_or_else(|| Error::forbidden("Remote execution scope expired."))?;
-    let record = s.node_boundary(node).await?;
-    let native_allowed = if crate::native::policy::node_native(&record) {
-        let (run, record) = (run.clone(), record.clone());
-        s.store
-            .read(move |db| crate::native::policy::allows(db, &run, &record))
-            .await?
-    } else {
-        true
-    };
-    if !native_allowed
+    let record = required(db.node_boundary(node)?, "Node not found.")?;
+    if record["revoked"] == true
         || ownership.released
         || ownership.node_id != node
         || checkpoint["nodeId"] != node
@@ -422,14 +438,71 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedW
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
         || !super::agent_allows(&agent, node)
+        || (crate::native::policy::node_native(&record)
+            && !crate::native::policy::allows(db, &run, &record)?)
     {
         return Err(Error::forbidden("Remote execution scope expired."));
     }
-    let held = checkpoint["heldEnvironment"]["attempt"] == attempt
-        && checkpoint["heldEnvironment"]["expiresAt"]
-            .as_i64()
-            .is_some_and(|expires| expires > crate::config::now());
-    Ok(AuthorizedWorkspace { run, plan, held })
+    Ok(run)
+}
+
+async fn describe_plan(
+    s: &Service,
+    node: &str,
+    attempt: &str,
+    headers: &HeaderMap,
+    workspace: AuthorizedWorkspace,
+    credentials_only: bool,
+) -> Result<Value> {
+    let AuthorizedWorkspace { run, mut plan } = workspace;
+    let root = s.config.data_dir.join("runs").join(text(&run, "chatId"));
+    let credential_files = crate::execution::credential_files(&root).await;
+    if credentials_only {
+        return Ok(json!({ "credentialFiles": credential_files }));
+    }
+    let wait_input = plan
+        .as_object_mut()
+        .and_then(|fields| fields.remove("waitInputAuthorization"))
+        .map(serde_json::from_value::<crate::chats::continuation::WaitInputAuthorization>)
+        .transpose()?;
+    let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
+        "credentialFiles": credential_files });
+    if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
+        match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
+            Some(archives) => {
+                descriptor["projectArchives"] = serde_json::to_value(archives)?;
+            }
+            None if plan["requiresProjectArchives"] == true => {
+                return Err(unavailable_required_archives(&plan));
+            }
+            None => {}
+        }
+    }
+    if let Some(wait_input) = wait_input {
+        let (run_id, node, attempt) = (
+            text(&run, "chatId").to_owned(),
+            node.to_owned(),
+            attempt.to_owned(),
+        );
+        let token_key = super::transport::node_token_key(headers)?;
+        s.store
+            .read(move |db| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db.0,
+                    rusqlite::TransactionBehavior::Deferred,
+                )?;
+                let snapshot = Db(&tx);
+                if super::transport::authenticate_in(&snapshot, &token_key)? != node {
+                    return Err(Error::unauthorized("Invalid node identity."));
+                }
+                let current = authorize_attempt(&snapshot, &run_id, &node, &attempt)?;
+                wait_input.authorize(&snapshot, &current)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(descriptor)
 }
 
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
@@ -457,35 +530,25 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .await;
     }
-    let AuthorizedWorkspace { run, plan, held } = authorize(s, &node, attempt).await?;
-    let root = s.config.data_dir.join("runs").join(text(&run, "id"));
+    let AuthorizedWorkspace { run, plan } = authorize(s, &node, attempt).await?;
+    let root = s.config.data_dir.join("runs").join(text(&run, "chatId"));
     match *operation {
         "lease" => {
             let lease_ms = renew_lease(s, attempt).await?;
             Ok(Json(json!({ "remainingMs": lease_ms })).into_response())
         }
-        "plan" => {
-            let credential_files = crate::execution::credential_files(&root).await;
-            if input.body["credentialsOnly"] == true {
-                return Ok(Json(json!({ "credentialFiles": credential_files })).into_response());
-            }
-            let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
-                "credentialFiles": credential_files });
-            // Legacy connectors also request the plan during continuation.
-            // A retained same-attempt environment already has its files.
-            if !held && plan["backend"] == "native" && plan["fullNativeSeed"] != true {
-                match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
-                    Some(archives) => {
-                        descriptor["projectArchives"] = serde_json::to_value(archives)?;
-                    }
-                    None if plan["requiresProjectArchives"] == true => {
-                        return Err(unavailable_required_archives(&plan));
-                    }
-                    None => {}
-                }
-            }
-            Ok(Json(descriptor).into_response())
-        }
+        "plan" => Ok(Json(
+            describe_plan(
+                s,
+                &node,
+                attempt,
+                &input.headers,
+                AuthorizedWorkspace { run, plan },
+                input.body["credentialsOnly"] == true,
+            )
+            .await?,
+        )
+        .into_response()),
         "inbox" => {
             let bytes = crate::chat_inbox::read(
                 &root.join("chat-input"),
@@ -540,7 +603,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             let value = relay_auth(&socket, &input.body).await?;
             Ok(Json(value).into_response())
         }
-        "mcp" => crate::mcps::channel::relayed(s, text(&run, "id"), &input.body).await,
+        "mcp" => crate::mcps::channel::relayed(s, text(&run, "chatId"), &input.body).await,
         "result" => {
             let result = text(&input.body, "result");
             if result.len() > MAX_RESULT_BYTES {
@@ -664,7 +727,7 @@ async fn seed_source(
     let source = match text(selection, "kind") {
         "initial" => root.to_path_buf(),
         "inbox" => root.join("chat-input"),
-        "runtime" if plan["environmentProtocol"] == 1 => root.join("home"),
+        "runtime" => root.join("home"),
         "project" => {
             let project = text(selection, "projectId");
             crate::validation::uuid(project)?;
@@ -698,6 +761,11 @@ async fn seed_source(
     let (mut writer, reader) = tokio::io::duplex(131072);
     let attempt = text(plan, "id").to_owned();
     let runtime = text(selection, "kind") == "runtime";
+    let turn_files = if selection["kind"] == "inbox" {
+        selection["turnAttachments"].as_array().cloned()
+    } else {
+        None
+    };
     let offer =
         if initial && plan["backend"] == "native" && selection[skill_cache::NEGOTIATE].is_array() {
             let root = source.clone();
@@ -742,6 +810,14 @@ async fn seed_source(
     tokio::spawn(async move {
         // A failed transfer ends the stream early, which the receiver rejects.
         if let Err(error) = super::files::send_filtered(&source, &mut writer, |path| {
+            if let Some(files) = &turn_files {
+                return path.strip_prefix("attachments").is_ok_and(|relative| {
+                    relative.as_os_str().is_empty()
+                        || files
+                            .iter()
+                            .any(|file| relative.starts_with(text(file, "id")))
+                });
+            }
             (!runtime || path != Path::new(".agents/skills"))
                 && (!skill_hit || path != Path::new("home/.agents/skills"))
                 && (!initial || initial_seed_path(path, project_root.as_deref(), skip_projects))
@@ -1344,7 +1420,7 @@ pub(super) async fn seed_with_stop(
         }
         prepare_native_inbox(&temp.path().join("chat-input")).await?;
         timing.next("writeback");
-        crate::native::block::sync_opened(barrier).await?;
+        crate::native::directory::sync_opened(barrier).await?;
     }
     timing.next("publish");
     let _publish = match publication {
@@ -1355,6 +1431,9 @@ pub(super) async fn seed_with_stop(
     // Preserve the directory inode mounted into a native workload. Replacing a
     // bind-mounted directory would leave it reading the previous inbox forever.
     if crate::native::enabled() && selection["kind"] == "inbox" {
+        if let Some(files) = selection["turnAttachments"].as_array() {
+            return install_turn_attachments(temp.path(), target, files).await;
+        }
         return install_native_inbox(temp.path(), target).await;
     }
     if selection["kind"] == "runtime" {
@@ -1420,6 +1499,14 @@ async fn inbox_directory(path: &Path) -> Result<()> {
 /// Publish controller information into an already mounted read-only inbox.
 /// Its directory stays traversable and final bytes are readable before rename.
 pub(crate) async fn publish_native_notice(root: &Path, bytes: &[u8]) -> Result<()> {
+    publish_notice_file(root, "disk-notice.json".into(), bytes).await
+}
+
+pub(crate) async fn publish_disk_recovery(root: &Path, attempt: &str, bytes: &[u8]) -> Result<()> {
+    publish_notice_file(root, crate::chat_inbox::recovery_name(attempt)?, bytes).await
+}
+
+async fn publish_notice_file(root: &Path, name: String, bytes: &[u8]) -> Result<()> {
     inbox_directory(root).await?;
     let (root, bytes) = (root.to_owned(), bytes.to_owned());
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -1429,12 +1516,36 @@ pub(crate) async fn publish_native_notice(root: &Path, bytes: &[u8]) -> Result<(
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o444))?;
         file.as_file().sync_all()?;
-        file.persist(root.join("disk-notice.json"))
-            .map_err(|error| error.error)?;
+        file.persist(root.join(name)).map_err(|error| error.error)?;
         std::fs::File::open(root)?.sync_all()
     })
     .await
     .map_err(Error::internal)??;
+    Ok(())
+}
+
+/// Publish just this turn's files into the existing mount. A concurrent steer
+/// refresh owns messages.json, which can be absent or newer than this seed.
+async fn install_turn_attachments(source: &Path, target: &Path, files: &[Value]) -> Result<()> {
+    prepare_native_inbox(source).await?;
+    inbox_directory(target).await?;
+    inbox_directory(&target.join("attachments")).await?;
+    for file in files {
+        let id = text(file, "id");
+        crate::validation::uuid(id)?;
+        let directory = Path::new("attachments").join(id);
+        let relative = directory.join(crate::attachments::filename(text(file, "name")));
+        let from = source.join(&relative);
+        let metadata = tokio::fs::metadata(&from).await.map_err(|error| {
+            tracing::warn!(id, %error, "Missing retained turn attachment");
+            Error::unavailable("Could not stage an attachment before starting the turn.")
+        })?;
+        if !metadata.is_file() || Some(metadata.len()) != file["size"].as_u64() {
+            return Err(Error::bad("Incomplete retained turn attachment."));
+        }
+        inbox_directory(&target.join(directory)).await?;
+        tokio::fs::rename(from, target.join(relative)).await?;
+    }
     Ok(())
 }
 
@@ -1602,6 +1713,80 @@ mod native_inbox_tests {
             b"[1]"
         );
         assert_eq!(tokio::fs::metadata(&target).await.unwrap().ino(), inode);
+    }
+
+    #[tokio::test]
+    async fn retained_turn_stages_an_image_without_publishing_a_steer() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("inbox");
+        let source = root.path().join("chat-input");
+        let id = crate::config::id();
+        let image = PathBuf::from("attachments").join(&id).join("shot.png");
+        let files = json!([{"id":id, "name":"shot.png", "size":5}]);
+        let files = files.as_array().unwrap();
+        crate::skills::private_dir(&target).await.unwrap();
+        crate::skills::private_dir(source.join(&image).parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(target.join("messages.json"), b"new steer")
+            .await
+            .unwrap();
+        let inode = tokio::fs::metadata(&target).await.unwrap().ino();
+        assert!(
+            install_turn_attachments(&source, &target, files)
+                .await
+                .is_err()
+        );
+        tokio::fs::write(source.join(&image), b"image")
+            .await
+            .unwrap();
+        let unrelated = source.join("attachments").join(crate::config::id());
+        crate::skills::private_dir(&unrelated).await.unwrap();
+        tokio::fs::write(unrelated.join("other.txt"), b"other")
+            .await
+            .unwrap();
+        tokio::fs::write(source.join("messages.json"), b"old steer")
+            .await
+            .unwrap();
+        let selection = json!({ "kind": "inbox", "turnAttachments": files });
+        let response = seed_source(&Value::Null, &Value::Null, root.path(), &selection, false)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut reader = bytes.as_ref();
+        super::super::files::receive(&mut reader, staging.path(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(!staging.path().join("messages.json").exists());
+        assert!(
+            !staging
+                .path()
+                .join(unrelated.strip_prefix(&source).unwrap())
+                .exists()
+        );
+        install_turn_attachments(staging.path(), &target, files)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(target.join(&image)).await.unwrap(),
+            b"image"
+        );
+        assert_eq!(
+            tokio::fs::metadata(target.join(&image))
+                .await
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().ino(), inode);
+        assert_eq!(
+            tokio::fs::read(target.join("messages.json")).await.unwrap(),
+            b"new steer"
+        );
     }
 
     #[tokio::test]
@@ -1790,6 +1975,92 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn staged_wait_plan_refuses_a_node_removed_before_publication() {
+        use crate::{
+            attempt_fixture::DbAttemptFixture, config::id, node_fixture::DbNodeFixture,
+            run_fixture::DbRunFixture,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (run, node, attempt, agent) = (id(), id(), id(), id());
+        let token = crate::auth::token();
+        let token_key = format!("node-token:{}", crate::auth::digest(&token));
+        let (run_id, node_id, attempt_id, agent_id) =
+            (run.clone(), node.clone(), attempt.clone(), agent.clone());
+        let plan = service
+            .store
+            .transaction(move |db| {
+                db.put_node_fixture(&json!({ "id": node_id, "revoked": false }))?;
+                db.set(&token_key, &json!(node_id), None)?;
+                let profile = crate::agent_fixture::profile(json!({
+                    "id": agent_id, "access": { "nodes": [node_id] },
+                }))?;
+                db.save_agent(&profile)?;
+                let snapshot = db.agent_snapshot(&agent_id)?.unwrap();
+                let mut run = db.add_run_fixture(&json!({
+                    "id": run_id, "taskId": run_id, "status": "running",
+                    "snapshot": { "agent": snapshot },
+                    "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+                    "waitInputId": "wake",
+                }))?;
+                db.put_attempt_fixture(
+                    &json!({ "id": attempt_id, "nodeId": node_id, "runId": run_id }),
+                )?;
+                db.save_checkpoint_boundary(
+                    &run_id,
+                    &json!({ "nodeId": node_id, "runnerId": attempt_id }),
+                )?;
+                db.event(&run_id, &cairn_contracts::EventKind::ChatWakeup, "", Some(&json!({
+                "id": "wake", "reason": "Wait", "seconds": 1, "createdAt": 1, "wakeAt": 1001,
+                "observation": { "state": "completed", "type": "time", "wakeAt": 1001 },
+            })))?;
+                let proof = crate::chats::continuation::append_wait_input(db, &mut run)?.unwrap();
+                Ok(json!({
+                    "runId": run_id, "backend": "firecracker",
+                    "chat": { "execution": run["chatExecution"] },
+                    "waitInputAuthorization": proof,
+                }))
+            })
+            .await
+            .unwrap();
+        let plans = service.config.data_dir.join("runner-plans");
+        tokio::fs::create_dir_all(&plans).await.unwrap();
+        tokio::fs::write(plans.join(format!("{attempt}.json")), plan.to_string())
+            .await
+            .unwrap();
+
+        let staged = authorize(&service, &node, &attempt).await.unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                let profile = crate::agent_fixture::profile(json!({
+                    "id": agent, "access": { "nodes": [] },
+                }))?;
+                db.save_agent(&profile)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service.store.run(&run).await.unwrap()["status"],
+            RunStatus::Running
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let error = describe_plan(&service, &node, &attempt, &headers, staged, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 403);
+    }
 
     #[tokio::test]
     async fn serialized_seed_allocation_exhaustion_retains_the_capacity_proof() {

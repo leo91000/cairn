@@ -100,8 +100,7 @@ function assertActivationEnvironmentWasNotAudited() {
   `)
 }
 
-async function assertActivity(containers) {
-  const executable = process.argv[3] ?? '/usr/local/bin/cairn'
+async function assertActivity(executable, containers) {
   const environment = spawn(executable, ['environment-entry'], {
     env: { ...process.env, CAIRN_ENVIRONMENT_FD: '3' },
     stdio: ['ignore', 'ignore', 'inherit', 'pipe'],
@@ -157,8 +156,9 @@ async function main() {
   }
 
   const dockerTurn = mode === 'docker' || mode === 'docker-fallback'
+  const activityBinary = process.argv[3] ?? '/run/cairn-entrypoint/cairn'
   if (dockerTurn) {
-    await assertActivity(false)
+    await assertActivity(activityBinary, false)
     assert.equal(existsSync('/var/run/docker.sock'), false, 'Activity polling must not start Docker')
     assert.throws(() => execFileSync('/usr/bin/setpriv', [
       '--no-new-privs',
@@ -170,7 +170,7 @@ async function main() {
 
   const root = mkdtempSync(path.join(tmpdir(), 'cairn-child-'))
   const pidFile = path.join(root, 'child')
-  const helper = spawn('/usr/local/bin/cairn', ['background-job-helper'], {
+  const helper = spawn(dockerTurn ? '/run/cairn-entrypoint/cairn' : '/usr/local/bin/cairn', ['background-job-helper'], {
     stdio: ['ignore', 'ignore', 'inherit', 'pipe'],
   })
   const control = helper.stdio[3]
@@ -214,11 +214,11 @@ async function main() {
     if (dockerTurn) {
       const docker = (...args) => sudo('/usr/bin/docker', ...args)
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'true')
-      await assertActivity(true)
+      await assertActivity(activityBinary, true)
       docker('kill', 'turn-supervision-probe')
       docker('wait', 'turn-supervision-probe')
       assert.equal(docker('inspect', '-f', '{{.State.Running}}', 'turn-supervision-probe').trim(), 'false')
-      await assertActivity(false)
+      await assertActivity(activityBinary, false)
       docker('rm', 'turn-supervision-probe')
       if (mode === 'docker') {
         restoreDockerSudo()

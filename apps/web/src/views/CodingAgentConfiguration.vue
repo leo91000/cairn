@@ -10,7 +10,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { providers } from '../../../../packages/contracts/accounts'
 import { getCodingAgentConfiguration } from '../../../../packages/contracts/generated/getCodingAgentConfiguration'
 import { previewCodingAgentConfiguration } from '../../../../packages/contracts/generated/previewCodingAgentConfiguration'
@@ -27,6 +27,7 @@ import ProviderMark from '../components/ProviderMark.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegments from '../components/UiSegments.vue'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   Check,
@@ -54,7 +55,7 @@ const pending = new Map<string, string>()
 const inheritedResets = ref(new Set<string>())
 const conflict = ref(false)
 const search = ref('')
-const leaving = ref(false)
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const editor = ref<HTMLElement>()
 const saveBar = ref<HTMLElement>()
 const actionsBesideScroll = ref(false)
@@ -91,7 +92,6 @@ let inlineFocusScroll: {
   after: number
   observation: AbortController
 } | undefined
-let leave: ((value: boolean) => void) | undefined
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
@@ -303,23 +303,11 @@ function beforeUnload(event: BeforeUnloadEvent) {
   }
 }
 
-function answerLeave(value: boolean) {
-  leaving.value = false
-  leave?.(value)
-  leave = undefined
-}
-
 function confirmNavigation() {
-  if (!dirty.value)
-    return true
-  leaving.value = true
-  return new Promise<boolean>((resolve) => {
-    leave = resolve
-  })
+  return dirty.value ? confirmLeave() : true
 }
 
-onBeforeRouteLeave(confirmNavigation)
-onBeforeRouteUpdate(confirmNavigation)
+guardEditorNavigation(confirmNavigation, 'id', 'provider')
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
 function focusActionGroup(event: MouseEvent) {
@@ -711,11 +699,11 @@ onBeforeUnmount(() => {
           <div v-if="!groups.length" class="rounded-xl border border-line p-8 text-center text-sm text-muted">
             No matching settings. The text editor also supports advanced native options.
           </div>
-          <section v-for="[group, fields] in groups" :key="group" class="mb-7 overflow-hidden rounded-2xl border border-line bg-surface">
+          <section v-for="[group, fields] in groups" :key="group" class="@container mb-7 overflow-hidden rounded-2xl border border-line bg-surface">
             <h2 class="border-b border-line bg-soft/50 px-6 py-4 text-sm font-semibold">
               {{ group }}
             </h2>
-            <div v-for="field in fields" :key="field.path" class="grid grid-cols-[minmax(0,1fr)_minmax(180px,260px)] gap-6 border-b border-line px-6 py-5 last:border-0 phone:grid-cols-1 phone:gap-3 phone:px-4">
+            <div v-for="field in fields" :key="field.path" class="grid grid-cols-1 gap-3 border-b border-line px-4 py-5 last:border-0 @min-[520px]:grid-cols-[minmax(0,1fr)_minmax(180px,260px)] @min-[520px]:gap-6 @min-[520px]:px-6">
               <div>
                 <label :for="`native-${field.path}`" class="text-sm font-semibold">{{ field.label }}</label>
                 <p class="mt-1.5 text-xs leading-relaxed text-muted">
@@ -852,13 +840,13 @@ onBeforeUnmount(() => {
         </Teleport>
       </template>
     </template>
-    <Modal v-if="leaving" title="Discard configuration changes?" @close="answerLeave(false)">
+    <Modal v-if="pendingLeave" title="Discard configuration changes?" @close="resolveLeave(false)">
       <p class="mb-5 text-sm text-muted">
         Your changes have not been saved.
       </p><div class="flex justify-end gap-2">
-        <UiButton @click="answerLeave(false)">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
-        </UiButton><UiButton variant="primary" @click="answerLeave(true)">
+        </UiButton><UiButton variant="primary" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </div>

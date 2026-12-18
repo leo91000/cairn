@@ -2,12 +2,12 @@ import type { ListAccountMethodsOutput } from '../../../packages/contracts/gener
 import Ajv from 'ajv'
 import { expect, it } from 'vitest'
 import { listAccountMethods } from '../../../packages/contracts/generated/list-account-methods'
-import outputSchema from '../../../packages/contracts/generated/ListAccountMethodsOutput.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/account-methods-contracts.json'
 
 it('qualifies account method responses against the shared contract', () => {
   const ajv = new Ajv({ strict: false })
-  const output = ajv.compile<ListAccountMethodsOutput>(outputSchema)
+  const output = ajv.compile<ListAccountMethodsOutput>(contractSchema('ListAccountMethodsOutput'))
   for (const value of corpus.valid)
     expect(output(value), JSON.stringify(output.errors)).toBe(true)
   for (const value of corpus.invalid)

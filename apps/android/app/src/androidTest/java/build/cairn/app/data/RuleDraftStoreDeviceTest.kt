@@ -29,8 +29,8 @@ class RuleDraftStoreDeviceTest : RuleDraftStoreCases() {
 
     @Test
     fun keystoreCodecRestoresAnEncryptedDraftThroughANewStore() = encryptedCase { context, root ->
-        val text = "private text ".repeat(10_000)
-        val state = RuleDraftState(text, text, text)
+        val text = "private text \"code\" ".repeat(16_000)
+        val state = RuleDraftState(text, text)
         val saver = RuleDraftStore.encrypted(context, root).saver("account-a/install", "editor")
         val token = with(saver) { scope.save(state) }!!
         assertEquals("", state.problem.value)
@@ -41,7 +41,6 @@ class RuleDraftStoreDeviceTest : RuleDraftStoreCases() {
                 .restore(token)!!
         assertEquals(text, restored.draft.value)
         assertEquals(text, restored.original.value)
-        assertEquals(text, restored.creation.value)
         assertEquals("", restored.problem.value)
     }
 

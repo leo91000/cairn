@@ -1,5 +1,7 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
+use super::disk_recovery::{self, Recovery};
 use crate::{
+    background_jobs::{Outcome, Receipt},
     error::{Error, Result},
     nodes::disk_capacity::{
         GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS, ReclaimableFootprint, RetainedQuota,
@@ -24,13 +26,31 @@ pub(super) struct Allowance {
     pub reason: String,
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
-    workspace_bytes: u64,
+    recovery: Recovery,
+    recovery_requested: bool,
+    process_exited: bool,
+    recovery_notice: Option<Arc<Value>>,
+    recovery_notice_published: bool,
+    publishing_recovery_notice: bool,
+}
+
+impl Allowance {
+    fn requests_reactive_growth(&self) -> bool {
+        !self.process_exited && self.recovery_requested && self.recovery.may_request()
+    }
+
+    fn requests_ordinary_growth(&self) -> bool {
+        self.requested || self.deferred_grant
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Capacity {
-    pub negotiated: bool,
+    /// The installation's first growth reply has arrived since this
+    /// controller started. Its task limit governs every growth request.
+    pub configured: bool,
     pub attempts: HashMap<String, Allowance>,
+    retired_recovery: HashMap<String, (Instant, Recovery)>,
     max_task_bytes: u64,
     measure_reclaimable: bool,
     reclamation_runs: Arc<[String]>,
@@ -41,8 +61,9 @@ pub(super) struct Capacity {
 impl Default for Capacity {
     fn default() -> Self {
         Self {
-            negotiated: false,
+            configured: false,
             attempts: HashMap::new(),
+            retired_recovery: HashMap::new(),
             reclamation: Arc::default(),
             reclamation_stop: CancellationToken::new(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
@@ -371,7 +392,12 @@ impl Capacity {
                 reason: String::new(),
                 notice: None,
                 last_notice_at: 0,
-                workspace_bytes: 0,
+                recovery: Recovery::default(),
+                recovery_requested: false,
+                process_exited: false,
+                recovery_notice: None,
+                recovery_notice_published: false,
+                publishing_recovery_notice: false,
             },
         );
     }
@@ -381,10 +407,7 @@ impl Capacity {
     }
 
     pub fn apply_checked(&mut self, reply: &Value, limit: u64, allow_increases: bool) {
-        if reply["protocol"] != 1 {
-            return;
-        }
-        self.negotiated = true;
+        self.configured = true;
         self.measure_reclaimable = reply["measureReclaimable"] == true;
         self.reclamation_runs = reply["reclaimableMeasurementRuns"]
             .as_array()
@@ -428,6 +451,9 @@ impl Capacity {
                 attempt.deferred_grant = true;
                 continue;
             }
+            if bytes > attempt.bytes {
+                attempt.recovery_requested = false;
+            }
             attempt.deferred_grant = false;
             attempt.requested = false;
             attempt.bytes = bytes;
@@ -443,18 +469,22 @@ impl Capacity {
         filesystem: u64,
     ) -> Option<(u64, Option<Value>)> {
         let attempt = self.attempts.get_mut(id)?;
-        attempt.workspace_bytes = workspace;
+        if !self.configured {
+            // Neither a growth request nor its notice can name the task limit
+            // until the installation's reply brings it.
+            return Some((attempt.bytes, None));
+        }
         let used = workspace.saturating_add(temporary);
         let pressure = used >= attempt.bytes.saturating_mul(4) / 5
             || workspace >= filesystem.saturating_mul(4) / 5;
         let at_task_limit = attempt.bytes >= self.max_task_bytes;
-        if self.negotiated && !at_task_limit && attempt.reason == "task-limit" {
+        if !at_task_limit && attempt.reason == "task-limit" {
             attempt.reason.clear();
         }
-        if self.negotiated && at_task_limit {
+        if at_task_limit {
             attempt.requested = false;
             attempt.reason = "task-limit".into();
-        } else if self.negotiated && pressure && filesystem >= attempt.bytes {
+        } else if pressure && filesystem >= attempt.bytes {
             attempt.requested = true;
         }
         let tier = if used >= attempt.bytes.saturating_mul(9) / 10 {
@@ -467,10 +497,7 @@ impl Capacity {
         let state = (
             attempt.bytes,
             tier,
-            format!(
-                "{}:{}:{}",
-                self.negotiated, attempt.reason, self.max_task_bytes
-            ),
+            format!("{}:{}", attempt.reason, self.max_task_bytes),
         );
         let now = crate::config::now();
         let immediate = attempt.notice.as_ref().is_none_or(|previous| {
@@ -486,25 +513,21 @@ impl Capacity {
             attempt.notice = Some(state);
             attempt.last_notice_at = now;
             let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let outcome = if !self.negotiated {
-                "Automatic growth is not negotiated with this installation; the current allowance remains in effect.".to_owned()
-            } else {
-                match attempt.reason.as_str() {
-                    "task-limit" => format!(
-                        "The installation's automatic growth limit is {} GiB per task. No further growth will be requested. Free regenerable build output or obsolete temporary files. Existing larger workspaces keep their saved files and current allowance.",
-                        self.max_task_bytes / (1024 * MIB),
-                    ),
-                    "waiting-conversation" => {
-                        "Additional capacity is reserved for a conversation waiting to start. Existing local environments remain on this node.".into()
-                    }
-                    "granted" => {
-                        "Cairn granted additional shared capacity and is expanding the filesystem.".into()
-                    }
-                    "shared-capacity" => {
-                        "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
-                    }
-                    _ => "Cairn is checking shared capacity for automatic growth.".into(),
+            let outcome = match attempt.reason.as_str() {
+                "task-limit" => format!(
+                    "The installation's automatic growth limit is {} GiB per task. No further growth will be requested. Free regenerable build output or obsolete temporary files. Existing larger workspaces keep their saved files and current allowance.",
+                    self.max_task_bytes / (1024 * MIB),
+                ),
+                "waiting-conversation" => {
+                    "Additional capacity is reserved for a conversation waiting to start. Existing local environments remain on this node.".into()
                 }
+                "granted" => {
+                    "Cairn granted additional shared capacity and is expanding the filesystem.".into()
+                }
+                "shared-capacity" => {
+                    "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
+                }
+                _ => "Cairn is checking shared capacity for automatic growth.".into(),
             };
             let message = format!(
                 "Cairn runtime disk notice (operational information, not a new user request or authorization). \
@@ -519,6 +542,156 @@ impl Capacity {
             Some(json!({ "id": crate::config::id(), "operationalNotice": true, "text": message }))
         };
         Some((attempt.bytes, notice))
+    }
+
+    pub fn disk_failure_job(&mut self, id: &str, job: &str) -> Option<Outcome> {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            return attempt.recovery.job_outcome(job);
+        }
+        self.prune_retired_recovery();
+        self.retired_recovery.get_mut(id)?.1.job_outcome(job)
+    }
+
+    pub fn disk_activity(
+        &mut self,
+        id: &str,
+    ) -> Option<crate::background_jobs::protocol::DiskActivity> {
+        if let Some(attempt) = self.attempts.get(id) {
+            return attempt.recovery.disk_activity();
+        }
+        self.prune_retired_recovery();
+        self.retired_recovery.get(id)?.1.disk_activity()
+    }
+
+    fn prune_retired_recovery(&mut self) {
+        self.retired_recovery
+            .retain(|_, (retired, _)| retired.elapsed() < Duration::from_secs(30));
+    }
+
+    pub fn retire_attempt(&mut self, id: &str) {
+        self.prune_retired_recovery();
+        if let Some(mut attempt) = self.attempts.remove(id)
+            && attempt.recovery.retire()
+        {
+            self.retired_recovery
+                .insert(id.to_owned(), (Instant::now(), attempt.recovery));
+        }
+    }
+
+    pub fn finish_process(&mut self, id: &str) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            attempt.process_exited = true;
+            attempt.recovery_requested = false;
+        }
+    }
+
+    pub fn filter_cached_reactive_requests(report: &mut Value, live: Option<&Self>) {
+        let Some(reactive) = report["diskGrowth"]["reactiveGrowthAttempts"].as_array() else {
+            return;
+        };
+        let mut obsolete = HashSet::new();
+        let still_reactive: Vec<_> = reactive
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| {
+                let attempt = live.and_then(|capacity| capacity.attempts.get(*id));
+                if attempt.is_some_and(Allowance::requests_reactive_growth) {
+                    return true;
+                }
+                if !attempt.is_some_and(Allowance::requests_ordinary_growth) {
+                    obsolete.insert((*id).to_owned());
+                }
+                false
+            })
+            .map(str::to_owned)
+            .collect();
+        report["diskGrowth"]["reactiveGrowthAttempts"] = json!(still_reactive);
+        if let Some(requests) = report["diskGrowth"]["requests"].as_array_mut() {
+            requests.retain(|request| {
+                !request["attemptId"]
+                    .as_str()
+                    .is_some_and(|id| obsolete.contains(id))
+            });
+        }
+    }
+
+    pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            if !attempt.recovery.may_request() {
+                attempt.recovery_requested = false;
+            }
+            attempt.recovery.record(job);
+        }
+    }
+
+    pub fn disk_recovery_pending(&self, id: &str) -> bool {
+        self.attempts
+            .get(id)
+            .is_some_and(|attempt| attempt.recovery.pending())
+    }
+
+    pub fn observe_disk_recovery(
+        &mut self,
+        id: &str,
+        observed: disk_recovery::Observation,
+    ) -> Option<String> {
+        let attempt = self.attempts.get_mut(id)?;
+        let allowance = disk_recovery::Allowance {
+            bytes: attempt.bytes,
+            max: self.max_task_bytes,
+            configured: self.configured,
+            deferred_grant: attempt.deferred_grant,
+            ordinary_request: attempt.requested,
+            process_exited: attempt.process_exited,
+        };
+        let (request, notice) = attempt.recovery.observe(observed, allowance);
+        attempt.recovery_requested = request
+            || (attempt.deferred_grant
+                && matches!(
+                    observed.pressure,
+                    disk_recovery::Pressure::Available {
+                        quota_reached: true
+                    }
+                )
+                && attempt.requests_reactive_growth());
+        if let Some(message) = &notice {
+            let mut notices = attempt
+                .recovery_notice
+                .as_deref()
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            notices.push(json!({
+                "id": crate::config::id(), "operationalNotice": true, "text": message,
+            }));
+            // Providers can reach their next inbox boundary several turns
+            // later. Keep a short history on disk across atomic publications.
+            if notices.len() > 4 {
+                notices.remove(0);
+            }
+            attempt.recovery_notice = Some(Arc::new(Value::Array(notices)));
+            attempt.recovery_notice_published = false;
+        }
+        notice
+    }
+
+    pub fn claim_recovery_notice(&mut self, id: &str) -> Option<Arc<Value>> {
+        let attempt = self.attempts.get_mut(id)?;
+        if attempt.publishing_recovery_notice || attempt.recovery_notice_published {
+            return None;
+        }
+        let notice = attempt.recovery_notice.clone()?;
+        attempt.publishing_recovery_notice = true;
+        Some(notice)
+    }
+
+    pub fn finish_recovery_notice(&mut self, id: &str, notice: &Value, published: bool) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            attempt.publishing_recovery_notice = false;
+            if published && attempt.recovery_notice.as_deref() == Some(notice) {
+                attempt.recovery_notice_published = true;
+            }
+        }
     }
 
     pub async fn report(
@@ -567,9 +740,14 @@ impl Capacity {
             };
             let mut owned_bytes = HashMap::new();
             let mut requests = Vec::new();
+            let mut reactive_growth_attempts = HashSet::new();
             for (id, attempt) in &attempts {
-                owned_bytes.insert(id.clone(), owned_backing(&state, attempt, active_only)?);
-                if attempt.requested || attempt.deferred_grant {
+                owned_bytes.insert(id.clone(), owned_backing(&state, attempt)?);
+                let reactive = attempt.requests_reactive_growth();
+                if reactive {
+                    reactive_growth_attempts.insert(id.clone());
+                }
+                if reactive || attempt.requests_ordinary_growth() {
                     requests.push(GrowthRequest {
                         attempt_id: id.clone(),
                         current_mi_b: attempt.bytes / MIB,
@@ -587,18 +765,21 @@ impl Capacity {
             // Sample its commitment first so materialized bytes are never omitted.
             let usage = measure_usage()?;
             let used_bytes = usage.total;
-            let exclusive_pool_usage = if active_only && !reflink_pool && !attempts.is_empty() {
+            let mut stable = true;
+            let exclusive_pool_usage = if active_only && reflink.is_some() && !attempts.is_empty() {
                 usage.dedicated_pool.and_then(|pool_used| {
                     let owners = attempts
                         .iter()
                         .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                    super::quota::exclusive_usage(&state, owners, pool_used)
-                        .ok()
-                        .flatten()
-                        .map(|mut basis| {
-                            basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
-                            basis
-                        })
+                    super::quota::exclusive_usage(&state, owners, pool_used, |id, bytes| {
+                        stable &= owned_bytes.get(id) == Some(&bytes);
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|mut basis| {
+                        basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
+                        basis
+                    })
                 })
             } else {
                 None
@@ -609,9 +790,7 @@ impl Capacity {
                 None
             };
             let free_bytes = if let Some(free) = observed_free_bytes {
-                let pending = crate::storage::cache::pending_write_bytes();
                 free.min(free_before)
-                    .saturating_sub(pending)
                     .saturating_sub(super::disk::METADATA_RESERVE)
             } else {
                 crate::storage::policy::space(filesystem)?.1
@@ -620,7 +799,19 @@ impl Capacity {
                 // A workload can free its allocation while the pool is sampled.
                 // Retain only the lower quota attribution around that reading.
                 bound_owned_bytes(&mut owned_bytes, |id| {
-                    owned_backing(&state, &attempts[id], true).unwrap_or(0)
+                    owned_backing(&state, &attempts[id]).unwrap_or(0)
+                });
+            }
+            if reflink_pool && !attempts.is_empty() {
+                // Metadata and shared extents can mask late writes entirely in
+                // the physical credit. Require matching counters at inventory
+                // and after the free-space read for reservation-based expiry.
+                stable &= exclusive_pool_usage.as_ref().is_some_and(|basis| {
+                    basis.consistent_reads(used_bytes, free_bytes)
+                        && basis.matched_attempts.len() == attempts.len()
+                        && attempts.iter().all(|(id, attempt)| {
+                            owned_backing(&state, attempt).ok().as_ref() == owned_bytes.get(id)
+                        })
                 });
             }
             let max_retained = targets
@@ -649,7 +840,6 @@ impl Capacity {
             let can_measure_reclaimable = active_only && reclaimable.len() < target_count;
             reclaimable.extend(unavailable);
             Ok(Observation {
-                protocol: 1,
                 captured_at: crate::config::now(),
                 used_bytes,
                 free_bytes,
@@ -661,7 +851,7 @@ impl Capacity {
                 measuring_reclaimable,
                 can_measure_reclaimable,
                 reflink_pool,
-                reflink_pool_verified: reflink == Some(true),
+                reflink_pool_verified: reflink == Some(true) && stable,
                 exclusive_pool_usage,
                 retained_inventory_busy,
                 preparation_bytes: prepares.workloads,
@@ -674,6 +864,7 @@ impl Capacity {
                 stamp: None,
                 independent_storage_generation: None,
                 allowance_release_ack: None,
+                reactive_growth_attempts,
                 requests,
             })
         })
@@ -682,7 +873,7 @@ impl Capacity {
     }
 }
 
-fn owned_backing(state: &Path, attempt: &Allowance, active_only: bool) -> Result<u64> {
+fn owned_backing(state: &Path, attempt: &Allowance) -> Result<u64> {
     let directory = crate::storage::environment::directory(state, &attempt.run)?;
     if directory.join("directory.json").exists() {
         let workload = super::workspace::workload(state, &attempt.run)?;
@@ -690,17 +881,7 @@ fn owned_backing(state: &Path, attempt: &Allowance, active_only: bool) -> Result
             .unwrap_or(0)
             .min(attempt.bytes));
     }
-    // Legacy journals live on the controller filesystem. Their backing does
-    // not reduce the room required for a fresh copy in the work pool.
-    if active_only {
-        return Ok(0);
-    }
-    let root = super::workspace::directory(state, &attempt.run)?;
-    let local =
-        crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy")).unwrap_or(0);
-    Ok(local
-        .min(attempt.workspace_bytes)
-        .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0)))
+    Ok(0)
 }
 
 fn bound_owned_bytes(owned: &mut HashMap<String, u64>, read: impl Fn(&str) -> u64) {
@@ -711,8 +892,7 @@ fn bound_owned_bytes(owned: &mut HashMap<String, u64>, read: impl Fn(&str) -> u6
     }
 }
 
-/// A quota observation is valid only for this owned journal directory and
-/// execution. Restoring/rebuilding a journal changes its inode and invalidates it.
+/// A quota observation is bound to the retained environment and its execution.
 pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: u64) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let metadata = tokio::fs::metadata(directory).await?;
@@ -720,7 +900,7 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
         &directory.join("capacity.json"),
         &serde_json::to_vec(&json!({
             "attempt": attempt, "workspaceBytes": workspace,
-            "journalDevice": metadata.dev(), "journalInode": metadata.ino(),
+            "journalInode": metadata.ino(),
             "filesystemId": crate::storage::policy::filesystem_id(&std::fs::File::open(directory)?)?,
         }))?,
     )
@@ -787,16 +967,10 @@ fn retained_credits(
         else {
             continue;
         };
-        let environment = crate::storage::environment::directory(state, &run)?;
-        let direct = environment.join("directory.json").exists();
-        if active_only && !direct {
+        let directory = crate::storage::environment::directory(state, &run)?;
+        if !directory.join("directory.json").exists() {
             continue;
         }
-        let directory = if direct {
-            environment
-        } else {
-            environment.join("lazy")
-        };
         let marker = directory.join("capacity.json");
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
             continue;
@@ -819,67 +993,55 @@ fn retained_credits(
         else {
             continue;
         };
-        let filesystem_matches = if usage.get("filesystemId").is_some() {
-            usage["filesystemId"]
-                == serde_json::to_value(crate::storage::policy::filesystem_id(
-                    &std::fs::File::open(&directory)?,
-                )?)?
-        } else {
-            usage["journalDevice"] == metadata.dev()
-        };
+        let filesystem_matches = usage["filesystemId"]
+            == serde_json::to_value(crate::storage::policy::filesystem_id(
+                &std::fs::File::open(&directory)?,
+            )?)?;
         if usage["attempt"] != attempt
             || !filesystem_matches
             || usage["journalInode"] != metadata.ino()
         {
             continue;
         }
-        let owned = if direct {
-            let workload = super::workspace::workload(state, &run)?;
-            let usage = super::quota::retained_usage(&workload).ok();
-            if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
-                inventory.quotas.insert(
+        let workload = super::workspace::workload(state, &run)?;
+        let usage = super::quota::retained_usage(&workload).ok();
+        if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
+            inventory.quotas.insert(
+                run.clone(),
+                RetainedQuota {
+                    attempt_id: attempt.clone(),
+                    bytes,
+                    inodes,
+                    initialized: root.join("initialized").is_file(),
+                    migrated_inode_limit,
+                },
+            );
+        }
+        let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
+        if owned > 0
+            && let Some(mounts) = &mounts
+        {
+            if super::workspace::contains_mount(&workload, mounts) {
+                // A mounted generation cannot be retired while the mount is
+                // present. Distinguish its zero reclaim credit from a scan
+                // still in flight, while preserving ordinary quota credit.
+                inventory.unavailable.insert(
                     run.clone(),
-                    RetainedQuota {
-                        attempt_id: attempt.clone(),
-                        bytes,
-                        inodes,
-                        initialized: root.join("initialized").is_file(),
-                        migrated_inode_limit,
+                    ReclaimableFootprint {
+                        bytes: 0,
+                        attempt_id: attempt,
                     },
                 );
+            } else {
+                let allowance = std::fs::read_to_string(directory.join("directory-limit"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+                inventory
+                    .targets
+                    .insert(run.clone(), (attempt, workload, allowance));
             }
-            let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
-            if owned > 0
-                && let Some(mounts) = &mounts
-            {
-                if super::workspace::contains_mount(&workload, mounts) {
-                    // A mounted generation cannot be retired while the mount is
-                    // present. Distinguish its zero reclaim credit from a scan
-                    // still in flight, while preserving ordinary quota credit.
-                    inventory.unavailable.insert(
-                        run.clone(),
-                        ReclaimableFootprint {
-                            bytes: 0,
-                            attempt_id: attempt,
-                        },
-                    );
-                } else {
-                    let allowance = std::fs::read_to_string(directory.join("directory-limit"))
-                        .ok()
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .unwrap_or(u64::MAX);
-                    inventory
-                        .targets
-                        .insert(run.clone(), (attempt, workload, allowance));
-                }
-            }
-            owned
-        } else {
-            crate::storage::LazyDisk::cached_backing_bytes(&directory)
-                .unwrap_or(0)
-                .min(workspace)
-                .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0))
-        };
+        }
         inventory.credits.insert(run, owned);
     }
     Ok(Some(inventory))
@@ -888,6 +1050,104 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_process_diagnoses_late_output_and_strips_cached_reactive_growth() {
+        let bytes = 32 << 30;
+        let mut capacity = Capacity {
+            configured: true,
+            max_task_bytes: 64 << 30,
+            ..Capacity::default()
+        };
+        capacity.register("attempt", "run", bytes);
+        capacity.register("late", "late-run", bytes);
+        capacity.record_disk_failure("attempt", None);
+        let sample = || disk_recovery::Observation {
+            pressure: disk_recovery::Pressure::Available {
+                quota_reached: true,
+            },
+            quota_bytes: Some(bytes),
+            sampled_at: Instant::now(),
+        };
+        assert!(
+            capacity
+                .observe_disk_recovery("attempt", sample())
+                .is_none()
+        );
+        assert!(capacity.attempts["attempt"].requests_reactive_growth());
+        capacity.finish_process("attempt");
+        capacity.finish_process("late");
+        capacity.record_disk_failure("late", None);
+        let mut report = json!({
+            "diskGrowth": {
+                "requests": [
+                    {"attemptId": "attempt", "currentMiB": bytes / MIB},
+                    {"attemptId": "other", "currentMiB": bytes / MIB}
+                ],
+                "reactiveGrowthAttempts": ["attempt"]
+            }
+        });
+        Capacity::filter_cached_reactive_requests(&mut report, Some(&capacity));
+        assert!(
+            report["diskGrowth"]["reactiveGrowthAttempts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            report["diskGrowth"]["requests"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(report["diskGrowth"]["requests"][0]["attemptId"], "other");
+        for attempt in ["attempt", "late"] {
+            capacity.observe_disk_recovery(attempt, sample()).unwrap();
+            assert!(!capacity.attempts[attempt].requests_reactive_growth());
+            let activity = capacity.disk_activity(attempt).unwrap();
+            assert!(!activity.pending);
+            assert_eq!(
+                activity.results[0].recovery,
+                crate::background_jobs::DiskRecovery::ExecutionEnded
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_notice_publish_leaves_the_result_queued_for_retry() {
+        let mut capacity = Capacity::default();
+        capacity.register("attempt", "run", 32 << 30);
+        capacity.record_disk_failure("attempt", None);
+        capacity.observe_disk_recovery(
+            "attempt",
+            disk_recovery::Observation {
+                pressure: disk_recovery::Pressure::PoolFull,
+                quota_bytes: None,
+                sampled_at: Instant::now(),
+            },
+        );
+        let notice = capacity.claim_recovery_notice("attempt").unwrap();
+        assert!(capacity.claim_recovery_notice("attempt").is_none());
+        capacity.finish_recovery_notice("attempt", &notice, false);
+        assert_eq!(
+            capacity.claim_recovery_notice("attempt"),
+            Some(notice.clone())
+        );
+        capacity.finish_recovery_notice("attempt", &notice, true);
+        assert!(capacity.claim_recovery_notice("attempt").is_none());
+        capacity.record_disk_failure("attempt", None);
+        capacity.observe_disk_recovery(
+            "attempt",
+            disk_recovery::Observation {
+                pressure: disk_recovery::Pressure::Available {
+                    quota_reached: false,
+                },
+                quota_bytes: Some(32 << 30),
+                sampled_at: Instant::now(),
+            },
+        );
+        let updated = capacity.claim_recovery_notice("attempt").unwrap();
+        assert_eq!(updated.as_array().unwrap().len(), 2);
+        assert_eq!(updated[0], notice[0]);
+    }
 
     #[test]
     fn queued_reclamation_measures_the_requested_prefix_before_unrelated_workspaces() {
@@ -1125,7 +1385,6 @@ mod tests {
         let mut capacity = Capacity::default();
         capacity.apply(
             &json!({
-                "protocol": 1,
                 "measureReclaimable": true,
                 "reclaimableMeasurementRuns": ["oldest", "newer", "already-expired"],
             }),
@@ -1278,77 +1537,8 @@ mod tests {
         assert_eq!(owned["stable"], 5 * MIB);
     }
 
-    fn local_manifest(hash: &str) -> Value {
-        let block = 4 * MIB;
-        json!({ "version": 1, "size": 5 * block, "blockSize": block,
-            "blocks": (0..5).map(|index| json!({ "offset": index * block, "size": block, "hash": hash })).collect::<Vec<_>>() })
-    }
-
     #[tokio::test]
-    async fn retained_credit_survives_controller_restart_but_not_a_journal_replacement() {
-        let state = tempfile::tempdir().unwrap();
-        let (run, attempt) = (crate::config::id(), crate::config::id());
-        let directory = crate::storage::environment::directory(state.path(), &run)
-            .unwrap()
-            .join("lazy");
-        let root = super::super::workspace::directory(state.path(), &run).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("attempt"), &attempt).unwrap();
-        let payload = vec![7; 4 * MIB as usize];
-        let hash = crate::storage::digest::block(&payload);
-        std::fs::create_dir_all(directory.join("cache")).unwrap();
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        let disk = crate::storage::LazyDisk::create(&directory, &local_manifest(&hash)).unwrap();
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        record_retained(&directory, &attempt, 20 * MIB)
-            .await
-            .unwrap();
-        let sample = Capacity::default()
-            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(sample.retained_bytes[&run] > 0);
-        let storage = crate::file_lock::exclusive(
-            &state.path().join("storage.lock"),
-            "Background preparation owns storage.",
-        )
-        .unwrap();
-        let busy_sample = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), u64::MAX, None, || Ok((4 * MIB).into())),
-        )
-        .await
-        .expect("busy storage must not delay fresh telemetry")
-        .unwrap();
-        assert!(busy_sample.retained_bytes.is_empty());
-        assert!(busy_sample.retained_inventory_busy);
-        assert_eq!(busy_sample.protocol, 1);
-        drop(storage);
-        super::super::disk::use_active_allowances(state.path())
-            .await
-            .unwrap();
-        let negotiated = Capacity::default()
-            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(!negotiated.retained_bytes.contains_key(&run));
-        drop(disk);
-        let original = directory.with_file_name("previous");
-        std::fs::rename(&directory, &original).unwrap();
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::copy(
-            original.join("capacity.json"),
-            directory.join("capacity.json"),
-        )
-        .unwrap();
-        let legacy = retained_credits(state.path(), &HashSet::new(), false)
-            .unwrap()
-            .unwrap();
-        assert!(!legacy.credits.contains_key(&run));
-    }
-
-    #[tokio::test]
-    async fn negotiated_observation_reports_preparation_commitments_by_attempt() {
+    async fn configured_observation_reports_preparation_commitments_by_attempt() {
         let state = tempfile::tempdir().unwrap();
         let capacity = Capacity::default();
         let attempt = crate::config::id();
@@ -1360,21 +1550,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let legacy = capacity
-            .report(state.path(), u64::MAX, None, || Ok((0).into()))
-            .await
-            .unwrap();
-        let legacy_wire = serde_json::to_value(&legacy).unwrap();
-        assert!(legacy_wire.get("stamp").is_none());
-        assert!(legacy_wire.get("reclaimable").is_none());
-        assert!(legacy_wire.get("measuringReclaimable").is_none());
-        assert!(legacy_wire.get("preparationBytes").is_none());
-
         super::super::disk::use_active_allowances(state.path())
             .await
             .unwrap();
         let progress = reservation.progress().unwrap();
-        let negotiated = capacity
+        let configured = capacity
             .report(state.path(), u64::MAX, None, move || {
                 progress.credit(512 * MIB)?;
                 Ok((512 * MIB).into())
@@ -1386,74 +1566,24 @@ mod tests {
             .report(state.path(), u64::MAX, None, || Ok((0).into()))
             .await
             .unwrap();
-        assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
-        assert_eq!(negotiated.used_bytes, 512 * MIB);
+        assert_eq!(configured.preparation_bytes[&attempt], 1024 * MIB);
+        assert_eq!(configured.used_bytes, 512 * MIB);
         assert!(released.preparation_bytes.is_empty());
-    }
-
-    #[tokio::test]
-    async fn observations_exclude_repeated_journal_overwrites_sparse_tmp_and_old_cache_generations()
-    {
-        use crate::storage::Disk;
-        let state = tempfile::tempdir().unwrap();
-        let (run, attempt) = (crate::config::id(), crate::config::id());
-        let directory = crate::storage::environment::directory(state.path(), &run)
-            .unwrap()
-            .join("lazy");
-        let payload = vec![7; 4 * MIB as usize];
-        let hash = crate::storage::digest::block(&payload);
-        std::fs::create_dir_all(directory.join("cache")).unwrap();
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        let disk = crate::storage::LazyDisk::create(&directory, &local_manifest(&hash)).unwrap();
-        for byte in 1..=16 {
-            disk.write_at(0, &vec![byte; MIB as usize]).unwrap();
-        }
-        disk.sync().unwrap();
-        assert!(disk.accounting().unwrap()["journalBytes"].as_u64().unwrap() > 8 * MIB);
-        let temporary = super::super::workspace::directory(state.path(), &run)
-            .unwrap()
-            .join("tmp");
-        std::fs::create_dir_all(&temporary).unwrap();
-        std::fs::File::create(temporary.join("sparse"))
-            .unwrap()
-            .set_len(16 * MIB)
-            .unwrap();
-        let mut capacity = Capacity::default();
-        capacity.register(&attempt, &run, 64 * MIB);
-        capacity
-            .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
-            .unwrap();
-        let sample = capacity
-            .report(state.path(), u64::MAX, None, || Ok((40 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
-        let sample = capacity
-            .report(state.path(), u64::MAX, None, || Ok((48 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
-        std::fs::hard_link(
-            directory.join("cache").join(&hash),
-            state.path().join("shared"),
-        )
-        .unwrap();
-        assert_eq!(
-            capacity
-                .report(state.path(), u64::MAX, None, || Ok((48 * MIB).into()))
-                .await
-                .unwrap()
-                .owned_bytes[&attempt],
-            0
-        );
     }
 
     #[test]
     fn threshold_oscillation_does_not_flood_the_coding_agent() {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 100 * MIB);
+        // Before the installation's growth reply, nothing is announced.
+        assert!(
+            capacity
+                .observe("attempt", 91 * MIB, 0, 100 * MIB)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        capacity.apply(&json!({ "grants": [] }), 100 * MIB);
         assert!(
             capacity
                 .observe("attempt", 81 * MIB, 0, 100 * MIB)
@@ -1493,7 +1623,7 @@ mod tests {
         for allowance in [150 * gib, 504 * gib] {
             let mut capacity = Capacity::default();
             capacity.register("attempt", "run", allowance);
-            capacity.negotiated = true;
+            capacity.configured = true;
             let (_, notice) = capacity
                 .observe("attempt", allowance * 4 / 5, gib, allowance)
                 .unwrap();
@@ -1518,12 +1648,12 @@ mod tests {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 144 * gib);
         capacity.apply(&json!({
-            "protocol": 1, "maxTaskDiskMiB": 200 * 1024,
+            "maxTaskDiskMiB": 200 * 1024,
             "grants": [{ "attemptId": "attempt", "allowanceMiB": 152 * 1024, "reason": "granted" }],
         }), 1024 * gib);
         assert_eq!(capacity.attempts["attempt"].bytes, 152 * gib);
         capacity.apply(
-            &json!({ "protocol": 1, "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
+            &json!({ "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
             1024 * gib,
         );
         let (_, notice) = capacity
@@ -1544,7 +1674,7 @@ mod tests {
         let gib = 1024 * MIB;
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 150 * gib);
-        capacity.negotiated = true;
+        capacity.configured = true;
         let (_, notice) = capacity
             .observe("attempt", 125 * gib, 0, 150 * gib)
             .unwrap();
@@ -1555,7 +1685,7 @@ mod tests {
                 .contains("150 GiB")
         );
         capacity.apply(
-            &json!({ "protocol": 1, "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
+            &json!({ "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
             1024 * gib,
         );
         let (_, notice) = capacity
@@ -1569,7 +1699,7 @@ mod tests {
         );
         assert!(!capacity.attempts["attempt"].requested);
         capacity.apply(
-            &json!({ "protocol": 1, "maxTaskDiskMiB": 200 * 1024, "grants": [] }),
+            &json!({ "maxTaskDiskMiB": 200 * 1024, "grants": [] }),
             1024 * gib,
         );
         let (_, notice) = capacity
@@ -1592,7 +1722,7 @@ mod tests {
         // The manager committed 152 GiB under a 200 GiB policy, but that reply
         // was lost. This is its authenticated replay after the cap became 150.
         let reply = json!({
-            "protocol": 1, "maxTaskDiskMiB": 150 * 1024,
+            "maxTaskDiskMiB": 150 * 1024,
             "grants": [{
                 "attemptId": "attempt", "allowanceMiB": 152 * 1024,
                 "previousAllowanceMiB": 152 * 1024, "reason": "granted",
@@ -1629,7 +1759,7 @@ mod tests {
         capacity.register("old", "old-run", 504 * gib);
         capacity.apply(
             &json!({
-                "protocol": 1, "grants": [
+                "grants": [
                     { "attemptId": "new", "allowanceMiB": 160 * 1024, "previousAllowanceMiB": 144 * 1024 },
                     { "attemptId": "old", "allowanceMiB": 512 * 1024 },
                 ],
@@ -1640,7 +1770,7 @@ mod tests {
         assert_eq!(capacity.attempts["old"].bytes, 504 * gib);
         capacity.apply(
             &json!({
-                "protocol": 1, "grants": [
+                "grants": [
                     { "attemptId": "new", "allowanceMiB": 150 * 1024 },
                     { "attemptId": "old", "allowanceMiB": 150 * 1024 },
                 ],
@@ -1656,7 +1786,7 @@ mod tests {
         let gib = 1024 * MIB;
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 32 * gib);
-        capacity.negotiated = true;
+        capacity.configured = true;
         let (_, notice) = capacity
             .observe("attempt", 24 * gib, 5 * gib, 32 * gib)
             .unwrap();
@@ -1671,7 +1801,7 @@ mod tests {
                 .1
                 .is_none()
         );
-        capacity.apply(&json!({ "protocol": 1, "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
+        capacity.apply(&json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
         capacity.observe("attempt", 29 * gib, 0, 32 * gib).unwrap();
         assert!(
             !capacity.attempts["attempt"].requested,
@@ -1684,7 +1814,10 @@ mod tests {
                 .0,
             40 * gib
         );
-        capacity.apply(&json!({ "protocol": 1, "grants": [{ "attemptId": "attempt", "allowanceMiB": 32768 }] }), 100 * gib);
+        capacity.apply(
+            &json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 32768 }] }),
+            100 * gib,
+        );
         assert_eq!(capacity.attempts["attempt"].bytes, 40 * gib);
     }
 }

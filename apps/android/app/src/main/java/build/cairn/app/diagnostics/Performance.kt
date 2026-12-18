@@ -16,7 +16,6 @@ enum class PerfScreen {
     STARTUP,
     FIL,
     CHAT,
-    MISSIONS,
     RUN,
     ATELIER,
     SETTINGS,
@@ -28,11 +27,6 @@ enum class PerfScreen {
                 "fil" -> FIL
                 "chat/{id}",
                 "new-chat?agent={agent}&project={project}" -> CHAT
-                "missions",
-                "runs" -> MISSIONS
-                "run/{id}",
-                "fil/run/{id}" -> RUN
-                "atelier",
                 "agents",
                 "projects",
                 "skills",
@@ -42,7 +36,14 @@ enum class PerfScreen {
                 "plugins/{id}",
                 "mcps",
                 "mcps/{id}?section={section}&oauth={oauth}" -> ATELIER
-                "settings" -> SETTINGS
+                "atelier",
+                "settings",
+                "settings/access",
+                "settings/app",
+                "settings/notifications",
+                "settings/account",
+                "settings/appearance",
+                "settings/search" -> SETTINGS
                 else -> OTHER
             }
     }

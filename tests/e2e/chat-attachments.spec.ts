@@ -11,6 +11,45 @@ import {
   workspacePath,
 } from './fixtures'
 
+test('unconfirmed deliveries preserve an image-only resend and leave the draft alone', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles([{
+    name: 'only.svg',
+    mimeType: 'image/svg+xml',
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>'),
+  }])
+  await page.getByRole('button', { name: 'Preview only.svg' }).waitFor()
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
+  const [original] = workspace.service.store.chatMessages(chat.id)
+  workspace.service.store.unconfirmedDelivery(chat.id, original.id)
+  await page.reload()
+  await composer.fill('Draft in progress')
+  await page.getByText('Delivery unconfirmed (1)').click()
+  const notice = page.locator('details').filter({ hasText: 'Delivery unconfirmed' })
+  await expect(notice.getByRole('button', { name: 'Preview only.svg' })).toBeVisible()
+  await notice.getByRole('button', { name: 'Resend', exact: true }).click()
+  await expect(notice).toHaveCount(0)
+  await expect(composer).toHaveValue('Draft in progress')
+  const [replacement] = (await workspace.api(`/api/chats/${chat.id}`)).messages
+  expect(replacement.id).not.toBe(original.id)
+  expect(replacement.attachments).toEqual(original.attachments)
+  expect(replacement.status).toBe('queued')
+  workspace.service.store.unconfirmedDelivery(chat.id, replacement.id)
+  await page.reload()
+  await page.getByText('Delivery unconfirmed (1)').click()
+  await notice.getByRole('button', { name: 'Dismiss' }).click()
+  await expect(notice).toHaveCount(0)
+  await page.reload()
+  await expect(composer).toHaveValue('Draft in progress')
+  await expect(notice).toHaveCount(0)
+  expect((await workspace.api(`/api/chats/${chat.id}`)).messages).toEqual([])
+})
+
 test('sent SVGs remain images in the mosaic, viewer and clipboard', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
@@ -259,6 +298,9 @@ test('uploads images and files, previews them and preserves attachments while ed
   // Acknowledgement replaces the optimistic row. Measure the settled image, since a
   // detached image can remain complete while its bounding rectangle is 0 × 0.
   await expect(singleMessage.getByRole('status')).toHaveCount(0)
+  // Scrolling into view can resume following. Let the reply finish before revealing
+  // the thumbnail so the growing reply cannot scroll it out of view.
+  await expectChatReady(page)
   // The installation records the picture's 1440 × 1000 size, so the placeholder and the
   // picture take the same box: the conversation does not move when the preview loads.
   const box = /^width: 15rem; height: 10\.416\d*rem;$/
@@ -270,7 +312,6 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(single.locator('img')).toHaveAttribute('style', box)
   const loaded = await single.locator('img').evaluate(img => img.getBoundingClientRect().width / img.getBoundingClientRect().height)
   expect(loaded).toBeCloseTo(1.44, 2)
-  await expectChatReady(page)
   // A file over 10 MB stays in the draft with its reason and blocks sending until it is removed.
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{ name: 'large.dat', mimeType: 'application/octet-stream', buffer: Buffer.alloc(10 * 1024 * 1024 + 1) }])
   await expect(tray.getByText('Too large (10.0 MB > 10 MB)', { exact: true })).toBeVisible()

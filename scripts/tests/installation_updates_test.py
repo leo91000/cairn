@@ -21,7 +21,7 @@ CANDIDATES = ('pending-healthy', 'candidate-manager-runtime', 'candidate-runner-
 
 class Updates(unittest.TestCase):
     def test_candidate_is_retained_and_retry_preserves_data_and_operator_settings(self):
-        for failure in ('', 'ublk', 'unapproved', 'digest', 'lease', 'stop', 'up', 'health', 'unresponsive',
+        for failure in ('', 'vm-io', 'unapproved', 'digest', 'lease', 'stop', 'up', 'health', 'unresponsive',
                         *CANDIDATES, *EXCEPTIONS):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -198,9 +198,9 @@ subprocess.run = _fixture_observed_run
                                                      'phase': 'compose_up', 'exception': EXCEPTIONS[failure]}])
                         self.assertNotIn(PRIVATE_DIAGNOSTIC, result.stdout + result.stderr)
                     self.assertLessEqual(len(starts), 1, 'A failed candidate must never launch a rollback')
-                    if failure in ('ublk', 'unapproved', 'digest', 'lease'):
+                    if failure in ('vm-io', 'unapproved', 'digest', 'lease'):
                         self.assertFalse(any('stop' in event for event in events))
-                    if failure not in ('ublk', 'unapproved'):
+                    if failure not in ('vm-io', 'unapproved'):
                         if failure == 'lease':
                             interrupted = update('up')
                             self.assertNotEqual(interrupted.returncode, 0)

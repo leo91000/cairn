@@ -33,7 +33,6 @@ fun ChatScreen(
     initialProject: String = "",
     composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
-    openRun: (String) -> Unit,
     back: () -> Unit = {},
     create: () -> Unit = back,
     openConnections: () -> Unit = {},
@@ -50,7 +49,6 @@ fun ChatScreen(
             initialProject = initialProject,
             composerFocusRequest = composerFocusRequest,
             openChat = openChat,
-            openRun = openRun,
             back = back,
             create = create,
             openConnections = openConnections,
@@ -64,7 +62,6 @@ fun ChatScreen(
         "chat:$id",
         conversations,
         openChat,
-        openRun,
         back,
         create,
         openConnections,
@@ -73,14 +70,18 @@ fun ChatScreen(
 }
 
 /**
- * The pages a swipe moves through, in the Fil's order. Once opened, the current page keeps its
- * position while read acknowledgements reorder the feed; one opened from elsewhere stays alone.
+ * The pages a swipe moves through, initially in the Fil's order. Preserve their relative order
+ * while read acknowledgements reorder the feed; a page opened from elsewhere stays alone.
  */
 internal fun pagerKeys(fil: List<String>, keys: List<String>, page: Int): List<String> {
     val current = keys[page]
     return when {
-        keys.size > 1 ->
-            (fil - current).toMutableList().apply { add(page.coerceAtMost(size), current) }
+        keys.size > 1 -> {
+            val available = fil.toSet()
+            val retained = keys.filter { it == current || it in available }
+            val retainedSet = retained.toSet()
+            retained + fil.filter { it !in retainedSet }
+        }
         current in fil -> fil
         else -> listOf(current)
     }
@@ -97,7 +98,6 @@ private fun FilPager(
     start: String,
     conversations: LiveSnapshot,
     openChat: (String) -> Unit,
-    openRun: (String) -> Unit,
     back: () -> Unit,
     create: () -> Unit,
     openConnections: () -> Unit,
@@ -115,13 +115,15 @@ private fun FilPager(
                 Performance.swiping = false
             }
         }
+        val reads = vm.localReads.toMap()
         val filKeys =
-            remember(conversations.state?.chats, state.usableAgents) {
+            remember(conversations.state?.chats, reads, state.usableAgents) {
                 val chats = conversations.state?.chats
                 if (chats == null) null
                 else
                     buildFeed(
                             chats.filter { it.lifecycle == "active" },
+                            read = reads,
                             usable = state.usableAgents,
                         )
                         .keys()
@@ -141,9 +143,7 @@ private fun FilPager(
         val selectedKey = keys.getOrNull(pager.settledPage)
         val reportScreen = LocalPerformanceScreen.current
         DisposableEffect(selectedKey) {
-            reportScreen(
-                if (selectedKey?.startsWith("run:") == true) PerfScreen.RUN else PerfScreen.CHAT
-            )
+            reportScreen(PerfScreen.CHAT)
             onDispose { reportScreen(null) }
         }
         LaunchedEffect(selectedKey) { focus.clearFocus() }
@@ -182,7 +182,6 @@ private fun FilPager(
                         conversations,
                         selected = selected,
                         openChat = showChat,
-                        openRun = openRun,
                         back = back,
                         create = create,
                         openConnections = openConnections,

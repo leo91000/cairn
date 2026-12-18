@@ -1,4 +1,4 @@
-//! Node-wide disk limits. Dirty journals never participate in cache eviction.
+//! Node-wide disk limits.
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
@@ -11,24 +11,28 @@ pub fn for_node(value: &serde_json::Value) -> Result<Policy> {
     } else {
         serde_json::Value::Object(serde_json::Map::new())
     };
-    let policy = decode_policy(value).map_err(|_| Error::bad("Invalid node storage limits."))?;
+    let policy = local(value).map_err(|_| Error::bad("Invalid node storage limits."))?;
     policy.validate().map_err(Error::bad)?;
     Ok(policy)
 }
 
-/// Existing controller files and retained disk contexts can still carry the
-/// retired S3 policy fields. Public mutation inputs remain strict contracts.
-pub(crate) fn from_persisted(bytes: &[u8]) -> serde_json::Result<Policy> {
-    decode_policy(serde_json::from_slice(bytes)?)
+/// Decode the node's persisted copy of the manager's last policy push.
+pub(crate) fn saved(bytes: &[u8]) -> serde_json::Result<Policy> {
+    local(serde_json::from_slice(bytes)?)
 }
 
-pub(crate) fn decode_policy(mut value: serde_json::Value) -> serde_json::Result<Policy> {
-    if let Some(policy) = value.as_object_mut() {
-        for removed in ["cacheMiB", "backupSeconds", "maxDirtySeconds"] {
-            policy.remove(removed);
-        }
-    }
-    serde_json::from_value(value)
+/// Node-local copies of the policy (the persisted push, runner plans and image
+/// contexts) are caches of the manager's node record. Read only the limits the
+/// node enforces, so a field the manager stopped sending is not an error.
+fn local(value: serde_json::Value) -> serde_json::Result<Policy> {
+    let serde_json::Value::Object(mut fields) = value else {
+        return serde_json::from_value(value);
+    };
+    let limits = ["reserveMiB", "reservePercent"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), fields.remove(key)?)))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(limits))
 }
 
 /// Private controller packet. Only committed policy changes advance this generation.
@@ -54,7 +58,7 @@ impl Control {
         Self::apply_locked(state, configuration, &mut applied).await
     }
 
-    /// Reserve reductions must reach blocked journal writers even while native
+    /// Reserve reductions must reach blocked disk operations even while native
     /// close owns the disk gate. Other changes retain that gate's serialization
     /// with disk opening and its cached CPU/memory limits.
     pub async fn apply_relief(&self, state: &Path, configuration: &Configuration) -> Result<bool> {
@@ -67,22 +71,18 @@ impl Control {
             Some(current) => current.policy.clone(),
             None => {
                 // A restarted controller has no applied generation yet. Its
-                // persisted policy can still block newly opened journal I/O.
+                // persisted policy can still constrain newly opened disks.
                 let saved = tokio::fs::read(state.join("storage-policy.json"))
                     .await
                     .ok();
-                let Some(policy) = saved.and_then(|bytes| from_persisted(&bytes).ok()) else {
+                let Some(policy) = saved.and_then(|bytes| self::saved(&bytes).ok()) else {
                     return Ok(false);
                 };
                 policy
             }
         };
-        let mut reduced = previous.clone();
-        reduced.reserve_mi_b = configuration.policy.reserve_mi_b;
-        reduced.reserve_percent = configuration.policy.reserve_percent;
-        if reduced != configuration.policy
-            || reduced.reserve_mi_b > previous.reserve_mi_b
-            || reduced.reserve_percent > previous.reserve_percent
+        if configuration.policy.reserve_mi_b > previous.reserve_mi_b
+            || configuration.policy.reserve_percent > previous.reserve_percent
         {
             return Ok(false);
         }
@@ -117,9 +117,6 @@ impl Control {
         if tokio::fs::read(&path).await.ok().as_ref() != Some(&encoded) {
             crate::skills::atomic_write(&path, &encoded).await?;
         }
-        // Retry runtime configuration even when a previous attempt persisted the
-        // file but failed before all mounted volumes accepted the policy.
-        super::runtime::configure(state, &configuration.policy)?;
         *applied = Some(configuration);
         Ok(())
     }
@@ -156,23 +153,8 @@ pub(crate) fn physical_space(path: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 pub fn space(path: &Path) -> std::io::Result<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    // Sample pending writes before physical/quota usage. A write that finishes
-    // during the query stays conservatively charged in this result. Both cache
-    // fills and new writes use this same headroom calculation under admission.
-    let pending = super::cache::pending_write_bytes();
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let stat = unsafe { stat.assume_init() };
-    let (total, free) = crate::microvm::budget::disk_space(
-        path,
-        stat.f_blocks.saturating_mul(stat.f_frsize),
-        stat.f_bavail.saturating_mul(stat.f_frsize),
-    )?;
-    Ok((total, free.saturating_sub(pending)))
+    let (total, free) = physical_space(path)?;
+    crate::microvm::budget::disk_space(path, total, free)
 }
 
 #[cfg(test)]
@@ -180,37 +162,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persisted_decoding_keeps_validation_at_the_existing_callers() {
-        let bytes = br#"{"cacheMiB":20480,"reserveMiB":0}"#;
-        let policy = from_persisted(bytes).unwrap();
-        assert_eq!(policy.reserve_mi_b, 0);
-        assert!(policy.validate().is_err());
-        assert!(for_node(&serde_json::from_slice(bytes).unwrap()).is_err());
-    }
-
-    #[test]
-    fn persisted_s3_policy_fields_do_not_hide_the_local_reserve() {
-        let bytes = br#"{"cacheMiB":20480,"backupSeconds":30,"maxDirtySeconds":90,"memoryCacheMiB":512,"reserveMiB":1024,"reservePercent":7}"#;
-        let policy = from_persisted(bytes).unwrap();
-        assert_eq!(policy.memory_cache_mi_b, 512);
-        assert_eq!(policy.reserve_mi_b, 1024);
-        assert_eq!(policy.reserve_percent, 7);
-        assert!(serde_json::from_slice::<Policy>(bytes).is_err());
-    }
-
-    #[test]
-    fn local_disks_pause_only_when_the_free_space_reserve_is_exhausted() {
+    fn the_free_space_reserve_scales_with_the_disk() {
         let policy = Policy::default();
         let total = 1024_u64.pow(4);
         assert_eq!(policy.reserve(total), total / 100 * 5);
-        assert_eq!(policy.pause_reason(total, total, None, i64::MAX), None);
-        assert_eq!(policy.pause_reason(total, total, Some(1000), 300999), None);
-        assert_eq!(policy.pause_reason(total, total, Some(1000), 301000), None);
         assert_eq!(
-            policy.pause_reason(total, 0, Some(1000), 301000),
-            Some("disk-space")
+            policy.reserve(1024_u64.pow(3)),
+            policy.reserve_mi_b * 1024 * 1024
         );
-        assert_eq!(policy.pause_reason(total, total, None, 301000), None);
     }
 }
 
@@ -235,13 +194,12 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..first.policy.clone()
             },
         };
-        relief.policy.memory_cache_mi_b = 128;
+        relief.policy.reserve_percent = first.policy.reserve_percent + 1;
         assert!(!restarted.apply_relief(root.path(), &relief).await.unwrap());
         assert_eq!(restarted.current().await, None);
-        relief.policy.memory_cache_mi_b = first.policy.memory_cache_mi_b;
+        relief.policy.reserve_percent = 1;
         assert!(restarted.apply_relief(root.path(), &relief).await.unwrap());
         assert_eq!(restarted.current().await, Some(relief));
     }
@@ -255,7 +213,6 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 4096,
                 reserve_percent: 10,
-                ..Policy::default()
             },
         };
         assert!(!control.apply_relief(root.path(), &first).await.unwrap());
@@ -265,17 +222,10 @@ mod configuration_tests {
             Policy {
                 reserve_mi_b: 8192,
                 reserve_percent: 5,
-                ..first.policy.clone()
             },
             Policy {
                 reserve_mi_b: 2048,
                 reserve_percent: 20,
-                ..first.policy.clone()
-            },
-            Policy {
-                reserve_mi_b: 2048,
-                memory_cache_mi_b: 128,
-                ..first.policy.clone()
             },
         ] {
             let configuration = Configuration {
@@ -296,7 +246,6 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 128,
                 reserve_percent: 2,
-                ..first.policy.clone()
             },
         };
         let latest = Configuration {
@@ -304,7 +253,6 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..first.policy.clone()
             },
         };
         let (second_result, latest_result) = tokio::join!(
@@ -349,14 +297,14 @@ mod configuration_tests {
         let first = Configuration {
             generation: 1,
             policy: Policy {
-                memory_cache_mi_b: 4,
+                reserve_mi_b: 4096,
                 ..Policy::default()
             },
         };
         let second = Configuration {
             generation: 2,
             policy: Policy {
-                memory_cache_mi_b: 8,
+                reserve_mi_b: 8192,
                 ..first.policy.clone()
             },
         };
@@ -373,7 +321,7 @@ mod configuration_tests {
         let equivocation = Configuration {
             generation: second.generation,
             policy: Policy {
-                memory_cache_mi_b: 16,
+                reserve_mi_b: 16384,
                 ..second.policy.clone()
             },
         };
@@ -383,5 +331,24 @@ mod configuration_tests {
         assert_eq!(restarted.current().await, None);
         restarted.apply(root.path(), second.clone()).await.unwrap();
         assert_eq!(restarted.current().await, Some(second));
+    }
+
+    #[test]
+    fn node_copies_of_the_policy_read_only_the_enforced_limits() {
+        let policy =
+            saved(br#"{"reserveMiB":64,"reservePercent":1,"memoryCacheMiB":256}"#).unwrap();
+        assert_eq!(
+            policy,
+            Policy {
+                reserve_mi_b: 64,
+                reserve_percent: 1,
+            }
+        );
+        assert_eq!(
+            for_node(&serde_json::json!({ "memoryCacheMiB": 256 })).unwrap(),
+            Policy::default()
+        );
+        assert!(saved(b"invalid").is_err());
+        assert!(saved(br#"{"reserveMiB":"64"}"#).is_err());
     }
 }

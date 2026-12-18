@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) : changer de backend est un changement de node qui fait expirer l’environnement de travail ; aucun disque n’est réutilisé entre nodes. Les vérifications d’autorité native et d’approbation de la destination restent applicables.
+> Statut : Remplacée par l’[ADR-0083](0083-local-conversation-disks-without-s3.md) : changer de backend est un changement de node qui fait expirer l’environnement de travail ; aucun disque n’est réutilisé entre nodes. La capacité `vmDisks` et les derniers états de déplacement ont été retirés par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`) et [#914](https://github.com/leo91000/cairn/pull/914) (`f30a23879`). Les vérifications d’autorité native et d’approbation de la destination restent applicables, telles que l’[ADR-0083](0083-local-conversation-disks-without-s3.md) les reprend.
 
 # Explicit backend moves reuse VM disks
 

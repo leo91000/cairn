@@ -1,26 +1,25 @@
 use super::*;
 
 #[tokio::test]
-async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
+async fn native_mode_confirmation_covers_targets_and_reservations() {
     let f = Fixture::new().await;
     let node_id = text(&f.node, "id");
-    let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
+    let node = f.node.clone();
     f.service.store.put_node_fixture(node).await.unwrap();
     let source = id();
     let mut incoming = Vec::new();
-    for selection in ["move", "reservation", "later"] {
+    for selection in ["target", "reservation", "later"] {
         let mut run = f.run();
         run["nodeId"] = source.clone().into();
-        if selection == "move" {
-            run["moveRequest"] = json!({ "nodeId": node_id, "reservation": id() });
+        if selection == "target" {
+            run["targetNodeId"] = node_id.into();
         }
         common::add_run(&f.service.store, &run).await;
         if selection == "reservation" {
             f.service
                 .store
                 .put_attempt_fixture(json!({
-                    "id": id(), "runId": run["id"], "nodeId": node_id, "released": false,
+                    "id": id(), "runId": run["chatId"], "nodeId": node_id, "released": false,
                 }))
                 .await
                 .unwrap();
@@ -35,14 +34,14 @@ async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
     let listed = preview["preview"]["conversations"].as_array().unwrap();
     assert_eq!(listed.len(), 2);
     for run in &incoming[..2] {
-        assert!(listed.iter().any(|listed| listed["id"] == run["id"]));
+        assert!(listed.iter().any(|listed| listed["id"] == run["chatId"]));
     }
     f.service
         .store
         .update_run_boundary_fixture(
-            text(&incoming[2], "id"),
+            text(&incoming[2], "chatId"),
             json!({
-                "moveRequest": { "nodeId": node_id, "reservation": id() },
+                "targetNodeId": node_id,
             }),
         )
         .await
@@ -76,7 +75,7 @@ async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
     f.service
         .store
         .put_attempt_fixture(json!({
-            "id": id(), "runId": incoming[0]["id"], "nodeId": node_id, "released": false,
+            "id": id(), "runId": incoming[0]["chatId"], "nodeId": node_id, "released": false,
         }))
         .await
         .unwrap();
@@ -111,7 +110,7 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
         .await
         .unwrap();
     let mut run = f.run();
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     run["nodeId"] = source.into();
     run["snapshot"]["agent"] = agent;
     run["nativeAuthorityNodes"] = json!([source, destination]);
@@ -127,7 +126,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
     .await;
     let mut node = f.node.clone();
     let generation = id();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
     node["nativeModeRequest"] = json!({ "mode": "administrator", "generation": generation });
     node["nativeReviewedAgents"] = json!([f.agent["id"]]);
     node["executionReady"] = false.into();
@@ -141,7 +139,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
             .await
             .unwrap();
         assert!(!moves::node_ready(&f.service, &run).await.unwrap());
-        assert!(f.service.store.run(&run_id).await.unwrap()["moveRequest"].is_null());
         assert!(f.service.store.attempts_fixture().await.unwrap().is_empty());
         assert_eq!(
             f.service
@@ -168,7 +165,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
     f.service.store.put_node_fixture(node).await.unwrap();
     assert!(!moves::node_ready(&f.service, &run).await.unwrap());
     let waiting = f.service.store.run(&run_id).await.unwrap();
-    assert!(waiting["moveRequest"].is_null());
     assert_eq!(waiting["nodeState"], "waiting-for-node");
     assert!(f.service.store.attempts_fixture().await.unwrap().is_empty());
     assert_eq!(
@@ -191,7 +187,6 @@ async fn deleting_an_agent_revokes_admin_review_before_reusing_its_creation_id()
     node["nativeModeRequest"] = json!({ "mode": "administrator", "generation": generation });
     node["nativeModeObserved"] =
         json!({ "mode": "administrator", "generation": generation, "status": "applied" });
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
     node["nativeReviewedAgents"] = json!([f.agent["id"]]);
     let original = f.run();
     let before = node.clone();
@@ -231,7 +226,7 @@ async fn run_resume_selection_authorizes_before_catalog_discovery_over_http_and_
     let (chat, queued_run) = f.conversation().await;
     let (chat_id, run_id) = (
         text(&chat, "id").to_owned(),
-        text(&queued_run, "id").to_owned(),
+        text(&queued_run, "chatId").to_owned(),
     );
     let turn_id = text(&queued_run["chatExecution"], "messageId").to_owned();
     let discovery_log = f.service.config.home.join(".codex/fixture-lifecycle.jsonl");
@@ -263,7 +258,7 @@ async fn run_resume_selection_authorizes_before_catalog_discovery_over_http_and_
     )
     .await;
     let before = f.service.store.run(&run_id).await.unwrap();
-    let path = format!("/api/runs/{run_id}/resume");
+    let path = format!("/api/chats/{run_id}/resume");
     let body = json!({
         "turnId": turn_id,
         "selection": {
@@ -301,9 +296,9 @@ async fn run_resume_selection_authorizes_before_catalog_discovery_over_http_and_
         &f,
         OTHER,
         &["run"],
-        "resume_run",
+        "resume_chat",
         json!({
-            "runId": run_id,
+            "chatId": run_id,
             "turnId": turn_id,
             "selection": body["selection"],
         }),
@@ -321,7 +316,7 @@ async fn run_resume_selection_authorizes_before_catalog_discovery_over_http_and_
     assert_eq!(after["snapshot"]["agent"]["model"], "fixture-fast");
     assert_eq!(after["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(after["snapshot"]["agent"]["speed"], "priority");
-    assert_eq!(after["id"], before["id"]);
+    assert_eq!(after["chatId"], before["chatId"]);
     assert_eq!(after["chatExecution"]["messageId"], turn_id);
     assert!(
         std::fs::read_to_string(&discovery_log)
@@ -335,14 +330,14 @@ async fn run_resume_selection_authorizes_before_catalog_discovery_over_http_and_
 async fn public_mcp_resumes_native_conversations_with_verified_owner_authority() {
     let f = Fixture::new().await;
     let run = saved_native_conversation(&f).await;
-    let run_id = text(&run, "id");
-    let args = json!({ "runId": run_id });
+    let run_id = text(&run, "chatId");
+    let args = json!({ "chatId": run_id });
     for (account, scopes) in [(OTHER, vec!["run"]), (TRUSTED, vec!["read"])] {
-        let response = public_mcp_call(&f, account, &scopes, "resume_run", args.clone()).await;
+        let response = public_mcp_call(&f, account, &scopes, "resume_chat", args.clone()).await;
         assert_eq!(response["result"]["isError"], true, "{response}");
         assert_eq!(f.service.store.run(run_id).await.unwrap(), run);
     }
-    let response = public_mcp_call(&f, TRUSTED, &["run"], "resume_run", args).await;
+    let response = public_mcp_call(&f, TRUSTED, &["run"], "resume_chat", args).await;
     assert_ne!(response["result"]["isError"], true, "{response}");
     let resumed = f.service.store.run(run_id).await.unwrap();
     assert_eq!(resumed["nativePrincipals"], json!([TRUSTED]));
@@ -355,8 +350,8 @@ async fn public_mcp_resumes_native_conversations_with_verified_owner_authority()
 async fn resume_run_preserves_native_human_and_delegated_provenance() {
     let f = Fixture::new().await;
     let run = saved_native_conversation(&f).await;
-    let run_id = text(&run, "id");
-    let path = format!("/api/runs/{run_id}/resume");
+    let run_id = text(&run, "chatId");
+    let path = format!("/api/chats/{run_id}/resume");
     let (status, _) = f.call(&f.other, "POST", &path, json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(f.service.store.run(run_id).await.unwrap(), run);
@@ -368,7 +363,7 @@ async fn resume_run_preserves_native_human_and_delegated_provenance() {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": common::mcp_arguments("resume_run", &json!({ "runId": run_id })),
+                "params": common::mcp_arguments("resume_chat", &json!({ "chatId": run_id })),
             })
             .to_string(),
         ))
@@ -376,14 +371,14 @@ async fn resume_run_preserves_native_human_and_delegated_provenance() {
     let denied = read_json(common::send(&f.router, request).await).await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     let (_, unknown) = resume_coordinator(&f, false).await;
-    let denied = delegated_call(&f, &unknown, "resume_run", json!({ "runId": run_id })).await;
+    let denied = delegated_call(&f, &unknown, "resume_chat", json!({ "chatId": run_id })).await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert_eq!(f.service.store.run(run_id).await.unwrap(), run);
     let (caller, traced) = resume_coordinator(&f, true).await;
-    let resumed = delegated_call(&f, &traced, "resume_run", json!({ "runId": run_id })).await;
+    let resumed = delegated_call(&f, &traced, "resume_chat", json!({ "chatId": run_id })).await;
     assert_ne!(resumed["result"]["isError"], true, "{resumed}");
     let after = f.service.store.run(run_id).await.unwrap();
-    assert_eq!(after["nativeParentRunId"], caller["id"]);
+    assert_eq!(after["nativeParentChatId"], caller["chatId"]);
     assert_eq!(after["nativePrincipals"], json!([TRUSTED]));
     assert_eq!(after["sessionId"], "retained-session");
     f.service.worker.cancel(&f.service, run_id).await.unwrap();
@@ -403,7 +398,7 @@ async fn resume_run_preserves_native_human_and_delegated_provenance() {
     assert_eq!(status, StatusCode::OK);
     let after = f.service.store.run(run_id).await.unwrap();
     assert_eq!(after["nativePrincipals"], json!([TRUSTED]));
-    assert_eq!(after["nativeParentRunId"], caller["id"]);
+    assert_eq!(after["nativeParentChatId"], caller["chatId"]);
 }
 
 #[tokio::test]
@@ -441,8 +436,8 @@ async fn resume_run_rechecks_grant_and_cancellation_after_native_preparation() {
         let attempt = delegated_call(
             &f,
             &configuration,
-            "resume_run",
-            json!({ "runId": target["id"] }),
+            "resume_chat",
+            json!({ "chatId": target["chatId"] }),
         );
         tokio::pin!(attempt);
         tokio::select! {
@@ -455,18 +450,15 @@ async fn resume_run_rechecks_grant_and_cancellation_after_native_preparation() {
         if revoke {
             f.service
                 .mcps
-                .revoke_run(&f.service, text(&caller, "id"))
+                .revoke_run(&f.service, text(&caller, "chatId"))
                 .await
                 .unwrap();
         } else {
             f.service
                 .store
                 .change_run(
-                    text(&caller, "id"),
-                    cairn_installation::runs::RunChanges {
-                        cancel_requested_at: Some(Some(now())),
-                        ..Default::default()
-                    },
+                    text(&caller, "chatId"),
+                    cairn_installation::runs::RunChanges::cancel_requested_at(Some(now())),
                 )
                 .await
                 .unwrap();
@@ -476,7 +468,7 @@ async fn resume_run_rechecks_grant_and_cancellation_after_native_preparation() {
         authority.abort();
         assert_eq!(response["result"]["isError"], true, "{response}");
         assert_eq!(
-            f.service.store.run(text(&target, "id")).await.unwrap(),
+            f.service.store.run(text(&target, "chatId")).await.unwrap(),
             target
         );
     }
@@ -528,14 +520,14 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
     let attempt = id();
     common::set_checkpoint(
         &f.service.store,
-        text(&run, "id"),
+        text(&run, "chatId"),
         json!({"runnerId":attempt,"nodeId":f.node["id"]}),
     )
     .await;
     f.service
         .store
         .put_attempt_fixture(
-            json!({"id":attempt,"runId":run["id"],"nodeId":f.node["id"],"released":false}),
+            json!({"id":attempt,"runId":run["chatId"],"nodeId":f.node["id"],"released":false}),
         )
         .await
         .unwrap();
@@ -547,7 +539,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"runtimeId":"development","nodeProtocol":2,"executionReady":false}).to_string(),
+            json!({"runtimeId":"development","executionReady":false}).to_string(),
         ))
         .unwrap();
     let response = common::send(&f.router, request).await;
@@ -582,7 +574,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"runtimeId":"development","nodeProtocol":2,"executionReady":false}).to_string(),
+            json!({"runtimeId":"development","executionReady":false}).to_string(),
         ))
         .unwrap();
     let reply = read_json(common::send(&f.router, request).await).await;
@@ -634,13 +626,13 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
         &configuration,
         "configure_conversation_placement",
         json!({
-            "runId":run["id"], "selection":{"pinnedNodeId":null,"preferredNodeId":f.node["id"]}
+            "chatId":run["chatId"], "selection":{"pinnedNodeId":null,"preferredNodeId":f.node["id"]}
         }),
     )
     .await;
     assert_ne!(saved["result"]["isError"], true, "{saved}");
-    let current = f.service.store.run(text(&run, "id")).await.unwrap();
-    assert!(current["nativeParentRunId"].is_null(), "{current}");
+    let current = f.service.store.run(text(&run, "chatId")).await.unwrap();
+    assert!(current["nativeParentChatId"].is_null(), "{current}");
     assert_eq!(current["nativeAuthorityNodes"], json!([f.node["id"]]));
     let checked = current.clone();
     let node = f.node.clone();
@@ -663,7 +655,7 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
     let denied = delegated_move_result(
         &f,
         &configuration,
-        json!({ "runId": run["id"], "nodeId": additional["id"], "discardWorkingFiles": true }),
+        json!({ "chatId": run["chatId"], "nodeId": additional["id"], "discardWorkingFiles": true }),
     )
     .await;
     assert_eq!(
@@ -671,13 +663,12 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
         cairn_contracts::NodeMoveOperationState::Failed
     );
     assert_eq!(denied.error_status, Some(403), "{denied:?}");
-    assert!(f.service.store.run(text(&run, "id")).await.unwrap()["moveRequest"].is_null());
     let moved = delegated_call(
         &f,
         &configuration,
         "move_to_node",
         json!({
-            "runId": run["id"], "nodeId": f.node["id"], "discardWorkingFiles": true
+            "chatId": run["chatId"], "nodeId": f.node["id"], "discardWorkingFiles": true
         }),
     )
     .await;
@@ -686,7 +677,7 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
     // than polling with that obsolete token.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            let state = f.service.store.run(text(&run, "id")).await.unwrap();
+            let state = f.service.store.run(text(&run, "chatId")).await.unwrap();
             if state["environmentExpirationCause"] == "node-change" {
                 break;
             }
@@ -695,10 +686,9 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
     })
     .await
     .unwrap();
-    let current = f.service.store.run(text(&run, "id")).await.unwrap();
-    assert!(current["nativeParentRunId"].is_null());
+    let current = f.service.store.run(text(&run, "chatId")).await.unwrap();
+    assert!(current["nativeParentChatId"].is_null());
     assert_eq!(current["nativeAuthorityNodes"], json!([f.node["id"]]));
-    assert!(current["moveRequest"].is_null());
     assert_eq!(current["targetNodeId"], f.node["id"]);
     assert_eq!(current["status"], "queued");
     let node = f.node.clone();
@@ -732,7 +722,7 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
                 .await
                 .unwrap();
             let (chat, run) = f.conversation().await;
-            let run_id = text(&run, "id").to_owned();
+            let run_id = text(&run, "chatId").to_owned();
             let from = if destination_backend == "native" {
                 "firecracker"
             } else {
@@ -793,12 +783,11 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
             let (status, changed) = f.owner_call("POST", &path, input).await;
             assert_eq!(status, StatusCode::OK, "{changed}");
             let expired = f.service.store.run(&run_id).await.unwrap();
-            assert_eq!(expired["environmentState"], "expired");
+            assert_eq!(expired["environmentExpired"], true);
             assert_eq!(expired["environmentExpirationCause"], "node-change");
             assert_eq!(expired["targetNodeId"], destination["id"]);
             assert_eq!(expired["executionBackend"], destination_backend);
             assert!(expired["sessionId"].is_null());
-            assert!(expired["backendMigration"].is_null());
             let checkpoint = f
                 .service
                 .store
@@ -814,10 +803,9 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
                 .store
                 .change_run(
                     &run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Queued),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Queued,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -856,13 +844,7 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
                 error.message.contains("changed during preparation"),
                 "{error:?}"
             );
-            assert_eq!(
-                f.service
-                    .conversation_boundary(text(&chat, "id"))
-                    .await
-                    .unwrap()["runId"],
-                run_id
-            );
+            assert_eq!(current["chatId"], text(&chat, "id"));
         }
     }
 }
@@ -890,7 +872,14 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
             .unwrap();
         f.agent = f.service.agent_fixture(json!({ "access": { "backend": "auto", "nodes": [f.node["id"], vm["id"], replacement["id"]] } }), f.agent["id"].as_str()).await.unwrap();
         let (chat, run) = f.conversation().await;
-        let (cid, rid) = (text(&chat, "id").to_owned(), text(&run, "id").to_owned());
+        let (cid, rid) = (
+            text(&chat, "id").to_owned(),
+            text(&run, "chatId").to_owned(),
+        );
+        f.service
+            .chat_acknowledge(&rid, text(&run["chatExecution"], "messageId"))
+            .await
+            .unwrap();
         let wake = json!({ "id": id(), "messageId": run["chatExecution"]["messageId"], "seconds": 1, "createdAt": now() - 2000, "wakeAt": now() - 1000, "reason": "Continue after the wait" });
         let (chat_id, run_id, source, wakeup) =
             (cid.clone(), rid.clone(), f.node["id"].clone(), wake.clone());
@@ -939,10 +928,9 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
                 .store
                 .change_run(
                     &rid,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Cancelled),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Cancelled,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -951,8 +939,28 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         }
         let chat = f.service.conversation_boundary(&cid).await.unwrap();
         assert_eq!(chat["wakeup"], wake);
-        assert_ne!(chat["sessionRestartRequested"], true);
         f.service.chat_tick(&HashSet::new()).await.unwrap();
+        let input = if pending {
+            // Retirement stopped an unfinished turn. Preserve its wait until a person
+            // sends new input to the replacement environment.
+            let held = f.service.chat_detail(&cid).await.unwrap();
+            assert_eq!(held["execution"]["status"], "cancelled");
+            assert_eq!(held["waitResume"]["state"], "environment_lost");
+            assert_eq!(held["wakeup"]["id"], wake["id"]);
+            let message = id();
+            let (status, sent) = f
+                .owner_call(
+                    "POST",
+                    &format!("/api/chats/{cid}/messages"),
+                    json!({ "id": message, "text": "Continue from the retained history" }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{sent}");
+            f.service.chat_tick(&HashSet::new()).await.unwrap();
+            json!(message)
+        } else {
+            wake["id"].clone()
+        };
         let continued = f.service.store.run(&rid).await.unwrap();
         assert_eq!(
             continued["status"],
@@ -960,6 +968,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
             "{}",
             f.service.chat_detail(&cid).await.unwrap()
         );
+        assert_eq!(continued["chatExecution"]["messageId"], input);
         assert_eq!(continued["targetNodeId"], replacement["id"]);
         assert!(continued["chatExecution"]["context"].is_string());
         f.service.retire_environments().await.unwrap();
@@ -970,7 +979,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         assert_eq!(placed["nodeId"], replacement["id"]);
         let reserved = f.service.store.run(&rid).await.unwrap();
         assert_eq!(reserved["targetNodeId"], replacement["id"]);
-        assert_eq!(reserved["environmentState"], "expired");
+        assert_eq!(reserved["environmentExpired"], true);
         assert!(reserved["pinnedNodeId"].is_null());
         placement::materialize(&f.service, &attempt).await.unwrap();
         let (run_id, attempt_id) = (rid.clone(), attempt.clone());
@@ -1005,7 +1014,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         let admitted = f.service.store.run(&rid).await.unwrap();
         assert!(admitted["targetNodeId"].is_null());
         assert!(admitted["pinnedNodeId"].is_null());
-        assert!(admitted["environmentState"].is_null());
+        assert!(admitted["environmentExpired"] != true);
         placement::release(&f.service, &attempt).await.unwrap();
     }
 }

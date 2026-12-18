@@ -21,7 +21,6 @@ class AgentEditingTest {
             name = "gpu-box",
             accepting = true,
             status = "online",
-            exclusiveReservations = true,
             executionReady = true,
             createdAt = 0,
             revision = "fixture",
@@ -33,6 +32,8 @@ class AgentEditingTest {
                     memoryMiB = 128,
                     diskMiB = 128,
                     kvm = false,
+                    backend = "firecracker",
+                    diskTotalMiB = 128,
                 ),
             limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
             storage = NodeStoragePolicy(),
@@ -54,6 +55,8 @@ class AgentEditingTest {
                     memoryMiB = 128,
                     diskMiB = 128,
                     kvm = false,
+                    backend = "firecracker",
+                    diskTotalMiB = 128,
                 ),
             limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
             storage = NodeStoragePolicy(),
@@ -476,15 +479,6 @@ class AgentEditingTest {
             ),
             agentReviewAudience("owner@example.com", rows).accounts,
         )
-        assertEquals(
-            listOf("owner@example.com", "member@example.com", "private@example.com"),
-            agentReviewAudience(
-                    "owner@example.com",
-                    rows.filter { it.known },
-                    everyMemberHasAccess = true,
-                )
-                .accounts,
-        )
     }
 
     @Test
@@ -797,6 +791,7 @@ class AgentEditingTest {
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        diskTotalMiB = 128,
                     ),
                 createdAt = 0,
                 revision = "fixture",
@@ -890,6 +885,7 @@ class AgentEditingTest {
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        diskTotalMiB = 128,
                     ),
                 createdAt = 0,
                 revision = "fixture",
@@ -937,6 +933,7 @@ class AgentEditingTest {
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        diskTotalMiB = 128,
                     ),
                 createdAt = 0,
                 revision = "fixture",
@@ -1065,6 +1062,7 @@ class AgentEditingTest {
                         memoryMiB = 128,
                         diskMiB = 128,
                         kvm = false,
+                        diskTotalMiB = 128,
                     ),
                 nativeModeRequest =
                     NativeModeRequest(
@@ -1393,6 +1391,7 @@ class AgentEditingTest {
         val mcps =
             listOf(
                 Mcp(
+                    signedIn = false,
                     id = "on",
                     name = "Linear",
                     checkedAt = null,
@@ -1400,6 +1399,7 @@ class AgentEditingTest {
                     enabled = true,
                 ),
                 Mcp(
+                    signedIn = false,
                     id = "off",
                     name = "Sentry",
                     checkedAt = null,

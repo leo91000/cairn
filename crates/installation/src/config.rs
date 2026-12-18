@@ -27,6 +27,27 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn for_test(root: &std::path::Path) -> Self {
+        Self {
+            data_dir: root.join("data"),
+            home: root.join("home"),
+            workspace_roots: vec![root.into()],
+            public_url: "http://localhost:4310".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            codex_bin: "unused".into(),
+            claude_bin: "unused".into(),
+            opencode_bin: "unused".into(),
+            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
+            antigravity_bin: "agy".into(),
+            concurrency: 1,
+            logger: false,
+            worker_enabled: false,
+            runner_url: String::new(),
+        }
+    }
+
     pub fn load() -> Result<Self> {
         let cwd = env::current_dir()?;
         let get = |key, default: &str| env::var(key).unwrap_or_else(|_| default.to_owned());

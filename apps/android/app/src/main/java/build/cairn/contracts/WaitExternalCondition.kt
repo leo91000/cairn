@@ -12,43 +12,36 @@ sealed interface WaitExternalCondition {
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
-    @SerialName("run_finished")
-    data class A(val runId: String) : WaitExternalCondition {
-        init {}
-    }
-
-    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
-    @Serializable
     @SerialName("task_finished")
-    data class B(val chatId: String) : WaitExternalCondition {
+    data class A(val chatId: String) : WaitExternalCondition {
         init {}
     }
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("job_finished")
-    data class C(val jobId: String) : WaitExternalCondition {
+    data class B(val jobId: String) : WaitExternalCondition {
         init {}
     }
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("delay")
-    data class D(val seconds: Long) : WaitExternalCondition {
+    data class C(val seconds: Long) : WaitExternalCondition {
         init {}
     }
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("at")
-    data class E(val date: String) : WaitExternalCondition {
+    data class D(val date: String) : WaitExternalCondition {
         init {}
     }
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("plugin")
-    data class F(
+    data class E(
         val conditionType: String,
         val input: JsonObject,
         val pluginId: String,

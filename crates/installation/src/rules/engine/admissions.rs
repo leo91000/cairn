@@ -5,6 +5,14 @@ use super::*;
 use crate::plugins::hooks::HookEvent;
 
 pub(super) fn fanout(db: &Db<'_>, event: &HookEvent, fields: &[String]) -> Result<usize> {
+    let current = db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM plugin_hook_events e JOIN plugin_instances i ON i.id=e.instance_id
+         WHERE e.instance_id=?1 AND e.id=?2 AND e.revision=?3 AND i.revision=e.revision)",
+        params![event.instance_id, event.id, event.revision], |row| row.get::<_, bool>(0),
+    )?;
+    if !current {
+        return Ok(0);
+    }
     let listeners_sql = "SELECT DISTINCT rule_id FROM hook_rule_uses u \
         WHERE kind='hook' AND instance_id=?1 AND name=?2 \
         AND NOT EXISTS(SELECT 1 FROM hook_rule_receipts r WHERE r.rule_id=u.rule_id AND r.event_id=?3) \
@@ -130,7 +138,19 @@ pub(super) async fn pending(
     Ok(pending)
 }
 
-fn discard(db: &Db<'_>, rule: &str, event: &str) -> Result<()> {
+fn discard(db: &Db<'_>, rule: &str, event: &str, resolved_revision: Option<&str>) -> Result<()> {
+    if let Some(revision) = resolved_revision {
+        let migrated = db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hook_rule_admissions WHERE rule_id=?1 AND event_id=?2
+             AND json_extract(event,'$.revision')<>?3)",
+            params![rule, event, revision],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if migrated {
+            // A resolver that saw the old revision cannot dismiss migrated work.
+            return Ok(());
+        }
+    }
     let expired: bool = db.0.query_row(
         "SELECT EXISTS(SELECT 1 FROM hook_rule_admissions WHERE rule_id=?1 AND event_id=?2 AND created_at<=?3)",
         params![rule, event, now() - DELIVERY_PATIENCE], |row| row.get(0),
@@ -168,7 +188,7 @@ pub(super) async fn deliver(s: &Arc<Service>, rule: &str, event: &str) -> Result
             Ok(Some((serde_json::from_str::<HookEvent>(&payload)?, serde_json::from_str::<Vec<String>>(&fields)?, row, version, admitted_at)))
         }
     }).await?;
-    let outcome = match admission {
+    let (outcome, revision) = match admission {
         Some((event, fields, row, version, admitted_at)) => {
             // Check on-disk package approval as well as the source identity in SQLite.
             let current = s.store.plugin_instance(&event.instance_id).await?;
@@ -184,18 +204,19 @@ pub(super) async fn deliver(s: &Arc<Service>, rule: &str, event: &str) -> Result
             } else {
                 false
             };
-            if source_valid {
+            let outcome = if source_valid {
                 deliver_hook(s, &event, &fields, row, version, admitted_at).await?
             } else {
                 Delivery::Handled
-            }
+            };
+            (outcome, Some(event.revision))
         }
-        None => Delivery::Handled,
+        None => (Delivery::Handled, None),
     };
     if let Delivery::Handled = outcome {
         s.rules.clear_delivery(&(event.clone(), rule.clone()));
         s.store
-            .transaction(move |db| discard(db, &rule, &event))
+            .transaction(move |db| discard(db, &rule, &event, revision.as_deref()))
             .await?;
     }
     Ok(())

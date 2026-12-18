@@ -3,7 +3,7 @@
 //! base UI reads that carried every reply snapshot. The candidate writes each event
 //! with its timeline card and reads windows of UI events plus their cards.
 use super::{allocation_delta, allocations, connection, cpu, distribution, measured};
-use cairn_contracts::{EventKind, RunState};
+use cairn_contracts::{EventKind, ExecutionState};
 use cairn_installation::store::{Db, Store};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -102,17 +102,22 @@ fn read(db: &Connection, reference: bool, after: i64, window: bool) -> Vec<u8> {
     }
     let store = Db(db);
     let (events, cursor) = if window {
-        // The opening window the live stream sends, like the reference's 100-event page.
-        let (events, more) = store.live_events_between(RUN, 0, after).unwrap();
+        // A 100-event window, like the reference's page; the stream now opens on `live_window`.
+        let window = store.live_events_between(RUN, 0, after).unwrap();
+        let (events, more) = (window.events, window.more);
+        // The window's boundary lies below any subagent steps it skipped.
         let oldest = if more {
-            events.first().map_or(0, |e| e.id)
+            events.first().map_or(0, |e| window.oldest.min(e.id))
         } else {
             0
         };
         let cursor = events.last().map_or(0, |event| event.id);
         let cards = read_cards(&store, oldest, cursor, true);
         return serde_json::to_vec(&Wire {
-            events: cairn_installation::live::ui_events(events),
+            events: cairn_installation::live::ui_events(
+                events,
+                cairn_installation::live::wire::Shape::Window,
+            ),
             entries: cards,
         })
         .unwrap();
@@ -123,7 +128,10 @@ fn read(db: &Connection, reference: bool, after: i64, window: bool) -> Vec<u8> {
     };
     let cards = read_cards(&store, after, cursor, false);
     serde_json::to_vec(&Wire {
-        events: cairn_installation::live::ui_events(events),
+        events: cairn_installation::live::ui_events(
+            events,
+            cairn_installation::live::wire::Shape::Live,
+        ),
         entries: cards,
     })
     .unwrap()
@@ -186,11 +194,12 @@ async fn timeline_storage_layouts() {
                     db.execute_batch("DROP TABLE timeline_entries; DROP TABLE timeline_state;")
                         .unwrap();
                 }
-                let state: RunState = serde_json::from_value(
-                    json!({"id":RUN,"taskId":"task","status":"running","trigger":"chat"}),
-                )
-                .unwrap();
-                Db(&db).admit_run(&state, None, &json!({}), None).unwrap();
+                Db(&db)
+                    .save_conversation_boundary(&json!({"id": RUN}))
+                    .unwrap();
+                let state: ExecutionState =
+                    serde_json::from_value(json!({"chatId":RUN,"status":"running"})).unwrap();
+                Db(&db).admit_run(&state, None, &json!({})).unwrap();
                 let tx = db.unchecked_transaction().unwrap();
                 let allocated_before = allocations();
                 let start_cpu = cpu();

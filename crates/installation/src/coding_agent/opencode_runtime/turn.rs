@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -165,7 +166,7 @@ async fn parts(body: &str, attachments: &Value, inbox: &Path) -> Result<Vec<Valu
     Ok(parts)
 }
 
-pub fn chat_item(part: &Value) -> Option<Value> {
+fn chat_item(part: &Value, native: bool) -> Option<Value> {
     let id = text(part, "id");
     Some(match text(part, "type") {
         "text" => json!({
@@ -194,13 +195,24 @@ pub fn chat_item(part: &Value) -> Option<Value> {
                 plan["status"] = status.into();
                 plan
             } else if part["tool"] == "bash" {
-                json!({
+                let mut item = json!({
                     "id": id,
                     "type": "command_execution",
                     "command": state["input"]["command"],
                     "aggregated_output": state["output"],
                     "status": status,
-                })
+                });
+                let exit = state["metadata"]["exit"].as_i64();
+                if let Some(exit) = exit {
+                    item["exit_code"] = exit.into();
+                }
+                if native
+                    && (status == "failed" || exit.is_some_and(|exit| exit != 0))
+                    && crate::native::disk_recovery::reports_error(&state["error"])
+                {
+                    item["error"] = "OpenCode Bash reported a local disk-space or disk-quota error (ENOSPC or EDQUOT).".into();
+                }
+                item
             } else {
                 json!({
                     "id": id,
@@ -218,10 +230,18 @@ pub fn chat_item(part: &Value) -> Option<Value> {
     })
 }
 
-fn native_error(error: &Value) -> Error {
+fn native_error(error: &Value, native: bool) -> Error {
     let status = error["data"]["statusCode"]
         .as_u64()
         .or(error["statusCode"].as_u64());
+    if native
+        && status.is_none()
+        && error["data"]["message"]
+            .as_str()
+            .is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
+    {
+        return super::disk_error();
+    }
     let message = match status {
         Some(400)
             if error["data"]["message"].as_str().is_some_and(|message| {
@@ -245,6 +265,7 @@ fn native_error(error: &Value) -> Error {
 
 struct Turn<'a> {
     server: Server,
+    cancel: &'a CancellationToken,
     plan: &'a Value,
     events: mpsc::Sender<Value>,
     session: String,
@@ -257,16 +278,21 @@ struct Turn<'a> {
     items: HashMap<String, Value>,
     finished_items: HashSet<String>,
     wire_counter: u64,
+    resumed_prompt: Option<String>,
+    abort_confirmed: bool,
     started: bool,
 }
 
 impl Turn<'_> {
-    async fn deliver(&mut self, id: &str) -> Result<()> {
+    async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
-        if self.receipt.delivered.insert(id.into()) {
+        let first = self.receipt.delivered.insert(id.into());
+        if first {
             self.receipt.save(&self.receipt_path).await?;
+        }
+        if first || resumed {
             emit(
                 &self.events,
                 json!({
@@ -302,9 +328,15 @@ impl Turn<'_> {
         if !text(self.plan, "reasoning").is_empty() {
             message["variant"] = self.plan["reasoning"].clone();
         }
-        self.server
-            .post(&format!("/session/{}/prompt_async", self.session), &message)
-            .await?;
+        let path = format!("/session/{}/prompt_async", self.session);
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
+            result = self.server.post(&path, &message) => result?,
+        }
+        if id == self.receipt.message_id && self.plan["execution"]["recovery"] == true {
+            self.resumed_prompt = Some(wire);
+        }
         self.submitted.insert(id.into());
         self.pending.insert(id.into());
         Ok(())
@@ -358,7 +390,7 @@ impl Turn<'_> {
     }
 
     async fn publish_part(&mut self, part: &Value) -> Result<()> {
-        let Some(item) = chat_item(part) else {
+        let Some(item) = chat_item(part, self.plan["backend"] == "native") else {
             return Ok(());
         };
         let id = text(part, "id").to_owned();
@@ -399,8 +431,19 @@ impl Turn<'_> {
         Ok(())
     }
 
+    /// OpenCode publishes an error for its own successful abort. Only
+    /// tolerate that exact outcome on the session we just stopped.
+    fn expected_abort(&self, error: &Value) -> bool {
+        self.abort_confirmed && error["name"] == "MessageAbortedError"
+    }
+
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
         let props = &event["properties"];
+        if self.cancel.is_cancelled()
+            && matches!(text(event, "type"), "permission.asked" | "question.asked")
+        {
+            return Err(Error::bad_gateway("OpenCode execution stopped."));
+        }
         match text(event, "type") {
             "session.created" if self.sessions.contains(text(&props["info"], "parentID")) => {
                 self.sessions.insert(text(&props["info"], "id").into());
@@ -419,10 +462,18 @@ impl Turn<'_> {
                         .find(|(_, wire)| info["id"] == wire.as_str())
                         .map(|(id, _)| id.clone());
                     if let Some(id) = owned {
-                        self.deliver(&id).await?;
+                        // Only the new wire ID confirms this replacement.
+                        let resumed = self
+                            .resumed_prompt
+                            .take_if(|wire| info["id"] == wire.as_str())
+                            .is_some();
+                        self.deliver(&id, resumed).await?;
                     }
-                } else if !info["error"].is_null() {
-                    return Err(native_error(&info["error"]));
+                } else if !info["error"].is_null() && !self.expected_abort(&info["error"]) {
+                    return Err(native_error(
+                        &info["error"],
+                        self.plan["backend"] == "native",
+                    ));
                 }
             }
             "message.part.updated"
@@ -460,8 +511,13 @@ impl Turn<'_> {
                     .await?;
                 }
             }
-            "session.error" if props["sessionID"] == self.session => {
-                return Err(native_error(&props["error"]));
+            "session.error"
+                if props["sessionID"] == self.session && !self.expected_abort(&props["error"]) =>
+            {
+                return Err(native_error(
+                    &props["error"],
+                    self.plan["backend"] == "native",
+                ));
             }
             "question.asked" if self.sessions.contains(text(props, "sessionID")) => {
                 let id = text(props, "id");
@@ -540,11 +596,52 @@ impl Turn<'_> {
         Ok(false)
     }
 
+    /// The abort acknowledgement and subscription use separate connections.
+    /// Drain a bounded batch on each side of the response, retaining terminal
+    /// outcomes and rejecting a disconnect or a stream that never settles.
+    async fn drain_for_pause(
+        &mut self,
+        stream: &mut mpsc::Receiver<Result<Value>>,
+    ) -> Result<bool> {
+        for _ in 0..stream.max_capacity() {
+            match stream.try_recv() {
+                Ok(event) => {
+                    if self.on_event(&event?).await? && self.pending.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(false),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        if stream.is_closed() || !stream.is_empty() {
+            return Err(Error::bad_gateway("OpenCode execution stopped."));
+        }
+        Ok(false)
+    }
+
     async fn settle(&mut self, recovering: bool) -> Result<bool> {
         let messages = self
             .server
             .get(&format!("/session/{}/message?limit=100", self.session))
             .await?;
+        if self.abort_confirmed {
+            // The abort response can precede its terminal subscription
+            // events. Do not rely on an older acknowledgement or a truncated
+            // page that omits the current submission.
+            let current = self.receipt.submissions.last().map(|(_, wire)| wire);
+            let observed = messages.as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    let info = &message["info"];
+                    info["role"] == "user"
+                        && info["sessionID"] == self.session
+                        && current.is_some_and(|wire| info["id"] == wire.as_str())
+                })
+            });
+            if !observed {
+                return Err(Error::bad_gateway("OpenCode execution stopped."));
+            }
+        }
         for message in messages.as_array().into_iter().flatten() {
             if message["info"]["role"] == "user" {
                 self.observe_user(&message["info"])?;
@@ -589,10 +686,13 @@ impl Turn<'_> {
                 .is_some_and(|(_, wire)| info["parentID"] == wire.as_str());
             // A replacement account resumes the same native history. Its new
             // submission must not inherit the previous account's terminal error.
-            if recovering || !current {
+            if recovering || !current || self.expected_abort(&info["error"]) {
                 return Ok(false);
             }
-            return Err(native_error(&info["error"]));
+            return Err(native_error(
+                &info["error"],
+                self.plan["backend"] == "native",
+            ));
         }
         if info["time"]["completed"].is_null() {
             return Ok(false);
@@ -631,7 +731,7 @@ impl Turn<'_> {
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
         for id in settled {
-            self.deliver(&id).await?;
+            self.deliver(&id, false).await?;
             if !later.contains(&id) {
                 self.pending.remove(&id);
             }
@@ -653,7 +753,7 @@ impl Turn<'_> {
             .into_iter()
             .flatten()
             .filter(|part| part["type"] == "text")
-            .filter_map(chat_item)
+            .filter_map(|part| chat_item(part, false))
             .collect();
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
@@ -672,9 +772,20 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    // Only an active prompt needs time to abort. A stop before dispatch
+    // must drop preparation, including subscription and history reads.
+    let active = AtomicBool::new(false);
+    let running = execute(config, plan, events, cancel.clone(), &active);
+    tokio::pin!(running);
     tokio::select! {
-        result = execute(config, plan, events, cancel.clone()) => result,
-        () = cancel.cancelled() => Err(Error::bad_gateway("OpenCode execution stopped.")),
+        result = &mut running => result,
+        () = cancel.cancelled() => {
+            if !active.load(Ordering::Relaxed) {
+                return Err(Error::bad_gateway("OpenCode execution stopped."));
+            }
+            tokio::time::timeout(Duration::from_millis(1200), &mut running).await
+                .unwrap_or_else(|_| Err(Error::bad_gateway("OpenCode execution stopped.")))
+        }
     }
 }
 
@@ -683,6 +794,7 @@ async fn execute(
     plan: Value,
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
+    active: &AtomicBool,
 ) -> Result<()> {
     if plan["sandbox"] != "yolo" {
         return Err(Error::bad(
@@ -733,7 +845,7 @@ async fn execute(
     let server = tokio::select! {
         result = crate::performance::wait(
             "opencode_startup",
-            Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials)),
+            Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials), plan["backend"] == "native"),
         ) => result?,
         () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
@@ -768,6 +880,7 @@ async fn execute(
     .await?;
     let mut turn = Turn {
         server,
+        cancel: &cancel,
         plan: &plan,
         events,
         sessions: HashSet::from([session.clone()]),
@@ -783,6 +896,8 @@ async fn execute(
         items: HashMap::new(),
         finished_items: HashSet::new(),
         wire_counter: 0,
+        resumed_prompt: None,
+        abort_confirmed: false,
         started: false,
     };
     let mut stream = turn.server.subscribe().await?;
@@ -823,16 +938,31 @@ async fn execute(
     }
     turn.submit(initial, &message, &plan["execution"]["attachments"])
         .await?;
+    active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                let _ = tokio::time::timeout(Duration::from_secs(1), turn.server.post(&format!("/session/{}/abort", turn.session), &json!({}))).await;
-                return Err(Error::bad_gateway("OpenCode execution stopped."));
+                if turn.drain_for_pause(&mut stream).await? {
+                    return turn.complete().await;
+                }
+                let abort = turn.server.abort(&turn.session);
+                let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
+                turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
+                if turn.abort_confirmed && turn.settle(false).await? {
+                    return turn.complete().await;
+                }
+                if turn.drain_for_pause(&mut stream).await? {
+                    return turn.complete().await;
+                }
+                if !turn.abort_confirmed {
+                    return Err(Error::bad_gateway("OpenCode execution stopped."));
+                }
+                return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
             }
             _ = timer.tick() => turn.poll_inbox().await?,
             event = stream.recv() => {
-                let event = event.ok_or_else(|| Error::bad_gateway("OpenCode event stream closed."))??;
+                let event = event.unwrap_or_else(|| Err(Error::bad_gateway("OpenCode event stream closed.")))?;
                 if turn.on_event(&event).await? {
                     turn.poll_inbox().await?;
                     if turn.pending.is_empty() { return turn.complete().await; }
@@ -845,6 +975,72 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_session_error_diagnoses_disk_pressure_without_forwarding_provider_data() {
+        let error =
+            json!({ "name": "UnknownError", "data": {"message": "PRIVATE OPEN CODE EDQUOT"} });
+        let reported = native_error(&error, true);
+        assert!(reported.message.contains("EDQUOT"));
+        assert!(!reported.message.contains("PRIVATE"));
+        assert!(!native_error(&error, false).message.contains("EDQUOT"));
+        for status in [401, 403, 429, 503] {
+            let provider =
+                json!({"data": {"statusCode": status, "message": "Provider reported EDQUOT"}});
+            let native = native_error(&provider, true);
+            assert_eq!(native.message, native_error(&provider, false).message);
+            assert!(!native.message.contains("EDQUOT"));
+        }
+    }
+
+    #[test]
+    fn a_failed_opencode_edit_reports_native_disk_pressure() {
+        let part = json!({
+            "id": "edit-1", "type": "tool", "tool": "edit",
+            "state": { "status": "error", "error": "ENOSPC: no space left on device" },
+        });
+        let item = chat_item(&part, true).unwrap();
+        assert!(crate::run_output::native_disk_failure_hint(
+            &json!({ "type": "item.completed", "item": item })
+        ));
+    }
+
+    #[test]
+    fn completed_bash_part_can_contain_a_failed_process() {
+        let part = json!({
+            "id": "prt_1",
+            "type": "tool",
+            "tool": "bash",
+            "state": {
+                "status": "completed",
+                "input": { "command": "cargo build" },
+                "output": "No space left on device",
+                "metadata": { "exit": 101 },
+            },
+        });
+        let item = chat_item(&part, true).unwrap();
+        assert_eq!(item["exit_code"], 101);
+        assert!(crate::run_output::native_disk_failure_hint(&json!({
+            "type": "item.completed",
+            "item": item,
+        })));
+    }
+
+    #[test]
+    fn bash_disk_diagnostics_are_bounded_and_native_only() {
+        let part = json!({
+            "id": "bash", "type": "tool", "tool": "bash",
+            "state": { "status": "error", "error": {
+                "message": format!("{} EDQUOT", "PRIVATE".repeat(30_000)),
+            }},
+        });
+        let native = chat_item(&part, true).unwrap();
+        assert!(crate::run_output::native_disk_failure_hint(&json!({
+            "type": "item.completed", "item": native,
+        })));
+        assert!(!native.to_string().contains("PRIVATE"));
+        assert!(chat_item(&part, false).unwrap().get("error").is_none());
+    }
 
     #[test]
     fn todowrite_shows_as_the_agent_plan_once_it_succeeds() {
@@ -876,9 +1072,9 @@ mod tests {
         };
 
         // A call still running, or one that failed, did not change the plan.
-        assert!(chat_item(&part("running")).is_none());
-        assert!(chat_item(&part("error")).is_none());
-        let item = chat_item(&part("completed")).unwrap();
+        assert!(chat_item(&part("running"), false).is_none());
+        assert!(chat_item(&part("error"), false).is_none());
+        let item = chat_item(&part("completed"), false).unwrap();
 
         assert_eq!(item["type"], "todo_list");
         assert_eq!(item["status"], "completed");

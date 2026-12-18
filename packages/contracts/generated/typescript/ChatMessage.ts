@@ -15,6 +15,10 @@ export interface ChatMessage {
    * A plan turn request. Absent on messages saved before plan turns, which never were.
    */
   plan?: boolean
+  /**
+   * Unconfirmed implementation approvals require a fresh review of the proposed plan.
+   */
+  requiresPlanApproval?: boolean
   speed: string
   mode: MessageMode
   status: MessageStatus

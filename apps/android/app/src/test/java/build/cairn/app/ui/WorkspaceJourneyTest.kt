@@ -12,8 +12,6 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -55,9 +53,6 @@ class WorkspaceJourneyTest {
         MockWebServer().use { server ->
             val mutations = CopyOnWriteArrayList<Pair<String, String>>()
             val obsoleteRequests = CopyOnWriteArrayList<String>()
-            var launched = false
-            val task =
-                """{"id":"00000000-0000-4000-8000-000000000099","name":"Conversation","prompt":"Vérifier les changements","agentId":"$MAIN_AGENT_ID"}"""
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -77,12 +72,6 @@ class WorkspaceJourneyTest {
                             }
                             mutations += path to request.body.readUtf8()
                         }
-                        if (
-                            request.method == "POST" &&
-                                path ==
-                                    "/api/installations/fixture/api/tasks/00000000-0000-4000-8000-000000000099/run"
-                        )
-                            launched = true
                         val data =
                             when (path) {
                                 "/api/installations" -> beaconInstallationsFixture()
@@ -107,145 +96,13 @@ class WorkspaceJourneyTest {
                                 "/api/installations/fixture/api/skills",
                                 "/api/installations/fixture/tokens" -> "[]"
                                 "/api/installations/fixture/api/audit" -> """{"entries":[]}"""
-                                "/api/installations/fixture/api/tasks/activity" ->
-                                    if (launched)
-                                        "[{\"id\":\"run\",\"taskId\":\"00000000-0000-4000-8000-000000000099\",\"status\":\"running\"}]"
-                                    else "[]"
-                                "/api/installations/fixture/api/runs" ->
-                                    if (launched)
-                                        "[{\"id\":\"run\",\"taskId\":\"00000000-0000-4000-8000-000000000099\",\"status\":\"running\"}]"
-                                    else "[]"
-                                "/api/installations/fixture/api/codex/models" -> "{\"models\":[]}"
+                                "/api/installations/fixture/api/codex/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return MockResponse()
                                         .setHeader("Content-Type", "text/event-stream")
                                         .setBody(
                                             "event: batch\nid: 0\ndata: {\"events\":[],\"state\":{\"chats\":[],\"artifacts\":[]},\"reset\":false,\"more\":false}\n\n"
-                                        )
-                                "/api/installations/fixture/api/runs/run/stream" ->
-                                    return MockResponse()
-                                        .setHeader("Content-Type", "text/event-stream")
-                                        .setBody(
-                                            "event: batch\nid: 3\ndata: " +
-                                                wireJson.encodeToString(
-                                                    timelineBatch(
-                                                        listOf(
-                                                            RunEvent(
-                                                                id = 1,
-                                                                createdAt = 1789315200000,
-                                                                type = "run.started",
-                                                                text =
-                                                                    "Le worker démarre la mission",
-                                                            ),
-                                                            RunEvent(
-                                                                id = 2,
-                                                                createdAt = 1789315201000,
-                                                                type = "item.started",
-                                                                text = "",
-                                                                payload =
-                                                                    kotlinx.serialization.json
-                                                                        .JsonObject(
-                                                                            mapOf(
-                                                                                "item" to
-                                                                                    buildJsonObject {
-                                                                                        put(
-                                                                                            "id",
-                                                                                            "check",
-                                                                                        )
-                                                                                        put(
-                                                                                            "type",
-                                                                                            "command_execution",
-                                                                                        )
-                                                                                        put(
-                                                                                            "command",
-                                                                                            "./gradlew testDebugUnitTest",
-                                                                                        )
-                                                                                        put(
-                                                                                            "status",
-                                                                                            "in_progress",
-                                                                                        )
-                                                                                    }
-                                                                            )
-                                                                        ),
-                                                            ),
-                                                            RunEvent(
-                                                                id = 3,
-                                                                createdAt = 1789315202000,
-                                                                type = "item.completed",
-                                                                text = "",
-                                                                payload =
-                                                                    kotlinx.serialization.json
-                                                                        .JsonObject(
-                                                                            mapOf(
-                                                                                "item" to
-                                                                                    buildJsonObject {
-                                                                                        put(
-                                                                                            "id",
-                                                                                            "progress",
-                                                                                        )
-                                                                                        put(
-                                                                                            "type",
-                                                                                            "agent_message",
-                                                                                        )
-                                                                                        put(
-                                                                                            "text",
-                                                                                            "J’ai parcouru les changements. La structure du projet est cohérente.\n\nJe vérifie maintenant **les parcours principaux** :\n- Connexion et navigation\n- Envoi des messages\n- Lecture et partage des fichiers\n\nLe compte rendu suivra dès la fin des vérifications.",
-                                                                                        )
-                                                                                    }
-                                                                            )
-                                                                        ),
-                                                            ),
-                                                        ),
-                                                        LiveState(
-                                                            run =
-                                                                Run(
-                                                                    id = "run",
-                                                                    status = "running",
-                                                                    snapshot =
-                                                                        Snapshot(
-                                                                            task =
-                                                                                wireJson
-                                                                                    .decodeFromString(
-                                                                                        task
-                                                                                    ),
-                                                                            agent =
-                                                                                Agent(
-                                                                                    exclusiveNodes =
-                                                                                        emptyList(),
-                                                                                    plugins =
-                                                                                        emptyList(),
-                                                                                    id =
-                                                                                        "00000000-0000-4000-8000-000000000000",
-                                                                                    revision = "",
-                                                                                    createdAt = 0,
-                                                                                    access =
-                                                                                        AccessPolicy(
-                                                                                            mcpTools =
-                                                                                                build
-                                                                                                    .cairn
-                                                                                                    .contracts
-                                                                                                    .McpTools(
-                                                                                                        emptyMap()
-                                                                                                    ),
-                                                                                            projects =
-                                                                                                null,
-                                                                                            skills =
-                                                                                                null,
-                                                                                            mcps =
-                                                                                                null,
-                                                                                        ),
-                                                                                    name =
-                                                                                        "Reviewer",
-                                                                                ),
-                                                                        ),
-                                                                    taskId = "",
-                                                                )
-                                                        ),
-                                                        false,
-                                                        false,
-                                                    )
-                                                ) +
-                                                "\n\n"
                                         )
                                 "/api/installations/fixture/api/settings" ->
                                     """{"publicUrl":"https://cairn.example.com","mcpUrl":"https://cairn.example.com/mcp","workspaceRoots":["/workspace"],"home":"/home/cairn","concurrency":1,"protocol":"2026-07-28","version":"0.19.0","commit":"development"}"""
@@ -256,12 +113,7 @@ class WorkspaceJourneyTest {
                                 "/api/installations/fixture/api/settings/conversations" ->
                                     """{"inactivityDays":30}"""
                                 "/api/installations/fixture/api/overview" ->
-                                    """{"runsByStatus":{},"agents":1,"projects":1,"hookRules":0,"concurrency":1}"""
-                                "/api/installations/fixture/api/tasks/00000000-0000-4000-8000-000000000099/run",
-                                "/api/installations/fixture/api/runs/run" ->
-                                    """{"id":"run","taskId":"00000000-0000-4000-8000-000000000099","status":"running","snapshot":{"task":$task,"agent":${wireJson.encodeToString(newAgent().copy(name = "Reviewer"))},"project":null,"projects":[{"id":"46d045dd-9bce-51e3-8a99-65aa9384efc9","name":"Cairn","path":"/fixtures/cairn","origin":"","revision":"fixture","createdAt":0}]}}"""
-                                "/api/installations/fixture/api/runs/run/events" ->
-                                    """[{"id":1,"createdAt":1789315200000,"type":"run.started","text":"Le worker démarre la mission"}]"""
+                                    """{"chatsByStatus":{},"agents":1,"projects":1,"hookRules":0,"concurrency":1}"""
                                 else -> {
                                     return MockResponse()
                                         .setResponseCode(404)
@@ -302,17 +154,16 @@ class WorkspaceJourneyTest {
             compose.onNodeWithText("Se connecter").performClick()
             compose.waitUntil(10000) {
                 compose
-                    .onAllNodesWithContentDescription("Atelier")
+                    .onAllNodesWithContentDescription("Réglages")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithContentDescription("Atelier").performClick()
-            compose.onNodeWithText("Paramètres et accès").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithText("Apparence").performScrollTo().performClick()
             compose.waitUntil(10000) {
-                compose.onAllNodesWithText("Système").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithTag("theme-option-dark").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Système").performClick()
-            compose.onNodeWithText("Sombre").performClick()
+            compose.onNodeWithTag("theme-option-dark").performClick()
             val preferences = Preferences(ApplicationProvider.getApplicationContext<Application>())
             // Query semantics while waiting so Robolectric also drains the Android main looper.
             compose.waitUntil(10000) {
@@ -321,6 +172,13 @@ class WorkspaceJourneyTest {
             }
             compose.waitForIdle()
             screenshot("settings-dark")
+            compose.onNodeWithText("Configuration").performScrollTo().performClick()
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Configuration des agents de code")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithText("Configuration des agents de code").performScrollTo()
             compose.waitForIdle()
             screenshot("settings-installation")

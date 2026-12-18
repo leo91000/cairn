@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -18,53 +20,33 @@ async fn invitations_require_recent_proof_before_sending_mail_or_granting_access
 
     // Refusals without proof must not spend the invitation budget.
     for _ in 0..11 {
-        let rejected = app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
+        relay
+            .owner_request(
                 Method::POST,
                 &format!("/api/installations/{id}/sharing/invitations"),
             )
             .json(&json!({ "email": "unconfirmed-invite@example.test" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
 
     assert!(app.mail.1.lock().unwrap().is_empty());
-    let sharing: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::GET,
-            &format!("/api/installations/{id}/sharing"),
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sharing: Value = relay
+        .owner_request(Method::GET, &format!("/api/installations/{id}/sharing"))
+        .response_json()
+        .await;
     assert_eq!(sharing["invitations"], json!([]));
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
 
     confirm_owner(&relay).await;
-    let invited = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/sharing/invitations"),
         )
         .json(&json!({ "email": "unconfirmed-invite@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(invited.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     assert_eq!(app.mail.1.lock().unwrap().len(), 1);
     relay.close().await;
 }
@@ -85,18 +67,11 @@ async fn confirm_owner(relay: &RelayedInstallation) {
         .await
         .unwrap();
     let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
-    let confirmed = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/account/reauth/email",
-        )
+    relay
+        .owner_request(Method::POST, "/api/account/reauth/email")
         .json(&json!({ "challenge": challenge["challenge"], "code": code }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
 }
 
 #[tokio::test]
@@ -110,19 +85,12 @@ async fn detachment_and_forgetting_require_recent_proof_without_disrupting_live_
             .execute(&app.pool)
             .await
             .unwrap();
-        let mut stream = relay.get("/chats/stream").send().await.unwrap();
+        let mut stream = relay.get("/chats/stream").response().await;
         stream.chunk().await.unwrap().unwrap();
 
-        let rejected = app
-            .authenticated(&relay.cookie, &relay.session, method.clone(), &route)
-            .send()
-            .await
-            .unwrap();
+        let rejected = relay.owner_request(method.clone(), &route).response().await;
         assert_eq!(rejected.status(), StatusCode::FORBIDDEN, "{route}");
-        assert_eq!(
-            relay.get("/chats").send().await.unwrap().status(),
-            StatusCode::OK
-        );
+        relay.get("/chats").expect_status(StatusCode::OK).await;
 
         query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second'")
             .execute(&app.pool)
@@ -138,42 +106,24 @@ async fn detachment_and_forgetting_require_recent_proof_without_disrupting_live_
             .await
             .unwrap();
         let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
-        let confirmed = app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
-                Method::POST,
-                "/api/account/reauth/email",
-            )
+        relay
+            .owner_request(Method::POST, "/api/account/reauth/email")
             .json(&json!({ "challenge": challenge["challenge"], "code": code }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
-        let removed = app
-            .authenticated(&relay.cookie, &relay.session, method, &route)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
+        relay
+            .owner_request(method, &route)
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while let Ok(Some(_)) = stream.chunk().await {}
         })
         .await
         .expect("confirmed removal must close existing streams");
-        let session: Value = app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
-                Method::GET,
-                "/api/account/session",
-            )
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let session: Value = relay
+            .owner_request(Method::GET, "/api/account/session")
+            .response_json()
+            .await;
         assert_eq!(session["authenticated"], true);
         assert_eq!(session["installations"], json!([]));
         drop(stream);
@@ -206,53 +156,35 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
             };
             let body = match suffix {
                 "/api/account/methods/remove" => {
-                    let methods: Value = app
-                        .authenticated(
-                            &relay.cookie,
-                            &relay.session,
-                            Method::GET,
-                            "/api/account/methods",
-                        )
-                        .send()
-                        .await
-                        .unwrap()
-                        .json()
-                        .await
-                        .unwrap();
+                    let methods: Value = relay
+                        .owner_request(Method::GET, "/api/account/methods")
+                        .response_json()
+                        .await;
                     Some(json!({ "id": methods["methods"][0]["id"] }))
                 }
                 "/sharing/invitations" => Some(json!({ "email": "blocked-invite@example.test" })),
                 "/tokens" => Some(json!({ "label": "Blocked client", "scopes": ["read"] })),
                 "/sharing/members" => {
                     let (cookie, session) = login(app, "blocked-member@example.test").await;
-                    let invitation: Value = app
-                        .authenticated(
-                            &relay.cookie,
-                            &relay.session,
+                    let invitation: Value = relay
+                        .owner_request(
                             Method::POST,
                             &format!("/api/installations/{id}/sharing/invitations"),
                         )
                         .json(&json!({ "email": "blocked-member@example.test" }))
-                        .send()
-                        .await
-                        .unwrap()
-                        .json()
-                        .await
-                        .unwrap();
-                    let accepted = app
-                        .authenticated(
-                            &cookie,
-                            &session,
-                            Method::POST,
-                            &format!(
-                                "/api/account/invitations/{}/accept",
-                                invitation["id"].as_str().unwrap()
-                            ),
-                        )
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+                        .response_json()
+                        .await;
+                    app.authenticated(
+                        &cookie,
+                        &session,
+                        Method::POST,
+                        &format!(
+                            "/api/account/invitations/{}/accept",
+                            invitation["id"].as_str().unwrap()
+                        ),
+                    )
+                    .expect_status(StatusCode::NO_CONTENT)
+                    .await;
                     route.push('/');
                     route.push_str(session["account"]["id"].as_str().unwrap());
                     None
@@ -265,12 +197,8 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
                             "client_name": "Blocked client",
                             "redirect_uris": ["http://localhost:9999/callback"],
                         }))
-                        .send()
-                        .await
-                        .unwrap()
-                        .json()
-                        .await
-                        .unwrap();
+                        .response_json()
+                        .await;
                     Some(json!({
                         "parameters": {
                             "client_id": client["client_id"],
@@ -289,19 +217,10 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
                     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
                         .execute(&app.pool).await.unwrap();
                     let _ = login(app, "relay-owner@example.test").await;
-                    let sessions: Value = app
-                        .authenticated(
-                            &relay.cookie,
-                            &relay.session,
-                            Method::GET,
-                            "/api/account/sessions",
-                        )
-                        .send()
-                        .await
-                        .unwrap()
-                        .json()
-                        .await
-                        .unwrap();
+                    let sessions: Value = relay
+                        .owner_request(Method::GET, "/api/account/sessions")
+                        .response_json()
+                        .await;
                     let other = sessions["sessions"]
                         .as_array()
                         .unwrap()
@@ -328,12 +247,11 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
                 .execute(&mut *barrier)
                 .await
                 .unwrap();
-            let mut request =
-                app.authenticated(&relay.cookie, &relay.session, method.clone(), &route);
+            let mut request = relay.owner_request(method.clone(), &route);
             if let Some(body) = body {
                 request = request.json(&body);
             }
-            let pending = tokio::spawn(async move { request.send().await.unwrap() });
+            let pending = tokio::spawn(async move { request.response().await });
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     let (waiting,): (bool,) = sqlx_core::query_as::query_as(
@@ -362,10 +280,7 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
             };
             assert_eq!(response.status(), expected, "{route}");
             if !expire_session {
-                assert_eq!(
-                    relay.get("/chats").send().await.unwrap().status(),
-                    StatusCode::OK
-                );
+                relay.get("/chats").expect_status(StatusCode::OK).await;
             }
             relay.close().await;
         }

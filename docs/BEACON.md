@@ -72,6 +72,7 @@ variables through the operator's secret management:
 | `CAIRN_BEACON_ORIGIN` | Required browser origin, HTTPS except localhost/loopback development; no path, query, or fragment |
 | `CAIRN_BEACON_INSTALLATION_SUBDOMAINS` | Optional boolean, default `false`; serve registered installation slugs on child hostnames after wildcard DNS/TLS is ready |
 | `CAIRN_BEACON_LISTEN` | Bind address, default `127.0.0.1:4311` |
+| `CAIRN_BEACON_WEBHOOK_KEY` | Stable, randomly generated 32-byte key encoded as 64 hex characters. Enables webhook ingress and encrypts source configurations and pending deliveries in Postgres. Store it separately from the database. |
 | `CAIRN_BEACON_TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; empty by default |
 | `CAIRN_BEACON_WEB_DIR` | Frontend output directory, default `dist` |
 | `CAIRN_INSTALLATION_IMAGE` | Tested immutable `ghcr.io/leo91000/cairn@sha256:<64 lowercase hex>` approved for new and automatic installation updates; unset returns 503 from `/install/release` |
@@ -338,16 +339,14 @@ receives the beacon account and role through its existing trusted identity.
 Members can read agents, projects and skills, and create conversations and work
 with the agents the owner lets them use: each agent page has an owner-only **Who can
 use it** section on web and Android ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
-A new agent is the owner's alone. At rollout, the first successful authoritative
-membership snapshot determines which members retain access to existing agents. If a
-Beacon outage delays that snapshot, members present when it succeeds are included,
-even if they joined or were re-invited during the gap. Memberships added after the
-snapshot and all later re-invitations receive no automatic access. An unavailable or
-missing policy leaves rollout pending; see [migration 0030](migrations/0030-agent-account-access.md).
+A new agent is the owner's alone, and new memberships and re-invitations receive no
+automatic access. Each access entry belongs to one membership: when an authoritative
+membership snapshot no longer lists that membership, the entry ends. An unavailable
+or missing policy leaves existing entries unchanged.
 
 Starting,
 continuing (sending or editing a queued message, attaching files, resuming a paused
-queue, retrying or resuming a run, a fresh session, compacting, switching the coding
+queue, retrying or resuming a run, compacting, switching the coding
 agent), steering, answering or cancelling an agent's question, launching by hand,
 deleting or restoring a conversation and cleaning up a task run's workspace require
 access to its agent; creating or editing a task requires access to the agent it is
@@ -372,8 +371,8 @@ Public deliverable URLs are `/api/public/installations/{id}/artifacts/{token}`
 on the beacon origin. The installation retains file bytes, share-token
 verification and revocation. The public request carries no account identity,
 cookie or bearer credential through the relay, and permits only GET/HEAD of
-that file. Recipients need no session. Revoking visibility or moving a
-conversation to trash invalidates the link; republication creates a new link.
+that file. Recipients need no session. Revoking visibility or deleting the conversation invalidates the link.
+Republication creates a new link.
 An offline installation returns 503 with an explicit offline message.
 
 Beacon imposes no-store, nosniff, a sandbox CSP, no-referrer and
@@ -817,8 +816,56 @@ notifications, MCP and installation enrollment. Workspace URLs become
 links remain usable. See [readable-workspace-URLs decision](adr/0066-readable-workspace-urls.md) for the
 shared-cookie trust boundary and current workspace routing.
 
+With the flag enabled, the owner can change the address in **Settings → Installation
+→ Web address** or Android’s installation configuration. Beacon accepts
+`PUT /api/installations/{uuid}/subdomain` with `{"slug":"leo"}`, the owner's
+session, exact Origin and CSRF token. Use a single 1–63 character ASCII label
+with lowercase letters, digits and internal hyphens. Service names, UUIDs and
+the `xn--` prefix are reserved. Beacon also reserves labels used by configured
+STUN, email delivery, verified sender, VAPID contact, database and OAuth hosts in its own zone.
+Check the reserved list in
+[`hosts.rs`](../crates/beacon/src/hosts.rs) and the existing registry before
+provisioning any new service hostname.
+
+The additive SQLx migration registers existing slugs. Generated names and
+owner choices contend for the same unique key. Beacon cannot reconstruct names
+forgotten before the migration. It reserves the historical generator pattern
+(two lowercase words and eight hex digits separated by hyphens) against new
+manual claims. Random generation retains its existing format. A previous name redirects
+to the latest address and may be restored during continuous ownership.
+After detach, account deletion or permanent revocation the registry retains
+the names without an installation reference. They cannot be reused, even by
+a later claimant. Disabling the flag stops edits and redirects registered
+hosts to the current canonical path. API clients must keep using the UUID.
+Browser drafts on an old subdomain remain in that origin’s storage. The
+availability read on an old host returns HTTP 410 for a valid session so open
+tabs can warn the user to copy unsent drafts before following the new address.
+Expired sessions still return 401 and the original tab can still sign out
+with the usual Origin and CSRF checks. Other private APIs reject old hosts.
+
 For local testing, use the bundled Beacon web build, set the origin to
 `http://cairn.localhost:<port>`, and enable the flag. Plain `localhost` and IP
 addresses cannot share a browser cookie across installation subdomains. The
 HTTP exception is restricted to `.localhost`; other enabled origins require HTTPS.
 The proxy must preserve the request Host, including any configured port.
+
+## Provider webhooks
+
+Set `CAIRN_BEACON_WEBHOOK_KEY` on the Beacon deployment before enabling Gmail or
+GitHub rule sources. Keep the key stable across restarts. Configure the provider
+using the connection dashboard in Cairn. GitHub signs each repository's delivery
+with that repository's secret. Pub/Sub uses a Google-signed token scoped to the
+configured service account and endpoint audience.
+
+Beacon keeps the permitted event data encrypted until the installation accepts
+it over the existing tunnel. Each source can queue up to 64 rule events and 16
+CI hints, within limits of 512 rule events and 128 hints per installation. A full
+queue returns a retryable HTTP failure. Pending deliveries and delivery IDs expire 24 hours
+after receipt. Beacon reclaims expired rows on its next maintenance pass with a
+working database connection. The installation uses its
+own receipts to deduplicate successful deliveries. Use the
+provider's delivery history to replay a missed GitHub delivery. For Gmail, the
+installation reconciles the mailbox history after reconnecting and when renewing
+its watch. Installation detachment deletes the registered sources and their queue.
+After another owner claims the installation, they must generate new GitHub signing
+secrets, save the Gmail webhook settings and configure Pub/Sub with the new URL.

@@ -57,7 +57,9 @@ return {
     form = setup.form,
     test = setup.test,
     view = setup.view,
-    -- The mailbox history, polled into hooks for rules.
+    -- A Pub/Sub notification wakes the mailbox history reader.
     start = watch.start,
     timer = watch.timer,
+    ["provider-ready"] = watch.ready,
+    ["provider-webhook"] = watch.webhook,
 }

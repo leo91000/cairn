@@ -15,7 +15,7 @@ brief, un cron et une exécution sans surveillance : le run ne posait pas de que
 ne recevait pas de suite, sauf à le convertir en conversation (`convert_run_to_chat`).
 
 Cette dualité se payait dans tout le code. Les attentes durables existaient en deux
-variantes ([MISSION-WAITS](../MISSION-WAITS.md),
+variantes (`MISSION-WAITS.md`,
 [ADR-0065](0065-durable-conversation-wakeups.md)). L’autorité native, la migration
 de mode d’exécution, les déplacements de node et la reprise traitaient chacun les deux
 cas (environ 25 tests de `trigger` contre `"chat"` dans `crates/installation`).
@@ -49,8 +49,11 @@ duplication et un éditeur sans code. Seul un déclencheur horaire manquait.
   démarre un agent avec un brief. Ce n’est pas une entité à part : elle a le créateur,
   l’autorité, les empêchements, l’historique, les versions, la duplication et le
   budget de toute règle. L’UI l’appelle « Programmation ».
-- Chaque déclenchement ouvre **une nouvelle conversation**, sans session ni espace de
-  travail partagé avec la précédente. Il n’y a pas de mode « même fil ».
+- L’éditeur rapide ouvre **une nouvelle conversation** à chaque déclenchement,
+  sans session ni espace de travail partagé avec la précédente. L’éditeur complet
+  peut utiliser le démarrage par clé d’[ADR-0095](0095-start-or-steer-by-key-with-deduplication.md)
+  pour répartir le travail entre des conversations distinctes et reprendre chacune
+  après un changement de ses données.
 - Cette conversation est **ordinaire** : l’agent peut poser des questions, et une
   personne peut lui répondre, l’orienter ou la poursuivre. Elle note la programmation
   comme origine.

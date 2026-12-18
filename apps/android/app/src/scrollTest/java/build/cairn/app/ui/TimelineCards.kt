@@ -1,7 +1,7 @@
 package build.cairn.app.ui
 
 import androidx.compose.runtime.Composable
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import build.cairn.app.data.TimelineCard
 import build.cairn.app.data.TimelineNotice
 import build.cairn.contracts.TimelineContent
@@ -15,7 +15,7 @@ internal fun noticeCard(position: Long, notice: TimelineNotice) =
         id = "notice:$position",
         position = position,
         revision = position,
-        runId = "run",
+        chatId = "chat",
         source = position,
         turn = 1,
         updatedAt = position * 1000,
@@ -36,7 +36,7 @@ internal fun ConversationNotices(cards: List<TimelineCard>) {
 internal fun RunLogRow(card: TimelineCard) {
     val notice = (card.content as TimelineContent.C).notice
     ActivityCard(
-        RunEvent(id = card.source, createdAt = card.createdAt, type = "notice", text = ""),
+        ChatEvent(id = card.source, createdAt = card.createdAt, type = "notice", text = ""),
         presentNotice(notice),
     )
 }

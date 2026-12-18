@@ -15,7 +15,6 @@ data class ChatSideQuestion(
     val provider: String? = null,
     val quote: String = "",
     val replyEventId: String = "",
-    val runId: String,
     val settledAt: Long?,
     val status: String,
     val text: String,

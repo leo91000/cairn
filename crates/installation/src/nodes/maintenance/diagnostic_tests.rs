@@ -300,7 +300,6 @@ async fn actual_drain_reports(
             if request.uri().path().ends_with("/health") {
                 return axum::Json(json!({
                     "status": "ok",
-                    "nodeProtocol": 2,
                 }))
                 .into_response();
             }
@@ -318,21 +317,12 @@ async fn actual_drain_reports(
     let url = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let service = Service::new(Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
         public_url: url.clone(),
-        host: "127.0.0.1".into(),
-        port: 0,
         codex_bin: "false".into(),
         claude_bin: "false".into(),
         opencode_bin: "false".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
         runner_url: url.clone(),
+        ..Config::for_test(root.path())
     })
     .await
     .unwrap();
@@ -631,23 +621,20 @@ async fn add_attempt(
     service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": run_id,
-                    "taskId": id(),
-                    "createdAt": 0,
-                    "status": "running",
-                    "nodeId": node_id,
-                    "sessionId": if session { json!("private-session") } else { Value::Null },
-                    "backup": {
-                        "requestedRevision": 1,
-                        "acknowledgedRevision": 0,
-                        "blockEnvelope": 3,
-                    },
-                    "snapshot": { "agent": { "access": { "backend": backend } } },
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": run_id,
+                "taskId": id(),
+                "createdAt": 0,
+                "status": "running",
+                "nodeId": node_id,
+                "sessionId": if session { json!("private-session") } else { Value::Null },
+                "backup": {
+                    "requestedRevision": 1,
+                    "acknowledgedRevision": 0,
+                    "blockEnvelope": 3,
+                },
+                "snapshot": { "agent": { "access": { "backend": backend } } },
+            }))?;
             db.save_checkpoint_boundary(
                 &run_id,
                 &json!({
@@ -659,7 +646,6 @@ async fn add_attempt(
                 "id": attempt_id,
                 "runId": run_id,
                 "nodeId": node_id,
-                "role": "execution",
                 "released": false,
             }))?;
             Ok(())

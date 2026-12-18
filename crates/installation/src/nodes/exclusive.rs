@@ -1,6 +1,7 @@
 //! Durable, fair reservations. The controller alone confirms physical suspension.
 use super::exclusive_state::Reservation;
 use crate::{
+    capabilities::plugin_packages::Authority,
     config::{id, now},
     error::{Error, Result},
     project_workspaces,
@@ -69,7 +70,7 @@ pub async fn renew(s: &Service, bearer: &str, input: &Value) -> Result<Value> {
             let mut record = db
                 .exclusive_reservation(&input.reservation_id)?
                 .ok_or_else(|| Error::not_found("Reservation missing."))?;
-            if record.owner_run_id != run["id"] || !valid_record(db, &record)? {
+            if record.owner_chat_id != run["chatId"] || !valid_record(db, &record)? {
                 return Err(Error::forbidden("Reservation access was revoked."));
             }
             if record.state != ExclusiveState::Acquired
@@ -99,6 +100,9 @@ fn terminal(record: &Reservation) -> bool {
 }
 
 fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
+    // The owner and every member must still be authorized when a queued
+    // request advances, including after the controller acknowledges it.
+    crate::delegation::authorize_run(db, run)?;
     let denied = || Error::forbidden("Exclusive node access is unavailable or was revoked.");
     let node = db.node_boundary(node_id)?.ok_or_else(denied)?;
     let agent_id = super::run_agent(run);
@@ -106,7 +110,6 @@ fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
     let agent = serde_json::to_value(&profile)?;
     if run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
-        || run["moveRequest"].is_object()
         || node["revoked"] == true
         || !profile
             .settings
@@ -118,7 +121,7 @@ fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
     {
         return Err(denied());
     }
-    let checkpoint = super::db_checkpoint(db, text(run, "id"))?;
+    let checkpoint = super::db_checkpoint(db, text(run, "chatId"))?;
     if checkpoint["nodeId"]
         .as_str()
         .unwrap_or(super::LOCAL_NODE_ID)
@@ -140,7 +143,7 @@ fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
 }
 
 fn valid_record(db: &Db<'_>, record: &Reservation) -> Result<bool> {
-    let Some(run) = db.run(&record.owner_run_id)? else {
+    let Some(run) = db.run(&record.owner_chat_id)? else {
         return Ok(false);
     };
     if crate::waits::execution_id(&run).as_str() != record.message_id.as_deref() {
@@ -152,13 +155,13 @@ fn valid_record(db: &Db<'_>, record: &Reservation) -> Result<bool> {
     if attempt != record.owner_attempt_id {
         return Ok(false);
     }
-    for (run_id, expected_attempt) in record
+    for (chat_id, expected_attempt) in record
         .input
-        .member_run_ids
+        .member_chat_ids
         .iter()
         .zip(&record.member_attempt_ids)
     {
-        let Some(member) = db.run(&run_id.to_string())? else {
+        let Some(member) = db.run(&chat_id.to_string())? else {
             return Ok(false);
         };
         let Ok(attempt) = authorize_run(db, &member, &record.node_id) else {
@@ -168,7 +171,7 @@ fn valid_record(db: &Db<'_>, record: &Reservation) -> Result<bool> {
             return Ok(false);
         }
     }
-    if let Some(chat) = db.conversation_for_run(text(&run, "id"))?
+    if let Some(chat) = db.conversation(text(&run, "chatId"))?
         && (chat.paused
             || chat.wakeup.is_some()
             || chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
@@ -184,13 +187,13 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
         .map_err(|_| Error::bad("Invalid exclusive reservation request."))?;
     input.validate().map_err(Error::bad)?;
     input.reason = crate::run_output::redact(&input.reason, &[]);
-    input.member_run_ids.sort_by_key(ToString::to_string);
+    input.member_chat_ids.sort_by_key(ToString::to_string);
     let bearer = bearer.to_owned();
     let request = s
         .store
         .transaction(move |db| {
             let run = project_workspaces::authorize_in(db, &bearer)?;
-            let checkpoint = super::db_checkpoint(db, text(&run, "id"))?;
+            let checkpoint = super::db_checkpoint(db, text(&run, "chatId"))?;
             let node_id = checkpoint["nodeId"]
                 .as_str()
                 .unwrap_or(super::LOCAL_NODE_ID);
@@ -198,11 +201,6 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
             let node = db
                 .node_boundary(node_id)?
                 .ok_or_else(|| Error::not_found("Node missing."))?;
-            if node["exclusiveReservations"] != true {
-                return Err(Error::conflict(
-                    "Update this node to a runtime supporting exclusive reservations.",
-                ));
-            }
             if input.minimum_available_memory_mi_b
                 > node["limits"]["memoryMiB"].as_u64().unwrap_or(0)
             {
@@ -211,14 +209,15 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
                 ));
             }
             let mut members = Vec::new();
-            for member_id in &input.member_run_ids {
+            for member_id in &input.member_chat_ids {
                 let member = db
                     .run(&member_id.to_string())?
-                    .ok_or_else(|| Error::not_found("Dependency run missing."))?;
-                if super::run_agent(&member) != super::run_agent(&run) || member["id"] == run["id"]
+                    .ok_or_else(|| Error::not_found("Dependency conversation missing."))?;
+                if super::run_agent(&member) != super::run_agent(&run)
+                    || member["chatId"] == run["chatId"]
                 {
                     return Err(Error::forbidden(
-                        "Dependencies must be distinct active runs of the same authorized agent.",
+                        "Dependencies must be distinct active conversations of the same authorized agent.",
                     ));
                 }
                 members.push(authorize_run(db, &member, node_id)?);
@@ -226,7 +225,7 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
             let requests = pending_requests(db)?;
             if let Some(existing) = requests
                 .iter()
-                .find(|record| record.owner_run_id == run["id"] && !terminal(record))
+                .find(|record| record.owner_chat_id == run["chatId"] && !terminal(record))
             {
                 if existing.input != input || existing.owner_attempt_id != owner_attempt {
                     return Err(Error::conflict(
@@ -250,7 +249,7 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
             let request = Reservation {
                 id: id(),
                 node_id: node_id.into(),
-                owner_run_id: text(&run, "id").into(),
+                owner_chat_id: text(&run, "chatId").into(),
                 owner_attempt_id: owner_attempt,
                 member_attempt_ids: members,
                 message_id: crate::waits::execution_id(&run).as_str().map(str::to_owned),
@@ -266,12 +265,12 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
                 acquisition_started_at: None,
                 acquired_at: None,
                 release_requested_at: None,
-                paused_run_ids: vec![],
+                paused_chat_ids: vec![],
                 error: None,
             };
             db.save_exclusive_reservation(&request)?;
             db.event(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 &EventKind::from_adapter("node.exclusive"),
                 "Exclusive reservation queued.",
                 Some(&public(&request)),
@@ -301,7 +300,7 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
 
 pub async fn status(s: &Service, bearer: &str) -> Result<Value> {
     let run = project_workspaces::authorize(s, bearer).await?;
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     s.store
         .read(move |db| {
             let requests = db.owned_exclusive_reservations(&run_id)?;
@@ -324,7 +323,7 @@ pub async fn release(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
         .store
         .read(move |db| project_workspaces::authorize_in(db, &read_bearer))
         .await?;
-    release_authorized(s, &requested, Some(text(&run, "id")), move |db| {
+    release_authorized(s, &requested, Some(text(&run, "chatId")), move |db| {
         project_workspaces::authorize_in(db, &bearer)?;
         Ok(())
     })
@@ -353,7 +352,7 @@ pub(crate) async fn release_authorized(
                 .ok_or_else(|| Error::not_found("Reservation missing."))?;
             if owner
                 .as_ref()
-                .is_some_and(|owner| record.owner_run_id != *owner)
+                .is_some_and(|owner| record.owner_chat_id != *owner)
             {
                 return Err(Error::forbidden(
                     "Only the reservation's owner can release it.",
@@ -379,7 +378,7 @@ pub fn public_view(record: &Reservation) -> ExclusiveReservation {
     ExclusiveReservation {
         id: record.id.clone(),
         node_id: record.node_id.clone(),
-        owner_run_id: record.owner_run_id.clone(),
+        owner_chat_id: record.owner_chat_id.clone(),
         reason: record.reason.clone(),
         state: if record.state == ExclusiveState::Acquired
             && record.expires_at.is_some_and(|until| until <= now())
@@ -394,7 +393,7 @@ pub fn public_view(record: &Reservation) -> ExclusiveReservation {
             .requested_expires_at
             .is_some_and(|until| Some(until) > record.expires_at),
         wait_until: record.wait_until,
-        paused_run_ids: record.paused_run_ids.clone(),
+        paused_chat_ids: record.paused_chat_ids.clone(),
         minimum_available_memory_mi_b: record.input.minimum_available_memory_mi_b,
         error: record.error.clone(),
     }
@@ -428,6 +427,71 @@ async fn controller(s: &Service, node: &str, action: &str, body: Option<&Value>)
         .json()
         .await
         .map_err(|_| Error::unavailable("Invalid exclusive reservation acknowledgement."))
+}
+
+// Plugin resource ancestry needs the plugin host. Resolve it outside the write
+// transaction and bind the resulting proofs to the execution and grant revisions.
+async fn delegated_proofs(s: &Service, chats: Vec<String>) -> Result<Vec<Authority>> {
+    let delegated = s
+        .store
+        .read(move |db| {
+            let mut runs = Vec::new();
+            for chat in chats {
+                if db.lineage(&chat)?.is_some() {
+                    runs.push(crate::error::required(
+                        db.run(&chat)?,
+                        "Reservation participant missing.",
+                    )?);
+                }
+            }
+            Ok(runs)
+        })
+        .await?;
+    let mut proofs = Vec::new();
+    for run in delegated {
+        proofs.push(
+            crate::delegation::authorize_async_with(s, &run, Authority::for_execution(&run))
+                .await?,
+        );
+    }
+    Ok(proofs)
+}
+
+fn acknowledged_expiry(confirmed: &Value, id: &str, epoch: Option<u64>) -> Option<i64> {
+    if confirmed["id"] != id
+        || epoch.is_none()
+        || confirmed["epoch"].as_u64() != epoch
+        || confirmed["state"] != "acquired"
+    {
+        return None;
+    }
+    confirmed["expiresAt"].as_i64()
+}
+
+async fn reservation_proofs(
+    s: &Service,
+    record: &Reservation,
+    deadline: i64,
+) -> Result<Vec<Authority>> {
+    if record.state == ExclusiveState::Releasing {
+        return Ok(Vec::new());
+    }
+    let chats = std::iter::once(record.owner_chat_id.clone())
+        .chain(record.input.member_chat_ids.iter().map(ToString::to_string))
+        .collect();
+    let remaining = deadline.saturating_sub(now()).clamp(0, 40_000);
+    tokio::time::timeout(
+        Duration::from_millis(remaining as u64),
+        delegated_proofs(s, chats),
+    )
+    .await
+    .map_err(|_| Error::unavailable("Reservation authorization timed out."))?
+}
+
+fn covered(db: &Db<'_>, proofs: &Result<Vec<Authority>>) -> bool {
+    proofs
+        .as_ref()
+        .is_ok_and(|list| list.iter().all(|proof| proof.authorize(db).is_ok()))
 }
 
 async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
@@ -487,9 +551,38 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                     chosen = Some(record);
                 }
             }
-            let Some(mut record) = chosen else {
+            Ok(chosen)
+        })
+        .await?;
+    let Some(candidate) = pending else {
+        return Ok(());
+    };
+    let deadline = candidate.expires_at.unwrap_or(candidate.wait_until);
+    let proofs = reservation_proofs(s, &candidate, deadline).await;
+    let pending = s
+        .store
+        .transaction(move |db| {
+            let Some(mut record) = db.exclusive_reservation(&candidate.id)? else {
                 return Ok(None);
             };
+            if record.state != candidate.state || record.epoch != candidate.epoch {
+                return Ok(None);
+            }
+            if record.state == ExclusiveState::Releasing {
+                return Ok(Some(record));
+            }
+            if now() >= record.expires_at.unwrap_or(record.wait_until)
+                || !covered(db, &proofs)
+                || !valid_record(db, &record)?
+            {
+                if record.state == ExclusiveState::Queued {
+                    record.state = ExclusiveState::Expired;
+                    db.save_exclusive_reservation(&record)?;
+                    return Ok(None);
+                }
+                record.state = ExclusiveState::Releasing;
+                db.save_exclusive_reservation(&record)?;
+            }
             if record.state == ExclusiveState::Queued {
                 record.epoch = Some(db.next_exclusive_epoch(highest_epoch)?);
                 record.expires_at = Some(now() + record.input.duration_seconds as i64 * 1000);
@@ -560,6 +653,13 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             }
         }
     };
+    // Only the matching controller acknowledgement can extend the budget for
+    // this lookup. A requested renewal alone never grants additional time.
+    let expiry = acknowledged_expiry(&response["reservation"], request_id, record.epoch);
+    let proofs = match expiry {
+        Some(until) if !releasing => reservation_proofs(s, &record, until).await,
+        _ => Ok(Vec::new()),
+    };
     let request_id = request_id.to_owned();
     s.store
         .transaction(move |db| {
@@ -573,34 +673,33 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             let confirmed = &response["reservation"];
             if releasing && confirmed.is_null() {
                 current.state = ExclusiveState::Released;
-            } else if !releasing
-                && confirmed["id"] == current.id
-                && confirmed["epoch"].as_u64() == current.epoch
-                && confirmed["state"] == "acquired"
-            {
-                current.state =
-                    if valid_record(db, &current)? && current.state != ExclusiveState::Releasing {
-                        ExclusiveState::Acquired
-                    } else {
-                        ExclusiveState::Releasing
-                    };
+            } else if !releasing && let Some(until) = expiry {
+                current.state = if current.state != ExclusiveState::Releasing
+                    && until > now()
+                    && covered(db, &proofs)
+                    && valid_record(db, &current)?
+                {
+                    ExclusiveState::Acquired
+                } else {
+                    ExclusiveState::Releasing
+                };
                 if current.acquired_at.is_none() {
                     current.acquired_at = Some(now());
                 }
-                current.expires_at = confirmed["expiresAt"].as_i64();
+                current.expires_at = Some(until);
                 let attempts: HashSet<&str> = confirmed["pausedAttemptIds"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
-                current.paused_run_ids = db
+                current.paused_chat_ids = db
                     .attempts()?
                     .iter()
                     .filter(|attempt| attempts.contains(attempt.id.as_str()))
                     .map(|attempt| attempt.run_id.clone())
                     .collect::<Vec<_>>();
-                for run in &current.paused_run_ids {
+                for run in &current.paused_chat_ids {
                     if let Some(run_record) = db.run(run.as_str())?
                         && run_record["suspendedByExclusive"] != public(&current)
                     {
@@ -615,6 +714,9 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                         )?;
                     }
                 }
+            }
+            if !releasing && expiry.is_none() {
+                current.state = ExclusiveState::Releasing;
             }
             if terminal(&current) {
                 clear_suspensions(db, &current)?;
@@ -651,8 +753,7 @@ pub async fn maintain(s: Arc<Service>) {
                     db.nodes_boundary()?
                         .iter()
                         .filter(|node| {
-                            node["exclusiveReservations"] == true
-                                && node["revoked"] != true
+                            node["revoked"] != true
                                 && (node["id"] == super::LOCAL_NODE_ID
                                     || super::seen_within(node, 30_000))
                         })
@@ -676,7 +777,7 @@ pub async fn maintain(s: Arc<Service>) {
 }
 
 fn clear_suspensions(db: &Db<'_>, record: &Reservation) -> Result<()> {
-    for run_id in &record.paused_run_ids {
+    for run_id in &record.paused_chat_ids {
         if let Some(run) = db.run(run_id)?
             && run["suspendedByExclusive"]["id"] == record.id
         {
@@ -696,7 +797,7 @@ fn clear_suspensions(db: &Db<'_>, record: &Reservation) -> Result<()> {
 pub(crate) fn release_before_wait(db: &Db<'_>, run_id: &str) -> Result<()> {
     for mut record in pending_requests(db)?
         .into_iter()
-        .filter(|record| record.owner_run_id == run_id && !terminal(record))
+        .filter(|record| record.owner_chat_id == run_id && !terminal(record))
     {
         record.state = if record.epoch.is_none() {
             ExclusiveState::Released
@@ -731,9 +832,6 @@ async fn administrative_pause_at(s: &Service, node: &str, attempt: &str) -> Resu
         .send()
         .await
         .map_err(|_| Error::unavailable("Execution suspension accounting unavailable."))?;
-    if response.status().as_u16() == 404 {
-        return Ok(0);
-    }
     if !response.status().is_success() {
         return Err(Error::unavailable(
             "Execution suspension accounting unavailable.",
@@ -743,4 +841,56 @@ async fn administrative_pause_at(s: &Service, node: &str, attempt: &str) -> Resu
     value["administrativePausedMs"]
         .as_u64()
         .ok_or_else(|| Error::unavailable("Invalid execution suspension accounting."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin_grant_fixture::{Fixture, contribution};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn only_a_matching_acquisition_acknowledgement_extends_the_proof_deadline() {
+        let renewed = now() + 300_000;
+        let mut ack = json!({
+            "id": "reservation", "epoch": 5, "state": "acquired", "expiresAt": renewed,
+        });
+        assert_eq!(
+            acknowledged_expiry(&ack, "reservation", Some(5)),
+            Some(renewed)
+        );
+        assert_eq!(acknowledged_expiry(&ack, "other", Some(5)), None);
+        assert_eq!(acknowledged_expiry(&ack, "reservation", Some(4)), None);
+        ack["state"] = "acquiring".into();
+        assert_eq!(acknowledged_expiry(&ack, "reservation", Some(5)), None);
+    }
+
+    #[tokio::test]
+    async fn reservation_checks_live_resource_ancestry_and_fences_changed_grants() {
+        let (f, bearer) = Fixture::delegated_manager().await;
+        let child =
+            f.s.store
+                .read(move |db| project_workspaces::authorize_in(db, &bearer))
+                .await
+                .unwrap();
+        let participants = vec![f.run.clone(), text(&child, "chatId").to_owned()];
+        let proofs = delegated_proofs(&f.s, participants.clone()).await;
+        assert_eq!(proofs.as_ref().unwrap().len(), 1);
+        f.moved_parent.store(true, Ordering::SeqCst);
+        assert!(delegated_proofs(&f.s, participants.clone()).await.is_err());
+        f.moved_parent.store(false, Ordering::SeqCst);
+        f.set(json!([contribution(
+            "tool",
+            "grant_probe_post",
+            json!([{ "resourceType": "channel", "id": "general" }])
+        )]))
+        .await;
+        assert!(
+            !f.s.store
+                .read(move |db| Ok(covered(db, &proofs)))
+                .await
+                .unwrap()
+        );
+        assert!(delegated_proofs(&f.s, participants).await.is_err());
+    }
 }

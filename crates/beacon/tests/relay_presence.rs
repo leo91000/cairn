@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use serde_json::Value;
 use std::time::Duration;
@@ -10,12 +12,8 @@ async fn session(relay: &RelayedInstallation) -> Value {
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
+        .response_json()
         .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
 }
 
 #[tokio::test]

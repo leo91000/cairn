@@ -202,7 +202,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
     service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(&row, None)?;
+            db.add_run_fixture(&row)?;
             db.reserve_account_lease(&saved_lease)
         })
         .await
@@ -353,7 +353,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
                 &mut log_total,
                 output::Attempt::default(),
                 aggregate.then_some(reports),
-                None,
+                RelayControl::default(),
             )
         );
         let Err(error) = result else {

@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { expireAccountProof } from './beacon-relay-fixture'
+import { openSettings } from './navigation'
 
 test('a browser registers once for all Cairn installations and can disable account push', async ({ page, context }) => {
   test.setTimeout(120000)
@@ -141,7 +142,7 @@ test('a browser registers once for all Cairn installations and can disable accou
     })
     await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
     await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible()
     await expect(page.getByText('Google or GitHub sign-in alone doesn’t confirm this action.', { exact: false })).toBeVisible()
@@ -164,10 +165,10 @@ test('a browser registers once for all Cairn installations and can disable accou
     expect(registrations).toHaveLength(2)
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem('fixture-push-key')!))).toEqual(Array.from(curve.getPublicKey()))
     const firstInstallation = page.url().replace(/settings\/account$/, '')
-    await page.getByRole('link', { name: 'Fil', exact: true }).first().click()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await page.goto(`${firstInstallation}settings/installation`)
     await expect(page.getByRole('heading', { name: 'Question notifications', exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const secondCode = await page.getByLabel('Installation claim code').inputValue()
     start('target/debug/cairn', {
@@ -183,10 +184,11 @@ test('a browser registers once for all Cairn installations and can disable accou
     })
     await expect.poll(async () => (await (await page.request.get(`${url}/api/account/session`)).json()).installations.length, { timeout: 30000 }).toBe(2)
     await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await page.getByRole('combobox', { name: 'Current installation', exact: true }).click()
     await page.getByRole('option', { name: 'Second home', exact: true }).click()
     await expect(page).not.toHaveURL(firstInstallation)
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible()
     await expect(page.getByText('Notifications on', { exact: true })).toBeVisible()
@@ -199,14 +201,14 @@ test('a browser registers once for all Cairn installations and can disable accou
     await page.getByRole('button', { name: 'Disable on this device' }).click()
     await expect(page.getByRole('button', { name: 'Enable on this device' })).toBeEnabled()
     expect((await (await page.request.get(path)).json()).registered).toBe(false)
-    await page.getByRole('link', { name: 'Fil', exact: true }).first().click()
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Enable on this device' }).click()
     await expect(page.getByText('Notifications on', { exact: true })).toBeVisible()
-    await page.getByRole('link', { name: 'Fil', exact: true }).first().click()
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()
     await expect(page.getByLabel('Email address')).toBeVisible()
     expect((await page.request.get(path)).status()).toBe(401)

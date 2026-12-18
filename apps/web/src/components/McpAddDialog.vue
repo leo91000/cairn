@@ -43,7 +43,6 @@ import {
   mcpCallbackUrl,
   mcpCreateCheckKey,
   mcpCreateNeedsCheck,
-  MissingRevisionTest,
   pendingMcpCreates,
   setMcpCreateNeedsCheck,
   signIn,
@@ -814,13 +813,12 @@ function input(server: McpDraft, fields: Partial<McpInput>): McpInput & { creati
   }
 }
 
-async function createConnection(endpoint: string, input: McpInput & { creationId: string }, retryLegacy = false) {
+async function createConnection(endpoint: string, input: McpInput & { creationId: string }) {
   if (!sameCreateScope())
     throw new DOMException('Installation changed.', 'AbortError')
   const { creationId } = input
   const wasRemoved = captureMcpRemovals()
   const original = unconfirmedCreations.get(creationId)?.input ?? input
-  const { creationId: _legacyOmitted, ...legacyInput } = original
 
   function resumeDetection() {
     const key = [...creationIds].find(([, id]) => id === creationId)?.[0]
@@ -834,7 +832,7 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
       detectConfig(server)
   }
 
-  function acknowledge(created: McpView, guardsRevision: boolean) {
+  function acknowledge(created: McpView) {
     clearUnconfirmed(creationId)
     if (sameCreateScope()) {
       if (wasRemoved(created.id)) {
@@ -847,22 +845,18 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
 
     return {
       created,
-      guardsRevision,
       creationId,
       wasRemoved,
     }
   }
 
-  const uncertain = 'The previous request may have saved this connection. Check the MCP list before adding it again.'
-  if (unconfirmedCreations.get(creationId)?.legacy && !retryLegacy)
-    throw new Error(uncertain)
-  const first = retryLegacy || !sentCreationIds.has(creationId)
+  const first = !sentCreationIds.has(creationId)
   sentCreationIds.add(creationId)
   if (!unconfirmedCreations.has(creationId))
-    unconfirmedCreations.set(creationId, { endpoint, input, legacy: false })
+    unconfirmedCreations.set(creationId, { endpoint, input })
   setMcpCreateNeedsCheck(createCheckKey, true)
   try {
-    return acknowledge(await createMcp(api, original), true)
+    return acknowledge(await createMcp(api, original))
   }
   catch (error) {
     if (error instanceof ApiError && error.status === 409
@@ -875,42 +869,16 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
 
     if (!(error instanceof ApiError && error.status === 400 && error.explained))
       throw error
-    if (!error.message.startsWith('unknown field `creationId`')) {
-      if (first) {
-        sentCreationIds.delete(creationId)
-        clearUnconfirmed(creationId)
-        resumeDetection()
-      }
-      else {
-        unconfirmedCreations.get(creationId)!.rejected = true
-      }
-
-      throw error
+    if (first) {
+      sentCreationIds.delete(creationId)
+      clearUnconfirmed(creationId)
+      resumeDetection()
+    }
+    else {
+      unconfirmedCreations.get(creationId)!.rejected = true
     }
 
-    // An earlier request may have committed, including before an installation rollback.
-    if (!first) {
-      unconfirmedCreations.get(creationId)!.legacy = true
-      throw new Error(uncertain)
-    }
-
-    if (!sameCreateScope())
-      throw new DOMException('Installation changed.', 'AbortError')
-    // Even a newly upgraded manager could duplicate an unresolved write without a receipt.
-    unconfirmedCreations.get(creationId)!.legacy = true
-    try {
-      return acknowledge(await createMcp(api, legacyInput), false)
-    }
-    catch (legacyError) {
-      // The create operation reports decode and settings validation failures before it writes.
-      if (legacyError instanceof ApiError && legacyError.status === 400 && legacyError.explained) {
-        sentCreationIds.delete(creationId)
-        clearUnconfirmed(creationId)
-        resumeDetection()
-      }
-
-      throw legacyError
-    }
+    throw error
   }
 }
 
@@ -930,10 +898,6 @@ function retireCreation(id: string) {
     submittedConfigProbes.delete(key)
     interruptedSingles.delete(key)
   }
-}
-
-function legacyEndpointListed(entry: PendingMcpCreate) {
-  return state.mcps.some(item => endpointKey(item) === entry.endpoint)
 }
 
 async function discardRejected(entry: PendingMcpCreate) {
@@ -957,20 +921,14 @@ async function discardRejected(entry: PendingMcpCreate) {
 }
 
 async function retryPending(entry: PendingMcpCreate) {
-  if (busy.value || needsListCheck.value || (entry.legacy && legacyEndpointListed(entry)))
+  if (busy.value || needsListCheck.value)
     return
   busy.value = 'Retrying the previous request…'
   error.value = ''
   try {
-    if (entry.legacy) {
-      await refreshMcps()
-      if (legacyEndpointListed(entry))
-        return
-    }
-
     if (!sameCreateScope())
       return
-    const { created, wasRemoved } = await createConnection(entry.endpoint, entry.input, entry.legacy)
+    const { created, wasRemoved } = await createConnection(entry.endpoint, entry.input)
     await refreshMcps().catch(() => {})
     if (!sameCreateScope())
       return
@@ -1004,7 +962,6 @@ async function addSingle() {
   const http = server.transport === 'http'
   const {
     created,
-    guardsRevision,
     creationId,
     wasRemoved,
   } = await createConnection(endpointKey(server), input(server, http
@@ -1028,14 +985,6 @@ async function addSingle() {
 
   if (created.replayedCreation) {
     notify('Connection already saved.')
-    await openCreatedConnection(created.id, wasRemoved)
-    return
-  }
-
-  if (!guardsRevision) {
-    notify(created.auth === 'oauth'
-      ? 'Connection saved. Select Sign in from the connection page.'
-      : 'Connection saved. Select Test to check it on this installation.')
     await openCreatedConnection(created.id, wasRemoved)
     return
   }
@@ -1082,7 +1031,7 @@ async function addConfig() {
     plannedStanzas.add(creationKey(server))
 
   const added: string[] = []
-  let manualTest = false
+  const testErrors: string[] = []
   try {
     for (const server of requests) {
       if (!sameCreateScope())
@@ -1105,7 +1054,7 @@ async function addConfig() {
       })
       if (server.transport === 'http')
         submittedConfigProbes.set(creationKey(server), detection)
-      const { created, guardsRevision } = await createConnection(endpointKey(server), payload)
+      const { created } = await createConnection(endpointKey(server), payload)
       if (!sameCreateScope())
         return
       if (!created.replayedCreation)
@@ -1114,18 +1063,14 @@ async function addConfig() {
       // A retry after a failure must not create this server again.
       chosen.value = chosen.value.filter(item => item !== server.key)
       if (!created.replayedCreation && created.auth !== 'oauth') {
-        if (guardsRevision) {
-          busy.value = `Testing ${payload.name}…`
-          try {
-            await testConnection(created.id, created.revision)
-          }
-          catch (error) {
-            if (error instanceof MissingRevisionTest)
-              manualTest = true
-          }
+        busy.value = `Testing ${payload.name}…`
+        try {
+          await testConnection(created.id, created.revision)
         }
-        else {
-          manualTest = true
+        catch (error) {
+          if (error instanceof Error && error.name === 'AbortError')
+            throw error
+          testErrors.push(`${payload.name}: ${(error as Error).message}`)
         }
       }
     }
@@ -1138,7 +1083,7 @@ async function addConfig() {
   if (!sameCreateScope())
     return
   const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.'
-  notify(manualTest ? `${summary}. Select Test to check them on this installation.` : summary)
+  notify([summary, ...testErrors].join('. '))
   emit('close')
 }
 
@@ -1199,17 +1144,9 @@ function endpoint(server: McpDraft) {
                 Check list and discard request
               </UiButton>
             </template>
-            <template v-else-if="entry.legacy && !needsListCheck && legacyEndpointListed(entry)">
-              <p class="text-muted">
-                The MCP list already has a connection at this endpoint.
-              </p>
-              <UiButton type="button" class="justify-self-start" @click="retireCreation(entry.input.creationId)">
-                Dismiss recovery
-              </UiButton>
-            </template>
             <template v-else>
               <p class="text-muted">
-                {{ entry.legacy ? 'Check the MCP list before retrying. The first request may still complete, and retrying can create a second connection.' : 'Retry with the original settings to recover the connection without making a duplicate.' }}
+                Retry with the original settings to recover the connection without making a duplicate.
               </p>
               <UiButton
                 type="button"
@@ -1217,7 +1154,7 @@ function endpoint(server: McpDraft) {
                 :disabled="needsListCheck"
                 @click="retryPending(entry)"
               >
-                {{ entry.legacy ? 'Retry after checking the list' : 'Retry previous request' }}
+                Retry previous request
               </UiButton>
             </template>
           </div>

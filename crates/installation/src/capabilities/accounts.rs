@@ -10,147 +10,41 @@ use cairn_contracts::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(crate) struct AccountOperation {
-    pub name: &'static str,
-    scope: &'static str,
-}
+const ACCOUNT_DESCRIPTION: &str = "Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials.";
 
-pub(crate) const ACCOUNT_OPERATIONS: &[AccountOperation] = &[
-    AccountOperation {
-        name: "list_models",
-        scope: "read",
-    },
-    AccountOperation {
-        name: "get_coding_agent_account_sign_in",
-        scope: "read",
-    },
-    AccountOperation {
-        name: "list_coding_agent_account_providers",
-        scope: "read",
-    },
-    AccountOperation {
-        name: "list_coding_agent_accounts",
-        scope: "read",
-    },
-    AccountOperation {
-        name: "replace_coding_agent_account",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "order_coding_agent_accounts",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "refresh_coding_agent_accounts",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "connect_coding_agent_account",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "reconnect_coding_agent_account",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "replace_coding_agent_account_key",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "submit_coding_agent_account_code",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "cancel_coding_agent_account_sign_in",
-        scope: "manage",
-    },
-    AccountOperation {
-        name: "delete_coding_agent_account",
-        scope: "manage",
-    },
-];
-
-pub(crate) fn account_operation(name: &str) -> Option<&'static AccountOperation> {
-    ACCOUNT_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    AccountOperation, ACCOUNT_OPERATIONS, account_operation;
+    "list_models", "read", ListModelsInput => ModelCatalog,
+        "List the models a coding agent offers on its enabled accounts: reasoning levels and, for Codex, the speeds (service tiers) each model offers with Codex's own description of their usage. Use a serviceTiers id, or \"standard\", as an agent or message speed. A tier marked limited is not confirmed by every account able to run the model; runs that ask for it prefer an account that confirms it. Before each turn attempt the run checks the tier against its Codex process model list and records a status event when the outcome changes: speed.applied is standard when the turn runs at Standard, speed.confirmed when the Codex process and the account's recent catalog both list the tier and the turn asks for it, speed.unconfirmed when it cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes).";
+    "get_coding_agent_account_sign_in", "read", ListAccountsInput => AccountSignInProgressOutput,
+        "Read account identity, provider, state and phase of a sign-in already started by the human owner. Never returns its challenge URL, code, credentials or errors containing provider details.";
+    "list_coding_agent_account_providers", "read", AccountProviderInput => AccountProvidersOutput,
+        ACCOUNT_DESCRIPTION;
+    "list_coding_agent_accounts", "read", ListAccountsInput => CodingAgentAccounts,
+        ACCOUNT_DESCRIPTION;
+    "replace_coding_agent_account", "manage", ReplaceAccountInput => CodingAgentAccount,
+        ACCOUNT_DESCRIPTION;
+    "order_coding_agent_accounts", "manage", OrderAccountsInput => OrderAccountsOutput,
+        ACCOUNT_DESCRIPTION;
+    "refresh_coding_agent_accounts", "manage", ListAccountsInput => RefreshAccountsOutput,
+        ACCOUNT_DESCRIPTION;
+    "connect_coding_agent_account", "manage", ConnectAccountInput => ConnectAccountOutput,
+        ACCOUNT_DESCRIPTION;
+    "reconnect_coding_agent_account", "manage", AccountInput => ConnectAccountOutput,
+        ACCOUNT_DESCRIPTION;
+    "replace_coding_agent_account_key", "manage", ReplaceAccountKeyInput => ConnectAccountOutput,
+        ACCOUNT_DESCRIPTION;
+    "submit_coding_agent_account_code", "manage", AccountCodeInput => AccountMutationOutput,
+        ACCOUNT_DESCRIPTION;
+    "cancel_coding_agent_account_sign_in", "manage", ListAccountsInput => AccountMutationOutput,
+        ACCOUNT_DESCRIPTION;
+    "delete_coding_agent_account", "manage", AccountInput => AccountMutationOutput,
+        ACCOUNT_DESCRIPTION;
 }
 
 impl AccountOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let input = match self.name {
-            "list_models" => schema_for::<ListModelsInput>(Contract::Deserialize),
-            "list_coding_agent_account_providers" => {
-                schema_for::<AccountProviderInput>(Contract::Deserialize)
-            }
-            "replace_coding_agent_account" => {
-                schema_for::<ReplaceAccountInput>(Contract::Deserialize)
-            }
-            "order_coding_agent_accounts" => {
-                schema_for::<OrderAccountsInput>(Contract::Deserialize)
-            }
-            "connect_coding_agent_account" => {
-                schema_for::<ConnectAccountInput>(Contract::Deserialize)
-            }
-            "replace_coding_agent_account_key" => {
-                schema_for::<ReplaceAccountKeyInput>(Contract::Deserialize)
-            }
-            "submit_coding_agent_account_code" => {
-                schema_for::<AccountCodeInput>(Contract::Deserialize)
-            }
-            "reconnect_coding_agent_account" | "delete_coding_agent_account" => {
-                schema_for::<AccountInput>(Contract::Deserialize)
-            }
-            _ => schema_for::<ListAccountsInput>(Contract::Deserialize),
-        };
-        let output = match self.name {
-            "list_models" => schema_for::<ModelCatalog>(Contract::Serialize),
-            "get_coding_agent_account_sign_in" => {
-                schema_for::<AccountSignInProgressOutput>(Contract::Serialize)
-            }
-            "refresh_coding_agent_accounts" => {
-                schema_for::<RefreshAccountsOutput>(Contract::Serialize)
-            }
-            "order_coding_agent_accounts" => schema_for::<OrderAccountsOutput>(Contract::Serialize),
-            "list_coding_agent_account_providers" => {
-                schema_for::<AccountProvidersOutput>(Contract::Serialize)
-            }
-            "replace_coding_agent_account" => schema_for::<CodingAgentAccount>(Contract::Serialize),
-            "connect_coding_agent_account"
-            | "reconnect_coding_agent_account"
-            | "replace_coding_agent_account_key" => {
-                schema_for::<ConnectAccountOutput>(Contract::Serialize)
-            }
-            "submit_coding_agent_account_code"
-            | "cancel_coding_agent_account_sign_in"
-            | "delete_coding_agent_account" => {
-                schema_for::<AccountMutationOutput>(Contract::Serialize)
-            }
-            _ => schema_for::<CodingAgentAccounts>(Contract::Serialize),
-        };
-        let description = match self.name {
-            "list_models" => {
-                "List the models a coding agent offers on its enabled accounts: reasoning levels and, for Codex, the speeds (service tiers) each model offers with Codex's own description of their usage. Use a serviceTiers id, or \"standard\", as an agent or message speed. A tier marked limited is not confirmed by every account able to run the model; runs that ask for it prefer an account that confirms it. Before each turn attempt the run checks the tier against its Codex process model list and records a status event when the outcome changes: speed.applied is standard when the turn runs at Standard, speed.confirmed when the Codex process and the account's recent catalog both list the tier and the turn asks for it, speed.unconfirmed when it cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes)."
-            }
-            "get_coding_agent_account_sign_in" => {
-                "Read account identity, provider, state and phase of a sign-in already started by the human owner. Never returns its challenge URL, code, credentials or errors containing provider details."
-            }
-            _ => {
-                "Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials."
-            }
-        };
-        json!({
-            "name": self.name,
-            "description": description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": {
-                "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }]
-            },
-            "annotations": {
-                "readOnlyHint": self.scope == "read",
-                "destructiveHint": self.scope != "read",
-                "openWorldHint": self.scope != "read"
-            }
-        })
+    fn annotations(&self) -> Value {
+        crate::capabilities::standard_annotations(self.scope == "read")
     }
 
     pub(crate) async fn invoke(
@@ -549,21 +443,10 @@ mod tests {
     async fn revoked_authorization_after_account_lock_wait_cannot_publish_settings() {
         let root = tempfile::tempdir().unwrap();
         let s = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
             codex_bin: "/nonexistent-codex".into(),
             claude_bin: "/nonexistent-claude".into(),
             opencode_bin: "/nonexistent-opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..crate::config::Config::for_test(root.path())
         })
         .await
         .unwrap();

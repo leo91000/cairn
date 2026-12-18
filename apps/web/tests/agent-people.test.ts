@@ -41,33 +41,19 @@ it('keeps a pending change and its refusal on the agent it was made for', async 
   expect(people.saving.value).toEqual([])
 })
 
-it('says every member uses the agent when the installation predates account access', async () => {
+it.each([
+  [404, 'Not found'],
+  [404, 'Agent not found'],
+  [503, 'Beacon unavailable'],
+])('reports unavailable account access (%s) and offers no grants', async (status, message) => {
   vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ members: [{ id: 'ada', email: 'ada@example.test', accessId: 'membership-ada' }] })))
-  request.mockRejectedValue(new ApiError('Not found', 404))
+  request.mockRejectedValue(new ApiError(message, status))
   const { useAgentPeople } = await import('../src/agent-people')
   const people = useAgentPeople(ref<string | null>('reviewer'))
   await people.load()
-  expect(people.outdated.value).toBe(true)
-  expect(people.error.value).toBe('')
-  expect(people.rows.value).toEqual([
-    {
-      accountId: 'ada',
-      email: 'ada@example.test',
-      known: true,
-      allowed: false,
-    },
-  ])
-
-  // A deleted agent is an error, not an older installation.
-  request.mockRejectedValue(new ApiError('Agent not found', 404))
-  await people.load()
-  expect(people.outdated.value).toBe(false)
-  expect(people.error.value).toBe('Agent not found')
-
-  request.mockRejectedValue(new ApiError('Beacon unavailable', 503))
-  await people.load()
-  expect(people.outdated.value).toBe(false)
-  expect(people.error.value).toBe('Beacon unavailable')
+  expect(people.loaded.value).toBe(false)
+  expect(people.error.value).toBe(message)
+  expect(people.rows.value).toEqual([])
 })
 
 it('lists pending invitations apart from the members who may get access', async () => {

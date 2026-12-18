@@ -1,5 +1,7 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -7,6 +9,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -15,22 +19,22 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.data.*
-import build.cairn.contracts.ReadRunHistoryInput
 import build.cairn.contracts.TimelineContent
-import build.cairn.contracts.readRunHistory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 /** How long a revalidation of a saved conversation may take before the reader is told. */
 internal const val SLOW_UPDATE_MILLIS = 1000L
+
+/** How long opening a conversation waits for the copy read ahead of it before streaming. */
+internal const val READ_AHEAD_WAIT_MILLIS = 3000L
 
 @Composable
 fun rememberLive(
@@ -102,24 +106,37 @@ fun rememberLive(
                     savedCopy = it.takeIf { streaming }
                     value = session.snapshot
                 }
+            // A conversation never saved opens on the copy read ahead of it: when its Fil row was
+            // pressed, or as the pager's neighbour, instead of a stream of its own.
+            val chatId = Regex("^/chats/([^/]+)/stream$").matchEntire(path)?.groupValues?.get(1)
+            if (session.path != path && chatId != null) {
+                val ahead =
+                    vm.pendingReadAhead(path)
+                        ?: if (streaming) null
+                        else vm.readAhead(java.net.URLDecoder.decode(chatId, "UTF-8"))
+                // The selected conversation waits a moment for it, never longer than a stream
+                // would.
+                val copy =
+                    if (ahead == null) null
+                    else if (streaming)
+                        kotlinx.coroutines.withTimeoutOrNull(READ_AHEAD_WAIT_MILLIS) {
+                            ahead.copyOrNull()
+                        }
+                    else ahead.copyOrNull()
+                copy?.let {
+                    session.restore(it, path, api.streamGeneration.get())
+                    savedCopy = it.takeIf { streaming }
+                    value = session.snapshot
+                }
+            }
             val replay = session.snapshot
             try {
                 owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     try {
-                        // A preview settles on its first complete snapshot, then releases the
-                        // stream:
-                        // a restored session emits it before connecting, so a cached preview never
-                        // connects.
-                        api.live(path, session)
-                            .transformWhile {
-                                emit(it)
-                                streaming || (it.catchingUp && it.httpStatus == null)
-                            }
+                        api.live(path = path, session = session, stopAfterPreview = !streaming)
                             .collect {
                                 // The saved copy shows until the stream's own state replaces it.
-                                // Only a snapshot the stream delivered carries the server's
-                                // revision: a saved copy, or a reconnect that kept its state, may
-                                // carry the trash revision an earlier version followed.
+                                // Observe revisions only from the live stream.
                                 if (it !== replay && it.status == LIVE_STATUS)
                                     vm.acceptCacheRevision(it.state?.historyRevision)
                                 cacheGeneration = vm.historyCache.generation
@@ -144,7 +161,6 @@ fun rememberLive(
                                                     saved,
                                                 )
                                             )
-                                            vm.historyCache.removeRunLogs(api.cacheScope, api.csrf)
                                         }
                                     // Only the server's own complete state replaces the copy, as
                                     // on the web; a reconnect keeps saying it is updating.
@@ -213,22 +229,11 @@ fun rememberLive(
                 scope.launch {
                     var pageApplied = false
                     try {
-                        val runId =
-                            Regex("^/runs/([^/]+)/stream$").matchEntire(path)?.groupValues?.get(1)
                         val page =
-                            if (runId != null) {
-                                api.readRunHistory(
-                                    ReadRunHistoryInput(
-                                        runId = runId,
-                                        before = before,
-                                        history = history,
-                                    )
-                                )
-                            } else
-                                api.get<HistoryPage>(
-                                    path.removeSuffix("/stream") +
-                                        "/history?before=$before&history=${segment(history)}"
-                                )
+                            api.get<HistoryPage>(
+                                path.removeSuffix("/stream") +
+                                    "/history?before=$before&history=${segment(history)}"
+                            )
 
                         val large = api.readLargeTimeline(path, page.largeEntries.orEmpty())
                         val events = api.readLargeEvents(path, page.events)
@@ -276,7 +281,48 @@ fun rememberLive(
         },
         followLatest = { session.followsLatest = it },
         reconnect = { reconnectGeneration++ },
+        expandFolded = expand@{ folded, calls, generation ->
+                val expanded = pages.expand(folded, calls, value) ?: return@expand false
+                value = expanded
+                val history = expanded.history
+                val detail = expanded.state
+                // Saved with the history like any page the reader loaded.
+                if (history != null && detail != null)
+                    cacheWriter?.offer(
+                        CachedHistory(
+                            expanded.cursor,
+                            history,
+                            detail,
+                            expanded.events,
+                            expanded.entries,
+                            oldest = expanded.oldest,
+                            hasOlder = expanded.hasOlder,
+                        ),
+                        expectedGeneration = generation,
+                    )
+                true
+            },
     )
+}
+
+/**
+ * Runs [action] as a finger lands, before the press becomes a tap, a long press or a scroll; the
+ * gesture itself is left to the row. Android reads a conversation ahead of opening it this way,
+ * where the web does on hover.
+ */
+internal fun Modifier.onPressDown(action: (() -> Unit)?): Modifier =
+    if (action == null) this
+    else
+        pointerInput(action) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                action()
+            }
+        }
+
+/** Reads a conversation of the Fil ahead of opening it, when it has no saved copy. */
+internal fun CairnViewModel.readAheadOnPress(chatId: String) {
+    readAhead(chatId, press = true)
 }
 
 /**
@@ -314,6 +360,7 @@ internal fun TimelineRow(
                 card.createdAt,
                 if (via.isNullOrBlank()) agent else "$agent · via $via",
                 planRequest = (card.content as? TimelineContent.A)?.plan == true,
+                receivedBy = (card.content as? TimelineContent.A)?.receivedBy,
                 itemId = (card.content as? TimelineContent.B)?.itemId.orEmpty(),
                 firstEvent = card.position,
                 lastEvent = card.source,
@@ -333,7 +380,12 @@ internal fun TimelineRow(
                 val events =
                     entry.events.map { event ->
                         entry.notices[event.id]?.let { presentNotice(it, event) }
-                            ?: presentActivity(event)
+                            ?: presentActivity(event).let { p ->
+                                // A call keeps its first event's place; its details are its
+                                // latest event's.
+                                val latest = entry.sourceIds[event.id]?.lastOrNull()
+                                if (latest == null) p else p.copy(eventId = latest)
+                            }
                     }
                 val notice = (entry.card?.content as? TimelineContent.C)?.notice
                 if (notice == null) events else events + presentNotice(notice)
@@ -355,6 +407,7 @@ fun MessageRow(
     itemId: String = "",
     firstEvent: Long = 0,
     lastEvent: Long = firstEvent,
+    receivedBy: String? = null,
 ) {
     run {
         val time =
@@ -364,6 +417,9 @@ fun MessageRow(
                     androidx.compose.ui.platform.LocalConfiguration.current.locales[0],
                 )
                 .format(java.util.Date(createdAt))
+        val caption =
+            listOfNotNull("Plan".takeIf { planRequest }, receivedBy?.let { "Reçu par $it" }, time)
+                .joinToString(" · ")
         BoxWithConstraints(
             Modifier.fillMaxWidth(),
             contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart,
@@ -482,7 +538,7 @@ fun MessageRow(
                                 }
                             if (user)
                                 Text(
-                                    if (planRequest) "Plan · $time" else time,
+                                    caption,
                                     Modifier.align(Alignment.End),
                                     style = MaterialTheme.typography.labelSmall,
                                     color =
@@ -493,7 +549,7 @@ fun MessageRow(
                     }
                 else
                     Text(
-                        if (planRequest) "Plan · $time" else time,
+                        caption,
                         style = MaterialTheme.typography.labelSmall,
                         color =
                             if (planRequest) MaterialTheme.colorScheme.primary

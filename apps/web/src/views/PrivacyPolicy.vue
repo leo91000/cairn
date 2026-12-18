@@ -36,6 +36,12 @@ const records = [
     kept: 'Claim codes last 10 minutes. Detaching an installation keeps its record without an owner, so the machine can be claimed again. “Revoke and forget installation” deletes it.',
   },
   {
+    name: 'Installation web addresses',
+    what: 'The current and previous subdomains of your installation, including names you choose.',
+    why: 'To open your installation, redirect old links and prevent anyone else from taking over an address.',
+    kept: 'Names stay reserved permanently. When you detach or forget the installation or delete your account, redirects stop and the address registry removes its link to the installation. A detached installation keeps its last name and address until claimed again.',
+  },
+  {
     name: 'Members and invitations',
     what: 'The email address of each pending invitation, and which accounts are members of an installation and since when. Owners see the email addresses of members and invitees; invitees see the installation name and the owner’s email address.',
     why: 'To share an installation with the people its owner invites.',
@@ -112,7 +118,7 @@ const cookies = [
     <article class="mx-auto mt-10 max-w-3xl break-words phone:mt-8">
       <h1>Privacy Policy</h1>
       <p class="mt-2 text-sm text-muted">
-        Last updated <time datetime="2026-10-30">October 30, 2026</time>
+        Last updated <time datetime="2026-12-11">December 11, 2026</time>
       </p>
 
       <section aria-labelledby="privacy-who" class="mt-8 grid gap-3">

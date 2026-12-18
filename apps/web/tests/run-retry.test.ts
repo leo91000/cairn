@@ -1,4 +1,4 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { retryNotice, retryState } from '../src/run-retry'
 
@@ -11,7 +11,7 @@ const run = {
     nextAttemptAt: 31_000,
     cause: { kind: 'timeout', message: 'workspace routing discovery timed out' },
   },
-} as Run
+} as ConversationExecution
 
 describe('retry notice', () => {
   it('counts down and shows the next attempt without asking for user input', () => {
@@ -31,6 +31,7 @@ describe('retry notice', () => {
   })
 
   it('keeps account and fencing waits visible and stops when the run starts', () => {
+    expect(retryNotice({ ...run, cancelRequestedAt: 1 }, 1000)).toBeNull()
     expect(retryNotice({ ...run, accountRequired: 'codex' }, 1000)).toBeNull()
     expect(retryNotice({ ...run, accountWaitReason: 'Waiting for the previous VM to stop.' }, 1000)).toBeNull()
     expect(retryNotice({ ...run, status: 'running' }, 1000)).toBeNull()

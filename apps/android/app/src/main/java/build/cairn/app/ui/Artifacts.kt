@@ -17,6 +17,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -46,52 +50,178 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
 import build.cairn.app.data.*
+import build.cairn.contracts.DeleteChatArtifactsInput
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun ArtifactsPanel(vm: CairnViewModel, artifacts: List<Deliverable>) {
+fun ArtifactsPanel(
+    vm: CairnViewModel,
+    artifacts: List<Deliverable>,
+    delete: (suspend (DeleteChatArtifactsInput) -> Unit)? = null,
+) {
     var allVersions by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var opening by remember { mutableStateOf<Deliverable?>(null) }
-    val shown =
-        (if (allVersions) artifacts else latestArtifacts(artifacts)).filter {
-            "${it.title} ${it.name} ${it.group}".contains(query, true)
-        }
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val latest = latestArtifacts(artifacts)
+    val chatId = artifacts.firstOrNull()?.chatId
+    var selecting by remember(chatId, delete != null) { mutableStateOf(false) }
+    var checked by remember(chatId) { mutableStateOf(emptySet<String>()) }
+    // The live list can become empty before the disk cleanup response arrives.
+    var pending by remember { mutableStateOf(emptyList<Deliverable>()) }
+    val selected = latest.filter { it.id in checked }
+    val groups =
+        (if (allVersions && !selecting) artifacts else latest)
+            .filter {
+                "${it.title} ${it.name} ${it.group}".contains(query, true)
+            }
+            .groupBy { it.group }
+
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         if (artifacts.isEmpty()) Text("Les fichiers publiés par l’agent apparaîtront ici.")
         else {
-            SearchField("Rechercher un fichier", query, { query = it })
-            Toggle("Afficher toutes les versions", allVersions) { allVersions = it }
-            shown
-                .groupBy { it.group }
-                .forEach { (group, entries) ->
+            if (delete != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    TextButton(
+                        onClick = {
+                            selecting = !selecting
+                            checked = emptySet()
+                        }
+                    ) {
+                        Text(if (selecting) "Annuler" else "Sélectionner")
+                    }
+                    TextButton(
+                        enabled = !selecting || selected.isNotEmpty(),
+                        colors =
+                            ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                        onClick = { pending = if (selecting) selected else latest },
+                    ) {
+                        Text(
+                            if (selecting) "Supprimer (${selected.size})" else "Vider les artifacts"
+                        )
+                    }
+                }
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(144.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    SearchField("Rechercher un fichier", query, { query = it })
+                }
+                if (!selecting)
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Toggle("Afficher toutes les versions", allVersions) { allVersions = it }
+                    }
+                groups.forEach { (group, entries) ->
                     if (group.isNotBlank())
-                        Text(group, style = MaterialTheme.typography.titleMedium)
-                    BoxWithConstraints(Modifier.fillMaxWidth()) {
-                        val columns =
-                            if (maxWidth >= 540.dp) 3 else if (maxWidth >= 300.dp) 2 else 1
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            entries.chunked(columns).forEach { row ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    row.forEach { artifact ->
-                                        Box(Modifier.weight(1f)) {
-                                            ArtifactTile(vm, artifact) { opening = artifact }
-                                        }
-                                    }
-                                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
-                                }
-                            }
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Text(group, style = MaterialTheme.typography.titleMedium)
+                        }
+                    items(entries, key = { it.id }) { artifact ->
+                        val marked = artifact.id in checked
+                        ArtifactTile(vm, artifact, if (selecting) marked else null) {
+                            if (!selecting) opening = artifact
+                            else
+                                checked =
+                                    if (marked) checked - artifact.id else checked + artifact.id
                         }
                     }
                 }
+            }
         }
     }
     opening?.let { item ->
-        ArtifactGallery(vm, shown.groupBy { it.group }.values.flatten(), item) { opening = null }
+        if (artifacts.any { it.id == item.id }) {
+            ArtifactGallery(vm, groups.values.flatten(), item) { opening = null }
+        }
     }
+    if (pending.isNotEmpty() && delete != null) {
+        ConfirmArtifactDeletion(pending, dismiss = { pending = emptyList() }) {
+            delete(it)
+            pending = emptyList()
+            selecting = false
+            checked = emptySet()
+        }
+    }
+}
+
+@Composable
+private fun ConfirmArtifactDeletion(
+    files: List<Deliverable>,
+    dismiss: () -> Unit,
+    delete: suspend (DeleteChatArtifactsInput) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) dismiss() },
+        title = {
+            Text(
+                if (files.size == 1) "Supprimer ce fichier ?"
+                else "Supprimer ces ${files.size} fichiers ?"
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                files.singleOrNull()?.let {
+                    Text(
+                        it.title.ifBlank { it.name },
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    "Toutes les versions seront définitivement supprimées et les liens publics révoqués. La conversation sera conservée."
+                )
+                failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = dismiss) { Text("Annuler") } },
+        confirmButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    failure = null
+                    scope.launch {
+                        try {
+                            delete(
+                                DeleteChatArtifactsInput(
+                                    chatId = files.first().chatId,
+                                    latestArtifactIds = files.map { it.id },
+                                )
+                            )
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failure = e.message ?: "Suppression impossible."
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            ) {
+                Text(
+                    if (busy) "Suppression…" else "Supprimer définitivement",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        },
+    )
 }
 
 @Composable
@@ -175,10 +305,15 @@ internal fun ArtifactStrip(vm: CairnViewModel, artifacts: List<Deliverable>) {
 }
 
 @Composable
-private fun ArtifactTile(vm: CairnViewModel, artifact: Deliverable, open: () -> Unit) {
+private fun ArtifactTile(
+    vm: CairnViewModel,
+    artifact: Deliverable,
+    marked: Boolean?,
+    open: () -> Unit,
+) {
     Card(
         onClick = open,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { if (marked != null) selected = marked },
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
         colors =
@@ -208,6 +343,13 @@ private fun ArtifactTile(vm: CairnViewModel, artifact: Deliverable, open: () -> 
                     Modifier.size(32.dp),
                     tint = MaterialTheme.colorScheme.primary,
                 )
+            if (marked != null)
+                Surface(
+                    Modifier.align(Alignment.TopStart).padding(6.dp),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Checkbox(checked = marked, onCheckedChange = null)
+                }
             if (artifact.version > 1)
                 Surface(
                     Modifier.align(Alignment.TopEnd).padding(6.dp),
@@ -399,7 +541,13 @@ private fun FilePreviewPage(
                 intent.type = mime
                 intent.putExtra(Intent.EXTRA_STREAM, uri)
                 intent.putExtra(Intent.EXTRA_TITLE, name)
-            } else intent.setDataAndType(uri, mime)
+            } else {
+                val type =
+                    if (name.endsWith(".apk", ignoreCase = true))
+                        "application/vnd.android.package-archive"
+                    else mime
+                intent.setDataAndType(uri, type)
+            }
             context.startActivity(Intent.createChooser(intent, name))
         } catch (e: Exception) {
             error = "Aucune application ne peut ouvrir ce fichier : ${e.message}"
@@ -445,7 +593,13 @@ private fun FilePreviewPage(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Ouvrir avec") },
+                                text = {
+                                    Text(
+                                        if (name.endsWith(".apk", ignoreCase = true))
+                                            "Installer l’APK"
+                                        else "Ouvrir avec"
+                                    )
+                                },
                                 enabled = currentFile != null,
                                 onClick = {
                                     menu = false
@@ -780,9 +934,9 @@ internal fun ArtifactLinkHost(
         try {
             val files = vm.api.get<List<Deliverable>>(path.substringBeforeLast('/'))
             openingFiles = latestArtifacts(files)
-            opening =
-                files.find { it.path().substringBefore('?') == path }
-                    ?: error("Ce fichier n’est plus disponible.")
+            opening = files.find { it.path().substringBefore('?') == path }
+            if (opening == null)
+                failure = "Ce fichier n’est plus disponible. Il a pu être supprimé."
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {

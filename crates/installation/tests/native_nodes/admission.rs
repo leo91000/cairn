@@ -88,7 +88,7 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run = f.service.store.run(text(&chat, "runId")).await.unwrap();
+    let run = f.service.store.run(text(&chat, "id")).await.unwrap();
     assert_eq!(run["nativePrincipals"], json!(["fixture-owner"]));
     assert_eq!(run["nativeProvenanceUnknown"], false);
     let check = run.clone();
@@ -178,7 +178,6 @@ async fn native_mode_preview_detects_concurrent_access_changes_and_agent_request
     let node_id = text(&f.node, "id");
     let path = format!("/api/nodes/{node_id}/native-mode");
     let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
     f.service
         .store
         .put_node_fixture(node.clone())
@@ -293,7 +292,7 @@ async fn public_mcp_preserves_the_trusted_native_caller_and_automatic_priority()
             .conversation_boundary(text(chat, "id"))
             .await
             .unwrap();
-        let run = f.service.store.run(text(&chat, "runId")).await.unwrap();
+        let run = f.service.store.run(text(&chat, "id")).await.unwrap();
         assert_eq!(run["nativePrincipals"], json!([TRUSTED]));
         assert_eq!(run["nativeProvenanceUnknown"], false);
         let placed = placement::reserve(&f.service, &run, &id()).await.unwrap();
@@ -405,7 +404,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
                 f.service
                     .store
                     .put_attempt_fixture(json!({
-                        "id": id(), "runId": id(), "nodeId": f.node["id"], "role": "execution",
+                        "id": id(), "runId": id(), "nodeId": f.node["id"],
                         "released": false, "leaseExpiresAt": now() + 60_000,
                         "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
                     }))
@@ -442,7 +441,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
             vm_id
         };
         assert_eq!(placement["nodeId"], expected, "{scenario}");
-        let saved = f.service.store.run(text(&run, "id")).await.unwrap();
+        let saved = f.service.store.run(text(&run, "chatId")).await.unwrap();
         let backend = if matches!(scenario, "preferred" | "no-controller") {
             "native"
         } else {
@@ -455,7 +454,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
         if scenario == "existing-vm" {
             f.service
                 .store
-                .update_run_boundary_fixture(text(&saved, "id"), json!({ "nodeId": vm_id }))
+                .update_run_boundary_fixture(text(&saved, "chatId"), json!({ "nodeId": vm_id }))
                 .await
                 .unwrap();
         }
@@ -526,11 +525,10 @@ async fn automatic_profiles_offer_optional_conversion_to_the_other_environment()
         f.service
             .store
             .change_run(
-                text(&run, "id"),
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                    ..Default::default()
-                },
+                text(&run, "chatId"),
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(snapshot).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -539,7 +537,7 @@ async fn automatic_profiles_offer_optional_conversion_to_the_other_environment()
                 "GET",
                 &format!(
                     "/api/nodes/placement/{}/backend-migration",
-                    text(&run, "id")
+                    text(&run, "chatId")
                 ),
                 Value::Null,
             )
@@ -573,7 +571,7 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
         let vm = f.vm_node().await;
         let (chat, run) = f.conversation().await;
         let chat_id = text(&chat, "id").to_owned();
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let from = if destination_backend == "native" {
             "firecracker"
         } else {
@@ -595,13 +593,13 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
                         status: Some(cairn_installation::run_status::RunStatus::Succeeded),
                         snapshot: Some(serde_json::from_value(snapshot).unwrap()),
                         recovery_pending: Some(false),
-                        placement: Some(Box::new(cairn_installation::nodes::run_placement::PlacementChanges {node_id: Some(None), ..Default::default() })), boundary: Some(serde_json::json!({"environmentState": "expired","environmentExpiredAt": now(),"isolated": false})),
+                        placement: Some(Box::new(cairn_installation::nodes::run_placement::PlacementChanges {node_id: Some(None), ..Default::default() })), boundary: Some(serde_json::json!({"environmentExpired": true,"environmentExpiredAt": now(),"isolated": false})),
                         ..Default::default()
                     },
                 )?;
                 db.save_checkpoint_boundary(&rid, &json!({ "completed": true }))?;
                 let mut chat = db.conversation_boundary(&cid)?.unwrap();
-                chat["environmentState"] = "expired".into();
+                chat["environmentExpired"] = true.into();
                 chat["environmentExpiredAt"] = now().into();
                 chat["paused"] = true.into();
                 db.save_conversation_boundary(&chat)?;
@@ -664,10 +662,9 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(broader).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(broader).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -678,10 +675,9 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(before["snapshot"].clone()).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(before["snapshot"].clone()).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -696,7 +692,6 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
         assert!(migrated["pinnedNodeId"].is_null());
         assert_eq!(migrated["targetNodeId"], destination["id"]);
         assert!(migrated["backup"].is_null());
-        assert!(migrated["backendMigration"].is_null());
         assert!(migrated["sessionId"].is_null());
         let checkpoint = f
             .service
@@ -749,15 +744,12 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
         f.service.chat_tick(&HashSet::new()).await.unwrap();
         let continued = f.service.store.run(&run_id).await.unwrap();
         assert_eq!(continued["status"], "queued");
-        assert_eq!(continued["environmentState"], "expired");
+        assert_eq!(continued["environmentExpired"], true);
         assert_eq!(
             continued["snapshot"]["agent"]["access"]["backend"],
             destination_backend
         );
-        assert_eq!(
-            f.service.conversation_boundary(&chat_id).await.unwrap()["runId"],
-            run_id
-        );
+        assert_eq!(continued["chatId"], chat_id);
         let admission = placement::reserve(&f.service, &continued, &id())
             .await
             .unwrap();
@@ -864,16 +856,15 @@ async fn native_authority_outage_preserves_automatic_vm_admission_and_vm_continu
         assert!(membership_requests.load(Ordering::SeqCst) > membership_before);
         assert_eq!(native_requests.load(Ordering::SeqCst), before);
 
-        let mut saved = f.service.store.run(text(&run, "id")).await.unwrap();
+        let mut saved = f.service.store.run(text(&run, "chatId")).await.unwrap();
         saved["snapshot"]["agent"]["access"]["backend"] = "native".into();
         f.service
             .store
             .change_run(
-                text(&run, "id"),
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(saved["snapshot"].clone()).unwrap()),
-                    ..Default::default()
-                },
+                text(&run, "chatId"),
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(saved["snapshot"].clone()).unwrap(),
+                ),
             )
             .await
             .unwrap();

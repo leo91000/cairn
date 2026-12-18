@@ -360,7 +360,6 @@ impl Registry {
             let spawned = std::thread::Builder::new()
                 .name("native-disk-cleanup".into())
                 .spawn(move || {
-                crate::storage::runtime::isolated_native_io();
                 let Job {
                     root,
                     path,
@@ -418,8 +417,6 @@ impl Registry {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                 });
-                // Physical retirement is complete. A journal maintenance
-                // retry must not reserve a physical cleanup worker slot.
                 if let Ok(mut workers) = registry.workers.lock() {
                     workers.running -= 1;
                 }
@@ -453,7 +450,6 @@ pub(super) fn prepare(
     std::thread::Builder::new()
         .name("native-disk-prepare".into())
         .spawn(move || {
-            crate::storage::runtime::isolated_native_io();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
@@ -473,7 +469,6 @@ pub(super) fn prepare(
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                 }
-                // The directory has no journal-maintenance task to keep alive.
                 // The mount retains physical ownership after a successful handoff.
                 drop(owner);
             });
@@ -491,7 +486,6 @@ pub(super) fn spawn<T: Send + 'static>(
     std::thread::Builder::new()
         .name("native-run-io".into())
         .spawn(move || {
-            crate::storage::runtime::isolated_native_io();
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

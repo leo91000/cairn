@@ -1,5 +1,7 @@
 import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
+import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
 import {
   signIn as authenticateWorkspace,
   closeChatDetails,
@@ -13,6 +15,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList, showWholeFil, sidebar } from './navigation'
 
 test('conversation navigation uses desktop search and the phone switcher without losing drafts', async ({ page, workspace }) => {
   test.setTimeout(60000)
@@ -196,6 +199,27 @@ test('starting a conversation from the command palette focuses its composer', as
   await expect(picker).toHaveCount(0)
 })
 
+test('changing agents while projects load clears a project outside the new agent’s access', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Restricted fixture agent', access: { projects: [], skills: null, mcps: null } })
+  const project = workspace.service.store.projects()[0]!
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  await page.route('**/api/projects', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+
+  try {
+    await page.goto(workspacePath(`/chats?project=${project.id}`))
+    await authenticateWorkspace(page)
+    await page.getByRole('radio', { name: agent.name, exact: true }).check()
+    await expect(page.getByRole('radio', { name: 'All authorized projects', exact: true })).toBeChecked()
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 test('explicit conversation links and agent commands focus the composer', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Focus fixture agent', access: { projects: [], skills: null, mcps: null } })
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -250,58 +274,12 @@ test('explicit conversation links and agent commands focus the composer', async 
   await expect(page.getByRole('alert')).toContainText('This project is unavailable to the selected agent.')
 })
 
-test('workspace search opens legacy trash and restores a conversation without losing another draft', async ({ page, workspace }) => {
-  const active = await workspace.api('/api/chats', 'POST', {})
-  const trashed = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.store.put('chats', { ...active, title: 'Keep the current work draft' })
-  workspace.service.store.put('chats', {
-    ...trashed,
-    title: 'Legacy recoverable conversation',
-    lifecycle: 'trash',
-    trashedAt: Date.now() - 86400000,
-    purgeAt: Date.now() + 86400000,
-  })
-  await page.goto(workspacePath(`/chats/${active.id}`))
-  await authenticateWorkspace(page)
-  const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await message.fill('Keep this draft while visiting the trash')
-  const trash = page.getByRole('dialog', { name: /Conversations/ })
-  for (const fromFil of [false, true]) {
-    if (fromFil) {
-      await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('link', { name: 'Fil', exact: true }).click()
-      await expect(page).toHaveURL(workspacePath('/'))
-    }
-
-    await page.keyboard.press('Control+k')
-    const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
-    await palette.getByRole('combobox', { name: 'Search', exact: true }).fill('Conversation trash')
-    await palette.getByRole('option', { name: 'Conversation trash', exact: true }).click()
-    await expect(trash.getByRole('link', { name: /^Legacy recoverable conversation/ })).toBeVisible()
-    await expect(trash.getByRole('link', { name: /^Keep the current work draft/ })).toHaveCount(0)
-    if (!fromFil) {
-      await trash.getByRole('button', { name: 'Close conversations', exact: true }).click()
-      await expect(message).toHaveValue('Keep this draft while visiting the trash')
-    }
-  }
-
-  await trash.getByRole('link', { name: /^Legacy recoverable conversation/ }).click()
-  await page.getByRole('button', { name: 'Restore conversation', exact: true }).click()
-  await expect(message).toBeVisible()
-  expect((await workspace.api(`/api/chats/${trashed.id}`)).lifecycle).toBe('active')
-  await page.keyboard.press('Control+k')
-  const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
-  const search = palette.getByRole('combobox', { name: 'Search', exact: true })
-  await search.fill('Keep the current work draft')
-  await palette.getByRole('option', { name: /^Keep the current work draft/ }).click()
-  await expect(message).toHaveValue('Keep this draft while visiting the trash')
-})
-
 test('compact mobile toolbar keeps details and workspace controls accessible', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await workspace.restart()
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the mobile navigation and keep the conversation easy to find.' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const details = page.getByRole('button', { name: 'Chat details', exact: true })
@@ -424,7 +402,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await workspace.restart()
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check the phone header.' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
@@ -460,7 +438,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(connection).toHaveCount(0)
 
-  // Desktop starts conversations from the navigation rail, and keeps its installation bar on the Fil.
+  // Desktop puts the installation in the sidebar instead of a separate topbar.
   await page.setViewportSize({ width: 1280, height: 800 })
   await expect(header.getByRole('heading', { name: 'Check the phone header.', exact: true })).toBeVisible()
   await expect(header.getByRole('img', { name: 'Latest harness: Codex', exact: true })).toBeVisible()
@@ -468,8 +446,8 @@ test('phone headers carry the installation, its route and the conversation conne
   await expect(header.getByRole('button', { name: /^Files: / })).toBeHidden()
   await page.goto(workspacePath('/'))
   await expect(page.locator('.installation-header')).toHaveCount(1)
-  await expect(installation).toBeHidden()
-  await expect(banner).toBeVisible()
+  await expect(installation).toBeVisible()
+  await expect(banner).toBeHidden()
 
   // The phone account menu still reaches sign-out. Not clicked: the worker's session is shared with later tests.
   await page.setViewportSize({ width: 390, height: 844 })
@@ -534,10 +512,10 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await composer.fill(steer)
   await page.getByRole('button', { name: 'Send now', exact: true }).click()
   await expect(userMessages.filter({ hasText: steer })).toHaveCount(1)
-  await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveCount(0)
+  await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Waiting for Codex')
   await expect(page.getByTestId('queued-message')).toHaveCount(1)
   await page.screenshot({ path: test.info().outputPath('steer-and-real-queue-mobile.png'), animations: 'disabled' })
-  // Delivery is silent now; wait for the message to leave the dispatch queue.
+  await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Received by Codex', { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).messages.some((message: { text: string, status: string }) => message.text === steer && ['queued', 'sending'].includes(message.status)), { timeout: 15000 }).toBe(false)
   await expect(userMessages.filter({ hasText: steer })).toHaveCount(1)
   // Stopping returns what the turn never delivered to the composer; nothing waits to be resumed.
@@ -574,9 +552,8 @@ test('task outcomes stay with the reply and expose evidence without crowding the
   const chat = await workspace.api('/api/chats', 'POST', {})
   const messageId = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text: 'Review the Android fix and report the checks.' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
-  const run = workspace.service.chats.detail(chat.id).run!
-  const artifactPath = `/api/runs/${run.id}/artifacts/${randomUUID()}`
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  const artifactPath = `/api/chats/${chat.id}/artifacts/${randomUUID()}`
   const outcome = {
     status: 'completed' as const,
     reason: 'Android fix pushed to main. Signed APK published and checks passed.',
@@ -590,7 +567,7 @@ test('task outcomes stay with the reply and expose evidence without crowding the
     reportedAt: Date.now(),
     messageId,
   }
-  workspace.service.store.updateRun(run.id, { outcome })
+  workspace.service.store.updateRun(chat.id, { outcome })
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const panel = page.getByRole('region', { name: 'Task outcome', exact: true })
@@ -632,20 +609,20 @@ test('task outcomes stay with the reply and expose evidence without crowding the
   // The next turn must never inherit the previous reply's completion report.
   // The run is reused and already succeeded, so wait for this turn to be delivered and finish;
   // otherwise its completion can overwrite the outcomes written below.
-  const previousFinish = workspace.service.chats.detail(chat.id).run?.finishedAt ?? 0
+  const previousFinish = workspace.service.chats.detail(chat.id).execution?.finishedAt ?? 0
   const nextId = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: nextId, text: 'Another reply without a completion report' })
   await expect.poll(() => {
     const detail = workspace.service.chats.detail(chat.id)
     return !detail.messages.some(message => message.id === nextId && message.status !== 'delivered')
-      && detail.run?.status === 'succeeded'
-      && (detail.run.finishedAt ?? 0) > previousFinish
+      && detail.execution?.status === 'succeeded'
+      && (detail.execution.finishedAt ?? 0) > previousFinish
   }).toBe(true)
   await page.reload()
   await expect(panel).toHaveCount(0)
   // Outcomes without evidence still expose their reason; attention stays visible.
   for (const status of ['completed', 'blocked', 'needs_input'] as const) {
-    workspace.service.store.updateRun(run.id, {
+    workspace.service.store.updateRun(chat.id, {
       outcome: {
         ...outcome,
         status,
@@ -664,7 +641,7 @@ test('task outcomes stay with the reply and expose evidence without crowding the
     await expect(panel.getByText('A concrete explanation of this result.')).toBeVisible()
   }
 
-  workspace.service.store.updateRun(run.id, { status: 'failed' })
+  workspace.service.store.updateRun(chat.id, { status: 'failed' })
   await page.reload()
   await expect(panel).toHaveCount(0)
 })
@@ -672,10 +649,9 @@ test('task outcomes stay with the reply and expose evidence without crowding the
 test('failed replies show the current error instead of an old answer and can be dismissed', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'A successful first reply' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
-  const firstRun = workspace.service.chats.detail(chat.id).run!
-  workspace.service.store.event(firstRun.id, 'error', 'Validation needs attention.', { message: 'Validation needs attention.' })
-  workspace.service.store.event(firstRun.id, 'status', 'interrupted')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  workspace.service.store.event(chat.id, 'error', 'Validation needs attention.', { message: 'Validation needs attention.' })
+  workspace.service.store.event(chat.id, 'status', 'interrupted')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await expect(page.getByRole('note').filter({ hasText: 'Validation needs attention.' })).toBeVisible()
@@ -687,19 +663,20 @@ test('failed replies show the current error instead of an old answer and can be 
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeInViewport()
   }
 
-  // Diagnostic run activity still has the complete lifecycle records.
-  await page.goto(workspacePath(`/runs/${firstRun.id}`))
-  await page.getByTestId('agent-actions').filter({ hasText: '1 failure' }).locator(':scope > button').click()
-  await expect(page.getByTestId('agent-step').filter({ hasText: 'Validation needs attention.' })).toHaveCount(1)
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:disconnect' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('failed')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('failed')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   // The failure card gives the reason once; the banner above the composer does not repeat it.
   await expect(page.getByRole('note').filter({ hasText: 'Codex' })).toHaveCount(1)
   // The header names the failure in the error tone: under the title on phones, beside it on desktop.
-  await expect(headerStatus(page, /^Failed$/).locator('..')).toHaveClass(/text-coral/)
+  await expect(headerStatus(page, /^Failed$/)).toBeVisible()
   await page.setViewportSize({ width: 1280, height: 800 })
-  await expect(headerStatus(page, /^Failed$/)).toHaveClass(/text-coral/)
+  const badge = headerStatus(page, /^Failed$/)
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedTextContrast(badge), { message: `Failed badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+
   // Opening a failed conversation is not news: the live region waits for a change.
   await page.waitForTimeout(1500)
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
@@ -711,8 +688,7 @@ test('failed replies show the current error instead of an old answer and can be 
     await page.screenshot({ path: test.info().outputPath(`chat-failure-${colorScheme}.png`), animations: 'disabled' })
   }
 
-  const run = workspace.service.chats.detail(chat.id).run!
-  workspace.service.store.updateRun(run.id, { error: null, summary: 'An old **successful** reply' })
+  workspace.service.store.updateRun(chat.id, { error: null, summary: 'An old **successful** reply' })
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('The response stopped before finishing')
   await expect(page.getByRole('alert')).not.toContainText('successful')
@@ -720,6 +696,35 @@ test('failed replies show the current error instead of an old answer and can be 
   await expect(page.getByRole('alert')).toHaveCount(0)
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('The response stopped before finishing')
+})
+
+test('the keyboard-focused composer border contrasts with both adjacent surfaces in both themes', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const badge = headerStatus(page, /^Paused$/)
+  await expect(badge).toBeVisible()
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedTextContrast(badge), { message: `Paused badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+
+  const newConversation = sidebar(page).getByRole('link', { name: 'New conversation', exact: true })
+  await newConversation.press('Enter')
+
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  const composer = page.locator('.chat-composer').filter({ has: message })
+  await expect(page).toHaveURL(workspacePath('/chats'))
+  await expect(message).toBeFocused()
+  await expect(composer).toHaveCSS('border-top-style', 'solid')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const surface of ['fill', 'adjacent'] as const) {
+      await expect.poll(() => renderedBorderContrast(composer, surface), { message: `Composer border against ${surface} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3.5)
+    }
+  }
 })
 
 test('withdraws an obsolete question without sending an answer on desktop and mobile', async ({ page, workspace }) => {
@@ -736,12 +741,12 @@ test('withdraws an obsolete question without sending an answer on desktop and mo
     await page.getByRole('button', { name: 'No longer needed', exact: true }).click()
     await expect(page.getByRole('dialog')).not.toBeVisible()
     await expect(page.getByRole('button', { name: 'Answer pending questions' })).not.toBeVisible()
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     expect(detail.questions[0].status).toBe('cancelled')
     expect(detail.pendingQuestions).toBe(0)
     expect(detail.messages).toHaveLength(0)
-    const userEvents = workspace.service.store.events(detail.run.id, 0, 100).filter(event => event.type === 'chat.user')
+    const userEvents = workspace.service.store.events(chat.id, 0, 100).filter(event => event.type === 'chat.user')
     expect(userEvents).toHaveLength(1)
     await page.reload()
     await expect(page.getByRole('button', { name: 'Answer pending questions' })).not.toBeVisible()
@@ -823,10 +828,9 @@ test('long words and URLs wrap inside messages without widening the conversation
   const word = 'UnbrokenWord'.repeat(30)
   const text = `Here is the document:\n${url}\n\nReference: ${word}`
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
-  const run = workspace.service.chats.detail(chat.id).run!
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   const reply = `The document is ready: [${url}](${url}).\n\nReference: \`${word}\`.\n\n\`\`\`text\n${word}\n\`\`\``
-  workspace.service.store.event(run.id, 'item.completed', reply, { item: { type: 'agent_message', text: reply } })
+  workspace.service.store.event(chat.id, 'item.completed', reply, { item: { type: 'agent_message', text: reply } })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -867,11 +871,43 @@ test('long words and URLs wrap inside messages without widening the conversation
   await workspace.restart()
 })
 
+test('a list update between saving a title and receiving its live conversation keeps the saved title', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const other = await workspace.api('/api/chats', 'POST', {})
+  await useRelayForHttpMocks(page)
+  // Acknowledge the save without advancing the conversation stream yet.
+  await page.route(`**/chats/${chat.id}`, route => route.request().method() === 'PUT'
+    ? route.fulfill({ json: { ...chat, title: route.request().postDataJSON().title } })
+    : route.continue())
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  await showWholeFil(page)
+  const dialog = page.getByRole('dialog', { name: 'Rename conversation', exact: true })
+  const title = dialog.getByRole('textbox', { name: 'Title', exact: true })
+  const header = page.locator('.chat-header').getByRole('heading')
+
+  await (await openChatDetails(page)).action('Rename conversation').click()
+  await title.fill('Saved title')
+  await title.press('Enter')
+  await expect(dialog).toHaveCount(0)
+  await expect(header).toHaveText('Saved title')
+
+  await workspace.api(`/api/chats/${other.id}`, 'PUT', { revision: other.revision, title: 'Updated in the Fil' })
+  await expect(filList(page).locator(`[data-fil-key="chat:${other.id}"]`)).toContainText('Updated in the Fil')
+  await (await openChatDetails(page)).action('Rename conversation').click()
+  await expect(title).toHaveValue('Saved title')
+  await expect(header).toHaveText('Saved title')
+
+  await workspace.api(`/api/chats/${chat.id}`, 'PUT', { revision: chat.revision, title: 'Renamed elsewhere' })
+  await expect(header).toHaveText('Renamed elsewhere')
+  await expect(title).toHaveValue('Saved title')
+})
+
 test('a renamed conversation keeps its title and Cairn stops naming it', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Draft the release notes for the next version' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
@@ -898,8 +934,8 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   await expect(dialog).toHaveCount(0)
   await expect(details).toBeFocused()
   await expect(page.locator('.chat-header').getByRole('heading', { name: 'Release notes', exact: true })).toBeVisible()
-  const fil = page.getByRole('complementary', { name: 'Fil' })
-  await fil.getByRole('tab', { name: /^Tout/ }).click()
+  await showWholeFil(page)
+  const fil = filList(page)
   await expect(fil.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Release notes')
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).title).toBe('Release notes')
 
@@ -914,7 +950,7 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   // The conversation's run is reused, so its turn is done once it took the message and succeeded.
   await expect.poll(() => {
     const current = workspace.service.chats.detail(chat.id)
-    return current.messages.some(message => message.id === followUp && message.status === 'delivered') && current.run?.status === 'succeeded'
+    return current.messages.some(message => message.id === followUp && message.status === 'delivered') && current.execution?.status === 'succeeded'
   }).toBe(true)
   expect((await workspace.api(`/api/chats/${chat.id}`)).revision).not.toBe(before)
   await title.fill('Release notes 0.52')
@@ -1085,12 +1121,36 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   await expect(dialog.getByRole('link', { name: /Finalize the October release/ })).toHaveCount(0)
 })
 
+test('permanently deleting a chat removes its quota-limited unsent draft from browser storage', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(composer).toBeEditable()
+  await fillSessionStorage(page)
+
+  const text = 'Private unsent text to delete along with the conversation'
+  const backups = () => page.evaluate(text => Object.keys(localStorage)
+    .filter(key => key.startsWith('cairn-working-drafts:') && localStorage.getItem(key)?.includes(text)), text)
+  await composer.fill(text)
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+  await expect.poll(backups).toHaveLength(1)
+
+  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete now', exact: true }).click()
+  await expect(page).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+  await expect(composer).toHaveValue('')
+  await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
+  expect(await backups()).toEqual([])
+})
+
 test('deletion from another client removes the open transcript', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   const message = 'Private conversation removed remotely'
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: message })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await expect(page.locator('.activity-message').getByText(message, { exact: true }).first()).toBeVisible({ timeout: 30000 })
@@ -1101,58 +1161,28 @@ test('deletion from another client removes the open transcript', async ({ page, 
   await expect(page.locator('.activity-message').getByText(message, { exact: true })).toHaveCount(0)
 })
 
-test('a failed fresh-session action keeps its confirmation available for retry', async ({ page, workspace }, testInfo) => {
-  await useRelayForHttpMocks(page)
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const original = workspace.service.store.runs().find(run => run.status === 'succeeded')!
-  const run = workspace.service.store.addRun({
-    ...original,
-    id: randomUUID(),
-    status: 'failed',
-    trigger: 'chat',
-    restoredAt: Date.now(),
-  })
-  workspace.service.store.put('chats', { ...chat, runId: run.id })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
-  await expect(page.getByRole('button', { name: 'Start a fresh agent session', exact: true })).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('restored-session-offer.png'), animations: 'disabled' })
-  await page.getByRole('button', { name: 'Start a fresh agent session', exact: true }).click()
-  let attempts = 0
-  await page.route(`**/chats/${chat.id}/new-session`, async (route) => {
-    attempts++
-    await route.fulfill({ status: 503, json: { error: 'Installation request timed out.' } })
-  })
-  const confirmation = page.getByRole('dialog', { name: 'Start a fresh agent session?', exact: true })
-  await confirmation.getByRole('button', { name: 'Confirm new session', exact: true }).click()
-  await expect(confirmation.getByRole('status').filter({ hasText: 'Connection unavailable. Please try again.' })).toBeVisible()
-  await expect(confirmation).toBeVisible()
-  expect(attempts).toBe(1)
-  await page.screenshot({ path: testInfo.outputPath('restored-session-retry.png'), animations: 'disabled' })
-})
-
 test('an explicit immediate result replaces the wait despite changed wording', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check the review' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = {
     id: randomUUID(),
-    messageId: detail.run.chatExecution.messageId,
+    messageId: detail.execution.chatExecution.messageId,
     reason: 'Original wait',
     seconds: 420,
     createdAt: Date.now(),
     wakeAt: Date.now() + 420000,
-    condition: { type: 'run_finished', runId: 'dependency' },
+    condition: { type: 'task_finished', chatId: 'dependency' },
   }
-  workspace.service.store.event(detail.run.id, 'chat.wait', wakeup.reason, wakeup)
+  workspace.service.store.event(chat.id, 'chat.wait', wakeup.reason, wakeup)
   // Real histories keep the marker on the event, independently of its display text.
-  workspace.service.store.event(detail.run.id, 'chat.wait_ready', 'Result available', {
+  workspace.service.store.event(chat.id, 'chat.wait_ready', 'Result available', {
     immediate: true,
     reason: 'Review finished',
     state: 'completed',
-    type: 'run_finished',
-    runId: 'dependency',
+    type: 'task_finished',
+    chatId: 'dependency',
     status: 'succeeded',
   })
   await workspace.restart()
@@ -1163,7 +1193,7 @@ test('an explicit immediate result replaces the wait despite changed wording', a
   await expect(cards.first()).toContainText('Replaced by a later wait call')
   await expect(cards.last()).toContainText('The result was already available')
   await expect(cards.last()).toContainText('Review finished')
-  await expect(cards.last()).toContainText('The run finished')
+  await expect(cards.last()).toContainText('The task finished')
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 })
     await cards.last().scrollIntoViewIfNeeded()
@@ -1176,42 +1206,54 @@ test('an explicit immediate result replaces the wait despite changed wording', a
 test('a plugin condition wait reads in its plugin\'s words, with generic fallbacks', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Merge once CI passes' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = {
     id: randomUUID(),
-    messageId: detail.run.chatExecution.messageId,
+    messageId: detail.execution.chatExecution.messageId,
     reason: 'Merge once CI passes',
     seconds: 1800,
     createdAt: Date.now() - 600000,
     wakeAt: Date.now() + 1200000,
     condition: {
-      type: 'github_pr_checks',
+      type: 'plugin',
       pluginId: 'github',
-      projectId: 'project',
-      prNumber: 7,
-      headSha: 'a'.repeat(40),
+      conditionType: 'github_pr_checks',
+      input: { prNumber: 7, headSha: 'a'.repeat(40) },
     },
     display: { title: 'Waiting for required checks on PR #7', short: 'PR #7 checks', details: ['aaaaaaa'] },
   }
-  workspace.service.store.event(detail.run.id, 'chat.wait', wakeup.reason, wakeup)
+  workspace.service.store.waitObservationSource(chat.id, wakeup.id, wakeup.condition, wakeup.display)
+  workspace.service.store.event(chat.id, 'chat.wait', wakeup.reason, wakeup)
   const observation = {
     state: 'completed',
     type: 'github_pr_checks',
-    pluginId: 'github',
-    conclusion: 'success',
+    pluginResult: { pluginId: 'github', conclusion: 'success' },
     display: { tone: 'ok', title: 'Required checks passed', detail: '4 checks' },
   }
-  workspace.service.store.event(detail.run.id, 'chat.wait_ready', 'Wait condition resolved', observation)
-  workspace.service.store.event(detail.run.id, 'chat.wakeup', wakeup.reason, { ...wakeup, observation })
+  workspace.service.store.waitObservationSource(chat.id, wakeup.id, wakeup.condition, observation)
+  workspace.service.store.event(chat.id, 'chat.wait_ready', 'Wait condition resolved', {
+    ...observation,
+    waitSourceId: wakeup.id,
+    waitCondition: wakeup.condition,
+  })
+  workspace.service.store.event(chat.id, 'chat.wakeup', wakeup.reason, { ...wakeup, observation })
   // A plugin result without its own words, already available when the agent asked.
-  workspace.service.store.event(detail.run.id, 'chat.wait_ready', 'Wait condition already completed', {
+  const nightly = {
+    type: 'plugin',
+    pluginId: 'github',
+    conditionType: 'github_nightly',
+    input: {},
+  }
+  const nightlyResult = { state: 'completed', type: 'github_nightly', pluginResult: { pluginId: 'github', conclusion: 'action_required' } }
+  const nightlyId = randomUUID()
+  workspace.service.store.waitObservationSource(chat.id, nightlyId, nightly, nightlyResult)
+  workspace.service.store.event(chat.id, 'chat.wait_ready', 'Wait condition already completed', {
+    ...nightlyResult,
     immediate: true,
     reason: 'Check the nightly build',
-    state: 'completed',
-    type: 'nightly',
-    pluginId: 'ci',
-    conclusion: 'action_required',
+    waitSourceId: nightlyId,
+    waitCondition: nightly,
   })
   await workspace.restart()
   await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -1228,16 +1270,16 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
 test('context usage shows the latest request and an explicit compaction keeps the visible history', async ({ page, workspace }, testInfo) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Measure the context' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
   const opened = await workspace.api(`/api/chats/${chat.id}`)
-  const before = opened.run
+  const before = opened.execution
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
 
   // Codex reports the latest request (40,900 tokens), not the thread's cumulative total. The header
   // mentions the context only once the window is nearly full; the ⋯ menu always shows it.
   await expect(page.getByTestId('context-indicator')).toHaveCount(0)
-  const earlierReply = page.getByRole('region', { name: 'Run conversation', exact: true })
+  const earlierReply = page.getByRole('region', { name: 'Conversation', exact: true })
     .getByText('Ready for the next step.', { exact: true })
   await expect(earlierReply).toBeVisible()
   let { details, action } = await openChatDetails(page)
@@ -1252,8 +1294,8 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(confirmation).toHaveCount(0)
 
   const divider = page.getByTestId('context-compaction')
-  await expect(divider).toHaveCount(1)
-  await expect(divider).toContainText('Context compacted', { timeout: 15000 })
+  // The divider arrives with the worker's first compaction event. Check its count and completion together.
+  await expect(divider).toHaveText([/Context compacted/], { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).contextUsage?.contextTokens).toBe(6200)
   ;({ details } = await openChatDetails(page))
   await expect(details.getByTestId('context-usage')).toContainText('≈ 6K / 258K · 2%')
@@ -1263,9 +1305,9 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(page.locator('.user-bubble').filter({ hasText: 'Measure the context' })).toBeVisible()
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).compaction?.available).toBe(true)
   const after = await workspace.api(`/api/chats/${chat.id}`)
-  expect(after.run.status).toBe('succeeded')
-  expect(after.run.finishedAt).toBe(before.finishedAt)
-  expect(after.run.summary).toBe(before.summary)
+  expect(after.execution.status).toBe('succeeded')
+  expect(after.execution.finishedAt).toBe(before.finishedAt)
+  expect(after.execution.summary).toBe(before.summary)
   // The compaction is not a chat message.
   expect(after.messages).toEqual(opened.messages)
   expect(after.contextUsage).toEqual({
@@ -1293,7 +1335,7 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await closeChatDetails(page)
 
   // A nearly full window reaches the desktop header, and compaction is one click away.
-  workspace.service.store.updateRun(after.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     contextUsage: {
       contextTokens: 227400,
       contextWindow: 258400,
@@ -1307,7 +1349,7 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(indicator).toHaveText('Context 88%')
   await expect(indicator).toHaveAttribute('title', /227,400 of 258,400 tokens \(88%\)/)
   // An estimate says so in the pill too.
-  workspace.service.store.updateRun(after.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     contextUsage: {
       contextTokens: 227400,
       contextWindow: 258400,
@@ -1339,6 +1381,8 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await page.keyboard.press('ArrowDown')
   await expect(action('Rename conversation')).toBeFocused()
   await page.keyboard.press('ArrowDown')
+  await expect(action('Fork conversation')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
   await expect(action('Compact context')).toBeFocused()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
   await expect(action('Compact context')).toBeDisabled({ timeout: 15000 })
@@ -1350,7 +1394,7 @@ test('context usage shows the latest request and an explicit compaction keeps th
 test('compaction is unavailable while a turn runs and explains why', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('running')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('running')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const { details, action } = await openChatDetails(page)
@@ -1361,4 +1405,228 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await expect(page.getByRole('menu', { name: 'Chat details', exact: true })).toHaveAccessibleDescription(/Wait for the current turn to finish before compacting\.$/)
   await expect(workspace.api(`/api/chats/${chat.id}/compact`, 'POST', {})).rejects.toThrow(/Wait for the current turn to finish/)
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+})
+
+for (const state of ['open', 'away from Cairn', 'away with local storage at quota', 'away with local storage at quota and a rate-limited confirmation'] as const) {
+  test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${state}`, async ({ page, workspace }) => {
+    const limited = state === 'away with local storage at quota and a rate-limited confirmation'
+    const quota = state === 'away with local storage at quota' || limited
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    // Another conversation deleted elsewhere: its draft goes too, whether or not cleanup has
+    // removed the record yet.
+    const deleted = quota ? await workspace.api('/api/chats', 'POST', {}) : undefined
+    if (deleted) {
+      await useRelayForHttpMocks(page)
+      workspace.service.store.put('chats', { ...deleted, lifecycle: 'deleted' })
+    }
+
+    const conversation = workspacePath(`/chats/${chat.slug}`)
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+
+    const uidDraft = 'Unsent text in the first tab'
+    const slugDraft = 'Unsent text stored before the slug resolved'
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill(uidDraft)
+    // The deleted conversation's draft can be read as soon as it is seeded, before the tab leaves.
+    const readOtherDeleted = deleted && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${deleted.slug}`))
+    // Seed the provisional slug copy left by editing before the first stream resolves.
+    await page.evaluate(({
+      id,
+      slug,
+      uidDraft,
+      slugDraft,
+      deletedSlug,
+    }) => {
+      const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
+      if (!key)
+        throw new Error('Expected the resolved UUID draft')
+      sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
+      if (deletedSlug)
+        sessionStorage.setItem(key.slice(0, -id.length) + deletedSlug, 'Unsent text in another deleted conversation')
+    }, {
+      id: chat.id,
+      slug: chat.slug,
+      uidDraft,
+      slugDraft,
+      deletedSlug: deleted?.slug,
+    })
+
+    if (state !== 'open')
+      await page.goto('about:blank')
+
+    const tab = await page.context().newPage()
+    try {
+      await tab.goto(new URL(conversation, workspace.url).href)
+      await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
+      if (quota)
+        await fillBrowserStorage(tab, 'localStorage')
+
+      await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+      await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
+      await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+      if (quota) {
+        await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
+        expect(await tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-draft-deleted:')))).toEqual([])
+      }
+
+      const readDeleted = (status: number) => page.waitForResponse(response => response.status() === status
+        && new URL(response.url()).pathname.endsWith(`/api/chats/${chat.id}`))
+      if (limited) {
+        await page.route(`**/api/chats/${chat.id}`, route => route.fulfill({
+          status: 429,
+          headers: { 'Retry-After': '2' },
+          json: { error: 'Too many requests' },
+        }), { times: 1 })
+      }
+
+      const rateLimited = limited && readDeleted(429)
+      if (state !== 'open')
+        await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
+      await expect(composer).toHaveValue('')
+      if (rateLimited) {
+        await rateLimited
+        expect([200, 404]).toContain((await readOtherDeleted!).status())
+        expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), uidDraft)).toBe(true)
+
+        const now = await page.evaluate(() => Date.now())
+        await page.clock.setFixedTime(new Date(now + 2100))
+        const retried = readDeleted(404)
+        const navigationRequests: string[] = []
+        page.on('request', (request) => {
+          if (request.isNavigationRequest())
+            navigationRequests.push(request.url())
+        })
+        // A new conversation publishes another active list on the live Fil stream.
+        await workspace.api('/api/chats', 'POST', {})
+        await retried
+        expect(navigationRequests).toEqual([])
+      }
+
+      await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
+        .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
+      if (readOtherDeleted) {
+        expect([200, 404]).toContain((await readOtherDeleted).status())
+        await expect.poll(() => page.evaluate(() => Object.values(sessionStorage))).not.toContain('Unsent text in another deleted conversation')
+      }
+    }
+    finally {
+      await tab.close()
+    }
+  })
+}
+
+test('returning from Account reconciles a provisional slug draft and reload keeps the newer UUID draft', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Conversation resolved while Account is open'
+  workspace.service.store.put('chats', { ...chat, title })
+  const path = workspacePath(`/chats/${chat.slug}`)
+  const streams = /\/api\/chats(?:\/[^/?]+)?\/stream(?:\?|$)/
+  const hold = Promise.withResolvers<void>()
+  const delay = async (route: Route) => {
+    await hold.promise
+    await route.continue()
+  }
+
+  await useRelayForHttpMocks(page)
+  await page.route(streams, delay)
+  try {
+    await page.goto(path)
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const original = 'Written on the slug URL before resolution'
+    await composer.fill(original)
+    const provisional = await page.evaluate((text) => {
+      const key = Object.keys(sessionStorage).find(key => sessionStorage.getItem(key) === text)
+      if (!key)
+        throw new Error('Expected the provisional draft in sessionStorage')
+      return { key, meta: sessionStorage.getItem(key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))! }
+    }, original)
+    expect(provisional.key).toMatch(new RegExp(`:${chat.slug}$`))
+
+    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    const list = page.waitForResponse(response => /\/api\/chats\/stream(?:\?|$)/.test(response.url()) && response.ok())
+    hold.resolve()
+    await list
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect(composer).toHaveValue(original)
+    expect(await page.evaluate(key => sessionStorage.getItem(key), provisional.key)).toBeNull()
+
+    const replacement = 'Newer text written under the UUID'
+    await composer.fill(replacement)
+    await page.evaluate(({ key, meta, text }) => {
+      // Re-create a stale alias left by a previous build after the UUID edit.
+      sessionStorage.setItem(key, text)
+      sessionStorage.setItem(`${key}:plan`, 'true')
+      sessionStorage.setItem(key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), meta)
+    }, { ...provisional, text: original })
+
+    await page.reload()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect(composer).toHaveValue(replacement)
+    expect(await page.evaluate(key => sessionStorage.getItem(key), provisional.key)).toBeNull()
+  }
+  finally {
+    hold.resolve()
+    await page.unroute(streams, delay)
+  }
+})
+
+test('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const first = 'Compare two release strategies'
+  const later = 'Choose the second strategy'
+  for (const text of [first, later]) {
+    const id = randomUUID()
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text })
+    await expect.poll(() => {
+      const { execution } = workspace.service.chats.detail(chat.id)
+      return execution?.status === 'succeeded' && execution.chatExecution?.messageId === id
+    }).toBe(true)
+  }
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const messages = page.locator('.user-bubble')
+  await expect(messages.filter({ hasText: later })).toBeVisible()
+  await (await openChatDetails(page)).action('Fork conversation').click()
+  const dialog = page.getByRole('dialog', { name: 'Fork conversation' })
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText('Latest message')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.copied = value } },
+    })
+  })
+  const reply = page.locator('article.chat-message[data-item-id]').first()
+  await reply.hover()
+  await expect(reply.locator('.message-actions')).toHaveCSS('opacity', '1')
+  await reply.getByRole('button', { name: 'Fork from this message' }).click()
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText(/^Agent · /)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  const original = page.locator('article.chat-message').filter({ has: messages.filter({ hasText: first }) })
+  await original.hover()
+  await expect(original.locator('.message-actions')).toHaveCSS('opacity', '1')
+  await original.getByRole('button', { name: 'Copy message' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', first)
+  await original.getByRole('button', { name: 'Fork from this message' }).click()
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText(`You · ${first}`)
+  await dialog.getByRole('button', { name: 'Fork', exact: true }).click()
+  await expect(page.locator('.chat-header').getByRole('heading')).toHaveText(/^Fork · /)
+  await expect(messages.filter({ hasText: first })).toBeVisible()
+  await expect(messages.filter({ hasText: later })).toHaveCount(0)
+  await page.reload()
+  await expect(messages.filter({ hasText: first })).toBeVisible()
+  const followup = 'Choose the first strategy instead'
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(followup)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(messages.filter({ hasText: followup })).toBeVisible()
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await expect(messages.filter({ hasText: later })).toBeVisible()
+  await expect(messages.filter({ hasText: followup })).toHaveCount(0)
 })

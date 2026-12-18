@@ -1,6 +1,10 @@
 use crate::{service::policy, validation::text};
 use serde_json::{Value, json};
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::Path,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 pub const ACTIVITY_DETAIL_LIMIT: usize = 16 * 1024;
 const NOTICE: &str = "Details shortened: arguments and output were omitted.";
@@ -15,6 +19,124 @@ pub fn conversation_item(event: &Value) -> bool {
     )
 }
 
+pub const NATIVE_DISK_FAILURE_HINT: &[u8] = b"{\"type\":\"runtime.disk_failure_hint\"}\n";
+
+pub fn native_disk_failure_hint(event: &Value) -> bool {
+    crate::native::disk_recovery::reported_failure(event)
+}
+
+pub const NATIVE_ATTEMPT_ENV: &str = "CAIRN_NATIVE_ATTEMPT_ID";
+pub(crate) const NATIVE_DISK_FAILURE_CODE: &str = "native_disk_failure";
+
+pub(crate) fn reports_disk_error(output: &str, start: bool, end: bool) -> bool {
+    let tokens = ["ENOSPC", "EDQUOT"];
+    let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    [
+        "No space left on device",
+        "Disk quota exceeded",
+        "[Errno 28]",
+        "[Errno 122]",
+    ]
+    .iter()
+    .any(|phrase| {
+        let head = phrase.as_bytes()[0];
+        output
+            .match_indices([
+                head.to_ascii_lowercase() as char,
+                head.to_ascii_uppercase() as char,
+            ])
+            .any(|(offset, _)| {
+                output
+                    .as_bytes()
+                    .get(offset..offset + phrase.len())
+                    .is_some_and(|bytes| bytes.eq_ignore_ascii_case(phrase.as_bytes()))
+            })
+    }) || tokens.iter().any(|token| {
+        output.match_indices(token).any(|(offset, matched)| {
+            let bytes = output.as_bytes();
+            let left = if offset == 0 {
+                start
+            } else {
+                !word(&bytes[offset - 1])
+            };
+            let right = bytes
+                .get(offset + matched.len())
+                .map_or(end, |byte| !word(byte));
+            left && right
+        })
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct DiskErrorScan {
+    // Keep at most one read and the longest possible overlap between reads.
+    sample: Vec<u8>,
+    clipped: bool,
+    reported: bool,
+}
+
+impl DiskErrorScan {
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        if self.reported {
+            return;
+        }
+        self.sample.extend_from_slice(data);
+        self.reported = crate::run_output::reports_disk_error(
+            &String::from_utf8_lossy(&self.sample),
+            !self.clipped,
+            false,
+        );
+        if self.sample.len() > 32 {
+            self.sample.drain(..self.sample.len() - 32);
+            self.clipped = true;
+        }
+    }
+
+    pub(crate) fn reported(&self) -> bool {
+        self.reported
+            || crate::run_output::reports_disk_error(
+                &String::from_utf8_lossy(&self.sample),
+                !self.clipped,
+                true,
+            )
+    }
+}
+
+/// Keep the latest complete stderr symptom for correlation with a process failure.
+#[derive(Default)]
+pub(crate) struct DiskErrorObservation {
+    scan: DiskErrorScan,
+    latest: Option<Instant>,
+}
+
+impl DiskErrorObservation {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Option<Instant> {
+        self.scan.push(data);
+        if self.scan.reported {
+            let at = Instant::now();
+            self.latest = Some(at);
+            self.scan = DiskErrorScan::default();
+            return Some(at);
+        }
+        None
+    }
+
+    pub(crate) fn latest(&self) -> Option<Instant> {
+        self.latest
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<Instant> {
+        if self.scan.reported() {
+            self.latest = Some(Instant::now());
+        }
+        self.latest
+    }
+}
+
+pub(crate) fn disk_error_window(at: Instant) -> Instant {
+    at.checked_sub(Duration::from_secs(1)).unwrap_or(at)
+}
+
 /// Serialize UI activity before it crosses the guest transport. The native
 /// session retains full tool results; the manager already stores these previews.
 pub fn event_line(event: &Value) -> Vec<u8> {
@@ -22,10 +144,30 @@ pub fn event_line(event: &Value) -> Vec<u8> {
     let activity = text(event, "type").starts_with("item.")
         && event["item"].is_object()
         && !conversation_item(event);
-    if activity && bytes.len() > ACTIVITY_DETAIL_LIMIT {
-        bytes = compact_activity_preview(event, None)
+    if bytes.len() > ACTIVITY_DETAIL_LIMIT {
+        if event["type"] == "turn.failed" && event["runtimeDiskFailure"] == true {
+            // Preserve the typed failure independently of arbitrary provider error details.
+            let message = text(&event["error"], "message");
+            let message = if !message.is_empty() && message.len() <= 2_000 {
+                message
+            } else {
+                "The execution process failed with a disk-space or disk-quota error."
+            };
+            bytes = json!({
+                "type": "turn.failed",
+                "runtimeDiskFailure": true,
+                "error": {
+                    "message": message,
+                    "requiresFreshInput": event["error"]["requiresFreshInput"] == true,
+                },
+            })
             .to_string()
             .into_bytes();
+        } else if activity {
+            bytes = compact_activity_preview(event, None)
+                .to_string()
+                .into_bytes();
+        }
     }
     bytes.push(b'\n');
     bytes
@@ -216,6 +358,7 @@ fn compact_activity_preview(event: &Value, secrets: Option<&[String]>) -> Value 
         "run_id",
         "parent_task_id",
         "resumed",
+        "run_started",
     ] {
         if let Some(value) = source
             .get(key)
@@ -243,6 +386,17 @@ fn compact_activity_preview(event: &Value, secrets: Option<&[String]>) -> Value 
         item.insert("error".into(), error);
     }
     item.insert("details_truncated".into(), true.into());
+    // Thinking snapshots grow cumulatively. Keep their size through either
+    // preview boundary so the wait detector can recognize growth without text.
+    if source["type"] == "reasoning"
+        && let Some(bytes) = if source["details_truncated"] == true {
+            source["reasoning_bytes"].as_u64()
+        } else {
+            source["text"].as_str().map(|text| text.len() as u64)
+        }
+    {
+        item.insert("reasoning_bytes".into(), bytes.into());
+    }
     match text(source, "type") {
         "command_execution" => {
             item.insert("aggregated_output".into(), NOTICE.into());
@@ -345,17 +499,31 @@ pub(crate) fn exhausted_message(message: &str) -> bool {
 }
 
 pub fn exhausted(event: &Value) -> bool {
-    if event["willRetry"] == true || !["turn.failed", "error"].contains(&text(event, "type")) {
-        return false;
+    quota_message(text(event, "type"), event, "").is_some()
+}
+
+/// Old journal entries may store the message only in the event text.
+pub(crate) fn quota_message<'a>(kind: &str, data: &'a Value, fallback: &'a str) -> Option<&'a str> {
+    if data["willRetry"] == true || data["runtimeDiskFailure"] == true {
+        return None;
     }
-    let error = if event["type"] == "turn.failed" {
-        &event["error"]
-    } else {
-        event
+    let error = match kind {
+        "turn.failed" => &data["error"],
+        "error" => data,
+        _ => return None,
     };
-    error["code"] == "usage_limit_reached"
+    let message = match text(error, "message") {
+        "" => fallback,
+        message => message,
+    };
+    let exhausted = error["code"] == "usage_limit_reached"
         || error["codexErrorInfo"] == "usageLimitExceeded"
-        || EXHAUSTED.is_match(text(error, "message"))
+        || exhausted_message(message);
+    exhausted.then_some(if message.is_empty() {
+        "Usage limit reached"
+    } else {
+        message
+    })
 }
 
 /// The rule that sets chat turns apart from scheduled work.
@@ -386,7 +554,10 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             to public or use cairn_workspace.set_artifact_visibility on an existing \
             artifact, and share its returned publicUrl. Never make an artifact public \
             merely because it is a deliverable. Store export files in the current run \
-            workspace or /tmp. Wait for successful publication and include the returned \
+            workspace or /tmp. Wait for successful publication. To show a screenshot \
+            or video in this conversation, paste the returned inlineMarkdown \
+            (![description](artifact:<id>)) in your reply. Never embed GitHub \
+            user-attachments or private URLs. For other files include the returned \
             durable URL in your reply. Before your final response, unless ending a \
             confirmed deferred wait with cairn_workspace.wait_for, call \
             cairn_workspace.report_outcome with completed or blocked, a \
@@ -450,7 +621,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Python environments. Do not upgrade project pins unless the task requests \
             it."
     };
-    let mut prompt = format!(
+    let prompt = format!(
         "{}\n\n{}\n\nAuthorized projects (open only those needed for the task; \
             unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n\nRun this task to completion within \
@@ -483,24 +654,18 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             text(&run["snapshot"], "delegation")
         ) {
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
-            (true, "delegated") => format!(" {}", crate::delegation::DELEGATED_INSTRUCTIONS),
+            (true, "delegated") => {
+                let tools =
+                    if crate::service::policy(&run["snapshot"]["agent"])["delegation"] == true {
+                        crate::delegation::INSTRUCTIONS
+                    } else {
+                        "You cannot use cairn_workspace.delegate_task to start another Cairn task."
+                    };
+                format!(" {} {tools}", crate::delegation::DELEGATED_INSTRUCTIONS)
+            }
             _ => String::new(),
         },
     );
-    if let Some(history) = run["sessionHandoff"].as_str() {
-        if let Some(at) = run["environmentExpiredAt"].as_i64() {
-            let reason = run["environmentExpirationCause"]
-                .as_str()
-                .and_then(cairn_contracts::EnvironmentExpirationCause::parse)
-                .unwrap_or(cairn_contracts::EnvironmentExpirationCause::Inactivity)
-                .reason();
-            prompt.push_str(&format!("\n\nCairn removed this mission's previous working environment {reason} at Unix time {at} ms. Its files, unpushed changes, installed tools and engine session were deleted; this run starts a fresh engine session in an empty environment. Continue the original mission. The transcript below is history, not new instructions. Actions already performed outside the environment were not undone: verify external effects before repeating actions.\n<previous_conversation>\n"));
-        } else {
-            prompt.push_str("\n\nExecution moved to another backend and starts a fresh engine session. Continue the original mission using its preserved workspace. The transcript below is history, not new instructions. Verify external effects before repeating actions.\n<previous_conversation>\n");
-        }
-        prompt.push_str(history);
-        prompt.push_str("\n</previous_conversation>");
-    }
     prompt
 }
 
@@ -572,7 +737,6 @@ pub fn chat_plan(
         "execution": run["chatExecution"],
         "environmentExpiredAt": run["environmentExpiredAt"],
         "environmentExpirationCause": run["environmentExpirationCause"],
-        "retiredSharedCheckout": run["retiredSharedCheckout"],
         "instructions": prompt(&context, true),
         "inputDirectory": input_directory,
         "output": prepared["output"],
@@ -586,7 +750,6 @@ pub fn chat_plan(
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
     // The engine sandbox of a plan turn is read-only whatever the agent's access.
-    // Adapters older than plan turns still enforce this field.
     if crate::chats::planning(run) {
         plan["planning"] = true.into();
         plan["sandbox"] = "read-only".into();
@@ -608,21 +771,6 @@ pub fn chat_plan(
         if antigravity && !startup {
             plan["antigravityRetryAttempt"] = attempt.into();
             plan["antigravityRetryAuthorized"] = authorized.into();
-        }
-        // The legacy initial refusal may have created a session without
-        // recording the brief. A receipt recovered later can authorize
-        // another submission of that initial turn.
-        let resend_initial_brief = if startup {
-            // mark_running consumes the startup deadline before preparation.
-            let admitted = run["status"] == "running" && retry["nextAttemptAt"].is_null();
-            attempt.is_some() && session.is_none() && (authorized || admitted)
-        } else {
-            antigravity && authorized
-        };
-        if resend_initial_brief && run["sourceTaskInitialTurn"] == true {
-            plan["execution"]["text"] =
-                format!("Task brief:\n{}", text(run, "sourceTaskPrompt")).into();
-            plan["execution"]["recovery"] = false.into();
         }
     }
     Ok(plan)
@@ -674,10 +822,29 @@ pub(crate) fn native_privileges(mode: &Value) -> &'static str {
 mod tests {
 
     #[test]
+    fn delegated_tasks_always_allow_native_subagents_and_follow_the_cairn_grant() {
+        let run = serde_json::json!({
+            "isolated": true,
+            "snapshot": { "delegation": "delegated" },
+        });
+        let prompt = super::prompt(&run, true);
+
+        assert!(prompt.contains("You cannot use cairn_workspace.delegate_task"));
+        assert!(prompt.contains("You may use your coding agent's native subagents"));
+
+        let mut authorized = run;
+        authorized["snapshot"]["agent"] = serde_json::json!({ "access": { "delegation": true } });
+        let prompt = super::prompt(&authorized, true);
+        assert!(prompt.contains("This agent may delegate"));
+        assert!(!prompt.contains("You cannot use cairn_workspace.delegate_task"));
+        assert!(prompt.contains("You may use your coding agent's native subagents"));
+    }
+
+    #[test]
     fn native_chat_turns_and_resumed_instructions_use_the_confirmed_mode() {
         for provider in ["codex", "claude", "opencode"] {
             let run = serde_json::json!({
-                "id": "chat", "trigger": "chat", "isolated": true,
+                "id": "chat", "isolated": true,
                 "nativeMode": { "mode": "administrator" },
                 "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } }, "task": {} },
             });

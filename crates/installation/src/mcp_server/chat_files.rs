@@ -1,4 +1,4 @@
-//! Bounded file reads: installation access never opens caller-supplied host paths.
+//! Bounded attachment reads: installation access never opens caller-supplied host paths.
 use super::chat_tools::page;
 use crate::{
     conversation_lifecycle::require_active,
@@ -34,7 +34,6 @@ pub(super) async fn invoke(
         active_chat(db, &authorized_chat)?;
         Ok(())
     });
-    let artifact = name.contains("artifact");
     let listing = name.starts_with("list_");
     let input = args.clone();
     let check = authorize_chat.clone();
@@ -49,57 +48,29 @@ pub(super) async fn invoke(
             )?;
             let db = &Db(&transaction);
             check.authorize(db)?;
-            let chat = active_chat(db, &chat_id)?;
-            let run = text(&chat, "runId");
-            if artifact && !run.is_empty() {
-                db.require_run(run)?;
-            }
+            active_chat(db, &chat_id)?;
             let mut attachment_path = None;
             let result = if listing {
-                let mut values: Vec<_> = if artifact {
-                    db.artifacts(Some(run))?
-                        .into_iter()
-                        .map(serde_json::to_value)
-                        .collect::<std::result::Result<_, _>>()?
-                } else {
-                    db.attachments(&chat_id)?
-                        .into_iter()
-                        .map(serde_json::to_value)
-                        .collect::<std::result::Result<_, _>>()?
-                };
+                let mut values: Vec<_> = db
+                    .attachments(&chat_id)?
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<_, _>>()?;
                 values.sort_by(|a, b| {
                     a["createdAt"]
                         .as_i64()
                         .cmp(&b["createdAt"].as_i64())
                         .then_with(|| text(a, "id").cmp(text(b, "id")))
                 });
-                page(
-                    &values,
-                    &input,
-                    if artifact { "artifacts" } else { "attachments" },
-                )?
+                page(&values, &input, "attachments")?
             } else {
-                let id = text(
-                    &input,
-                    if artifact {
-                        "artifactId"
-                    } else {
-                        "attachmentId"
-                    },
-                );
-                if artifact {
-                    serde_json::to_value(required(
-                        db.artifact(run, id)?,
-                        "File not found in this chat",
-                    )?)?
-                } else {
-                    let upload = required(
-                        db.uploaded_attachment(&chat_id, id)?,
-                        "File not found in this chat",
-                    )?;
-                    attachment_path = Some(upload.path(&data_dir));
-                    serde_json::to_value(upload.metadata)?
-                }
+                let id = text(&input, "attachmentId");
+                let upload = required(
+                    db.uploaded_attachment(&chat_id, id)?,
+                    "File not found in this chat",
+                )?;
+                attachment_path = Some(upload.path(&data_dir));
+                serde_json::to_value(upload.metadata)?
             };
             transaction.commit()?;
             Ok((result, attachment_path))
@@ -109,30 +80,8 @@ pub(super) async fn invoke(
         authorize_chat.recheck().await?;
         return Ok(record);
     }
-    if name == "set_chat_artifact_visibility" {
-        return crate::artifacts::sharing::set_live(
-            s,
-            text(&record, "runId"),
-            text(&args, "artifactId"),
-            text(&args, "visibility"),
-            authorize_chat,
-        )
-        .await;
-    }
 
-    let id = text(
-        &args,
-        if artifact {
-            "artifactId"
-        } else {
-            "attachmentId"
-        },
-    );
-    let path = if artifact {
-        s.config.data_dir.join("artifacts").join(id)
-    } else {
-        attachment_path.ok_or_else(|| Error::internal("Missing attachment file path"))?
-    };
+    let path = attachment_path.ok_or_else(|| Error::internal("Missing attachment file path"))?;
     let mut file = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

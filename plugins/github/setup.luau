@@ -152,8 +152,8 @@ return {
                         label = "Rules watch",
                         value = if type(settings.watchRepositories) == "table" and #settings.watchRepositories > 0
                             then #settings.watchRepositories .. (if #settings.watchRepositories == 1 then " repository" else " repositories")
-                                -- Only the first 40 are polled: say so rather than stay silent.
-                                .. (if #settings.watchRepositories > 40 then " (the first 40 polled)" else "")
+                                -- Keep the configured source limit visible.
+                                .. (if #settings.watchRepositories > 40 then " (the first 40 receive webhooks)" else "")
                                 .. (if settings.watchNotifications then " and notifications" else "")
                             elseif settings.watchNotifications then "Notifications"
                             else "Nothing yet",

@@ -114,7 +114,6 @@ impl Owner {
     ) -> (StatusCode, Value) {
         if path == HEARTBEAT {
             let fields = body.as_object_mut().unwrap();
-            fields.entry("nodeProtocol").or_insert(json!(2));
             fields.entry("runtimeId").or_insert(json!("development"));
         }
         let mut request = self
@@ -300,10 +299,12 @@ fn capabilities(kvm: bool, cpu: u32, memory: u32, disk: u32) -> Value {
     json!({
         "os": "linux",
         "arch": "x86_64",
+        "backend": "firecracker",
         "kvm": kvm,
         "cpu": cpu,
         "memoryMiB": memory,
         "diskMiB": disk,
+        "diskTotalMiB": disk,
     })
 }
 
@@ -311,7 +312,6 @@ fn enrollment(invitation: &Value, name: &str, capabilities: &Value) -> Value {
     json!({
         "code": invitation["code"],
         "name": name,
-        "protocol": 1,
         "capabilities": capabilities,
         "runtimeId": "development",
     })
@@ -337,14 +337,13 @@ fn schedulable_node(id: &str, limits: &Value) -> Value {
 
 /// A run owned by `agent`, as seen by placement.
 fn agent_run(run: &str, agent: &str) -> Value {
-    json!({ "id": run, "snapshot": { "agent": { "id": agent, "provider": "codex" } } })
+    json!({ "chatId": run, "snapshot": { "agent": { "id": agent, "provider": "codex" } } })
 }
 
 /// A persisted run record in `status`.
 fn run_record(run: &str, status: RunStatus) -> Value {
     json!({
-        "id": run,
-        "taskId": "fixture",
+        "chatId": run,
         "createdAt": 0,
         "status": status,
         "nativeProvenanceUnknown": true,
@@ -522,17 +521,15 @@ async fn component_version_mismatches_are_explicitly_rejected() {
     node["slots"] = 2.into();
     node["accepting"] = true.into();
     let valid = json!({
-        "runtimeId": "development", "nodeProtocol": 2, "executionReady": true,
+        "runtimeId": "development", "executionReady": true,
         "sharedResources": true, "dataRoot": owner.service.config.data_dir,
         "budget": { "slots": 2, "limits": node["limits"] },
     });
     owner.put_node_fixture(node).await;
     owner.grant_nodes(MAIN_AGENT_ID, json!([node_id])).await;
     for request in [
-        json!({ "runtimeId": "other-version", "nodeProtocol": 2 }),
-        json!({ "runtimeId": "development", "nodeProtocol": 3 }),
-        json!({ "runtimeId": "development", "nodeProtocol": null, "executionReady": false }),
-        json!({ "runtimeId": "other-version", "nodeProtocol": 2, "capabilities": { "backend": "firecracker" } }),
+        json!({ "runtimeId": "other-version" }),
+        json!({ "runtimeId": "other-version", "capabilities": { "backend": "firecracker" } }),
     ] {
         assert_eq!(
             owner
@@ -545,30 +542,12 @@ async fn component_version_mismatches_are_explicitly_rejected() {
             owner.stored("nodes", node_id).await.unwrap()["executionReady"],
             true
         );
-        let (run_id, reservation, attempt) = (id(), id(), id());
+        let (run_id, attempt) = (id(), id());
         let mut run = run_record(&run_id, RunStatus::Queued);
-        run["taskId"] = run_id.clone().into();
         run["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } });
         run["isolated"] = true.into();
         run["resources"] = limits(1, 512, 1024);
-        run["placementTransition"] = true.into();
         owner.add_run_fixture(&run).await;
-        placement::reserve(&owner.service, &run, &reservation)
-            .await
-            .unwrap();
-        run["placementTransition"] = false.into();
-        run["moveReservation"] = reservation.clone().into();
-        owner
-            .service
-            .store
-            .update_run_boundary_fixture(
-                &run_id,
-                json!({
-                    "placementTransition": false, "moveReservation": reservation,
-                }),
-            )
-            .await
-            .unwrap();
         let (status, error) = owner
             .call("POST", HEARTBEAT, request, identity["token"].as_str())
             .await;
@@ -581,13 +560,8 @@ async fn component_version_mismatches_are_explicitly_rejected() {
         let error = placement::reserve(&owner.service, &run, &attempt)
             .await
             .unwrap_err();
-        assert!(error.message.contains("not ready"), "{error:?}");
-        assert_eq!(
-            owner.stored("node-attempts", &reservation).await.unwrap()["released"],
-            false
-        );
+        assert!(placement::is_no_capacity(&error), "{error:?}");
         assert!(owner.stored("node-attempts", &attempt).await.is_none());
-        assert_eq!(owner.run(&run_id).await["moveReservation"], reservation);
         assert_eq!(
             owner
                 .call("POST", HEARTBEAT, valid.clone(), identity["token"].as_str())
@@ -706,7 +680,7 @@ async fn direct_node_channel_accepts_private_proxy_hosts_and_keeps_credentials_r
             let mut request = client
                 .post(format!("{base}{HEARTBEAT}"))
                 .header("host", host)
-                .json(&json!({ "runtimeId": "development", "nodeProtocol": 2 }));
+                .json(&json!({ "runtimeId": "development" }));
             if let Some(credential) = credential {
                 request = request.bearer_auth(credential);
             }
@@ -1028,19 +1002,16 @@ async fn a_conversation_cannot_use_the_local_runner_without_node_permission() {
         .await
         .unwrap();
     let detail = owner.service.chat_detail(chat_id).await.unwrap();
-    assert!(detail["runId"].is_null(), "{detail}");
+    assert!(detail["execution"].is_null(), "{detail}");
     assert_eq!(detail["messages"], json!([]), "{detail}");
     let run = owner
         .service
-        .snapshot(
-            json!({
-                "id": id(),
-                "name": "Restricted node conversation",
-                "prompt": "Do nothing",
-                "agentId": MAIN_AGENT_ID,
-            }),
-            "chat",
-        )
+        .snapshot(json!({
+            "id": id(),
+            "name": "Restricted node conversation",
+            "prompt": "Do nothing",
+            "agentId": MAIN_AGENT_ID,
+        }))
         .await
         .unwrap();
     let error = placement::check(&owner.service, &run).await.unwrap_err();
@@ -1139,7 +1110,6 @@ async fn a_node_keeps_the_execution_backend_it_enrolled_with() {
     let vm = capabilities(true, 8, 16384, 65536);
     let mut native = capabilities(false, 8, 16384, 65536);
     native["backend"] = "native".into();
-    native["ublk"] = true.into();
 
     let identity = owner.enroll("Workstation", &vm).await;
     let token = identity["token"].as_str().unwrap();
@@ -1297,7 +1267,6 @@ async fn workspace_seed_omits_projects_only_for_an_explicit_vm_resume() {
     ] {
         let (run, attempt) = (id(), id());
         let mut record = run_record(&run, RunStatus::Running);
-        record["taskId"] = run.clone().into();
         record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
         owner.add_run_fixture(&record).await;
         owner
@@ -1394,7 +1363,7 @@ async fn assert_native_project_archive_handshake(workspace_directory: &str) {
     owner
         .put_node_fixture(json!({
             "id": node, "revoked": false, "accepting": true,
-            "capabilities": { "backend": "native", "nativeModeProtocol": 1 }, "nativeEnabled": true,
+            "capabilities": { "backend": "native" }, "nativeEnabled": true,
             "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
             "nativeAccounts": [person],
         }))
@@ -1559,7 +1528,6 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     for _ in 0..2 {
         let (run, attempt) = (id(), id());
         let mut record = run_record(&run, RunStatus::Running);
-        record["taskId"] = run.clone().into();
         record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
         owner.add_run_fixture(&record).await;
         owner
@@ -1639,7 +1607,10 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     }));
     let (manager_url, manager) = common::serve_locally(app).await;
     let controller = Router::new()
-        .route("/health", axum::routing::get(async || Json(json!({}))))
+        .route(
+            "/health",
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
+        )
         .route(
             "/runs/{id}/lease",
             axum::routing::post(async || Json(json!({}))),
@@ -1754,7 +1725,10 @@ async fn prepared_node_disks_preserve_the_local_owner() {
     // The controller consumes the prepared plan through its existing start
     // contract; this fixture returns the disk configuration it would mount.
     let controller = Router::new()
-        .route("/health", axum::routing::get(async || Json(json!({}))))
+        .route(
+            "/health",
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
+        )
         .route(
             "/runs/{id}/lease",
             axum::routing::post(async || Json(json!({}))),
@@ -2284,11 +2258,7 @@ async fn explicit_resource_requests_are_rejected_before_moving() {
         .await
         .unwrap_err();
     assert_eq!(error.status, 400);
-    assert!(
-        error
-            .message
-            .contains("resource requests are no longer supported")
-    );
+    assert!(error.message.contains("resource overrides"));
 }
 
 #[tokio::test]
@@ -2596,6 +2566,82 @@ async fn mcp_through(
 }
 
 #[tokio::test]
+async fn remote_plan_rechecks_the_wait_result_at_publication() {
+    let owner = Owner::new().await;
+    let (node, attempt, run, target, token) = (id(), id(), id(), id(), auth::token());
+    owner.register_node(&node, &token).await;
+    let agent = json!({
+        "id": MAIN_AGENT_ID, "provider": "codex",
+        "access": { "nodes": [node], "delegation": true },
+    });
+    owner.put("agents", agent.clone()).await;
+    owner
+        .save_conversation_boundary(json!({
+            "id": target, "title": "Target", "requestedBy": { "chatId": run },
+        }))
+        .await;
+    owner
+        .add_run_fixture(&run_record(&target, RunStatus::Failed))
+        .await;
+    let mut record = run_record(&run, RunStatus::Running);
+    record["snapshot"] = json!({ "agent": agent });
+    record["chatExecution"] = json!({ "messageId": "wake", "text": "Resume the wait" });
+    record["waitInputId"] = "wake".into();
+    owner.add_run_fixture(&record).await;
+    owner
+        .put_attempt_fixture(
+            json!({ "id": attempt, "runId": run, "nodeId": node, "released": false }),
+        )
+        .await;
+    owner
+        .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
+        .await;
+
+    let observation = json!({
+        "type": "task_finished", "state": "completed", "chatId": target, "status": "failed",
+        "error": "Private result from the prior run",
+    });
+    let saved = observation.clone();
+    let run_id = run.clone();
+    owner
+        .service
+        .store
+        .transaction(move |db| {
+            db.event(
+                &run_id,
+                &cairn_contracts::EventKind::ChatWakeup,
+                "",
+                Some(&json!({
+                    "id": "wake", "reason": "Wait", "seconds": 1, "createdAt": 1, "wakeAt": 1001,
+                    "condition": { "type": "task_finished", "chatId": saved["chatId"] },
+                    "observation": saved,
+                })),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let plans = owner.service.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(plans.join(format!("{attempt}.json")), json!({
+        "runId": run,
+        "chat": { "execution": { "text": format!("Resume the wait. Observed condition data: {observation}") } },
+        "waitInputAuthorization": { "wakeupId": "wake", "digest": auth::hex_digest(&observation.to_string()) },
+    }).to_string()).unwrap();
+
+    let path = format!("/internal/node-workspace/{attempt}/plan");
+    let (status, authorized) = owner.call("POST", &path, json!({}), Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{authorized}");
+    assert!(text(&authorized["plan"]["chat"]["execution"], "text").contains("Private result"));
+    owner.grant_nodes(MAIN_AGENT_ID, json!([node])).await;
+    let (status, denied) = owner.call("POST", &path, json!({}), Some(&token)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert!(!denied.to_string().contains("Private result"));
+    assert!(authorized["plan"].get("waitInputAuthorization").is_none());
+}
+
+#[tokio::test]
 async fn remote_inbox_preserves_empty_invalid_and_oversized_change_detection() {
     let owner = Owner::new().await;
     let (node, attempt, run, token) = (id(), id(), id(), auth::token());
@@ -2665,7 +2711,6 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     let snapshot = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex", "access": { "nodes": [node] } } });
     let mut record = run_record(&run, RunStatus::Running);
     record["snapshot"] = snapshot.clone();
-    record["taskId"] = id().into();
     common::run_fixture::add_conversation_run_fixture(&owner.service.store, &mut record).await;
     owner
         .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
@@ -2733,7 +2778,6 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     }
     // Another run in progress on the same installation.
     let mut other_run = run_record(&id(), RunStatus::Running);
-    other_run["taskId"] = id().into();
     other_run["snapshot"] = snapshot;
     common::run_fixture::add_conversation_run_fixture(&owner.service.store, &mut other_run).await;
     let other = owner
@@ -2830,11 +2874,11 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
-            "mode": "on-demand",
-            "dirtyBytes": 114688,
-            "dirtySince": 1,
+            "mode": "vm-image",
+            "availability": "available",
             "localBytes": 114688,
-            "activeLocalBytes": 114688,
+            "paused": false,
+            "waitingFor": null,
         }))
     });
     let (runner_url, server) = common::serve_locally(runner).await;
@@ -2842,7 +2886,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let run = id();
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "dirtyBytes": 0 });
+    record["storage"] = json!({ "mode": "vm-image", "localBytes": 0 });
     record["backup"] =
         json!({ "status": "ready", "requestedRevision": 1, "acknowledgedRevision": 1 });
     owner.add_run_fixture(&record).await;
@@ -2853,7 +2897,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     common::eventually(
         Duration::from_secs(8),
         Duration::from_millis(50),
-        async || (owner.run(&run).await["storage"]["dirtyBytes"] == 114688).then_some(()),
+        async || (owner.run(&run).await["storage"]["localBytes"] == 114688).then_some(()),
     )
     .await;
     assert_eq!(owner.run(&run).await["status"], RunStatus::Succeeded);
@@ -2862,16 +2906,16 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 }
 
 #[tokio::test]
-async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
+async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     use cairn_installation::nodes::storage;
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
-            "mode": "on-demand",
-            "dirtyBytes": 0,
-            "dirtySince": null,
+            "mode": "vm-image",
+            "availability": "available",
             "localBytes": 4096,
-            "activeLocalBytes": 4096,
+            "paused": false,
+            "waitingFor": null,
         }))
     });
     let (runner_url, server) = common::serve_locally(runner).await;
@@ -2880,7 +2924,7 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
     let volume = format!("{run}:{LOCAL_NODE_ID}");
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "dirtyBytes": 1_048_576, "dirtySince": 1 });
+    record["storage"] = json!({ "mode": "vm-image", "localBytes": 1_048_576 });
     owner.add_run_fixture(&record).await;
     owner
         .put(
@@ -2892,8 +2936,7 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
     storage::refresh(&owner.service, &record).await.unwrap();
     let current = owner.run(&run).await;
     assert_eq!(current["status"], RunStatus::Succeeded);
-    assert_eq!(current["storage"]["dirtyBytes"], 0);
-    assert!(current["storage"]["dirtySince"].is_null());
+    assert_eq!(current["storage"]["localBytes"], 4096);
     let volume = owner.stored("node-volumes", &volume).await.unwrap();
     assert_eq!(volume["diskMiB"], 1);
 
@@ -2903,12 +2946,12 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
         .store
         .update_run_boundary_fixture(
             &run,
-            json!({ "nodeId": id(), "storage": { "dirtyBytes": 42 } }),
+            json!({ "nodeId": id(), "storage": { "localBytes": 42 } }),
         )
         .await
         .unwrap();
     storage::refresh(&owner.service, &record).await.unwrap();
-    assert_eq!(owner.run(&run).await["storage"]["dirtyBytes"], 42);
+    assert_eq!(owner.run(&run).await["storage"]["localBytes"], 42);
     server.abort();
 }
 
@@ -2984,64 +3027,6 @@ async fn an_unreachable_owner_is_fenced_only_after_its_last_lease_and_cannot_ren
         assert_eq!(status, StatusCode::OK);
         assert!(heartbeat["leases"].as_array().unwrap().is_empty());
     }
-}
-
-#[tokio::test]
-async fn abandoned_return_to_a_node_releases_only_the_unmaterialized_disk_reservation() {
-    let owner = Owner::new().await;
-    let (node, agent, run) = (id(), id(), id());
-    owner
-        .put_node_fixture(schedulable_node(&node, &limits(4, 8192, 65536)))
-        .await;
-    owner.grant_nodes(&agent, json!([node])).await;
-    owner
-        .add_run_fixture(&run_record(&run, RunStatus::Running))
-        .await;
-    let original = agent_run(&run, &agent);
-    let attempt = id();
-    placement::reserve(&owner.service, &original, &attempt)
-        .await
-        .unwrap();
-    placement::materialize(&owner.service, &attempt)
-        .await
-        .unwrap();
-    placement::release(&owner.service, &attempt).await.unwrap();
-    owner.set_checkpoint(&run, json!({ "nodeId": id() })).await;
-    let mut returning = original.clone();
-    returning["placementTransition"] = true.into();
-    let pending = id();
-    placement::reserve(&owner.service, &returning, &pending)
-        .await
-        .unwrap();
-    let other = agent_run(&id(), &agent);
-    let parallel = id();
-    placement::reserve(&owner.service, &other, &parallel)
-        .await
-        .expect("An S3 disk should not reserve its logical size on a node");
-    placement::release(&owner.service, &parallel).await.unwrap();
-    placement::release(&owner.service, &pending).await.unwrap();
-    placement::release(&owner.service, &pending).await.unwrap();
-    let replacement = id();
-    placement::reserve(&owner.service, &other, &replacement)
-        .await
-        .expect("Cancellation must return the unused destination space");
-    let thin = id();
-    placement::reserve(&owner.service, &agent_run(&id(), &agent), &thin)
-        .await
-        .expect("A retained S3 disk should consume only local cache headroom");
-    placement::release(&owner.service, &thin).await.unwrap();
-    placement::release(&owner.service, &replacement)
-        .await
-        .unwrap();
-    let restored = id();
-    placement::reserve(&owner.service, &returning, &restored)
-        .await
-        .unwrap();
-    placement::materialize(&owner.service, &restored)
-        .await
-        .unwrap();
-    placement::release(&owner.service, &restored).await.unwrap();
-    owner.set_checkpoint(&run, json!({ "nodeId": node })).await;
 }
 
 #[tokio::test]
@@ -3179,14 +3164,15 @@ async fn node_agent_grants_are_edited_from_the_node_without_narrowing_all_node_a
     assert_eq!(granted().await, vec![everywhere.clone()]);
     let path = format!("/api/nodes/{node}/agents");
     let (status, body) = owner
-        .send("PUT", &path, json!({ "agentIds": [explicit] }))
+        .send("PUT", &path, json!({ "agentIds": [explicit], "add": true }))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let mut expected = vec![explicit.clone(), everywhere.clone()];
     expected.sort();
     assert_eq!(granted().await, expected);
-    owner.send("PUT", &path, json!({ "agentIds": [] })).await;
-    assert_eq!(granted().await, vec![everywhere.clone()]);
+    let (status, _) = owner.send("PUT", &path, json!({ "agentIds": [] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(granted().await, expected);
     let agent = owner.stored("agents", &everywhere).await.unwrap();
     assert!(agent["access"]["nodes"].is_null());
 }
@@ -3221,13 +3207,13 @@ async fn agents_choose_nodes_and_legacy_resource_limits_are_not_exposed() {
 #[tokio::test]
 async fn node_alerts_reach_the_conversation_and_clients_without_repeating() {
     let owner = Owner::new().await;
-    let (run, chat) = (id(), id());
-    let mut record = run_record(&run, RunStatus::Running);
-    record["trigger"] = "chat".into();
-    owner.add_run_fixture(&record).await;
+    let chat = id();
+    let run = chat.clone();
     owner
-        .save_conversation_boundary(json!({ "id": chat, "runId": run, "title": "Fixture" }))
+        .save_conversation_boundary(json!({ "id": chat, "title": "Fixture" }))
         .await;
+    let record = run_record(&run, RunStatus::Running);
+    owner.add_run_fixture(&record).await;
     for _ in 0..2 {
         alerts::raise(
             &owner.service,
@@ -3265,9 +3251,6 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
     let runner = Router::new().fallback(move |request: Request<Body>| {
         let recorded = recorded.clone();
         async move {
-            if request.uri().path() == "/health" {
-                return Json(json!({ "diskRetirementProtocol":2 }));
-            }
             recorded
                 .lock()
                 .unwrap()
@@ -3312,14 +3295,13 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
                     "nodeId": LOCAL_NODE_ID,
                     "materialized": true,
                     "diskMiB": total,
-                    "activeDiskMiB": 1024,
                 }),
             )
             .await;
     }
     let stale_disks =
         async || find_by_id(&owner.get("/api/nodes").await.1, LOCAL_NODE_ID)["staleDisks"].clone();
-    assert_eq!(stale_disks().await, json!({ "count": 2, "diskMiB": 3072 }));
+    assert_eq!(stale_disks().await, json!({ "count": 1, "diskMiB": 1024 }));
     let (status, freed) = owner
         .send(
             "POST",
@@ -3328,14 +3310,14 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{freed}");
-    assert_eq!(freed, json!({ "freedMiB": 3072, "failed": 0 }));
+    assert_eq!(freed, json!({ "freedMiB": 1024, "failed": 0 }));
     let calls = calls.lock().unwrap().clone();
     assert!(
         calls.contains(&format!("/disks/{moved}/delete")),
         "{calls:?}"
     );
     assert!(
-        calls.contains(&format!("/disks/{current}/prune")),
+        !calls.contains(&format!("/disks/{current}/delete")),
         "{calls:?}"
     );
     assert_eq!(stale_disks().await, json!({ "count": 0, "diskMiB": 0 }));
@@ -3422,7 +3404,7 @@ async fn node_configuration_conflicts_are_atomic_and_heartbeats_keep_the_configu
         }
     );
     let observation = json!({
-        "nodeProtocol":2, "runtimeId":"development", "capabilities":saved.capabilities,
+        "runtimeId":"development", "capabilities":saved.capabilities,
         "pool":{"capacity":4,"retained_runs":[]}, "usage":{"memoryMiB":128,"diskMiB":128},
     });
     let (status, response) = owner
@@ -3454,7 +3436,7 @@ async fn incompatible_local_health_keeps_the_configuration_committed_while_its_w
             let health_seen = health_seen.clone();
             async move {
                 health_seen.notify_one();
-                Json(json!({ "runtimeId": "incompatible-controller", "nodeProtocol": 2 }))
+                Json(json!({ "runtimeId": "incompatible-controller" }))
             }
         }),
     );
@@ -3530,7 +3512,6 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
                     Json(json!({
                         "status": "ok",
                         "runtimeId": "development",
-                        "nodeProtocol": 2,
                         "capabilities": capabilities,
                         "sharedResources": true,
                         "budget": { "slots": 4, "limits": limits(4, 8192, 32768) },
@@ -3539,10 +3520,6 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
                     }))
                 }
             }),
-        )
-        .route(
-            "/storage-policy/probe",
-            axum::routing::post(|| async { StatusCode::OK }),
         )
         .route(
             "/storage-policy",
@@ -3577,7 +3554,7 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
         .await;
     let before = owner.service.get_node(LOCAL_NODE_ID).await.unwrap();
     let policy = Policy {
-        memory_cache_mi_b: 512,
+        reserve_mi_b: 4096,
         ..Policy::default()
     };
     let (status, error) = owner
@@ -3637,6 +3614,5 @@ async fn private_move_inherits_tags_for_omitted_or_null_and_clears_for_an_empty_
         let changed = owner.run(&run_id).await;
         assert_eq!(changed["requiredTags"], expected);
         assert_eq!(changed["environmentExpirationCause"], "node-change");
-        assert!(changed["moveRequest"].is_null());
     }
 }

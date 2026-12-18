@@ -17,15 +17,13 @@ impl Jobs {
     }
 
     pub(crate) fn revoke_run(&self, id: &str) {
-        self.revoke(|job| {
-            job.run_id == id || job.requester.as_ref().is_some_and(|p| p.run_id == id)
-        });
+        self.revoke(|job| job.run_id == id || job.requesters.iter().any(|p| p.run_id == id));
     }
 
     pub(crate) fn revoke_chat(&self, id: &str) {
         self.revoke(|job| {
             job.chat.as_ref().is_some_and(|c| c.id == id)
-                || job.requester.as_ref().is_some_and(|p| p.chat.id == id)
+                || job.requesters.iter().any(|p| p.chat.id == id)
         });
     }
 
@@ -111,7 +109,25 @@ impl Profile {
     }
 }
 
+// A descendant may start fresh work while an ancestor remains stopped.
+// Only cancellation of a different turn or a new stop revokes that work.
+#[derive(PartialEq)]
+struct CancelledTurn {
+    message: Value,
+    requested_at: Value,
+}
+
+fn cancelled_turn(run: &Value) -> Option<CancelledTurn> {
+    (!run["cancelRequestedAt"].is_null() || run["status"] == RunStatus::Cancelled).then(|| {
+        CancelledTurn {
+            message: crate::waits::execution_id(run).clone(),
+            requested_at: run["cancelRequestedAt"].clone(),
+        }
+    })
+}
+
 struct Requester {
+    prior_stop: Option<CancelledTurn>,
     chat: Conversation,
     run_id: String,
     profile: Profile,
@@ -122,7 +138,7 @@ pub(crate) struct Accepted {
     agent: Value,
     profile: Profile,
     chat: Option<Conversation>,
-    requester: Option<Requester>,
+    requesters: Vec<Requester>,
     native: Vec<(&'static str, Value)>,
     stop: CancellationToken,
 }
@@ -136,49 +152,48 @@ impl Accepted {
         &self.profile.id
     }
 
-    pub(crate) fn requester_profile(&self) -> Option<(String, String)> {
-        self.requester.as_ref().map(|requester| {
-            (
-                requester.profile.id.clone(),
-                requester.profile.revision.clone(),
-            )
-        })
+    pub(crate) fn requester_profiles(&self) -> Vec<(String, String)> {
+        self.requesters
+            .iter()
+            .map(|requester| {
+                (
+                    requester.profile.id.clone(),
+                    requester.profile.revision.clone(),
+                )
+            })
+            .collect()
     }
 
     pub(crate) async fn capture(s: &Service, bearer: &str) -> Result<Arc<Self>> {
         let bearer = bearer.to_owned();
+        // Register on the writer before a concurrent stop can commit and
+        // signal its jobs. The remote proof is still checked outside the lock.
+        let jobs = s.accepted_jobs.clone();
         let job = s
             .store
-            .read(move |db| {
+            .transaction(move |db| {
                 // Capture only from a currently valid request, before its bearer expires.
                 let run = crate::installation_mcp::authorize_in(db, &bearer)?;
-                let run_id = text(&run, "id").to_owned();
-                let chat = db.conversation_for_run(&run_id)?;
-                let requester = chat
-                    .as_ref()
-                    .and_then(|c| c.requested_by.as_ref())
-                    .map(|lineage| {
-                        let parent = required(
-                            db.conversation(&lineage.chat_id)?,
-                            "Requesting conversation removed",
-                        )?;
-                        if parent.lifecycle != ConversationLifecycle::Active {
-                            return Err(revoked());
-                        }
-                        let profile = Profile::capture(db, &parent.agent_id)?;
+                let run_id = text(&run, "chatId").to_owned();
+                let chat = db.conversation(&run_id)?;
+                let requesters = crate::delegation::tree::ancestors(db, &run_id)?
+                    .into_iter()
+                    .map(|parent| {
+                        let run = required(db.run(&parent.id)?, "Requesting run removed")?;
                         Ok(Requester {
+                            prior_stop: cancelled_turn(&run),
+                            profile: Profile::capture(db, &parent.agent_id)?,
+                            run_id: parent.id.clone(),
                             chat: parent,
-                            profile,
-                            run_id: lineage.run_id.clone(),
                         })
                     })
-                    .transpose()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let agent = run["snapshot"]["agent"].clone();
                 let profile = Profile::capture(db, text(&agent, "id"))?;
                 let native = [
                     "nativePrincipals",
                     "nativeAuthorityNodes",
-                    "nativeParentRunId",
+                    "nativeParentChatId",
                     "nativeParentAccess",
                     "nativeProvenanceUnknown",
                     "nativePluginGrants",
@@ -186,18 +201,19 @@ impl Accepted {
                 .into_iter()
                 .map(|field| (field, run[field].clone()))
                 .collect();
-                Ok(Arc::new(Self {
+                let job = Arc::new(Self {
                     run_id,
                     agent,
                     profile,
                     chat,
-                    requester,
+                    requesters,
                     native,
                     stop: CancellationToken::new(),
-                }))
+                });
+                jobs.register(&job);
+                Ok(job)
             })
             .await?;
-        s.accepted_jobs.register(&job);
         job.recheck(s).await?;
         Ok(job)
     }
@@ -248,7 +264,8 @@ impl Accepted {
                 return Err(revoked());
             }
         }
-        if let Some(parent) = &self.requester {
+        crate::delegation::authorize_run(db, &run)?;
+        for parent in &self.requesters {
             let parent_chat = required(
                 db.conversation(&parent.chat.id)?,
                 "Requesting conversation removed",
@@ -256,27 +273,14 @@ impl Accepted {
             let parent_run = required(db.run(&parent.run_id)?, "Requesting run removed")?;
             if parent_chat.lifecycle != ConversationLifecycle::Active
                 || parent_chat.created_at != parent.chat.created_at
+                || parent_chat.requested_by != parent.chat.requested_by
                 || parent_chat.agent_id != parent.profile.id
-                || !parent_run["cancelRequestedAt"].is_null()
-                || parent_run["status"] == RunStatus::Cancelled
+                || cancelled_turn(&parent_run)
+                    .is_some_and(|stop| Some(&stop) != parent.prior_stop.as_ref())
             {
                 return Err(revoked());
             }
             parent.profile.authorize(db)?;
-            let requester = required(
-                db.agent_snapshot(&parent.profile.id)?,
-                "Requesting agent removed",
-            )?;
-            if crate::service::policy(&requester)["delegation"] != true
-                || !crate::service::covers(&requester, &current)
-                || !crate::plugins::grants::contribution_ceiling_in(
-                    db,
-                    &parent.profile.id,
-                    &self.profile.id,
-                )?
-            {
-                return Err(revoked());
-            }
         }
         Ok(())
     }
@@ -284,16 +288,18 @@ impl Accepted {
     pub(crate) async fn recheck(self: &Arc<Self>, s: &Service) -> Result<()> {
         let proof = self.clone();
         s.store.read(move |db| proof.authorize(db)).await?;
-        if let Some(parent) = &self.requester {
+        let mut child = &self.profile.id;
+        for parent in &self.requesters {
             let proof = self.clone();
             let authority = Authority::default().with_guard(move |db| proof.authorize(db));
             let coverage = crate::plugins::grants::check_coverage_authorized(
                 s,
                 &parent.profile.id,
-                &self.profile.id,
+                child,
                 Some(authority),
             )
             .await?;
+            child = &parent.profile.id;
             let proof = self.clone();
             s.store
                 .read(move |db| {
@@ -389,15 +395,15 @@ mod tests {
     async fn complete(f: &Fixture, run: &Value) {
         f.s.store
             .change_run(
-                text(run, "id"),
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                text(run, "chatId"),
+                crate::runs::RunChanges::status(RunStatus::Succeeded),
             )
             .await
             .unwrap();
-        f.s.mcps.revoke_run(&f.s, text(run, "id")).await.unwrap();
+        f.s.mcps
+            .revoke_run(&f.s, text(run, "chatId"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -454,10 +460,10 @@ mod tests {
     #[tokio::test]
     async fn explicit_stop_revokes_completed_jobs_even_if_the_chat_resumes() {
         let (f, _, run, job) = accepted().await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let chat =
             f.s.store
-                .read(move |db| db.conversation_for_run(&run_id))
+                .read(move |db| db.conversation(&run_id))
                 .await
                 .unwrap()
                 .unwrap();
@@ -474,18 +480,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_prior_requester_stop_does_not_revoke_a_freshly_accepted_job() {
+        let (f, bearer) = Fixture::delegated_manager().await;
+        f.s.worker
+            .stop_chat_live(&f.s, &f.run, Authorization::default())
+            .await
+            .unwrap();
+        let run = crate::installation_mcp::authorize(&f.s, &bearer)
+            .await
+            .unwrap();
+        let child = text(&run, "chatId").to_owned();
+        let root = f.run.clone();
+        // Model a resumed middle task with a fresh child under a stopped root.
+        f.s.store
+            .transaction(move |db| {
+                let middle = db.lineage(&child)?.unwrap().chat_id;
+                db.save_lineage(
+                    &middle,
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: root,
+                        request_id: None,
+                    }),
+                )
+            })
+            .await
+            .unwrap();
+        crate::installation_mcp::authorize(&f.s, &bearer)
+            .await
+            .unwrap();
+        let job = Accepted::capture(&f.s, &bearer).await.unwrap();
+        complete(&f, &run).await;
+        job.recheck(&f.s).await.unwrap();
+
+        f.s.worker
+            .stop_chat_live(&f.s, &f.run, Authorization::default())
+            .await
+            .unwrap();
+        assert_eq!(job.recheck(&f.s).await.unwrap_err().status, 403);
+        f.s.shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn requester_deletion_revokes_without_an_own_agent_fallback() {
         let (f, _, run, job) = accepted().await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let chat =
             f.s.store
-                .read(move |db| db.conversation_for_run(&run_id))
+                .read(move |db| db.conversation(&run_id))
                 .await
                 .unwrap()
                 .unwrap();
         complete(&f, &run).await;
         let requester = chat.requested_by.unwrap();
-        f.s.chat_trash_live(&requester.chat_id, true, Authorization::default())
+        f.s.chat_delete_live(&requester.chat_id, true, Authorization::default())
             .await
             .unwrap();
         assert_eq!(job.recheck().await.unwrap_err().status, 403);
@@ -672,14 +719,14 @@ mod tests {
                     f.remove_for(text(&caller["snapshot"]["agent"], "id")).await;
                 }
                 "delete" => {
-                    let run_id = text(&caller, "id").to_owned();
+                    let run_id = text(&caller, "chatId").to_owned();
                     let chat =
                         f.s.store
-                            .read(move |db| db.conversation_for_run(&run_id))
+                            .read(move |db| db.conversation(&run_id))
                             .await
                             .unwrap()
                             .unwrap();
-                    f.s.chat_trash_live(
+                    f.s.chat_delete_live(
                         &chat.requested_by.unwrap().chat_id,
                         true,
                         Authorization::default(),

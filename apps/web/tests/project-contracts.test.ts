@@ -2,20 +2,19 @@ import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
 import { createProject } from '../../../packages/contracts/generated/createProject'
-import createSchema from '../../../packages/contracts/generated/CreateProjectInput.json'
 import { deleteProject } from '../../../packages/contracts/generated/deleteProject'
 import { getProject } from '../../../packages/contracts/generated/getProject'
 import { listProjects } from '../../../packages/contracts/generated/listProjects'
 import wire from '../../../packages/contracts/generated/project-wire.json'
-import projectSchema from '../../../packages/contracts/generated/Project.json'
 import { replaceProject } from '../../../packages/contracts/generated/replaceProject'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/project-contracts.json'
 
 it('qualifies the generated project settings defaults, source metadata and wire shape', () => {
   const ajv = new Ajv({ useDefaults: true, strict: false })
   addFormats(ajv)
-  const create = ajv.compile(createSchema)
-  const project = ajv.compile(projectSchema)
+  const create = ajv.compile(contractSchema('CreateProjectInput'))
+  const project = ajv.compile(contractSchema('Project'))
   for (const [index, input] of corpus.creates.entries()) {
     const value = structuredClone(input)
     expect(create(value), JSON.stringify(create.errors)).toBe(true)

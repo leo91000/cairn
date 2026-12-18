@@ -9,7 +9,7 @@ use common::ProjectFixture;
 
 use cairn_installation::{
     chats::wait_for,
-    config::{MAIN_AGENT_ID, id},
+    config::{MAIN_AGENT_ID, id, now},
     delegation, project_workspaces,
     service::Service,
     validation::text,
@@ -31,6 +31,23 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn resumed_observation(&self, run: &str) -> Value {
+        let run = run.to_owned();
+        self.s
+            .store
+            .read(move |db| {
+                let observation: String = db.0.query_row(
+                    "SELECT json_extract(payload,'$.observation') FROM events
+                 WHERE chat_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+                    [run],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str(&observation)?)
+            })
+            .await
+            .unwrap()
+    }
+
     async fn new(delegation: bool) -> Self {
         Self::with_runner(delegation, "http://unused-runner:4311".into()).await
     }
@@ -60,16 +77,13 @@ impl Fixture {
     async fn running(&self, chat: &str) -> Turn {
         self.s.chat_tick(&HashSet::new()).await.unwrap();
         let detail = self.s.chat_detail(chat).await.unwrap();
-        let run = detail["run"].clone();
-        let run_id = text(&run, "id").to_owned();
+        let run = detail["execution"].clone();
+        let run_id = text(&run, "chatId").to_owned();
         self.s
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -445,7 +459,6 @@ async fn a_delegated_conversation_remembers_its_requester_and_runs_on_the_chosen
 
     let detail = f.s.chat_detail(&child).await.unwrap();
     assert_eq!(detail["requestedBy"]["chatId"], turn.chat.as_str());
-    assert_eq!(detail["requestedBy"]["runId"], turn.run.as_str());
     assert_eq!(detail["requestedBy"]["requestId"], request.as_str());
     let requester = f.s.chat_detail(&turn.chat).await.unwrap();
     assert_eq!(detail["requester"]["chatId"], turn.chat.as_str());
@@ -463,17 +476,508 @@ async fn a_delegated_conversation_remembers_its_requester_and_runs_on_the_chosen
         "The task is the delegated conversation's first message"
     );
 
-    // Delegated conversations report back; they cannot delegate further.
     assert!(
-        !f.tools(&delegated_turn)
+        f.tools(&delegated_turn)
             .await
             .contains(&"delegate_task".to_owned())
     );
+    assert!(
+        f.wait_conditions(&delegated_turn)
+            .await
+            .contains(&"task_finished".to_owned())
+    );
     let nested = f
-        .delegate(&delegated_turn, json!({ "task": "Delegate again" }))
+        .delegate(
+            &delegated_turn,
+            json!({ "task": "Check the queue ordering" }),
+        )
+        .await
+        .unwrap();
+    let nested_id = text(&nested, "chatId");
+    let detail = f.s.chat_detail(nested_id).await.unwrap();
+    assert_eq!(detail["requester"]["chatId"], child);
+    let query = json!({ "chatId": nested_id });
+    assert_eq!(
+        delegation::status(&f.s, &turn.token, &query)
+            .await
+            .unwrap_err()
+            .status,
+        404
+    );
+    assert!(
+        delegation::status(&f.s, &delegated_turn.token, &query)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn the_root_budget_is_shared_across_levels_and_a_parked_parent_yields_its_slot() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    for invalid in [0, 33] {
+        assert_eq!(
+            f.delegate(
+                &root,
+                json!({"task":"Review", "maxConcurrentTasks":invalid})
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+    }
+    let input = json!({"task":"Review", "maxConcurrentTasks":2, "requestId":id()});
+    let child = f.delegate(&root, input.clone()).await.unwrap();
+    let first = f.running(text(&child, "chatId")).await;
+    assert_eq!(
+        f.delegate(&first, json!({"task":"Nested", "maxConcurrentTasks":3}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        f.delegate(&root, json!({"task":"New", "maxConcurrentTasks":3}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    let nested = f
+        .delegate(&first, json!({"task":"Check the schema"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.delegate(&root, input).await.unwrap()["chatId"],
+        first.chat
+    );
+    assert_eq!(
+        f.delegate(&root, json!({"task":"Another branch"}))
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
+    f.s.store
+        .change_run(
+            &first.run,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Waiting),
+        )
+        .await
+        .unwrap();
+    let sibling = f
+        .delegate(&root, json!({"task":"Another branch"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.delegate(&root, json!({"task":"Over the limit"}))
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
+    delegation::cancel(&f.s, &root.token, &json!({"chatId":first.chat}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.s.chat_detail(text(&nested, "chatId")).await.unwrap()["paused"],
+        true
+    );
+    assert_eq!(
+        f.s.chat_detail(text(&sibling, "chatId")).await.unwrap()["paused"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_branch_cancels_a_queued_grandchild_even_with_followups_paused() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let child = f.delegate(&root, json!({"task": "Review"})).await.unwrap();
+    let first = f.running(text(&child, "chatId")).await;
+    let task = f.delegate(&first, json!({"task": "Audit"})).await.unwrap();
+    let leaf = text(&task, "chatId");
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    f.s.chat_pause(leaf, true).await.unwrap();
+    assert_eq!(f.s.store.run(leaf).await.unwrap()["status"], "queued");
+
+    delegation::cancel(&f.s, &root.token, &json!({"chatId": first.chat}))
+        .await
+        .unwrap();
+    assert_eq!(f.s.store.run(leaf).await.unwrap()["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn stopping_a_branch_prevents_a_terminal_grandchild_from_resuming_after_a_move() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let child = f.delegate(&root, json!({"task": "Review"})).await.unwrap();
+    let first = f.running(text(&child, "chatId")).await;
+    let task = f.delegate(&first, json!({"task": "Audit"})).await.unwrap();
+    let leaf = f.running(text(&task, "chatId")).await;
+    let environment = f.s.store.run(&leaf.run).await.unwrap();
+    f.s.store
+        .change_run(
+            &leaf.run,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Cancelled),
+        )
+        .await
+        .unwrap();
+    let run = leaf.run.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.put(
+                "environment-expirations",
+                &json!({
+                    "id": run, "runId": run, "expiredAt": now(),
+                    "cause": "node-change", "continueTurn": true, "cancelled": false,
+                    "environment": environment,
+                }),
+            )
+        })
+        .await
+        .unwrap();
+
+    delegation::cancel(&f.s, &root.token, &json!({"chatId": first.chat}))
+        .await
+        .unwrap();
+    f.s.detach_stopped_environments().await.unwrap();
+    assert_eq!(
+        f.s.store.run(&leaf.run).await.unwrap()["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_completed_root_requires_confirmation_for_its_pending_grandchild() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let child = f.delegate(&root, json!({"task": "Review"})).await.unwrap();
+    let first = f.running(text(&child, "chatId")).await;
+    let task = f.delegate(&first, json!({"task": "Audit"})).await.unwrap();
+    let leaf = text(&task, "chatId");
+    f.finish(&first).await;
+    f.finish(&root).await;
+
+    assert_eq!(
+        f.s.chat_delete(&root.chat, false).await.unwrap_err().status,
+        409
+    );
+    assert_eq!(f.s.chat_detail(leaf).await.unwrap()["paused"], false);
+    f.s.chat_delete(&root.chat, true).await.unwrap();
+    assert_eq!(f.s.chat_detail(leaf).await.unwrap()["paused"], true);
+}
+
+#[tokio::test]
+async fn a_parked_wait_recovering_after_restart_yields_the_only_slot() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let first = f
+        .delegate(&root, json!({"task": "Review", "maxConcurrentTasks": 1}))
+        .await
+        .unwrap();
+    let child = f.running(text(&first, "chatId")).await;
+    f.s.store
+        .change_run(
+            &child.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Waiting),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let status = delegation::status(&f.s, &root.token, &json!({"chatId": child.chat}))
+        .await
+        .unwrap();
+    assert_eq!(status["tasks"][0]["finished"], false);
+    f.delegate(&root, json!({"task":"Review another job"}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn parked_ancestors_with_held_followups_yield_the_only_slot() {
+    verify_parked_parent(ParkedParent::Ready, true).await;
+}
+
+#[tokio::test]
+async fn a_completed_provider_yields_its_slot_during_cleanup_with_or_without_followups() {
+    for state in [
+        ParkedParent::Closing,
+        ParkedParent::Restarted,
+        ParkedParent::Fencing,
+    ] {
+        verify_parked_parent(state, false).await;
+        verify_parked_parent(state, true).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ParkedParent {
+    Ready,
+    Closing,
+    Restarted,
+    Fencing,
+}
+
+async fn verify_parked_parent(state: ParkedParent, follow_up: bool) {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let first = f
+        .delegate(&root, json!({"task": "Review", "maxConcurrentTasks": 1}))
+        .await
+        .unwrap();
+    let child = f.running(text(&first, "chatId")).await;
+    if follow_up {
+        f.s.chat_send(&child.chat, json!({"id": id(), "text": "Later"}))
+            .await
+            .unwrap();
+    }
+    let nested = f.delegate(&child, json!({"task":"Audit"})).await.unwrap();
+    wait_for::schedule(
+        &f.s,
+        &child.token,
+        &json!({
+            "conditions": [{"type":"task_finished", "chatId":nested["chatId"]}],
+            "reason":"Wait for the audit", "timeoutSeconds":3600,
+        }),
+    )
+    .await
+    .unwrap();
+    f.finish(&child).await;
+    let leaf = f.running(text(&nested, "chatId")).await;
+    let queued = matches!(state, ParkedParent::Restarted | ParkedParent::Fencing);
+    if matches!(state, ParkedParent::Fencing) {
+        f.s.store
+            .save_checkpoint_boundary(
+                &child.run,
+                json!({
+                    "launched": true, "completed": true, "settled": { "status": "succeeded" },
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    if !matches!(state, ParkedParent::Ready) {
+        f.s.store
+            .change_run(
+                &child.run,
+                cairn_installation::runs::RunChanges {
+                    status: queued.then_some(cairn_contracts::RunStatus::Queued),
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        f.s.store.run(&child.chat).await.unwrap()["status"],
+        if queued { "queued" } else { "succeeded" }
+    );
+    f.delegate(&leaf, json!({"task":"Check the schema"}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_answers_stay_held_after_branch_stop_or_requester_deletion() {
+    for delete in [false, true] {
+        let f = Fixture::new(true).await;
+        let root = f.conversation(MAIN_AGENT_ID).await;
+        let first = f.delegate(&root, json!({"task":"Review"})).await.unwrap();
+        let child = f.running(text(&first, "chatId")).await;
+        let nested = f.delegate(&child, json!({"task":"Audit"})).await.unwrap();
+        let leaf = f.running(text(&nested, "chatId")).await;
+        let question = "a".repeat(64);
+        f.s.question_receive(
+            &leaf.run,
+            json!({
+                "id": question, "blocking": false,
+                "fields": [{"id":"scope", "title":"Which scope?"}],
+            }),
+        )
+        .await
+        .unwrap();
+        f.finish(&leaf).await;
+        f.finish(&child).await;
+        f.s.question_answer(
+            &leaf.chat,
+            &question,
+            json!({
+                "id": id(), "answers": {"scope":{"selected": [], "comment": "Everything"}},
+            }),
+        )
+        .await
+        .unwrap();
+        if delete {
+            f.s.chat_delete(&root.chat, true).await.unwrap();
+        } else {
+            delegation::cancel(&f.s, &root.token, &json!({"chatId":child.chat}))
+                .await
+                .unwrap();
+        }
+        f.s.chat_tick(&HashSet::new()).await.unwrap();
+        assert_eq!(
+            f.s.store.run(&leaf.run).await.unwrap()["status"],
+            "succeeded"
+        );
+        f.s.chat_pause(&leaf.chat, false).await.unwrap();
+        f.s.chat_tick(&HashSet::new()).await.unwrap();
+        assert_eq!(f.s.store.run(&leaf.run).await.unwrap()["status"], "queued");
+    }
+}
+
+#[tokio::test]
+async fn deletion_confirms_and_stops_a_completed_tasks_live_environment() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let first = f.delegate(&root, json!({"task":"Review"})).await.unwrap();
+    let child = f.running(text(&first, "chatId")).await;
+    f.finish(&root).await;
+    f.finish(&child).await;
+    f.s.store.save_checkpoint_boundary(&child.run, json!({
+        "completed":true,
+        "launched":true,
+        "heldEnvironment": {"attempt":"held-attempt", "generation":"held-generation", "expiresAt":now()+60_000},
+    })).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(child.run.clone(), cancel.clone());
+    assert_eq!(
+        f.s.chat_delete(&root.chat, false).await.unwrap_err().status,
+        409
+    );
+    f.s.chat_delete(&root.chat, true).await.unwrap();
+    assert!(cancel.is_cancelled());
+    f.s.worker.active.lock().await.remove(&child.run);
+}
+
+#[tokio::test]
+async fn a_legacy_task_with_a_purged_requester_can_continue_on_its_own_agent() {
+    let f = Fixture::new(true).await;
+    let task = f.conversation(MAIN_AGENT_ID).await;
+    let chat = task.chat.clone();
+    // Older versions kept this edge without a fingerprint after purging the requester.
+    f.s.store
+        .transaction(move |db| {
+            db.save_lineage(
+                &chat,
+                Some(&cairn_contracts::ConversationRequester {
+                    chat_id: id(),
+                    request_id: None,
+                }),
+            )
+        })
+        .await
+        .unwrap();
+    let child = f
+        .delegate(&task, json!({"task":"Review", "maxConcurrentTasks":1}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.delegate(&task, json!({"task":"Audit"}))
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
+    let status = delegation::status(&f.s, &task.token, &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["tasks"][0]["chatId"], child["chatId"]);
+}
+
+#[tokio::test]
+async fn delegation_has_no_depth_cutoff_and_refuses_a_repeated_ancestor_task() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let first = f
+        .delegate(
+            &root,
+            json!({"task":"Review changes", "maxConcurrentTasks":1}),
+        )
+        .await
+        .unwrap();
+    let mut parent = f.running(text(&first, "chatId")).await;
+    for level in 1..19 {
+        let task = f
+            .delegate(&parent, json!({"task":format!("Check module {level}")}))
+            .await
+            .unwrap();
+        f.finish(&parent).await;
+        parent = f.running(text(&task, "chatId")).await;
+    }
+    let repeat = f
+        .delegate(&parent, json!({"task":" REVIEW  changes "}))
         .await
         .unwrap_err();
-    assert_eq!(nested.status, 403);
+    assert_eq!(repeat.status, 409);
+    assert!(repeat.message.contains("already occurs"));
+}
+
+#[tokio::test]
+async fn a_grandchild_loses_authority_when_a_distinct_root_loses_delegation() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let other =
+        f.s.agent_fixture(json!({"name":"Other", "access":{"delegation":true}}), None)
+            .await
+            .unwrap();
+    let first = f
+        .delegate(&root, json!({"task":"Check", "agentId":other["id"]}))
+        .await
+        .unwrap();
+    let first = f.running(text(&first, "chatId")).await;
+    let second = f
+        .delegate(&first, json!({"task":"Review tests"}))
+        .await
+        .unwrap();
+    let second = f.running(text(&second, "chatId")).await;
+    assert!(f.tools(&second).await.contains(&"delegate_task".to_owned()));
+    f.s.agent_fixture(
+        json!({"name":"Main agent","access":{"delegation":false}}),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.delegate(&second, json!({"task":"Check docs"}))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+}
+
+#[tokio::test]
+async fn a_delegated_agent_without_the_power_cannot_start_tasks() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let other =
+        f.s.agent_fixture(json!({"name":"Other", "access":{"delegation":false}}), None)
+            .await
+            .unwrap();
+    let child = f
+        .delegate(&root, json!({"task":"Check", "agentId":other["id"]}))
+        .await
+        .unwrap();
+    let child = f.running(text(&child, "chatId")).await;
+    assert!(!f.tools(&child).await.contains(&"delegate_task".to_owned()));
+    assert_eq!(
+        f.delegate(&child, json!({"task":"Check docs"}))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
 }
 
 #[tokio::test]
@@ -643,13 +1147,13 @@ async fn deleted_tasks_are_finished_in_status_and_waits() {
         })
         .await
         .unwrap();
-    f.s.chat_trash(child, true).await.unwrap();
+    f.s.chat_delete(child, true).await.unwrap();
     let status = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await
         .unwrap()["tasks"][0]
         .clone();
     assert_eq!(status["finished"], true);
-    assert_eq!(status["lifecycle"], "trash");
+    assert_eq!(status["lifecycle"], "deleted");
     assert_eq!(status["report"], "");
     assert!(status["outcome"].is_null());
     assert_eq!(status["pendingQuestions"], 0);
@@ -751,6 +1255,73 @@ async fn a_plan_turn_reads_delegated_tasks_without_delegating_or_cancelling() {
 }
 
 #[tokio::test]
+async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_wait() {
+    let f = Fixture::new(true).await;
+    let requester = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(
+            &requester,
+            json!({ "task": "Check the job", "maxConcurrentTasks": 1 }),
+        )
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let turn = f.running(child).await;
+    f.s.chat_send(child, json!({"id": id(), "text": "Later"}))
+        .await
+        .unwrap();
+    let run = f.s.store.run(&turn.run).await.unwrap();
+    let mut saved = f.s.conversation_boundary(child).await.unwrap();
+    saved["environmentExpired"] = true.into();
+    let time = now();
+    saved["wakeup"] = json!({
+        "id": "retained", "messageId": run["chatExecution"]["messageId"],
+        "reason": "Wait", "seconds": 1, "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.s.store.save_conversation_boundary(saved).await.unwrap();
+    f.s.store
+        .change_run(
+            &turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(time)),
+                boundary: Some(json!({
+                    "environmentExpired": true,
+                    "retiredWait": { "messageId": run["chatExecution"]["messageId"] },
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    assert_eq!(
+        f.s.chat_detail(child).await.unwrap()["wakeup"]["id"],
+        "retained"
+    );
+    let status = delegation::status(&f.s, &requester.token, &json!({ "chatId": child }))
+        .await
+        .unwrap();
+    assert_eq!(status["tasks"][0]["finished"], true);
+    let wait = wait_for::schedule(
+        &f.s,
+        &requester.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Observe the stopped task", "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], false);
+    assert_eq!(wait["observation"]["status"], "cancelled");
+    f.delegate(&requester, json!({"task": "Review another job"}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn the_requester_waits_for_its_task_and_reads_the_report() {
     let f = Fixture::new(true).await;
     let turn = f.conversation(MAIN_AGENT_ID).await;
@@ -772,7 +1343,7 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
 
     let delegated_turn = f.running(&child).await;
     let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
-    assert_eq!(resumed["run"]["status"], "succeeded", "Still waiting");
+    assert_eq!(resumed["execution"]["status"], "succeeded", "Still waiting");
 
     f.s.store
         .change_run(&delegated_turn.run,cairn_installation::runs::RunChanges {
@@ -786,10 +1357,10 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
         .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
-    assert_eq!(resumed["run"]["status"], "queued");
-    let execution = text(&resumed["run"]["chatExecution"], "text");
-    assert!(execution.contains(&child));
-    assert!(execution.contains("task_finished"));
+    assert_eq!(resumed["execution"]["status"], "queued");
+    let observation = f.resumed_observation(&turn.run).await;
+    assert_eq!(observation["chatId"], child);
+    assert_eq!(observation["type"], "task_finished");
 
     // The report is read with the requester's next live turn.
     let turn = f.running(&turn.chat).await;
@@ -806,6 +1377,148 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
         .unwrap();
     assert_eq!(listed["tasks"][0]["chatId"], child.as_str());
     assert!(text(&listed["tasks"][0], "preview").starts_with("2 findings"));
+}
+
+#[tokio::test]
+async fn a_task_that_finishes_in_time_keeps_its_result_while_the_requester_is_paused() {
+    verify_paused_requester_task_wait(PausedTaskChange::None).await;
+}
+
+#[tokio::test]
+async fn a_paused_task_does_not_contribute_its_later_completion_to_an_expired_wait() {
+    verify_paused_requester_task_wait(PausedTaskChange::Completes).await;
+}
+
+#[tokio::test]
+async fn a_requester_keeps_the_result_when_its_task_unpauses_after_the_deadline() {
+    verify_paused_requester_task_wait(PausedTaskChange::Resumes).await;
+}
+
+#[tokio::test]
+async fn a_requester_waits_for_its_childs_recovery_to_settle() {
+    let f = Fixture::new(true).await;
+    let requester = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(&requester, json!({ "task": "Review" }))
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let turn = f.running(child).await;
+    let wait = wait_for::schedule(
+        &f.s,
+        &requester.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Wait for the review", "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], true);
+    f.finish(&requester).await;
+    f.s.store
+        .change_run(
+            &turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let waiting = f.s.chat_detail(&requester.chat).await.unwrap();
+    assert_eq!(waiting["execution"]["status"], "succeeded");
+    assert!(waiting["wakeup"]["observation"].is_null());
+
+    f.s.store
+        .change_run(
+            &turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Failed),
+                recovery_pending: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let observation = f.resumed_observation(&requester.run).await;
+    assert_eq!(observation["status"], "failed");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PausedTaskChange {
+    None,
+    Completes,
+    Resumes,
+}
+
+async fn verify_paused_requester_task_wait(change: PausedTaskChange) {
+    let f = Fixture::new(true).await;
+    let requester = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(&requester, json!({ "task": "Review the branch" }))
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let child_turn = f.running(child).await;
+    let wait = wait_for::schedule(
+        &f.s,
+        &requester.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Wait for the review", "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], true);
+    f.finish(&requester).await;
+    f.s.chat_pause(&requester.chat, true).await.unwrap();
+    if change != PausedTaskChange::None {
+        f.s.chat_pause(child, true).await.unwrap();
+    } else {
+        f.finish(&child_turn).await;
+    }
+
+    let mut paused = f.s.conversation_boundary(&requester.chat).await.unwrap();
+    let deadline = now();
+    paused["wakeup"]["wakeAt"] = deadline.into();
+    f.s.store.save_conversation_boundary(paused).await.unwrap();
+    if change == PausedTaskChange::Completes {
+        f.s.store
+            .change_run(
+                &child_turn.run,
+                cairn_installation::runs::RunChanges::finished(
+                    cairn_contracts::RunStatus::Succeeded,
+                    now().max(deadline + 1),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            f.s.chat_detail(child).await.unwrap()["execution"]["status"],
+            "succeeded"
+        );
+    } else if change == PausedTaskChange::Resumes {
+        f.s.chat_pause(child, false).await.unwrap();
+        let resumed = f.s.chat_detail(child).await.unwrap();
+        assert_eq!(resumed["paused"], false);
+        assert_eq!(resumed["execution"]["status"], "running");
+    }
+    f.s.chat_pause(&requester.chat, false).await.unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let observation = f.resumed_observation(&requester.run).await;
+    assert_eq!(observation["state"], "completed");
+    assert_eq!(observation["chatId"], child);
+    if change != PausedTaskChange::None {
+        assert_eq!(observation["paused"], true);
+        assert_eq!(observation["status"], "running");
+        assert!(observation["finishedAt"].is_null());
+    }
 }
 
 #[tokio::test]
@@ -845,10 +1558,7 @@ async fn delegated_tasks_can_be_waited_on_as_all_or_any_without_installation_acc
         f.s.store
             .change_run(
                 &first_turn.run,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Failed),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
             )
             .await
             .unwrap();
@@ -862,19 +1572,23 @@ async fn delegated_tasks_can_be_waited_on_as_all_or_any_without_installation_acc
         f.s.chat_tick(&HashSet::new()).await.unwrap();
         if mode == "all" {
             assert_eq!(
-                f.s.chat_detail(&turn.chat).await.unwrap()["run"]["status"],
+                f.s.chat_detail(&turn.chat).await.unwrap()["execution"]["status"],
                 "succeeded"
             );
             f.finish(&second_turn).await;
             f.s.chat_tick(&HashSet::new()).await.unwrap();
         }
         let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
-        assert_eq!(resumed["run"]["status"], "queued");
-        let execution = text(&resumed["run"]["chatExecution"], "text");
-        assert!(execution.contains(first_chat) && execution.contains(second_chat));
-        assert!(execution.contains(r#""status":"failed""#));
+        assert_eq!(resumed["execution"]["status"], "queued");
+        let observation = f.resumed_observation(&turn.run).await;
+        assert_eq!(observation["members"][0]["condition"]["chatId"], first_chat);
+        assert_eq!(
+            observation["members"][1]["condition"]["chatId"],
+            second_chat
+        );
+        assert_eq!(observation["members"][0]["result"]["status"], "failed");
         if mode == "any" {
-            assert!(execution.contains(r#""result":null"#));
+            assert!(observation["members"][1]["result"].is_null());
             assert_eq!(
                 f.s.store.run(&second_turn.run).await.unwrap()["status"],
                 "running"
@@ -951,7 +1665,7 @@ async fn withdrawing_the_first_message_finishes_an_unstarted_task_and_releases_i
     }
     let child = &children[0];
     let detail = f.s.chat_detail(child).await.unwrap();
-    assert!(detail["run"].is_null());
+    assert!(detail["execution"].is_null());
     assert_eq!(detail["status"], "queued");
     let message = text(&detail["messages"][0], "id");
     f.s.chat_edit(child, message, None).await.unwrap();
@@ -1018,7 +1732,7 @@ async fn preparation_failures_reach_the_requester_and_are_redacted_after_deletio
     let detail = f.s.chat_detail(child).await.unwrap();
     let error = detail["error"].clone();
     assert!(!error.as_str().unwrap().is_empty());
-    assert!(detail["run"].is_null());
+    assert!(detail["execution"].is_null());
 
     let status = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await
@@ -1045,7 +1759,7 @@ async fn preparation_failures_reach_the_requester_and_are_redacted_after_deletio
     assert_eq!(wait["observation"]["paused"], true);
     assert_eq!(wait["observation"]["error"], error);
 
-    f.s.chat_trash(child, true).await.unwrap();
+    f.s.chat_delete(child, true).await.unwrap();
     let deleted = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await
         .unwrap()["tasks"][0]
@@ -1190,17 +1904,18 @@ async fn deleting_a_task_redacts_recorded_group_progress_and_final_results() {
                 "completed"
             );
         }
-        f.s.chat_trash(first_chat, true).await.unwrap();
+        f.s.chat_delete(first_chat, true).await.unwrap();
         if !finalized {
             f.finish(&second_turn).await;
         }
         f.s.chat_tick(&HashSet::new()).await.unwrap();
         let resumed = f.s.chat_detail(&parent.chat).await.unwrap();
-        assert_eq!(resumed["run"]["status"], "queued");
-        let prompt = text(&resumed["run"]["chatExecution"], "text");
-        assert!(prompt.contains(r#""status":"deleted""#));
-        assert!(!prompt.contains(r#""error":"#));
-        assert!(!prompt.contains(diagnostic));
+        assert_eq!(resumed["execution"]["status"], "queued");
+        let observation = f.resumed_observation(&parent.run).await;
+        let deleted = &observation["members"][0]["result"];
+        assert_eq!(deleted["status"], "deleted");
+        assert!(deleted["error"].is_null());
+        assert!(!observation.to_string().contains(diagnostic));
     }
 }
 
@@ -1256,6 +1971,8 @@ impl SnapshotRunner {
                 runner.jobs.lock().await.insert(
                     job_id.clone(),
                     Outcome::Finished {
+                        disk_error: None,
+                        disk_recovery: None,
                         receipt: Receipt {
                             exit_code,
                             signal: None,
@@ -1379,11 +2096,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     let attempt = id();
     let plans = f.s.config.data_dir.join("runner-plans");
     fs::create_dir_all(&plans).unwrap();
-    fs::write(
-        plans.join(format!("{attempt}.json")),
-        r#"{"environmentProtocol":1}"#,
-    )
-    .unwrap();
+    fs::write(plans.join(format!("{attempt}.json")), r#"{}"#).unwrap();
     f.s.store
         .save_checkpoint_boundary(
             &turn.run,
@@ -1443,7 +2156,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     f.s.store.transaction(move |db| {
         for index in 0..63 {
             db.0.execute(
-                "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,'fixture')",
+                "INSERT INTO background_jobs(request_id,chat_id,attempt_id,payload_hash) VALUES(?,?,?,'fixture')",
                 rusqlite::params![format!("snapshot-quota-{index}"), parent, runner_attempt],
             )?;
         }
@@ -1458,7 +2171,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     f.s.store
         .transaction(move |db| {
             let count = db.0.query_row(
-                "SELECT count(*) FROM background_jobs WHERE run_id=?",
+                "SELECT count(*) FROM background_jobs WHERE chat_id=?",
                 [&parent],
                 |row| row.get::<_, i64>(0),
             )?;
@@ -1466,7 +2179,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
                 count, 63,
                 "compound admission leaves no partial reservation"
             );
-            db.0.execute("DELETE FROM background_jobs WHERE run_id=?", [&parent])?;
+            db.0.execute("DELETE FROM background_jobs WHERE chat_id=?", [&parent])?;
             Ok(())
         })
         .await
@@ -1521,8 +2234,10 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
 
     fs::write(live.join("work"), "more parent edits").unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let child_run = f.s.chat_detail(child.as_str().unwrap()).await.unwrap()["run"]["id"].clone();
-    let normal_run = f.s.chat_detail(text(&ordinary, "chatId")).await.unwrap()["run"]["id"].clone();
+    let child_run =
+        f.s.chat_detail(child.as_str().unwrap()).await.unwrap()["execution"]["chatId"].clone();
+    let normal_run =
+        f.s.chat_detail(text(&ordinary, "chatId")).await.unwrap()["execution"]["chatId"].clone();
     let credentials = cairn_installation::plugins::run_credentials::RunCredentials::default();
     let mut workspaces = Vec::new();
     for run in [child_run, normal_run] {
@@ -1530,7 +2245,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         if let Some(marker) = run.get("delegatedProject") {
             assert_eq!(marker, &json!({ "project": project }));
             assert!(!run.to_string().contains("fixture ' chosen"));
-            let chat = text(&run, "taskId");
+            let chat = text(&run, "chatId");
             run["delegatedProject"] =
                 f.s.store
                     .kv(&format!("delegated-project:{chat}"))

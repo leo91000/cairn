@@ -3,27 +3,22 @@ import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
 import { getInstallationOverview } from '../../../packages/contracts/generated/getInstallationOverview'
 import { getInstallationSettings } from '../../../packages/contracts/generated/getInstallationSettings'
-import overviewSchema from '../../../packages/contracts/generated/InstallationOverview.json'
-import settingsSchema from '../../../packages/contracts/generated/InstallationSettings.json'
 import { listAudit } from '../../../packages/contracts/generated/listAudit'
-import auditSchema from '../../../packages/contracts/generated/ListAuditOutput.json'
 import { markRead } from '../../../packages/contracts/generated/markRead'
-import markSchema from '../../../packages/contracts/generated/MarkReadInput.json'
-import snoozeSchema from '../../../packages/contracts/generated/SetConversationSnoozeInput.json'
-import snoozeOutputSchema from '../../../packages/contracts/generated/SetConversationSnoozeOutput.json'
 import { snoozeChat } from '../../../packages/contracts/generated/snoozeChat'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/personal-settings-contracts.json'
 
 it('qualifies read marks, conversation snoozes and redacted installation views', () => {
   const ajv = new Ajv({ strict: false })
   addFormats(ajv)
   const valid: [object, unknown[]][] = [
-    [markSchema, corpus.marks],
-    [snoozeSchema, corpus.snoozes],
-    [snoozeOutputSchema, corpus.snoozeOutputs],
-    [settingsSchema, corpus.settings],
-    [overviewSchema, corpus.overviews],
-    [auditSchema, corpus.audits],
+    [contractSchema('MarkReadInput'), corpus.marks],
+    [contractSchema('SetConversationSnoozeInput'), corpus.snoozes],
+    [contractSchema('SetConversationSnoozeOutput'), corpus.snoozeOutputs],
+    [contractSchema('InstallationSettings'), corpus.settings],
+    [contractSchema('InstallationOverview'), corpus.overviews],
+    [contractSchema('ListAuditOutput'), corpus.audits],
   ]
   for (const [schema, values] of valid) {
     const validate = ajv.compile(schema)
@@ -32,8 +27,8 @@ it('qualifies read marks, conversation snoozes and redacted installation views',
   }
 
   const invalid: [object, unknown[]][] = [
-    [markSchema, corpus.invalidMarks],
-    [snoozeSchema, corpus.invalidSnoozes],
+    [contractSchema('MarkReadInput'), corpus.invalidMarks],
+    [contractSchema('SetConversationSnoozeInput'), corpus.invalidSnoozes],
   ]
   for (const [schema, values] of invalid) {
     const validate = ajv.compile(schema)

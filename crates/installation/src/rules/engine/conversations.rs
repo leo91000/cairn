@@ -23,22 +23,24 @@ CREATE TABLE IF NOT EXISTS hook_rule_conversations(
  rule_id TEXT NOT NULL,
  author TEXT CHECK(author IS NULL OR length(author) BETWEEN 1 AND 200),
  origin TEXT NOT NULL CHECK(json_valid(origin) AND json_type(origin)='object'),
- run_id TEXT,
  cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=0),
  watch TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(watch) AND json_type(watch)='object' AND length(watch)<=65536),
  created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
  UNIQUE(creator_account_id,key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hook_rule_conversations_rule ON hook_rule_conversations(rule_id);
-CREATE INDEX IF NOT EXISTS hook_rule_migrated_history
- ON hook_rule_conversations(rule_id,created_at DESC,chat_id DESC)
- WHERE json_type(origin,'$.legacyRun')='object';
 CREATE TABLE IF NOT EXISTS hook_rule_conversation_values(
  chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 40),
  value TEXT NOT NULL CHECK(json_valid(value) AND length(CAST(value AS BLOB))<=65536),
  updated_at INTEGER NOT NULL CHECK(updated_at BETWEEN 0 AND 9007199254740991),
  PRIMARY KEY(chat_id,name)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hook_rule_conversation_deliveries(
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ deduplication_key TEXT NOT NULL CHECK(length(deduplication_key) BETWEEN 1 AND 200),
+ delivered_at INTEGER NOT NULL CHECK(delivered_at BETWEEN 0 AND 9007199254740991),
+ PRIMARY KEY(chat_id,deduplication_key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hook_rule_turn_origins(
  message_id TEXT PRIMARY KEY NOT NULL,
@@ -49,11 +51,8 @@ CREATE TABLE IF NOT EXISTS hook_rule_turn_origins(
 CREATE INDEX IF NOT EXISTS hook_rule_turn_origins_chat ON hook_rule_turn_origins(chat_id);
 CREATE TABLE IF NOT EXISTS hook_rule_chain_depths(
  chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
- depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 8)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS hook_rule_run_depths(
- run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
- depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 8)
+ depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 8),
+ active_depth INTEGER CHECK(active_depth IS NULL OR active_depth BETWEEN 0 AND 8)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hook_rule_reported_questions(
  question_id TEXT PRIMARY KEY NOT NULL REFERENCES chat_questions(id) ON DELETE CASCADE
@@ -87,6 +86,8 @@ pub(crate) const MAX_CHAIN_DEPTH: u32 = 8;
 pub(crate) const MAX_CONVERSATION_VALUES_BYTES: usize = 256 * 1024;
 /// A conversation key, an author and a remembered name are bounded texts.
 const MAX_KEY_CHARS: usize = 200;
+/// Deduplication keys remembered per conversation, newest first.
+const MAX_DELIVERIES: u32 = 100;
 /// Distinct authors one triggering's quota conditions may record.
 const MAX_QUOTA_AUTHORS: usize = 20;
 
@@ -112,6 +113,21 @@ pub(crate) fn key(value: &Json) -> std::result::Result<String, String> {
             "A conversation key is text of 1 to {MAX_KEY_CHARS} characters."
         )),
     }
+}
+
+/// A deduplication key evaluated from a rule value: text, or a number.
+pub(crate) fn deduplication_key(value: &Json) -> std::result::Result<String, String> {
+    let text = match value {
+        Json::Number(number) => number.to_string(),
+        other => other.as_str().unwrap_or_default().to_owned(),
+    };
+    if text.is_empty() || text.chars().count() > MAX_KEY_CHARS || text.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "A deduplication key is text of 1 to {MAX_KEY_CHARS} characters."
+        ));
+    }
+    Ok(text)
 }
 
 /// An external author: text, or a number read from the payload. Null means none.
@@ -227,12 +243,11 @@ pub(crate) fn record_input(db: &Db<'_>, chat: &str, message: &str, origin: &Orig
     let (depth, tracked): (u32, bool) = db.0.query_row(
         "SELECT CASE WHEN ?2 THEN 0 ELSE max( \
            coalesce((SELECT depth FROM hook_rule_chain_depths WHERE chat_id=?1),0), \
-           coalesce((SELECT d.depth FROM hook_rule_run_depths d JOIN conversations c ON c.run_id=d.run_id WHERE c.id=?1), \
+           coalesce((SELECT active_depth FROM hook_rule_chain_depths WHERE chat_id=?1), \
                     (SELECT json_extract(watch,'$.depth') FROM hook_rule_conversations WHERE chat_id=?1),0), \
            ?3) END, \
          EXISTS(SELECT 1 FROM hook_rule_chain_depths WHERE chat_id=?1) OR \
-         EXISTS(SELECT 1 FROM hook_rule_conversations WHERE chat_id=?1) OR \
-         EXISTS(SELECT 1 FROM hook_rule_run_depths d JOIN conversations c ON c.run_id=d.run_id WHERE c.id=?1)",
+         EXISTS(SELECT 1 FROM hook_rule_conversations WHERE chat_id=?1)",
         params![chat,person,causing], |row| Ok((row.get(0)?,row.get(1)?)),
     )?;
     // Ordinary conversations outside a rule chain need no rule metadata. A
@@ -242,14 +257,23 @@ pub(crate) fn record_input(db: &Db<'_>, chat: &str, message: &str, origin: &Orig
         if !tracked {
             // A chain can first reach an already working ordinary chat. Its
             // current turn is still at zero until this new input is delivered.
-            db.0.execute(
-                "INSERT OR IGNORE INTO hook_rule_run_depths(run_id,depth) \
-                 SELECT c.run_id,0 FROM conversations c JOIN runs r ON r.id=c.run_id \
-                 WHERE c.id=? AND r.trigger='chat'",
+            let has_execution: bool = db.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_executions WHERE chat_id=?)",
                 [chat],
+                |row| row.get(0),
             )?;
+            if has_execution {
+                db.0.execute(
+                    "INSERT INTO hook_rule_chain_depths(chat_id,depth,active_depth) VALUES(?1,?2,0) \
+                     ON CONFLICT(chat_id) DO UPDATE SET depth=excluded.depth",
+                    params![chat, depth],
+                )?;
+            } else {
+                record_depth(db, chat, depth)?;
+            }
+        } else {
+            record_depth(db, chat, depth)?;
         }
-        record_depth(db, chat, depth)?;
         db.0.execute(
             "INSERT INTO hook_rule_turn_origins(message_id,chat_id,origin,depth) VALUES(?1,?2,?3,?4) \
              ON CONFLICT(message_id) DO UPDATE SET origin=excluded.origin,depth=excluded.depth",
@@ -259,18 +283,18 @@ pub(crate) fn record_input(db: &Db<'_>, chat: &str, message: &str, origin: &Orig
     Ok(())
 }
 
-/// The source's depth for an execution run or delegated task.
-pub(super) fn source_depth(db: &Db<'_>, run_id: Option<&str>) -> Result<u32> {
-    let Some(run) = run_id else {
+/// The source's depth for a conversation execution or delegated task.
+pub(super) fn source_depth(db: &Db<'_>, chat_id: Option<&str>) -> Result<u32> {
+    let Some(chat) = chat_id else {
         return Ok(0);
     };
     Ok(db.0.query_row(
         "SELECT coalesce( \
-           (SELECT depth FROM hook_rule_run_depths WHERE run_id=?1), \
-           (SELECT max(max(coalesce(d.depth,0),coalesce(json_extract(k.watch,'$.depth'),0))) \
-             FROM conversations c LEFT JOIN hook_rule_chain_depths d ON d.chat_id=c.id \
-             LEFT JOIN hook_rule_conversations k ON k.chat_id=c.id WHERE c.run_id=?1),0)",
-        [run],
+           (SELECT active_depth FROM hook_rule_chain_depths WHERE chat_id=?1), \
+           max( \
+             coalesce((SELECT depth FROM hook_rule_chain_depths WHERE chat_id=?1),0), \
+             coalesce((SELECT json_extract(watch,'$.depth') FROM hook_rule_conversations WHERE chat_id=?1),0)))",
+        [chat],
         |row| row.get(0),
     )?)
 }
@@ -291,13 +315,13 @@ pub(crate) fn rule_has_working_conversation(db: &Db<'_>, rule_id: &str) -> Resul
             SELECT 1 FROM hook_rule_conversations h \
             JOIN conversations c ON c.id = h.chat_id \
             WHERE h.rule_id = ?1 AND c.lifecycle = 'active' AND ( \
-                EXISTS(SELECT 1 FROM runs r WHERE r.id = c.run_id \
+                EXISTS(SELECT 1 FROM conversation_executions r WHERE r.chat_id = c.id \
                    AND r.status IN ('queued','running','waiting') \
                    AND json_extract(r.boundary,'$.chatExecution.operation') IS NOT 'compact') \
                 OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.chat_id = c.id \
                    AND m.status IN ('queued','sending')) \
                 OR EXISTS(SELECT 1 FROM durable_wakeups w WHERE w.chat_id = c.id) \
-                OR EXISTS(SELECT 1 FROM records p WHERE p.id=c.run_id AND p.kind='environment-expirations' \
+                OR EXISTS(SELECT 1 FROM records p WHERE p.id=c.id AND p.kind='environment-expirations' \
                    AND json_extract(p.data,'$.continueTurn')=1 \
                    AND coalesce(json_extract(p.data,'$.cancelled'),0)=0 \
                    AND json_extract(p.data,'$.environment.chatExecution.operation') IS NOT 'compact') \
@@ -344,8 +368,7 @@ pub(crate) fn origin_rule_for_chat(
 }
 
 /// Every chat turn in a chain freezes its active cause at launch, independently
-/// of queued input and asynchronous hook observation. This also replaces a
-/// converted mission's cause, without changing independent mission runs.
+/// of queued input and asynchronous hook observation.
 pub(crate) fn begin_chat_turn(
     db: &Db<'_>,
     chat: &str,
@@ -363,21 +386,24 @@ pub(crate) fn begin_chat_turn(
     } else {
         None
     };
-    let previous = db.0.query_row(
-        "SELECT coalesce(r.depth,max(coalesce(d.depth,0),coalesce(json_extract(k.watch,'$.depth'),0))) \
-         FROM conversations c LEFT JOIN hook_rule_run_depths r ON r.run_id=c.run_id \
+    let previous =
+        db.0.query_row(
+            "SELECT max(coalesce(d.depth,0),coalesce(json_extract(k.watch,'$.depth'),0)) \
+         FROM conversations c \
          LEFT JOIN hook_rule_chain_depths d ON d.chat_id=c.id \
          LEFT JOIN hook_rule_conversations k ON k.chat_id=c.id WHERE c.id=? \
-         AND (r.run_id IS NOT NULL OR d.chat_id IS NOT NULL OR k.chat_id IS NOT NULL)",
-        [chat], |row|row.get::<_,u32>(0),
-    ).optional()?;
+         AND (d.chat_id IS NOT NULL OR k.chat_id IS NOT NULL)",
+            [chat],
+            |row| row.get::<_, u32>(0),
+        )
+        .optional()?;
     let Some(depth) = input.as_ref().map(|(_, depth)| *depth).or(previous) else {
         return Ok(());
     };
     db.0.execute(
-        "INSERT INTO hook_rule_run_depths(run_id,depth) VALUES(?1,?2) \
-         ON CONFLICT(run_id) DO UPDATE SET depth=excluded.depth",
-        params![run, depth],
+        "INSERT INTO hook_rule_chain_depths(chat_id,depth,active_depth) VALUES(?1,?2,?2) \
+         ON CONFLICT(chat_id) DO UPDATE SET active_depth=excluded.active_depth",
+        params![chat, depth],
     )?;
     if let Some(message) = message
         && db.0.query_row(
@@ -412,8 +438,12 @@ pub(crate) fn begin_chat_turn(
 
 /// Explicit recovery reuses the run and its chain without a new user input.
 /// It still needs an ordered admission before provider startup can fail again.
-pub(crate) fn resume_context(db: &Db<'_>, run: &str, previous_turn: &Json) -> Result<Option<Json>> {
-    let Some(chat) = db.conversation_for_run(run)? else {
+pub(crate) fn resume_context(
+    db: &Db<'_>,
+    chat_id: &str,
+    previous_turn: &Json,
+) -> Result<Option<Json>> {
+    let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
     };
     let keyed: bool = db.0.query_row(
@@ -425,14 +455,14 @@ pub(crate) fn resume_context(db: &Db<'_>, run: &str, previous_turn: &Json) -> Re
         return Ok(None);
     }
     if db
-        .run(run)?
+        .run(chat_id)?
         .as_ref()
         .is_some_and(crate::chats::is_compaction)
     {
         // Retrying context maintenance is still not a conversation turn.
         return Ok(None);
     }
-    let depth = source_depth(db, Some(run))?;
+    let depth = source_depth(db, Some(chat_id))?;
     Ok(Some(json!({
         "hookRuleTurn": {
             "origin": { "kind": "resume" },
@@ -445,7 +475,7 @@ pub(crate) fn resume_context(db: &Db<'_>, run: &str, previous_turn: &Json) -> Re
 /// Steering or answering can join an already working turn. Such delivery
 /// extends its active cause; a queued human message resets it only in
 /// begin_chat_turn, rather than retroactively changing the preceding turn.
-pub(crate) fn delivered_input(db: &Db<'_>, chat: &str, run: &str, message: &str) -> Result<()> {
+pub(crate) fn delivered_input(db: &Db<'_>, chat: &str, _run: &str, message: &str) -> Result<()> {
     if let Some(depth) =
         db.0.query_row(
             "SELECT depth FROM hook_rule_turn_origins WHERE chat_id=?1 AND message_id=?2",
@@ -454,16 +484,16 @@ pub(crate) fn delivered_input(db: &Db<'_>, chat: &str, run: &str, message: &str)
         )
         .optional()?
     {
-        extend_run_depth(db, run, depth)?;
+        extend_chain_depth(db, chat, depth)?;
     }
     Ok(())
 }
 
-fn extend_run_depth(db: &Db<'_>, run: &str, depth: u32) -> Result<()> {
+fn extend_chain_depth(db: &Db<'_>, chat: &str, depth: u32) -> Result<()> {
     db.0.execute(
-        "INSERT INTO hook_rule_run_depths(run_id,depth) VALUES(?1,?2) \
-         ON CONFLICT(run_id) DO UPDATE SET depth=max(depth,excluded.depth)",
-        params![run, depth],
+        "INSERT INTO hook_rule_chain_depths(chat_id,depth,active_depth) VALUES(?1,?2,?2) \
+         ON CONFLICT(chat_id) DO UPDATE SET depth=max(depth,excluded.depth),active_depth=max(coalesce(active_depth,0),excluded.active_depth)",
+        params![chat, depth],
     )?;
     Ok(())
 }
@@ -515,6 +545,10 @@ pub(crate) fn detach(db: &Db<'_>, chat: &str) -> Result<()> {
         [chat],
     )?;
     db.0.execute("DELETE FROM hook_rule_turn_origins WHERE chat_id=?", [chat])?;
+    db.0.execute(
+        "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id=?",
+        [chat],
+    )?;
     Ok(())
 }
 
@@ -601,12 +635,7 @@ fn require_native(
 /// authority check, even for actions which do not send a new message.
 fn conversation_environment(db: &Db<'_>, chat: &Conversation) -> Result<(Json, Option<String>)> {
     let mut agent = db.agent_snapshot(&chat.agent_id)?.unwrap_or_default();
-    let run = chat
-        .run_id
-        .as_deref()
-        .map(|run| db.run(run))
-        .transpose()?
-        .flatten();
+    let run = db.run(&chat.id)?;
     if let Some(backend @ ("native" | "firecracker")) = run
         .as_ref()
         .and_then(|run| run["snapshot"]["agent"]["access"]["backend"].as_str())
@@ -683,7 +712,11 @@ fn text_input(input: &Json, field: &str, what: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-/// Starts a conversation for the creator, optionally bound to a key that must be free.
+/// Starts a conversation for the creator, optionally bound to a key. A bound key fails,
+/// unless the action steers that conversation instead (`ifBound: steer`). Steering that
+/// way holds, without failing, a conversation that waits for a person: one paused, or
+/// whose last turn failed. Nothing is sent and its deduplication key stays unused, so a
+/// later event delivers it once a person resumes the conversation.
 fn start(
     db: &Db<'_>,
     acting: &Acting<'_>,
@@ -693,6 +726,28 @@ fn start(
 ) -> Result<Json> {
     require_depth(acting.depth)?;
     let (row, version) = (acting.row, acting.version);
+    let key = input["key"].as_str().map(str::to_owned);
+    let deduplication = input["deduplicationKey"].as_str();
+    if let Some(key) = &key
+        && input["ifBound"] == "steer"
+        && bound(db, &row.creator_account_id, key)?.is_some()
+    {
+        let prompt = text_input(input, "prompt", "prompt")?;
+        if let Some((chat, reason)) = held(db, row, version, acting.depth, key)? {
+            return Ok(json!({
+                "conversationId": chat, "key": key, "started": false,
+                "held": true, "reason": reason,
+            }));
+        }
+        let reached = reach(db, row, version, key)?;
+        let mut sent = deliver(db, acting, reached, &prompt)?;
+        if let Some(deduplication) = deduplication {
+            record_delivery(db, text(&sent, "conversationId"), deduplication)?;
+        }
+        sent["key"] = key.as_str().into();
+        sent["started"] = false.into();
+        return Ok(sent);
+    }
     let agent = agent.to_string();
     let creator = Creator {
         account: row.creator_account_id.clone(),
@@ -707,14 +762,19 @@ fn start(
     let origin = native_origin(db, row, version)?;
     require_native(db, version, &profile, &origin, None)?;
     let prompt = text_input(input, "prompt", "prompt")?;
-    let key = input["key"].as_str().map(str::to_owned);
     if let Some(key) = &key {
         if bound(db, &row.creator_account_id, key)?.is_some() {
             return Err(Error::conflict(format!(
                 "The key {key} is already bound to a conversation. Steer it instead."
             )));
         }
-        // A key whose conversation was deleted or merged away is free again.
+        // A key whose conversation was deleted or merged away is free again, and what
+        // it delivered is forgotten with it.
+        db.0.execute(
+            "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id IN \
+             (SELECT chat_id FROM hook_rule_conversations WHERE creator_account_id=?1 AND key=?2)",
+            params![row.creator_account_id, key],
+        )?;
         db.0.execute(
             "UPDATE hook_rule_conversations SET key=NULL WHERE creator_account_id=?1 AND key=?2",
             params![row.creator_account_id, key],
@@ -745,35 +805,165 @@ fn start(
     let message = id();
     crate::chats::send_as_in(db, &chat, json!({ "id": message, "text": prompt }), &origin)?;
     record_rule_input(db, &chat, &message, row, acting.depth)?;
+    if let (Some(deduplication), Some(_)) = (deduplication, &key) {
+        record_delivery(db, &chat, deduplication)?;
+    }
     db.audit(
         "hook_rule.conversation_started",
         &json!({ "ruleId": row.id, "chatId": chat, "key": key }),
     )?;
-    Ok(json!({ "conversationId": chat, "messageId": message, "key": key }))
+    Ok(json!({ "conversationId": chat, "messageId": message, "key": key, "started": true }))
+}
+
+/// Remembers that the conversation received a deduplication key, keeping the newest.
+fn record_delivery(db: &Db<'_>, chat: &str, deduplication: &str) -> Result<()> {
+    db.0.prepare_cached(
+        "INSERT INTO hook_rule_conversation_deliveries VALUES(?1,?2,?3) \
+         ON CONFLICT(chat_id,deduplication_key) DO UPDATE SET delivered_at=excluded.delivered_at",
+    )?
+    .execute(params![chat, deduplication, now()])?;
+    db.0.prepare_cached(
+        "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id=?1 AND deduplication_key NOT IN \
+         (SELECT deduplication_key FROM hook_rule_conversation_deliveries WHERE chat_id=?1 \
+          ORDER BY delivered_at DESC,deduplication_key DESC LIMIT ?2)",
+    )?
+    .execute(params![chat, MAX_DELIVERIES])?;
+    Ok(())
+}
+
+/// Whether a start that steers would hold its bound conversation, which waits for a
+/// person: nothing is sent, so the conversation cap is not used. When reaching that
+/// conversation would be refused, the action proceeds and fails as usual.
+pub(super) fn holds(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<bool> {
+    let RuleAction::StartAgent { .. } = action else {
+        return Ok(false);
+    };
+    let Some(key) = input["key"]
+        .as_str()
+        .filter(|_| input["ifBound"] == "steer")
+    else {
+        return Ok(false);
+    };
+    Ok(held(db, row, version, depth, key)?.is_some())
+}
+
+/// The conversation bound to a key, and why, when it waits for a person and the rule
+/// could otherwise reach it. Holding it reaches nothing.
+fn held(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    key: &str,
+) -> Result<Option<(String, &'static str)>> {
+    let Some(bound) = bound(db, &row.creator_account_id, key)? else {
+        return Ok(None);
+    };
+    let Some(chat) = quietly_reachable(db, row, version, depth, &bound)? else {
+        return Ok(None);
+    };
+    Ok(waiting_for_person(db, &chat)?.map(|reason| (bound.chat, reason)))
+}
+
+/// The bound conversation when every check of reaching it passes, without recording
+/// anything: an action that then sends nothing (a held conversation, a repeated
+/// deduplication key) still refuses whatever reaching it would refuse, by proceeding
+/// to the effect, which fails.
+fn quietly_reachable(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    bound: &Bound,
+) -> Result<Option<Conversation>> {
+    let creator = Creator {
+        account: row.creator_account_id.clone(),
+        owner: row.creator_owner,
+    };
+    if depth > MAX_CHAIN_DEPTH || !creator.uses_agent(db, &bound.agent)? {
+        return Ok(None);
+    }
+    let chat = crate::chats::conversation(db, &bound.chat)?;
+    let origin = native_origin(db, row, version)?;
+    let (agent, node) = conversation_environment(db, &chat)?;
+    if require_native(db, version, &agent, &origin, node.as_deref()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(chat))
+}
+
+/// The result of a start whose deduplication key the conversation of its key already
+/// received: nothing is sent and the conversation cap is not used. When reaching that
+/// conversation would be refused, the action proceeds and fails as usual.
+pub(super) fn duplicate(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<Option<Json>> {
+    let RuleAction::StartAgent { .. } = action else {
+        return Ok(None);
+    };
+    let (Some(key), Some(deduplication)) =
+        (input["key"].as_str(), input["deduplicationKey"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(bound) = bound(db, &row.creator_account_id, key)? else {
+        return Ok(None);
+    };
+    if quietly_reachable(db, row, version, depth, &bound)?.is_none() {
+        return Ok(None);
+    }
+    let delivered: bool = db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hook_rule_conversation_deliveries WHERE chat_id=?1 AND deduplication_key=?2)",
+        params![bound.chat, deduplication],
+        |row| row.get(0),
+    )?;
+    Ok(delivered.then(
+        || json!({ "conversationId": bound.chat, "key": key, "started": false, "duplicate": true }),
+    ))
 }
 
 /// A failed turn no longer pauses the conversation; rules still wait until its next turn
 /// starts, which a person does by writing or resuming. A stop or cancellation pauses it,
 /// which the pause checks cover.
 fn require_person_after_failure(db: &Db<'_>, chat: &Conversation) -> Result<()> {
-    let failed = chat
-        .run_id
-        .as_deref()
-        .map(|run| db.run_state(run))
-        .transpose()?
-        .flatten()
-        .is_some_and(|run| {
-            matches!(
-                run.status,
-                crate::run_status::RunStatus::Failed | crate::run_status::RunStatus::Interrupted
-            )
-        });
-    if failed {
+    if last_turn_failed(db, chat)? {
         return Err(Error::conflict(
             "This conversation's last turn failed. Rules can continue it once its next turn starts.",
         ));
     }
     Ok(())
+}
+
+/// Why a conversation waits for a person before rules can write to it, if it does.
+fn waiting_for_person(db: &Db<'_>, chat: &Conversation) -> Result<Option<&'static str>> {
+    Ok(if chat.paused {
+        Some("paused")
+    } else if last_turn_failed(db, chat)? {
+        Some("lastTurnFailed")
+    } else {
+        None
+    })
+}
+
+fn last_turn_failed(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
+    Ok(db.run_state(&chat.id)?.is_some_and(|run| {
+        matches!(
+            run.status,
+            crate::run_status::RunStatus::Failed | crate::run_status::RunStatus::Interrupted
+        )
+    }))
 }
 
 /// Sends a message to the conversation of a key, which Cairn delivers after its current
@@ -782,7 +972,18 @@ fn steer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     require_depth(acting.depth)?;
     let key = text_input(input, "key", "conversation key")?;
     let message = text_input(input, "message", "message")?;
-    let Reached { chat, origin, .. } = reach(db, acting.row, acting.version, &key)?;
+    send(db, acting, &key, &message)
+}
+
+/// Queues a message for the conversation of a key, with every check of steering.
+fn send(db: &Db<'_>, acting: &Acting<'_>, key: &str, message: &str) -> Result<Json> {
+    let reached = reach(db, acting.row, acting.version, key)?;
+    deliver(db, acting, reached, message)
+}
+
+/// Queues a message for a reached conversation, unless it waits for a person.
+fn deliver(db: &Db<'_>, acting: &Acting<'_>, reached: Reached, message: &str) -> Result<Json> {
+    let Reached { chat, origin } = reached;
     if chat.paused {
         return Err(Error::conflict(
             "This conversation is paused. Rules can steer it again once a person resumes it.",
@@ -797,44 +998,46 @@ fn steer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
 
 /// Stops the current turn of the conversation of a key, like Stop in Cairn. Its end
 /// hook belongs to the rule's chain.
-fn cancel(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
+fn cancel(
+    db: &Db<'_>,
+    acting: &Acting<'_>,
+    input: &Json,
+    stopped: &mut Vec<String>,
+) -> Result<Json> {
     require_depth(acting.depth)?;
     let key = text_input(input, "key", "conversation key")?;
     let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
-    let active = chat
-        .run_id
-        .as_deref()
-        .map(|run| -> Result<bool> {
-            let state = db.run_state(run)?;
-            let held = acting.executing.contains(run)
-                && crate::worker::checkpoint::RunCheckpoint::load_in(db, run)?
-                    .is_some_and(|saved| saved.held_environment.is_some());
-            Ok(state.is_some_and(|state| state.status.is_active()) || held)
-        })
-        .transpose()?
-        .unwrap_or(false);
-    let Some(run) = chat.run_id.as_deref().filter(|_| active) else {
+    let state = db.run_state(&chat.id)?;
+    let held = acting.executing.contains(&chat.id)
+        && crate::worker::checkpoint::RunCheckpoint::load_in(db, &chat.id)?
+            .is_some_and(|saved| saved.held_environment.is_some());
+    let active = state.is_some_and(|state| state.status.is_active()) || held;
+    let record_stop = |id: &str| -> Result<()> {
+        extend_chain_depth(db, id, acting.depth)?;
+        // The observer may still be replaying an earlier turn. Persist the cause in
+        // the ordered stream before Stop can emit a synchronous terminal status.
+        db.event(
+            id,
+            &cairn_contracts::EventKind::Status,
+            "Stop requested by a rule",
+            Some(&json!({ "hookRuleDepth": acting.depth, "ruleId": acting.row.id })),
+        )?;
+        Ok(())
+    };
+    *stopped =
+        crate::worker::control::stop_descendants_in(db, &chat.id, acting.executing, record_stop)?;
+    if !active {
         // The worker may have stopped before an environment retirement or
         // engine switch resumes it. Cancel those retained continuations too;
         // the conversation stays open to later steering.
-        if let Some(run) = chat.run_id.as_deref() {
-            crate::chats::coding_agent::cancel_in(db, run)?;
-            crate::environment_expiration::cancel_continuation_in(db, run)?;
-            crate::chats::continuation::stop_for_run(db, run)?;
-        }
+        crate::worker::control::cancel_automatic_continuation(db, &chat.id)?;
+        crate::chats::continuation::cancel_for_run(db, &chat.id)?;
         return Ok(json!({ "conversationId": chat.id, "cancelled": false }));
-    };
-    extend_run_depth(db, run, acting.depth)?;
-    // The observer may still be replaying an earlier turn. Persist the cause in
-    // the ordered stream before Stop can emit a synchronous terminal status.
-    db.event(
-        run,
-        &cairn_contracts::EventKind::Status,
-        "Stop requested by a rule",
-        Some(&json!({ "hookRuleDepth": acting.depth, "ruleId": acting.row.id })),
-    )?;
+    }
+    record_stop(&chat.id)?;
+    stopped.push(chat.id.clone());
     crate::worker::control::stop_chat_in(db, &chat.id, acting.executing)?;
-    Ok(json!({ "conversationId": chat.id, "runId": run, "cancelled": true }))
+    Ok(json!({ "conversationId": chat.id, "cancelled": true }))
 }
 
 /// Builds the answer to every field of a question from a text, or from an object by
@@ -892,10 +1095,7 @@ fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     let question = db
         .questions(&chat.id)?
         .into_iter()
-        .filter(|question| {
-            question.status == QuestionStatus::Pending
-                && chat.run_id.as_deref() == Some(question.run_id.as_str())
-        })
+        .filter(|question| question.status == QuestionStatus::Pending)
         .min_by_key(|question| (question.created_at, question.id.clone()))
         .ok_or_else(|| Error::not_found("The conversation has no pending question."))?;
     let mut reply = QuestionAnswerInput {
@@ -937,6 +1137,7 @@ fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<J
 
 /// Runs one conversation action in the caller's transaction.
 pub(super) fn effect(
+    stopped: &mut Vec<String>,
     db: &Db<'_>,
     acting: &Acting<'_>,
     action: &RuleAction,
@@ -949,7 +1150,7 @@ pub(super) fn effect(
             ..
         } => start(db, acting, agent_id, project_id.as_ref(), input),
         RuleAction::SteerConversation { .. } => steer(db, acting, input),
-        RuleAction::CancelConversation { .. } => cancel(db, acting, input),
+        RuleAction::CancelConversation { .. } => cancel(db, acting, input, stopped),
         RuleAction::AnswerQuestion { .. } => answer(db, acting, input),
         RuleAction::StoreValue { name, .. } => store(db, acting, name, input),
         _ => Err(Error::internal("Not a conversation action.")),
@@ -1006,7 +1207,9 @@ pub(super) async fn prepare(
         if let Some(snapshot) = s.store.agent_snapshot(&agent_id.to_string()).await? {
             crate::native::policy::refresh_for(s, &snapshot).await?;
         }
-        return Ok(());
+        if input["ifBound"] != "steer" {
+            return Ok(());
+        }
     }
     let Ok(key) = key(&input["key"]) else {
         return Ok(());
@@ -1034,21 +1237,21 @@ mod tests {
             .await
             .unwrap();
         service.store.transaction(|db| {
-            let (run, chat, rule) = (id(), id(), id());
+            let (chat, rule) = (id(), id());
+            db.save_conversation_boundary(&json!({ "id": chat }))?;
             db.add_run_fixture(&json!({
-                "id": run, "taskId": chat, "trigger": "chat", "status": "cancelled",
+                "chatId": chat, "status": "cancelled",
                 "createdAt": 1, "finishedAt": 2,
-            }), None)?;
-            db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
+            }))?;
             db.0.execute(
-                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
-                 VALUES(?1,'fixture-owner',?2,?3,'{}',?4,1)",
-                params![chat, crate::config::MAIN_AGENT_ID, rule, run],
+                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
+                 VALUES(?1,'fixture-owner',?2,?3,'{}',1)",
+                params![chat, crate::config::MAIN_AGENT_ID, rule],
             )?;
             assert!(!rule_has_working_conversation(db, &rule)?);
             let mut retirement = json!({
-                "id": run,
-                "runId": run,
+                "id": chat,
+                "runId": chat,
                 "expiredAt": 2,
                 "cause": "node-change",
                 "continueTurn": true,
@@ -1064,7 +1267,7 @@ mod tests {
             db.put(crate::environment_expiration::PENDING, &retirement)?;
             assert!(!rule_has_working_conversation(db, &rule)?);
 
-            db.change_run(&run, crate::runs::RunChanges {
+            db.change_run(&chat, crate::runs::RunChanges {
                 status: Some(crate::run_status::RunStatus::Running),
                 boundary: Some(json!({ "chatExecution": { "operation": "compact" } })),
                 ..Default::default()

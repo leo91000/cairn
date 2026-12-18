@@ -1,4 +1,5 @@
 import type { SelectOption } from './select'
+import { beaconAccountFetch } from './beacon-account-fetch'
 import { beaconOrigin } from './beacon-location'
 import { clientPerformance } from './client-performance'
 
@@ -16,6 +17,13 @@ export interface AccountSession {
   account: { id: string, email: string } | null
   csrf: string | null
   installations: BeaconInstallation[]
+}
+
+export const signedOutSession: AccountSession = {
+  authenticated: false,
+  account: null,
+  csrf: null,
+  installations: [],
 }
 
 export interface DeviceReview {
@@ -52,7 +60,7 @@ export function buildInstallationOptions(installations: BeaconInstallation[]): S
 }
 
 async function accountRequestOnce(route: string, csrf: string, body: unknown, scope: ReturnType<typeof clientPerformance.capture>) {
-  const response = await fetch(`/api/account/${route}`, {
+  const response = await beaconAccountFetch(`/api/account/${route}`, {
     method: body === undefined ? 'GET' : 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
@@ -60,12 +68,31 @@ async function accountRequestOnce(route: string, csrf: string, body: unknown, sc
   })
   if (response.status === 204)
     return
+  if (route === 'session' && response.status === 401)
+    return signedOutSession
+
   const text = await response.text()
   clientPerformance.probe('API')
   const value = text ? clientPerformance.measure('JSON_DECODE', () => JSON.parse(text), scope) : undefined
   if (!response.ok)
     throw new Error(value?.error || 'Unable to reach Cairn. Please try again.')
   return value
+}
+
+// Start the direct conversation's account reads while its lazy route loads.
+// The shell takes each result once. Retries always make fresh requests.
+export function preloadBeaconAccount() {
+  const reads = new Map(['session', 'options'].map((route) => {
+    const request = beaconAccountRequest(route, '')
+    // A failure can precede mounting. loadSession handles the original rejection.
+    void request.catch(() => {})
+    return [route, request] as const
+  }))
+  return (route: string) => {
+    const request = reads.get(route)
+    reads.delete(route)
+    return request
+  }
 }
 
 export async function beaconAccountRequest(route: string, csrf: string, body?: unknown) {
@@ -82,7 +109,7 @@ export async function beaconAccountRequest(route: string, csrf: string, body?: u
   }
 }
 
-export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'DELETE' = 'POST') {
+export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'PUT' | 'DELETE' = 'POST') {
   const response = await fetch(`/api/installations/${route}`, {
     method,
     credentials: 'same-origin',
@@ -93,6 +120,6 @@ export async function beaconInstallationRequest(route: string, csrf: string, bod
     return
   const value = await response.json()
   if (!response.ok)
-    throw new Error(value.error || 'Unable to update the installation.')
+    throw new Error(value.error || 'Unable to update the installation.', { cause: response.status })
   return value
 }

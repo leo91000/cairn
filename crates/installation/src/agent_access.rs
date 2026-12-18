@@ -16,7 +16,6 @@ use crate::{
     error::{Error, Result, required},
     service::Service,
     store::Db,
-    validation::text,
 };
 use cairn_contracts::{AgentAccount, AgentId, ConversationLifecycle, ListAgentAccountsOutput};
 use cairn_protocol::TaskAuthorPolicy;
@@ -34,9 +33,6 @@ CREATE TABLE agent_account_access(
 ) WITHOUT ROWID;
 CREATE INDEX agent_account_access_account ON agent_account_access(account_id);
 ";
-
-/// Existing agents awaiting their one-time first authoritative membership snapshot.
-const ROLLOUT: &str = "agent-access-rollout";
 
 pub(crate) const DENIED: &str =
     "You don't have access to this agent. Ask the installation owner to give you access.";
@@ -182,7 +178,6 @@ enum Admission {
 }
 
 /// Keep a missing entry distinct from routes that do not direct an agent: pending
-/// rollout evidence can still turn a denial into a membership-bound grant.
 fn require(allowed: bool, member: bool) -> Admission {
     match (allowed, member) {
         (false, _) => Admission::Denied,
@@ -212,7 +207,7 @@ pub(crate) fn authorize_member_chat_in(db: &Db<'_>, account: &str, id: &str) -> 
     authorize_admission(require_chat(db, &identity, id)?)
 }
 
-/// Recheck a member's access to a chat's own agent for delete and restore.
+/// Recheck a member's access to a chat's own agent before deleting it.
 pub(crate) fn authorize_member_chat_agent_in(db: &Db<'_>, account: &str, id: &str) -> Result<()> {
     let chat = required(db.conversation(id)?, "Chat not found")?;
     authorize_member_agent_in(db, account, &chat.agent_id)
@@ -224,45 +219,11 @@ pub(crate) fn authorize_member_agent_in(db: &Db<'_>, account: &str, agent: &str)
     authorize_admission(require_agent(db, &identity, agent)?)
 }
 
-/// Resume follows a conversation when the run belongs to one, otherwise its agent.
-pub(crate) fn authorize_member_run_in(db: &Db<'_>, account: &str, id: &str) -> Result<()> {
-    let identity = InstallationIdentity::trusted(InstallationRole::Member, account);
-    authorize_admission(require_run(db, &identity, id)?)
-}
-
-/// Cleanup always affects the workspace of the run's own agent.
-pub(crate) fn authorize_member_run_cleanup_in(db: &Db<'_>, account: &str, id: &str) -> Result<()> {
-    let identity = InstallationIdentity::trusted(InstallationRole::Member, account);
-    authorize_admission(require_run_cleanup(db, &identity, id)?)
-}
-
 fn authorize_admission(admission: Admission) -> Result<()> {
     match admission {
         Admission::Denied => Err(Error::forbidden(DENIED)),
         Admission::Granted | Admission::Unrestricted => Ok(()),
     }
-}
-
-/// A conversation's run follows its conversation; a task run follows its agent.
-fn require_run(db: &Db<'_>, identity: &InstallationIdentity, id: &str) -> Result<Admission> {
-    if let Some(chat) = db.conversation_for_run(id)? {
-        return Ok(require(uses_chat(db, identity, &chat)?, member(identity)));
-    }
-    let run = required(db.run(id)?, "Run not found")?;
-    // An earlier run of a conversation still follows the conversation.
-    if let Some(chat) = db.conversation(text(&run, "taskId"))? {
-        return Ok(require(uses_chat(db, identity, &chat)?, member(identity)));
-    }
-    require_agent(db, identity, crate::nodes::run_agent(&run))
-}
-
-fn require_run_cleanup(
-    db: &Db<'_>,
-    identity: &InstallationIdentity,
-    id: &str,
-) -> Result<Admission> {
-    let run = required(db.run(id)?, "Run not found")?;
-    require_agent(db, identity, crate::nodes::run_agent(&run))
 }
 
 /// Read-only admission preflight for people, before dispatch, like native authority.
@@ -312,8 +273,8 @@ pub(crate) async fn authorize_upload(
     .await
 }
 
-/// Reconcile before trusting a member's entry, or denying one while rollout evidence is
-/// pending. Cached checks cannot distinguish a re-invitation of the same account.
+/// Reconcile before trusting a member's entry. Cached checks cannot distinguish
+/// a re-invitation of the same account.
 async fn authorize<F>(s: &Service, identity: InstallationIdentity, check: F) -> Result<()>
 where
     F: Fn(&Db<'_>, &InstallationIdentity) -> Result<Admission> + Send + Sync + 'static,
@@ -325,16 +286,12 @@ where
     let check = Arc::new(check);
     let run = || {
         let (identity, check) = (identity.clone(), check.clone());
-        s.store.read(move |db| {
-            let admission = check(db, &identity)?;
-            let pending_rollout = admission == Admission::Denied && db.kv(ROLLOUT)?.is_some();
-            Ok((admission, pending_rollout))
-        })
+        s.store.read(move |db| check(db, &identity))
     };
     match run().await? {
-        (Admission::Unrestricted, _) => return Ok(()),
-        (Admission::Denied, false) => return Err(Error::forbidden(DENIED)),
-        (Admission::Granted, _) | (Admission::Denied, true) => {}
+        Admission::Unrestricted => return Ok(()),
+        Admission::Denied => return Err(Error::forbidden(DENIED)),
+        Admission::Granted => {}
     }
 
     // A failed check fails closed: these requests direct an agent.
@@ -344,7 +301,7 @@ where
             "Your access to this agent could not be confirmed right now. Try again in a moment.",
         ));
     }
-    match run().await?.0 {
+    match run().await? {
         Admission::Denied => Err(Error::forbidden(DENIED)),
         Admission::Unrestricted | Admission::Granted => Ok(()),
     }
@@ -398,43 +355,31 @@ fn gate(
                 .as_str()
                 .unwrap_or(crate::config::MAIN_AGENT_ID),
         ),
-        // Deleting, and restoring what was deleted, needs the conversation's own agent, even
-        // for a delegated task.
-        ("DELETE", ["chats", id]) | ("POST", ["chats", id, "restore"]) => {
+        // Deleting or forking a conversation needs its own agent, even for a delegated task.
+        ("DELETE", ["chats", id]) | ("POST", ["chats", id, "fork"]) => {
             let chat = required(db.conversation(id)?, "Chat not found")?;
             require_agent(db, identity, &chat.agent_id)
         }
         ("POST", ["chats", id, "side-questions"])
         | ("POST", ["chats", id, "messages"])
+        | ("POST", ["chats", id, "messages", _, "resolve"])
         | ("PUT", ["chats", id, "messages", _])
         | ("POST", ["chats", id, "questions", _, "answer" | "cancel"])
-        | (
-            "POST",
-            [
-                "chats",
-                id,
-                "new-session" | "compact" | "coding-agent" | "resume",
-            ],
-        ) => require_chat(db, identity, id),
+        | ("POST", ["chats", id, "wait", "resume"])
+        | ("POST", ["chats", id, "compact" | "coding-agent" | "resume"]) => {
+            require_chat(db, identity, id)
+        }
         ("POST", ["chats", id, "pause"]) if body["paused"] != true => {
             require_chat(db, identity, id)
         }
-        ("POST", ["runs", id, "resume"]) => require_run(db, identity, id),
-        // Cleanup deletes the workspace belonging to this run's agent. Delegated access
-        // through a requesting conversation only authorizes directing the delegated chat.
-        ("POST", ["runs", id, "cleanup"]) => require_run_cleanup(db, identity, id),
         _ => Ok(Admission::Unrestricted),
     }
 }
 
 /// Called with every membership observation: drops entries of memberships that ended
-/// (including a removal followed by a new invitation), then completes the rollout.
+/// (including a removal followed by a new invitation).
 pub(crate) fn reconcile(db: &Db<'_>, policy: Option<&TaskAuthorPolicy>) -> Result<()> {
     let Some(policy) = policy else {
-        // Only an installation without a relay identity observes no policy. The rollout
-        // waits for a real observation: right after a claim it has no member yet and is
-        // consumed harmlessly, while a claimed installation never loses it. Unreadable
-        // identities fail instead.
         return Ok(());
     };
     let entries =
@@ -464,40 +409,6 @@ pub(crate) fn reconcile(db: &Db<'_>, policy: Option<&TaskAuthorPolicy>) -> Resul
         }
     }
 
-    if let Some(rollout) = db.kv(ROLLOUT)? {
-        for agent in rollout["agentIds"].as_array().into_iter().flatten() {
-            let Some(agent) = agent.as_str() else {
-                continue;
-            };
-            if db.agent(agent)?.is_none() {
-                continue;
-            }
-            for member in &policy.members {
-                let excluded = rollout["excluded"].as_array().is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry["agentId"] == agent && entry["accountId"] == member.account_id
-                    })
-                });
-                if excluded {
-                    continue;
-                }
-                db.0.execute(
-                    "INSERT OR IGNORE INTO agent_account_access VALUES(?1,?2,?3,?4)",
-                    params![
-                        agent,
-                        member.account_id,
-                        member.access_id,
-                        crate::config::now()
-                    ],
-                )?;
-            }
-        }
-        // The first successful authoritative snapshot defines the one-time rollout.
-        // Members who joined or were re-invited during an offline upgrade gap are
-        // included if present in this snapshot; later memberships receive no access.
-        db.delete(ROLLOUT)?;
-        db.audit("agent.account_access_rollout", &json!({}))?;
-    }
     Ok(())
 }
 
@@ -614,17 +525,6 @@ impl Service {
             .transaction(move |db| {
                 let id = agent.to_string();
                 required(db.agent(&id)?, "Agent not found")?;
-                if let Some(mut rollout) = db.kv(ROLLOUT)? {
-                    // An explicit owner decision wins over automatic access, even before
-                    // the first authoritative membership snapshot.
-                    let mut excluded = rollout["excluded"].as_array().cloned().unwrap_or_default();
-                    let entry = json!({ "agentId": id, "accountId": account });
-                    if !excluded.contains(&entry) {
-                        excluded.push(entry);
-                        rollout["excluded"] = json!(excluded);
-                        db.set(ROLLOUT, &rollout, None)?;
-                    }
-                }
                 let removed = db.0.execute(
                     "DELETE FROM agent_account_access WHERE agent_id=?1 AND account_id=?2",
                     params![id, account],
@@ -644,7 +544,9 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{agent_fixture::AgentFixture, relay_fixture, run_fixture::DbRunFixture};
+    use crate::{
+        agent_fixture::AgentFixture, relay_fixture, run_fixture::DbRunFixture, validation::text,
+    };
 
     const MEMBER: &str = "member-account";
 
@@ -671,21 +573,10 @@ mod tests {
 
     async fn service(root: &tempfile::TempDir) -> Arc<Service> {
         Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
             codex_bin: "codex".into(),
             claude_bin: "claude".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..crate::config::Config::for_test(root.path())
         })
         .await
         .unwrap()
@@ -735,7 +626,7 @@ mod tests {
         );
         let mut deleted = requesting;
         deleted["id"] = crate::config::id().into();
-        deleted["lifecycle"] = "trash".into();
+        deleted["lifecycle"] = "deleted".into();
         let mut orphan = delegated;
         orphan["requestedBy"]["chatId"] = deleted["id"].clone();
         assert_eq!(
@@ -803,15 +694,12 @@ mod tests {
                     "agentId": reviewer_id,
                     "lifecycle": "active",
                 }))?)?;
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "task",
-                        "status": "succeeded",
-                        "snapshot": { "agent": { "id": reviewer_id } },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "task",
+                    "status": "succeeded",
+                    "snapshot": { "agent": { "id": reviewer_id } },
+                }))?;
                 assert!(matches!(
                     gate(
                         db,
@@ -824,8 +712,7 @@ mod tests {
                 ));
                 authorize_member_agent_in(db, MEMBER, &reviewer_id)?;
                 authorize_member_chat_agent_in(db, MEMBER, &chat_id)?;
-                authorize_member_chat_in(db, MEMBER, &chat_id)?;
-                authorize_member_run_in(db, MEMBER, "run")
+                authorize_member_chat_in(db, MEMBER, &chat_id)
             })
             .await
             .unwrap();
@@ -857,11 +744,6 @@ mod tests {
         let result = s
             .store
             .transaction(move |db| authorize_member_chat_agent_in(db, MEMBER, &chat_id))
-            .await;
-        assert_eq!(result.unwrap_err().status, 403);
-        let result = s
-            .store
-            .transaction(move |db| authorize_member_run_in(db, MEMBER, "run"))
             .await;
         assert_eq!(result.unwrap_err().status, 403);
     }

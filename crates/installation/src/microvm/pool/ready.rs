@@ -173,7 +173,7 @@ mod tests {
             .await
             .unwrap();
         assert!(fresh_disk(root.path(), &run).await.unwrap());
-        for state in ["lazy", "data.ext4", "runtime.json", "restore.pending"] {
+        for state in ["data.ext4", "runtime.json"] {
             tokio::fs::write(directory.join(state), b"saved state")
                 .await
                 .unwrap();

@@ -41,15 +41,15 @@ async fn dispatch_inner(s: &Arc<Service>, input: &Input) -> Result<Value> {
     if under(&input.path, "/api/mcps") {
         return crate::mcp_server::routes(s, input).await;
     }
-    if let Some(result) = crate::worker::routes(s, input).await {
-        return result;
-    }
     let segments = input
         .path
         .trim_start_matches("/api/")
         .split('/')
         .collect::<Vec<_>>();
     let route = (input.method.as_str(), segments.as_slice());
+    if input.method == "POST" && input.path == cairn_protocol::provider_webhooks::DELIVERY_PATH {
+        return crate::plugins::provider_webhooks::deliver(s, input).await;
+    }
     if let ("GET", ["notification-recipients", chat, question]) = route {
         let recipients =
             crate::notifications::recipients(s, input.identity.as_ref(), chat, question).await?;
@@ -231,37 +231,13 @@ async fn record_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Res
 
 async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let result = match route {
-        ("GET", ["runs"]) => {
-            let limit = input.number("limit", 40, 1, 100)?;
-            let offset = input.number("offset", 0, 0, i64::MAX)?;
-            let status = input.query.get("status").cloned();
-            let task = input.query.get("taskId").cloned();
-            s.store
-                .read(move |db| {
-                    let runs = db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
-                    Ok(runs.into())
-                })
-                .await?
+        ("GET", ["chats", id, "history"]) => crate::live::history(s, id, input).await?,
+        ("POST", ["chats", id, "activity"]) => crate::live::activity(s, id, input).await?,
+        ("GET", ["chats", id, "opening"]) => crate::live::opening(s.clone(), id, input).await?,
+        ("POST", ["chats", id, "event-content"]) => {
+            crate::live::event_content(s, id, input).await?
         }
-        ("GET", [kind @ ("chats" | "runs"), id, "history"]) => {
-            crate::live::history(s, kind, id, input).await?
-        }
-        ("POST", [kind @ ("chats" | "runs"), id, "event-content"]) => {
-            crate::live::event_content(s, kind, id, input).await?
-        }
-        ("POST", [kind @ ("chats" | "runs"), id, "timeline-content"]) => {
-            crate::live::content(s, kind, id, input).await?
-        }
-        ("GET", ["runs", id]) => s.store.run(id).await?,
-        ("GET", ["runs", id, "events"]) => {
-            s.store.run(id).await?;
-            let after = input.number("after", 0, 0, i64::MAX)?;
-            let limit = input.number("limit", 100, 1, 500)?;
-            let id = (*id).to_owned();
-            s.store
-                .read(move |db| Ok(serde_json::to_value(db.event_page(&id, after, limit)?)?))
-                .await?
-        }
+        ("POST", ["chats", id, "timeline-content"]) => crate::live::content(s, id, input).await?,
         ("GET", [provider, catalog @ ("models" | "model-availability")]) => {
             let provider = crate::provider::Provider::parse(provider)?;
             let availability_only = if *catalog == "model-availability" {
@@ -327,19 +303,11 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             ("install_hook_rule_template", input.body.clone())
         }
         ("POST", ["hook-rules"]) => ("create_hook_rule", input.body.clone()),
-        ("GET", ["hook-rules", "migrated", mission]) => {
-            let identity = input
-                .identity
-                .as_ref()
-                .ok_or_else(|| Error::unauthorized("A verified identity is required."))?;
-            let actor = crate::rules::Actor::from_identity(identity);
-            let rule = crate::rules::get_migrated(s, mission, actor).await?;
-            return Ok(Some(serde_json::to_value(rule)?));
-        }
         ("GET", ["hook-rules", id]) => ("get_hook_rule", json!({ "ruleId": id })),
-        ("GET", ["hook-rules", id, "versions"]) => {
-            ("list_hook_rule_versions", json!({ "ruleId": id }))
-        }
+        ("GET", ["hook-rules", id, "versions"]) => (
+            "list_hook_rule_versions",
+            json!({ "ruleId": id, "cursor": query("cursor") }),
+        ),
         ("GET", ["hook-rules", id, "triggerings"]) => (
             "list_hook_rule_triggerings",
             json!({ "ruleId": id, "cursor": query("cursor") }),
@@ -357,15 +325,6 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["hook-rules", id, "duplicate"]) => ("duplicate_hook_rule", same("ruleId", id)?),
         ("DELETE", ["hook-rules", id]) => ("delete_hook_rule", json!({ "ruleId": id })),
         _ => return Ok(None),
-    };
-    // Preserve the existing filter normalization for older rule routes.
-    // The Clock endpoints pass the supplied body through the same decoder as MCP.
-    let body = match body {
-        Value::Object(mut fields) if !matches!(name, "preview_schedule" | "run_hook_rule") => {
-            fields.retain(|_, value| !value.is_null());
-            Value::Object(fields)
-        }
-        body => body,
     };
     let identity = input
         .identity
@@ -411,12 +370,37 @@ async fn chat_command(s: &Arc<Service>, input: &Input, name: &str, args: Value) 
         .await
 }
 
+fn guarded_resume_input(input: &Value, id: &str) -> Result<Value> {
+    let mut args = if input.is_null() {
+        json!({})
+    } else {
+        input.clone()
+    };
+    let Some(fields) = args.as_object_mut() else {
+        return Err(Error::bad("Resume input must be an object."));
+    };
+    if fields
+        .get("chatId")
+        .is_some_and(|requested| requested.as_str() != Some(id))
+    {
+        return Err(Error::conflict(
+            "Resume chatId must match the conversation in the request path.",
+        ));
+    }
+    fields.insert("chatId".into(), id.into());
+    Ok(args)
+}
+
 async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let confirmed = input.body["confirm"] == true;
     let result = match route {
         ("GET", ["chats"]) => {
-            let view = input.query.get("view").map_or("active", String::as_str);
-            s.chat_list_view(view, crate::reads::account(input)?)
+            if input.query.contains_key("view") {
+                return Err(Error::bad(
+                    "Conversation lists contain only active conversations.",
+                ));
+            }
+            s.active_chat_list(crate::reads::account(input)?)
                 .await?
                 .into()
         }
@@ -429,40 +413,25 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
-        ("POST", ["chats", id, "new-session"]) => {
+        ("POST", ["chats", id, "resume"]) => {
             chat_command(
                 s,
                 input,
-                "restart_chat_session",
-                json!({ "chatId": id, "confirm": confirmed }),
+                "resume_chat",
+                guarded_resume_input(&input.body, id)?,
             )
             .await?
         }
-        ("POST", ["chats", id, "resume"]) => {
-            let mut args = if input.body.is_null() {
-                json!({})
-            } else {
-                input.body.clone()
-            };
-            let Some(fields) = args.as_object_mut() else {
-                return Err(Error::bad("Resume input must be an object."));
-            };
-            if fields
-                .get("chatId")
-                .is_some_and(|requested| requested.as_str() != Some(id))
-            {
-                return Err(Error::conflict(
-                    "Resume chatId must match the conversation in the request path.",
-                ));
+        ("POST", ["chats", id, "fork"]) => {
+            let mut args = input.body.clone();
+            if !args.is_object() {
+                return Err(Error::bad("Expected a fork request."));
             }
-            fields.insert("chatId".into(), (*id).into());
-            chat_command(s, input, "resume_chat", args).await?
+            args["chatId"] = (*id).into();
+            chat_command(s, input, "fork_chat", args).await?
         }
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
-        }
-        ("POST", ["chats", id, "restore"]) => {
-            chat_command(s, input, "restore_chat", json!({ "chatId": id })).await?
         }
         ("POST", ["chats", id, "pause"]) => {
             chat_command(
@@ -475,6 +444,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         }
         ("POST", ["chats", id, "stop"]) => {
             chat_command(s, input, "stop_chat", json!({ "chatId": id })).await?
+        }
+        ("POST", ["chats", id, "wait", "resume"]) => {
+            chat_command(
+                s,
+                input,
+                "resume_chat_wait",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
         }
         ("POST", ["chats"]) => chat_command(s, input, "create_chat", input.body.clone()).await?,
         ("PUT", ["chats", id]) => {
@@ -531,6 +509,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
                 input,
                 "edit_chat_message",
                 json!({ "chatId": id, "messageId": message_id, "message": message }),
+            )
+            .await?
+        }
+        ("POST", ["chats", id, "messages", message, "resolve"]) => {
+            chat_command(
+                s,
+                input,
+                "resolve_chat_delivery",
+                json!({ "chatId": id, "messageId": message, "resend": input.body["resend"] }),
             )
             .await?
         }

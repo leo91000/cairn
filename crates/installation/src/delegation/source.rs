@@ -47,7 +47,7 @@ impl Source {
                 "The target agent does not have this project.",
             ));
         }
-        let run_id = text(run, "id");
+        let run_id = text(run, "chatId");
         let checkpoint = db.checkpoint_boundary(run_id)?.unwrap_or_default();
         let prepared = &checkpoint["prepared"];
         if !matches!(prepared["backend"].as_str(), Some("native" | "firecracker"))
@@ -260,7 +260,7 @@ impl Source {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     }
                     Event::JobStatus {
-                        outcome: Outcome::Finished { receipt },
+                        outcome: Outcome::Finished { receipt, .. },
                         ..
                     } => return Ok(receipt),
                     _ => {

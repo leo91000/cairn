@@ -1,9 +1,9 @@
 # Hook rules
 
-A hook rule applies a tree of steps to each event of one hook
+A hook rule runs a JavaScript handler or a tree of steps for each event of one hook
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md), « Règles de hook »).
-It answers « when X happens, do Y » without code: a plugin declares hooks, tools and
-resources; a person writes the rule. This guide describes the rule model, who may do
+A plugin declares hooks, tools and resources. A person writes JavaScript that
+builds a rule for Cairn to run. This guide describes the rule model, who may do
 what with it and how the web app, Android app, public MCP and `cairn_installation`
 reach it. The rule engine runs the stored versions.
 
@@ -71,7 +71,10 @@ most 20 authors per triggering.
 tool; its literal inputs are checked against the tool's input schema. `startAgent`
 starts an agent the creator may use with a prompt, in a project or not, optionally
 bound to a key and recording the external `author` it starts for; it fails when the
-key is already bound, and the tree chooses to steer instead. `steerConversation`,
+key is already bound, and the tree chooses to steer instead. With a key, `ifBound:
+"steer"` sends the prompt to the bound conversation instead, and `deduplicationKey`
+delivers each of its values to that conversation at most once
+([one conversation per key](#start-or-steer-once)). `steerConversation`,
 `cancelConversation` and `answerQuestion` reach a conversation only by its key (see
 [conversation keys](#conversation-keys)). `storeValue` remembers a value with the
 rule, or with the conversation of a key. `wait` waits from one second to seven days,
@@ -159,8 +162,12 @@ Actions:
   they are never ambiguous and never replayed. A refusal (a bound key, a lost access,
   a person's pause, the chain depth, native authority) is recorded as the failed
   action and ends the triggering; nothing it would have changed is kept. Their result
-  is `{conversationId, messageId, key}` for a start, `{conversationId, messageId}` for
-  a steer, `{conversationId, questionId, messageId}` for an answer,
+  is `{conversationId, messageId, key, started: true}` for a start, `{conversationId,
+  messageId}` for a steer, `{conversationId, messageId, key, started: false}` for a
+  start that steered, `{conversationId, key, started: false, duplicate: true}` for a
+  repeated deduplication key, `{conversationId, key, started: false, held: true,
+  reason}` for a start that held a conversation waiting for a person,
+  `{conversationId, questionId, messageId}` for an answer,
   `{conversationId, runId?, cancelled}` for a cancellation and the value for
   `storeValue`.
 
@@ -197,8 +204,7 @@ a plugin's payload cannot supply or lower it. A tool call that makes the service
 a plugin event again is not a chain Cairn can follow: the hourly caps bound it.
 
 An agent's **Run now** carries the depth of its current turn into the Clock
-triggering. Automatic turns of migrated missions preserve the saved chain depth.
-A person who saves the migrated rule establishes a new origin for future turns.
+triggering.
 Manual context compaction leaves the chain and the turn's reported outcome intact.
 
 ### Clock
@@ -231,7 +237,7 @@ A key is text of 1 to 200 characters, usually a template such as `discord:{{thre
 `startAgent` binds the conversation it starts to a key; keys belong to the rule's
 creator, so two creators using the same key name two conversations, and a rule only
 reaches its creator's keys. A key is free again once its conversation is deleted
-(moved to the trash or purged); a finished conversation keeps its key and can be
+(whether or not cleanup has purged it yet); a finished conversation keeps its key and can be
 steered again. Merging agents detaches the keys of the conversations the merge moves,
 with the values rules remembered on them: no rule reaches them anymore.
 
@@ -248,6 +254,28 @@ open to later messages.
 `answerQuestion` answers the oldest pending question of the conversation's current
 run: a text answers every question of it, an object answers each question by its id
 with a text or `{selected, comment}`.
+
+### Start or steer once
+
+Two events for the same key can overlap: two rules, two hooks, or a batch of
+deliveries. A `conversationExists` condition is evaluated before the action's
+transaction, so both triggerings may decide to start. `startAgent` with
+`ifBound: "steer"` makes that choice inside its transaction: it starts the
+conversation of a free key, or queues its prompt in the bound one with the checks of
+`steerConversation` (access to that conversation's agent, chain depth, native
+authority, conversation cap). A bound conversation that waits for a person, because
+it is paused or its last turn failed, receives nothing: the action succeeds with
+`held: true` and `reason` (`paused` or `lastTurnFailed`), so a loop over several keys
+goes on, and its deduplication key stays unused for a later event once a person
+resumes it. Its `deduplicationKey`, for example
+`{{pr.headSha}}:{{pr.baseSha}}`, is text of 1 to 200 characters: the conversation of
+the key receives each value at most once, whichever rule or triggering sends it. A
+repeat succeeds without effect and, like a held conversation, does not count against
+the conversation cap. Cairn
+keeps the 100 newest values of each conversation and forgets them with the
+conversation or its keys. Both settings need a key, including for Clock rules that
+opt into this action. The quick scheduling form still starts a fresh conversation
+for each run ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)).
 
 Values remembered on a conversation (`storeValue` with the conversation scope) are
 shared by every rule that reaches it, at most 64 KiB each and 256 KiB per conversation,
@@ -350,7 +378,7 @@ When no condition of the tree tests the author, and the rule starts an agent wit
 plugin rights, MCP connections, several projects, file writes or commands,
 delegation, native execution or installation access, the rule carries an
 `openToAnyone` warning naming the agent and its rights. A rule that steers or answers
-by key warns the same way about the agents of the conversations bound to its creator's
+by key, including `startAgent` with `ifBound: "steer"`, warns the same way about the agents of the conversations bound to its creator's
 keys. Saving is still allowed. Listing the rules of an agent (`agentId`) also lists
 the rules that steer or answer by key while their creator has a conversation of that
 agent bound to a key.
@@ -411,22 +439,170 @@ only the agents they may use.
 A rule created through the public MCP, which needs the manage scope, belongs to the
 owner who authorized the client.
 
-### The editor
+### Writing a rule in JavaScript
 
-On the web and Android the rule is drawn on a canvas, from its starting node through
-its steps; the canvas fills the editor and is moved by dragging. A new rule starts from
-an empty starting node; touching it lists the events the person's agents may listen
-to, by plugin instance, with the plugin's mark and the hook's title, then asks whose
-rights to use when several agents hold the chosen hook and none was settled yet (by
-the page that opened the editor, an earlier choice, or an agent that holds it too). Choosing the Clock then asks
-when it runs; its starting node reopens that schedule. The starting node then shows
-the event, its instance (for the Clock, its schedule) and the execution agent. A plugin page that opens the editor
-for one of its instances starts from that instance's first hook. The « + » on each
-link adds a step; touching a step edits it in a panel. A rule being created is not
-judged before its first save attempt: until then its status reads Draft and its nodes
-carry no marks; only the editor of the step being edited lists that step's problems.
-Saving too early names what is missing and shakes the node concerned; an unnamed rule takes its
-event's title. Description and hourly limits are in a separate sheet.
+New rules run an async JavaScript function body for each event. Pick the name
+and execution agent separately. The trigger is JSON, for example
+`{"type":"clock","cron":"0 9 * * MON-FRI","timezone":"Europe/Paris"}`.
+The advanced settings contain description, hourly limits and a handler object.
+Checking parses the body without invoking it. Save checks syntax and targets again.
+Use the catalog to copy instance IDs and tool names into `handler.tools`.
+For a plugin message hook, a handler could read:
+
+```text
+if (payload.author.bot || !payload.content.startsWith('!cairn')) return
+
+const result = await cairn.startAgent({
+  prompt: payload.content,
+  key: `chat-${payload.threadId}`,
+  ifBound: 'steer',
+  deduplicationKey: event.id,
+})
+await cairn.storeValue('lastConversation', result.conversationId)
+```
+
+The handler receives `payload`, `event` (id, hook, instanceId, receivedAt),
+`values` (a snapshot of remembered rule values) and `now` (trigger time in Unix
+milliseconds). Use ordinary functions, loops and conditionals. Await each action
+in order. Return values from the body are ignored. The available calls are:
+
+- `cairn.startAgent({prompt, key?, author?, ifBound?, deduplicationKey?})` uses
+  the execution agent unless `handler.startAgentId` selects another agent.
+  Set `handler.projectId` to select a project. Permission checks and exposure
+  warnings conservatively assume the handler can launch that agent and steer by key.
+- `cairn.callTool(instanceId, tool, input)` requires a matching
+  `{instanceId, tool}` in `handler.tools` and the execution agent's grant.
+  The service checks the actual input against the plugin schema at dispatch.
+- `cairn.steerConversation(key, message)`, `cairn.cancelConversation(key)`,
+  `cairn.answerQuestion(key, answer)`, `cairn.storeValue(name, value, key?)`
+  and `cairn.wait(seconds)` use the action semantics above.
+
+Two awaited predicates return booleans. Use
+`if (await cairn.ruleConversationWorking()) return` to skip a scheduled run
+if a conversation started by this rule has work at the time of the check.
+Unlike the quick schedule, a JavaScript check does not reserve the next launch.
+`await cairn.valueEquals(name, expected)` compares a rule-scoped value with
+the expected JSON value at the start of the current planning pass. It compares
+numbers as the handler sees them, including large IDs as strings. A missing
+value never matches, even for null. The original `values` snapshot stays fixed.
+For example, after storing `event.id` as `activeScan`, check
+`if (!await cairn.valueEquals('activeScan', event.id)) return` after a tool call
+to skip stale results. A check does not lock the value for subsequent actions.
+
+The isolated worker starts afresh for each action. It receives completed results
+in order after Cairn matches the operation and arguments against the saved
+journal. Predicates count toward the call limit and replay their recorded answer
+without adding an action to the history. A different call or a missing prior call fails the triggering. Waits and
+safe retries use the existing scheduler. An action failure stops the handler.
+Use deterministic code and JSON data. Large 64-bit integers in event data,
+remembered values and results arrive as exact decimal strings. Large floating-point
+inputs arrive as their JSON number text. Only the handler copy changes. Pass large IDs as
+strings. Cairn calls reject unsafe numbers, JSON.rawJSON wrappers and explicit
+null keys before dispatch. Date and
+Math.random are unavailable. The performance clock is fixed at the trigger time. Each pass has a three-second deadline and the
+worker's CPU and memory limits. Up to 500 calls, including 50 plugin calls
+(counting retries), are allowed per triggering. The initial values and request
+hashes must fit in the 512 KiB control state. Handler writes and conversions
+reserve 34,524 bytes for the full journal and cursor envelope. If the rule's
+remembered values (including keys) would exceed the remaining 489,764 bytes,
+Cairn refuses the write or conversion so future events can still run.
+Action arguments and remembered values must fit within 96 levels of JSON
+nesting. Large loops repeat their pure computation on each pass. Code is visible to rule readers. Keep secrets out.
+
+For HTTP and both MCP interfaces send `definition` to `validate_hook_rule`
+with `name`, `trigger`, `executionAgentId`, `limits`, `handler: {tools: []}`,
+`steps: []` and the JavaScript body in `code`. Save the returned definition.
+
+### Legacy JavaScript builders
+
+Existing builders keep their original semantics. To create one explicitly,
+select **Use legacy builder** before editing the new rule.
+Replace the agent ID with one
+from the reference panel. The catalog also lists available hook and tool IDs,
+payload fields and agent grants. For example, this rule records each run
+and asks an agent for a weekday summary unless its previous turn is still busy.
+
+```text
+const agent = "00000000-0000-4000-8000-000000000001"
+const weekdays = clock("0 9 * * MON-FRI", "Europe/Paris")
+
+return rule({
+  name: "Morning brief",
+  trigger: weekdays,
+  executionAgentId: agent,
+  steps: [
+    storeValue("remember", "lastRun", cel("now")),
+    when("available", not(ruleConversationWorking()), [
+      startAgent("brief", agent, "Summarize yesterday’s changes."),
+    ]),
+  ],
+})
+```
+
+JavaScript runs in an isolated worker during validation and again on save.
+Write a function body returning one rule. Use ordinary JavaScript for constants,
+functions and generating steps. Use `cel("payload.author")` for a value that
+depends on the event or `template("From {{payload.author}}")` for text. Plain
+values are literals. Wrap data that looks like a formula or template in
+`literal(value)`. Step IDs must be unique.
+
+- `rule({name, trigger, executionAgentId, steps, description?, limits?})`
+  defaults to an empty description, 60 triggerings and 10 conversations per hour.
+- Triggers are `clock(cron, timezone)`, `once(epochMs, timezone)`,
+  `plugin(instanceId, hook)` and `conversation(hook)`. Time zones default to UTC.
+- Use `when(id, condition, thenSteps, elseSteps = [])` and
+  `forEach(id, items, itemName, steps)` to branch and iterate.
+- Combine `all(...conditions)`, `any(...conditions)`, `not(condition)`,
+  `compare(left, operator, right?)` and boolean CEL expressions.
+  `authorIn(author, people)` takes resource references. Other predicates are
+  `authorStartedConversation(author, key)`, `conversationExists(key)`,
+  `authorQuota(author, limit, windowMinutes)` and `ruleConversationWorking()`.
+- Actions include `startAgent(id, agentId, prompt, options = {})`,
+  `callTool(id, instanceId, tool, input)`, `steerConversation(id, key, message)`,
+  `answerQuestion(id, key, answer)`, `cancelConversation(id, key)`,
+  `storeValue(id, name, value, key?)` and `wait(id, seconds)`. The optional key
+  scopes a stored value to a conversation. Use `action(id, actionObject, label)`
+  for a custom label. See the definitions above for action options.
+
+The worker has no installation credentials or access to host operations.
+Checking code launches no actions. Review the compiled definition, including
+the execution agent, before saving. Save rejects a different result, so avoid
+randomness and reading the current time in JavaScript. Source is limited to
+320,000 bytes. Source and compiled definition together must fit in 512 KiB.
+The existing compiled size limits still apply. Compiled JavaScript rules can
+nest JSON objects and arrays up to 96 levels deep, including the outer rule,
+to leave room for HTTP and MCP messages. Everyone who can read the rule
+can read its source, including comments. Keep credentials out of it.
+
+The immutable version contains both source and validated steps. Events and
+retries execute only those steps under the creator’s existing permissions,
+approval rules and budgets. Older versions, quick schedules and plugin
+templates remain usable. When a version has no source, the editor wraps its
+existing definition in `return rule(...)`, using compact JSON for large lists.
+If an older definition contains an integer outside JavaScript’s safe range,
+use the structured API with a client that preserves large integers. Both editors
+block conversion to prevent rounding. When a stored literal is a whole-valued
+double such as `1.0`, JavaScript would change its CEL type to `int`. The
+installation blocks conversion in that case too. New JavaScript rules must
+also produce numbers that survive a JavaScript JSON round trip. Validation
+rejects non-finite numbers, unsafe integers and whole-valued doubles emitted
+with `JSON.rawJSON`. Use `null` explicitly for empty array items.
+Use strings for large identifiers. Android checks the stored
+number before generating source. Browsers read both `1.0` and `1` as `1`, so
+the web editor and saved versions flag generated code. To copy these rules,
+use the structured API with a client that preserves numeric types. Both
+editors also direct you to the structured API
+if even compact source would exceed the 320,000-byte source limit or the
+524,288-byte combined version limit. Saving creates a new version.
+
+Use **Saved compiled rule** to inspect the exact steps that run, even if checking
+the program again would produce different values. Web flags numbers outside the
+safe integer range. To inspect these exactly, read the raw HTTP version response
+with a lossless JSON parser. The Versions tab loads older
+snapshots on demand. HTTP and MCP return the newest versions first, up to 50
+versions or 300,000 bytes of definitions per page. A larger version is returned alone.
+Pass
+`nextCursor` as `cursor` to read the next page until there is no cursor.
 
 ### Agents with installation access
 
@@ -485,8 +661,8 @@ always counts as an agent entry, including in the calling conversation: these
 operations can return retained text or answers without a writer attestation, even
 on an idempotent retry. Removing those questions does not restore eligibility. Codex compaction prompt files
 (`experimental_compact_prompt_file`) cannot be configured, like instruction files.
-Reading another conversation, run or task through `cairn_installation` (`list_chats`,
-`get_chat`, `read_chat_content`, `list_runs`, `get_run`, `read_run_content`, `get_task`)
+Reading another conversation through `cairn_installation` (`list_chats`,
+`get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`)
 and delegating a task, whose report the conversation reads, count as agent entries.
 The dispatcher defaults every operation not on its closed list of operations that
 cannot return conversation, run or task content to an agent entry. The list includes

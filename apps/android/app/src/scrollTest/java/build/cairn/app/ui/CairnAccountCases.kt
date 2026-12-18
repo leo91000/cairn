@@ -24,6 +24,141 @@ abstract class CairnAccountCases {
 
     protected open fun captureRevokedAccess() {}
 
+    fun ownerChangesTheWebAddressThroughBeacon() {
+        MockWebServer().use { server ->
+            val saves = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
+            val holdPoll = java.util.concurrent.atomic.AtomicBoolean(false)
+            val polling = java.util.concurrent.CountDownLatch(1)
+            val releasePoll = java.util.concurrent.CountDownLatch(1)
+            val installations =
+                java.util.concurrent.atomic.AtomicReference(
+                    """[{"id":"home","slug":"original","name":"Maison","role":"owner"}]"""
+                )
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        return when (request.requestUrl!!.encodedPath) {
+                            "/api/account/session" ->
+                                MockResponse()
+                                    .setBody(
+                                        """{"authenticated":true,"csrf":"address-csrf","installationSubdomains":true,"account":{"id":"person","email":"owner@example.test"},"installations":${installations.get()}}"""
+                                    )
+                            "/api/installations" -> {
+                                val snapshot = installations.get()
+                                if (holdPoll.get()) {
+                                    polling.countDown()
+                                    check(
+                                        releasePoll.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                                    )
+                                }
+                                MockResponse().setBody(snapshot)
+                            }
+                            "/api/installations/home/subdomain" -> {
+                                saves += request
+                                if (saves.size == 1)
+                                    return MockResponse()
+                                        .setResponseCode(409)
+                                        .setBody("""{"error":"Unavailable"}""")
+                                if (saves.size == 3)
+                                    return MockResponse()
+                                        .setResponseCode(401)
+                                        .setBody("""{"error":"Session expired"}""")
+                                installations.set(installations.get().replace("original", "leo"))
+                                MockResponse().setBody("""{"slug":"leo"}""")
+                            }
+                            else -> MockResponse().setBody("{}")
+                        }
+                    }
+                }
+            server.start()
+            val application = ApplicationProvider.getApplicationContext<Application>()
+            val origin = server.url("/").toString()
+            val vm = CairnViewModel(application, sessionVault(application), beaconOrigin = "")
+            val models = androidx.lifecycle.ViewModelStore().apply { put("fixture", vm) }
+            val mounted = mutableStateOf(true)
+            try {
+                compose.setContent {
+                    if (mounted.value) {
+                        LaunchedEffect(Unit) {
+                            vm.state.first { it.ready }
+                            vm.perform { connect(origin) }
+                        }
+                        CairnTheme { CairnApp(vm = vm) }
+                    }
+                }
+                compose.waitUntil(30000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                val input = compose.onNode(hasSetTextAction())
+                val save = compose.onNodeWithText("Enregistrer le sous-domaine")
+                input
+                    .performScrollTo()
+                    .assertTextContains("original")
+                    .performTextReplacement("taken")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Ce sous-domaine est indisponible.")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.runOnIdle { vm.api.transport.rejectProtocol() }
+                compose.onNodeWithText("Mise à jour requise").assertExists()
+                holdPoll.set(true)
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) { polling.count == 0L }
+                input.performScrollTo().assertTextContains("taken").performTextReplacement("leo")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText(origin.replace("://", "://leo."))
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                releasePoll.countDown()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                assertEquals("leo", vm.state.value.session.installations.single().slug)
+                save.assertIsNotEnabled()
+                assertEquals("PUT", saves.last().method)
+                assertEquals(origin.removeSuffix("/"), saves.last().getHeader("Origin"))
+                assertEquals("address-csrf", saves.last().getHeader("X-CSRF-Token"))
+                assertEquals("""{"slug":"leo"}""", saves.last().body.readUtf8())
+                installations.set(installations.get().replace("owner", "member"))
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isEmpty() &&
+                        vm.state.value.installation?.role == InstallationRole.Member
+                }
+                input.assertDoesNotExist()
+
+                installations.set(installations.get().replace("member", "owner"))
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                input.performScrollTo().performTextReplacement("expired")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertFalse(vm.state.value.session.authenticated)
+                assertNull(vm.state.value.installation)
+            } finally {
+                releasePoll.countDown()
+                compose.runOnIdle {
+                    mounted.value = false
+                    models.clear()
+                }
+                compose.waitForIdle()
+            }
+        }
+    }
+
     fun revokedLastInstallationShowsTheAccountPageAndExplainsTheChange() {
         MockWebServer().use { server ->
             val revoked = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -167,9 +302,9 @@ abstract class CairnAccountCases {
                                     when (resource) {
                                         "/agents" ->
                                             """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"30e39606-47c3-5441-b913-01ef3e934e2d","instructions":"","model":"","name":"Agent $installation","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
-                                        "/overview",
+                                        "/overview" -> "{}"
                                         "/codex/models",
-                                        "/claude/models" -> "{}"
+                                        "/claude/models" -> """{"connected":true,"models":[]}"""
                                         "/accounts" -> """{"accounts":[]}"""
                                         "/usable-agents" ->
                                             """{"agentIds":["30e39606-47c3-5441-b913-01ef3e934e2d"]}"""
@@ -192,12 +327,6 @@ abstract class CairnAccountCases {
                                                     ?.endsWith("/api/agents") == true
                                             )
                                                 """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/tasks") == true
-                                            )
-                                                """{"tasks":[]}"""
                                             else if (
                                                 request.requestUrl
                                                     ?.encodedPath
@@ -236,12 +365,12 @@ abstract class CairnAccountCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
             compose.onNodeWithText("Agents").performClick()
             compose.onNodeWithText("Agent selection-home").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").performScrollTo().assertIsDisplayed()
             val homeFile = runBlocking {
-                model.value.files.fetch(model.value.api, "/runs/run/artifacts/file", "note.txt")
+                model.value.files.fetch(model.value.api, "/chats/chat/artifacts/file", "note.txt")
             }
             assertTrue(homeFile.exists())
             // The Fil header opens the Connexion sheet, which switches installation.
@@ -261,22 +390,27 @@ abstract class CairnAccountCases {
             compose.onNodeWithContentDescription("Fermer Connexion").performClick()
             assertFalse(homeFile.exists())
             compose.onNodeWithText("Agent selection-home").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Atelier").performClick()
-            compose.onNodeWithText("Connexions").assertDoesNotExist()
-            compose.onNodeWithText("Nodes et ressources").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithText("Connexions IA").assertDoesNotExist()
+            compose.onNodeWithText("Plugins").assertDoesNotExist()
+            compose.onNodeWithText("Nœuds").assertDoesNotExist()
             compose.onNodeWithText("Serveurs MCP").assertDoesNotExist()
-            compose.onNodeWithText("Paramètres").performScrollTo().performClick()
-            compose.waitUntil(30000) { compose.onNodeWithText("Apparence").isDisplayed() }
+            compose.onNodeWithText("Configuration").assertDoesNotExist()
+            compose.onNodeWithText("Accès et assistants").assertDoesNotExist()
             compose.onNodeWithText("Apparence").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("Mises à jour").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Notifications").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("Notifications push").assertExists()
+            compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().performClick()
+            compose.waitUntil(30000) { compose.onNodeWithText("Mises à jour").isDisplayed() }
+            compose.onNodeWithText("Mises à jour").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Connecter un assistant").assertDoesNotExist()
             compose.onNodeWithText("Clients et jetons d’accès").assertDoesNotExist()
             compose.onNodeWithText("Journal d’audit").assertDoesNotExist()
             compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Notifications").performScrollTo().performClick()
+            compose.waitUntil(30000) { compose.onNodeWithText("Notifications push").isDisplayed() }
+            compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Autoriser un assistant").assertDoesNotExist()
-            compose.onNodeWithText("Agents").performClick()
+            compose.onNodeWithText("Agents").performScrollTo().performClick()
             compose.onNodeWithText("Agent selection-work").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").assertDoesNotExist()
             compose.onNodeWithContentDescription("Modifier").assertDoesNotExist()
@@ -298,7 +432,7 @@ abstract class CairnAccountCases {
                 }
             )
             val workFile = runBlocking {
-                model.value.files.fetch(model.value.api, "/runs/run/artifacts/file", "note.txt")
+                model.value.files.fetch(model.value.api, "/chats/chat/artifacts/file", "note.txt")
             }
             assertTrue(workFile.exists())
             val previouslyNotified = setOf("existing-question")
@@ -330,8 +464,8 @@ abstract class CairnAccountCases {
             assertFalse(workFile.exists())
             compose.onNode(installationHeader("Maison", "En ligne")).assertIsDisplayed()
             compose.onNodeWithText("Agent selection-work").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Atelier").performClick()
-            compose.onNodeWithContentDescription("Paramètres").assertExists()
+            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithText("Configuration").performScrollTo().assertExists()
 
             accessibleInstallations.set(
                 """[{"id":"selection-home","name":"Maison","role":"member","online":true}]"""
@@ -345,10 +479,12 @@ abstract class CairnAccountCases {
                     model.value.state.value.installation?.role == InstallationRole.Member &&
                     !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Atelier").performClick()
-            compose.onNodeWithText("Paramètres").assertExists()
-            compose.onNodeWithText("Connexions").assertDoesNotExist()
-            compose.onNodeWithText("Nodes et ressources").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().assertExists()
+            compose.onNodeWithText("Configuration").assertDoesNotExist()
+            compose.onNodeWithText("Connexions IA").assertDoesNotExist()
+            compose.onNodeWithText("Plugins").assertDoesNotExist()
+            compose.onNodeWithText("Nœuds").assertDoesNotExist()
 
             accessibleInstallations.set("[]")
             compose.runOnIdle { model.value.perform { refreshInstallations() } }
@@ -358,7 +494,7 @@ abstract class CairnAccountCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Atelier").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Réglages").assertDoesNotExist()
             compose.onNodeWithText("Ajouter une installation").assertIsDisplayed()
             assertTrue(model.value.state.value.session.authenticated)
         }
@@ -440,9 +576,9 @@ abstract class CairnAccountCases {
                                         request.getHeader("Cookie"),
                                     )
                                     when (path.removePrefix("/api/installations/home/api")) {
-                                        "/overview",
+                                        "/overview" -> "{}"
                                         "/codex/models",
-                                        "/claude/models" -> "{}"
+                                        "/claude/models" -> """{"connected":true,"models":[]}"""
                                         "/accounts" -> """{"accounts":[]}"""
                                         "/usable-agents" ->
                                             """{"agentIds":["30e39606-47c3-5441-b913-01ef3e934e2d"]}"""
@@ -465,12 +601,6 @@ abstract class CairnAccountCases {
                                                     ?.endsWith("/api/agents") == true
                                             )
                                                 """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/tasks") == true
-                                            )
-                                                """{"tasks":[]}"""
                                             else if (
                                                 request.requestUrl
                                                     ?.encodedPath
@@ -527,12 +657,12 @@ abstract class CairnAccountCases {
                     .isNotEmpty() &&
                     !vm.state.value.busy &&
                     compose
-                        .onAllNodesWithContentDescription("Atelier")
+                        .onAllNodesWithContentDescription("Réglages")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
             }
             val downloaded = runBlocking {
-                vm.files.fetch(vm.api, "/runs/run/artifacts/file", "note.txt")
+                vm.files.fetch(vm.api, "/chats/chat/artifacts/file", "note.txt")
             }
             assertTrue(downloaded.exists())
             // A single installation has nothing to switch to.
@@ -544,7 +674,7 @@ abstract class CairnAccountCases {
             compose.onNodeWithContentDescription("Fermer Connexion").performClick()
             assertTrue(vault.read(server.url("/").toString()).orEmpty().contains("account-fixture"))
             assertTrue(paths.contains("/api/installations/home/api/agents"))
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
             compose.onNodeWithText("Se déconnecter").performScrollTo().performClick()
             compose.onNodeWithText("Se déconnecter ?").assertIsDisplayed()
             compose.onNodeWithText("Confirmer").performClick()

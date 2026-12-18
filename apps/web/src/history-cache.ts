@@ -1,7 +1,7 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { LiveState, TimelineEntry } from '../../../packages/contracts/live'
-import { withChatRun } from './live-state'
+import { withChatExecution } from './live-state'
 
 export interface ReadingPosition { top: number, follow: boolean }
 export interface CachedHistory {
@@ -11,14 +11,38 @@ export interface CachedHistory {
   cursor: number
   history: string
   state: LiveState
-  events: RunEvent[]
+  events: ChatEvent[]
   /** Timeline cards; cards are interpreted by the server, never derived from events. */
   entries: TimelineEntry[]
   savedAt: number
   position?: ReadingPosition
 }
+/**
+ * A saved conversation is current when the Fil shows nothing new since it was saved: the same
+ * finished turn, no work in progress and no later change. One the Fil does not list may have
+ * been deleted meanwhile: it says it is updating until its stream answers.
+ */
+export function savedIsCurrent(saved: CachedHistory, chats: ChatView[]) {
+  const chat = saved.state.chat
+  if (!chat || !chats.length)
+    return true
+  const known = chats.find(item => item.id === chat.id)
+  if (!known)
+    return false
+  const execution = saved.state.execution
+  return known.status === (execution?.status ?? 'idle')
+    && known.status !== 'queued' && known.status !== 'running'
+    && (known.finishedAt ?? null) === (execution?.finishedAt ?? null)
+    && known.updatedAt <= chat.updatedAt
+}
+
 // Serialized entries: a read parses its own copy, and trimming needs no re-serialization.
-const memory = new Map<string, { text: string, size: number }>()
+interface MemoryEntry { text: string, size: number, prepared?: CachedHistory }
+
+const memory = new Map<string, MemoryEntry>()
+// The next reader takes ownership of a single pre-parsed snapshot. Replacing
+// or evicting its serialized entry also invalidates the prepared copy.
+let preparedKey: string | undefined
 // Conversations deleted while this page is open: a reader leaving one never saves it again.
 const forgotten = new Set<string>()
 const scopes = new Map<string, string>()
@@ -52,7 +76,7 @@ function valid(value: CachedHistory): boolean {
   return value?.version === 2 && typeof value.history === 'string' && value.history.startsWith('v2:')
     && Number.isSafeInteger(value.cursor) && value.cursor >= 0 && Array.isArray(value.events) && Array.isArray(value.entries)
     && !!value.state && Array.isArray(value.state.artifacts)
-    && (value.state.run === null || typeof value.state.run?.id === 'string')
+    && (value.state.execution === null || typeof value.state.execution?.chatId === 'string')
     && (value.state.chat === null || (typeof value.state.chat?.id === 'string' && Array.isArray(value.state.chat.messages)))
     && (!value.position || (Number.isFinite(value.position.top) && value.position.top >= 0 && typeof value.position.follow === 'boolean'))
     && Number.isFinite(value.savedAt) && Date.now() - value.savedAt < TTL
@@ -60,13 +84,21 @@ function valid(value: CachedHistory): boolean {
     && value.entries.every(card => !!card && typeof card.id === 'string' && Number.isSafeInteger(card.position) && Number.isSafeInteger(card.revision) && typeof card.content?.kind === 'string')
 }
 
-// Saved conversations indexed by age and size for bounded eviction. Version 3 holds
-// conversations without the list or the chat's duplicated run, and the list apart: a tab of
-// an older bundle, with its own eviction and invalidation, keeps to version 2.
-const DATABASE = 'cairn-history-v3'
+// Saved conversations indexed by age and size for bounded eviction. Entries hold
+// conversations without the list or the chat's duplicated run, and the list apart.
+// Use a new database for incompatible snapshots so a rolled-back client can
+// still open its own database at version 1. Version 5 holds merged conversation
+// executions and summarized calls: copies saved before are dropped.
+const DATABASE = 'cairn-history-v5'
+let discardPreviousCache = true
 
 function db() {
   return new Promise<IDBDatabase>((resolve, reject) => {
+    if (discardPreviousCache) {
+      indexedDB.deleteDatabase('cairn-history-v4')
+      discardPreviousCache = false
+    }
+
     const request = indexedDB.open(DATABASE, 1)
     request.onupgradeneeded = () => {
       const store = request.result.createObjectStore('entries', { keyPath: 'key' })
@@ -137,24 +169,34 @@ function parse(text: string | undefined) {
   if (!text || text.length * 2 > MAX_ENTRY)
     return undefined
   const value = JSON.parse(text) as CachedHistory
-  return valid(value) ? { ...value, state: withChatRun(value.state) } : undefined
+  return valid(value) ? { ...value, state: withChatExecution(value.state) } : undefined
 }
 
 /**
  * A conversation is saved without the list its stream may carry, which is saved once by
- * `writeChatList`, and without its chat's run, which is the state's own `run`.
+ * `writeChatList`, and without its chat's execution, which is the state's own `execution`.
  */
 function saved(value: CachedHistory): CachedHistory {
-  const { chats: _chats, ...state } = value.state
+  const {
+    chats: _chats,
+    listPending: _pending,
+    requesterAgentId: _requester,
+    ...state
+  } = value.state
   return {
     ...value,
-    state: { ...state, chat: state.chat && { ...state.chat, run: undefined as never } },
+    state: { ...state, chat: state.chat && { ...state.chat, execution: undefined as never } },
   }
 }
 
-/** Whether a conversation is held in this page, without reading it. */
-export function inMemory(scope: string, path: string) {
-  return memory.has(`${scope}:${path}`)
+/** Prepare the row under the pointer without handing a mutable copy to two readers. */
+export async function prepareHistory(scope: string, path: string) {
+  const key = `${scope}:${path}`
+  const current = memory.get(key)
+  if (current?.prepared && Date.now() - current.prepared.savedAt < TTL)
+    return true
+
+  return !!await loadHistory(key, true)
 }
 
 /** A conversation read in this page, available without waiting for storage. */
@@ -162,15 +204,25 @@ export function peekHistory(scope: string, path: string): CachedHistory | undefi
   if (forgotten.has(`${scope}:${path}`))
     return undefined
   try {
-    return parse(memory.get(`${scope}:${path}`)?.text)
+    const entry = memory.get(`${scope}:${path}`)
+    if (entry?.prepared) {
+      const value = entry.prepared
+      delete entry.prepared
+      return Date.now() - value.savedAt < TTL ? value : undefined
+    }
+
+    return parse(entry?.text)
   }
   catch {
     return undefined
   }
 }
 
-export async function readHistory(scope: string, path: string): Promise<CachedHistory | undefined> {
-  const key = `${scope}:${path}`
+export function readHistory(scope: string, path: string) {
+  return loadHistory(`${scope}:${path}`, false)
+}
+
+async function loadHistory(key: string, prepare: boolean): Promise<CachedHistory | undefined> {
   const current = epoch
   // A read started before its deletion must not bring the copy back.
   if (forgotten.has(key))
@@ -187,10 +239,21 @@ export async function readHistory(scope: string, path: string): Promise<CachedHi
   }
 
   try {
+    // A stream write during the disk read wins.
+    text = memory.get(key)?.text ?? text
     const value = parse(text)
     if (current !== epoch || !value || forgotten.has(key))
       return undefined
     remember(key, text!)
+    const entry = memory.get(key)
+    if (prepare && entry) {
+      const previous = preparedKey && memory.get(preparedKey)
+      if (previous)
+        delete previous.prepared
+      preparedKey = key
+      entry.prepared = value
+    }
+
     return value
   }
   catch {
@@ -198,29 +261,48 @@ export async function readHistory(scope: string, path: string): Promise<CachedHi
   }
 }
 
-export function writeHistory(scope: string, path: string, value: CachedHistory) {
-  const key = `${scope}:${path}`
-  const current = epoch
-  if (!valid(value) || forgotten.has(key))
-    return removeHistory(scope, path)
-  value = saved(value)
-  let text = JSON.stringify(value)
-  // Most conversations fit: only a long one pays for measuring each event.
+// A slug and its canonical ID can point at the same long history. Encode and
+// trim once, keeping the per-path eviction, deletion and copy-on-read rules.
+export async function writeHistory(scope: string, paths: string | string[], value: CachedHistory) {
+  const targets = typeof paths === 'string' ? [paths] : paths
+  const writable = targets.filter(path => !forgotten.has(`${scope}:${path}`))
+  if (!writable.length)
+    return
+  if (!valid(value)) {
+    await Promise.all(writable.map(path => removeHistory(scope, path)))
+    return
+  }
+
+  const snapshot = saved(value)
+  let text = JSON.stringify(snapshot)
   if (text.length * 2 + 4096 > MAX_HISTORY)
-    text = JSON.stringify(recentHistory(value))
-  if (text.length * 2 > MAX_ENTRY)
-    return removeHistory(scope, path)
-  remember(key, text)
+    text = JSON.stringify(recentHistory(snapshot))
+
+  const size = text.length * 2
+  if (size > MAX_ENTRY) {
+    await Promise.all(writable.map(path => removeHistory(scope, path)))
+    return
+  }
+
+  const current = epoch
+  const savedAt = snapshot.savedAt
+  const keys = writable.map(path => `${scope}:${path}`)
+  for (const key of keys)
+    remember(key, text)
+
   return enqueue(async () => {
     if (current !== epoch)
       return
     await transaction<void>('readwrite', (store) => {
-      store.put({
-        key,
-        text,
-        savedAt: value.savedAt,
-        size: text.length * 2,
-      })
+      for (const key of keys) {
+        store.put({
+          key,
+          text,
+          savedAt,
+          size,
+        })
+      }
+
       evict(store)
     })
   })
@@ -298,35 +380,15 @@ export function removeHistory(scope: string, path: string) {
 
 export function clearHistoryCache() {
   epoch++
+  preparedKey = undefined
   memory.clear()
   forgotten.clear()
-  return enqueue(() => transaction<void>('readwrite', (store) => {
-    store.clear()
-  }))
-}
-
-/**
- * Drops every saved run log of a session. A run does not name its conversation, so a deleted
- * conversation's earlier runs cannot be told apart; a run log opens from its stream again.
- */
-export function removeRunLogs(scope: string) {
-  const prefix = `${scope}:/runs/`
-  for (const key of [...memory.keys()]) {
-    if (key.startsWith(prefix))
-      memory.delete(key)
-  }
-
-  return enqueue(() => transaction<void>('readwrite', (store) => {
-    store.delete(IDBKeyRange.bound(prefix, `${prefix}\uFFFF`))
-  }))
-}
-
-/** On sign-out, the saved conversations of earlier bundles go too: their tabs are signed out. */
-export function clearEarlierHistory() {
-  try {
-    indexedDB.deleteDatabase('cairn-history-v2')
-  }
-  catch { /* Storage may be unavailable; nothing was saved then. */ }
+  return enqueue(() => {
+    discardPreviousCache = true
+    return transaction<void>('readwrite', (store) => {
+      store.clear()
+    })
+  })
 }
 
 export function recentHistory(value: CachedHistory): CachedHistory {

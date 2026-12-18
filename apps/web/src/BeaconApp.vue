@@ -1,8 +1,14 @@
 <script setup lang="ts">
-import type { AccountSession, BeaconInstallation, DeviceReview } from './beacon-session'
+import type {
+  AccountSession,
+  BeaconInstallation,
+  DeviceReview,
+  preloadBeaconAccount,
+} from './beacon-session'
 import {
   computed,
   defineAsyncComponent,
+  nextTick,
   onMounted,
   onScopeDispose,
   provide,
@@ -11,6 +17,8 @@ import {
 } from 'vue'
 import { useRouter } from 'vue-router'
 import {
+  accountSessionEnded,
+  endUnauthenticatedBeaconSession,
   installationRoute,
   logoutAccount,
   redirect,
@@ -18,16 +26,32 @@ import {
 } from './api'
 import App from './App.vue'
 import {
+  accountKeyboardFocusParam,
+  accountSettingsLocation,
   accountSettingsUrl,
+  accountWorkspaceDestination,
   beaconOrigin,
   centralAccount,
+  forwardWorkspaceReturn,
   installationHost,
   installationSubdomains,
   installationUrl,
+  markWorkspaceKeyboardReturn,
+  rememberAccountDraftReturn,
   rememberPreference,
+  rememberTabWorkingDraft,
+  rememberWorkingDraft,
+  sanitizeWorkspaceReturnUrl,
   sharedPreference,
+  tabWorkingDraftId,
   workspaceReturn,
 } from './beacon-location'
+import {
+  beaconOAuthReturnParam,
+  pruneBeaconOAuthReturns,
+  saveBeaconOAuthReturn,
+  takeBeaconOAuthReturn,
+} from './beacon-oauth-return'
 import {
   beaconAccountRequest,
   beaconInstallationRequest,
@@ -35,6 +59,7 @@ import {
   formatInstallationCommand,
   INSTALLATION_INSTRUCTIONS as installationInstructions,
   installationStatus,
+  signedOutSession,
 } from './beacon-session'
 import { startClientPerformance } from './client-performance-runtime'
 import AccountMenu from './components/AccountMenu.vue'
@@ -52,7 +77,8 @@ import UiAlert from './components/UiAlert.vue'
 import UiButton from './components/UiButton.vue'
 import VirtualSelect from './components/VirtualSelect.vue'
 import WebUpdateNotice from './components/WebUpdateNotice.vue'
-import { restoreInstallationDrafts, transferInstallationDrafts } from './draft-transfer'
+import { restoreInstallationDrafts, transferInstallationDrafts, transferParameter } from './draft-transfer'
+import { resetFilView } from './fil-view'
 import {
   KeyRound,
   Mail,
@@ -60,8 +86,20 @@ import {
   Settings,
 } from './icons'
 import { installationKey } from './installation-context'
+import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
+import {
+  accountDraftReturnParam,
+  activeWorkingDraftId,
+  clearPendingWorkspaceDrafts,
+  rememberDraftAccount,
+  restoreAccountDrafts,
+  workspaceDraftStorageScope,
+} from './workspace-drafts'
 
+const props = defineProps<{ accountDraftReturn?: string, initialRead?: ReturnType<typeof preloadBeaconAccount> }>()
+let pendingAccountDraftReturn = props.accountDraftReturn
+let restoredDraftScope = ''
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
 const PluginOAuthCallback = defineAsyncComponent(() => import('./views/PluginOAuthCallback.vue'))
 const PerformanceSettings = defineAsyncComponent(() => import('./components/PerformanceSettings.vue'))
@@ -117,6 +155,8 @@ const busy = ref(false)
 const methodBusy = ref(false)
 const error = ref('')
 const claimCode = ref('')
+const claimPending = ref(false)
+const installationCommandField = ref<HTMLTextAreaElement>()
 const installationCommand = computed(() => formatInstallationCommand(claimCode.value))
 const showSharing = ref(false)
 const showInvitations = ref(false)
@@ -124,6 +164,10 @@ const confirmLeave = ref(false)
 const invitationsPage = new URLSearchParams(window.location.search).has('invitations')
 const editingName = ref(false)
 const installationName = ref('')
+const subdomain = ref(installationHost)
+const subdomainError = ref('')
+const addressChanged = ref(false)
+const domainSuffix = new URL(beaconOrigin).host
 const deviceCode = ref('')
 const deviceReview = ref<DeviceReview | null>(null)
 const claimStatus = ref('')
@@ -132,7 +176,6 @@ const confirmForget = ref(false)
 const installation = ref<BeaconInstallation | null>(null)
 const router = useRouter()
 const installationOptions = computed(() => buildInstallationOptions(session.value?.installations ?? []))
-const beaconReturnKey = 'cairn-installation-return'
 const authorizePage = window.location.pathname === '/authorize'
 const claimPage = window.location.pathname === '/claim'
 const privacyPage = window.location.pathname === '/privacy'
@@ -146,11 +189,15 @@ if (pluginCallbackPage)
   window.history.replaceState(null, '', window.location.pathname)
 
 const accountPage = window.location.pathname.endsWith('/settings/account')
-const accountReturn = new URL(window.location.href).searchParams.get('return_to')
+const accountUrlParams = new URL(window.location.href).searchParams
+const accountReturn = accountUrlParams.get('return_to')
+const accountWorkspaceReturn = accountUrlParams.get('workspace_return')
 
 watch(deviceCode, () => deviceReview.value = null)
 
 watch(session, (value) => {
+  const previousAccount = state.accountId
+  const previousInstallation = state.installationId
   state.accountId = value?.account?.id || ''
   state.csrf = value?.csrf || ''
   const requested = installationRoute
@@ -158,20 +205,31 @@ watch(session, (value) => {
     ? value.installations.find(item => item.id === requested || item.slug === requested) || null
     : null
   state.installationId = installation.value?.id || ''
+  state.installationSlug = installation.value?.slug || ''
   state.authenticated = value?.authenticated || false
   state.ready = ready.value
+  if (!value?.authenticated || (previousAccount && state.accountId !== previousAccount) || (previousInstallation && state.installationId !== previousInstallation)) {
+    clearPendingWorkspaceDrafts()
+    restoredDraftScope = ''
+    resetFilView()
+  }
+
   if (!value?.authenticated) {
-    if (installationHost && !state.signingOut) {
+    if (installationHost && !state.signingOut && !state.redirecting) {
       const login = new URL('/', beaconOrigin)
-      login.searchParams.set('return_to', window.location.href)
+      login.searchParams.set('return_to', sanitizeWorkspaceReturnUrl(new URL(window.location.href)).href)
       redirect(login.href)
     }
 
     return
   }
 
+  if (state.accountId && state.accountId !== previousAccount)
+    rememberDraftAccount(state.accountId)
+
   if (installationHost && accountPage) {
-    redirect(accountSettingsUrl(installationHost))
+    const keyboard = accountUrlParams.get(accountKeyboardFocusParam) === '1'
+    redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId, keyboard))
     return
   }
 
@@ -210,6 +268,35 @@ watch(session, (value) => {
   state.installationRole = installation.value?.role || 'owner'
 
   if (installation.value) {
+    const scope = { accountId: state.accountId, installationId: installation.value.id }
+    const scopeId = JSON.stringify(scope)
+    if (scope.accountId && restoredDraftScope !== scopeId) {
+      const scopeKey = workspaceDraftStorageScope(scope)
+      const workingId = window.history.state?.cairnWorkingDraftId ?? tabWorkingDraftId(scopeKey)
+      const restored = restoreAccountDrafts(pendingAccountDraftReturn, workingId, scope)
+      if (restored) {
+        pendingAccountDraftReturn = undefined
+        rememberAccountDraftReturn()
+      }
+      else if (pendingAccountDraftReturn) {
+        rememberAccountDraftReturn(pendingAccountDraftReturn)
+      }
+
+      if (installationHost) {
+        try {
+          restoreInstallationDrafts(scope.installationId, scope.accountId)
+        }
+        catch { error.value = 'Unable to restore your drafts. Reload to try again.' }
+      }
+
+      const activeId = activeWorkingDraftId()
+      if (restored || activeId)
+        rememberWorkingDraft(activeId, scopeKey)
+      else if (workingId)
+        rememberTabWorkingDraft(scopeKey, undefined)
+      restoredDraftScope = scopeId
+    }
+
     try {
       localStorage.setItem(`cairn-current-installation:${value.account?.id}`, installation.value.id)
       rememberPreference(`cairn_installation_${value.account?.id}`, installation.value.id)
@@ -225,6 +312,8 @@ watch(session, (value) => {
 }, { flush: 'sync' })
 
 watch(() => state.authenticated, (authenticated) => {
+  if (!authenticated)
+    resetFilView()
   if (!authenticated && session.value?.authenticated) {
     session.value = null
     installation.value = null
@@ -249,17 +338,14 @@ async function loadSession() {
   busy.value = true
   error.value = ''
   try {
-    const [account, available] = await Promise.all([accountRequest('session'), accountRequest('options')])
-    if (installationHost && account.authenticated) {
-      const installation = account.installations.find((item: { id: string, slug: string }) => item.slug === installationHost)
-      if (installation) {
-        try {
-          restoreInstallationDrafts(installation.id, account.account.id)
-        }
-        catch { error.value = 'Unable to restore your drafts. Reopen the original link to try again.' }
-      }
-    }
-
+    const read = (route: string) => props.initialRead?.(route) ?? accountRequest(route)
+    const request = read('session').then((account: AccountSession | null) => {
+      const current = account === null ? signedOutSession : account
+      if (current?.authenticated === false && current.account === null)
+        endUnauthenticatedBeaconSession({ preserveOAuthReturns: true })
+      return current
+    })
+    const [account, available] = await Promise.all([request, read('options')])
     session.value = account
     options.value = available
     ready.value = true
@@ -361,9 +447,13 @@ function openMethods() {
     showMethods.value = true
 }
 
+function openAccountSettings(keyboard: boolean) {
+  void router.push(accountSettingsLocation(keyboard))
+}
+
 function openIdentityConfirmation(title: string) {
   if (installationHost) {
-    redirect(accountSettingsUrl(installationHost, true))
+    redirect(accountSettingsUrl(installationHost, true, state.accountId, state.installationId))
     return
   }
 
@@ -497,10 +587,22 @@ async function forgetInstallation() {
   }
 }
 
-async function addInstallation() {
-  busy.value = true
+async function addInstallation(event: MouseEvent) {
+  if (claimPending.value)
+    return
+
+  const keyboard = event.detail === 0
+  const opener = document.activeElement as HTMLElement | null
+  claimPending.value = true
   error.value = ''
   claimCode.value = ''
+  if (keyboard) {
+    // Keep focus on the command while it is populated and the picker is disabled.
+    await nextTick()
+    focusAfterAsyncAction(document, opener, installationCommandField.value)
+  }
+
+  busy.value = true
   try {
     const value = await installationRequest('claim-code')
     claimCode.value = value.code
@@ -510,32 +612,51 @@ async function addInstallation() {
   }
   finally {
     busy.value = false
+    claimPending.value = false
+  }
+
+  if (keyboard && !claimCode.value) {
+    await nextTick()
+    focusAfterAsyncAction(document, opener, undefined)
   }
 }
 
 async function oauth(provider: 'google' | 'github') {
   busy.value = true
   error.value = ''
+  let savedReturnId: string | undefined
   try {
-    const start = await accountRequest(`oauth/${provider}/start`, {})
-    try {
-      sessionStorage.removeItem(beaconReturnKey)
-      if (installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)) {
-        const destination = pluginCallbackPage ? pluginCallbackLocation : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
-        sessionStorage.setItem(beaconReturnKey, destination)
+    const wantsReturn = installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)
+    const returnId = wantsReturn ? crypto.randomUUID() : undefined
+    if (returnId) {
+      // Plugin OAuth callbacks carry provider codes and state: keep them in
+      // tab-scoped sessionStorage and never fall back to persistent localStorage.
+      const destination = pluginCallbackPage
+        ? pluginCallbackLocation
+        : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
+      if (!saveBeaconOAuthReturn(returnId, destination, { tabOnly: pluginCallbackPage })) {
+        error.value = pluginCallbackPage
+          ? 'Unable to preserve this sign-in return in browser session storage. Sign in with an email code or passkey on this page, or free session storage and try again.'
+          : 'Unable to preserve this sign-in return in browser storage. Sign in with an email code or passkey on this page, or free browser storage and try again.'
+        busy.value = false
+        return
       }
-    }
-    catch {}
 
+      savedReturnId = returnId
+    }
+
+    const start = await accountRequest(`oauth/${provider}/start`, { returnId })
     window.location.assign(start.url)
   }
   catch (cause) {
+    if (savedReturnId)
+      takeBeaconOAuthReturn(savedReturnId)
     error.value = cause instanceof Error ? cause.message : 'Unable to reach this sign-in provider.'
     busy.value = false
   }
 }
 
-async function navigateInstallation(value: { id: string, slug?: string }, destination: string) {
+async function navigateInstallation(value: { id: string, slug?: string }, destination: string, keyboardReturn = false) {
   if (navigationPending.value || state.redirecting)
     return
   navigationPending.value = true
@@ -544,10 +665,13 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
   state.redirecting = true
   try {
     const target = new URL(destination, beaconOrigin)
-    if (value.slug) {
+    if (keyboardReturn)
+      markWorkspaceKeyboardReturn(target)
+
+    if (target.origin !== window.location.origin && value.slug) {
       const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '')
       if (transferId)
-        target.searchParams.set('cairn_draft_transfer', transferId)
+        target.searchParams.set(transferParameter, transferId)
     }
 
     redirect(target.href)
@@ -563,8 +687,11 @@ function identityConfirmed() {
   showIdentityConfirmation.value = false
   error.value = ''
   const destination = workspaceReturn(accountReturn, session.value?.installations || [])
-  if (installationSubdomains && centralAccount && destination)
-    redirect(destination)
+  if (installationSubdomains && centralAccount && destination) {
+    const target = new URL(destination)
+    const slug = installation.value?.slug || installationRoute
+    redirect(slug ? forwardWorkspaceReturn(target, slug).href : target.href)
+  }
 }
 
 function openInstallation(value: { id: string, slug?: string, name: string }) {
@@ -583,6 +710,40 @@ function openInstallation(value: { id: string, slug?: string, name: string }) {
   }
 
   void navigateInstallation(known || value, installationUrl(known?.slug || value.id))
+}
+
+function openCurrentAddress() {
+  // A fresh document request follows Beacon's redirect, including the fragment.
+  window.location.reload()
+}
+
+async function saveSubdomain() {
+  if (!installation.value || busy.value || subdomain.value === installationHost)
+    return
+  busy.value = true
+  subdomainError.value = ''
+  const current = session.value
+  try {
+    const route = `${encodeURIComponent(installation.value.id)}/subdomain`
+    const { slug } = await beaconInstallationRequest(route, state.csrf, { slug: subdomain.value }, 'PUT')
+    if (session.value !== current)
+      return
+    const { pathname, search, hash } = window.location
+    redirect(installationUrl(slug, pathname + search + hash))
+  }
+  catch (cause) {
+    if (session.value !== current)
+      return
+    if (cause instanceof Error && cause.cause === 401) {
+      endUnauthenticatedBeaconSession()
+      return
+    }
+
+    subdomainError.value = cause instanceof Error ? cause.message : 'Unable to change this subdomain.'
+  }
+  finally {
+    busy.value = false
+  }
 }
 
 async function renameInstallation() {
@@ -629,7 +790,13 @@ async function refreshAvailability() {
       return
     if (response.status === 401 && session.value === current && !availabilityStopped) {
       availabilityStopped = true
+      endUnauthenticatedBeaconSession()
       redirect(window.location.href)
+      return
+    }
+
+    if (installationHost && response.status === 410 && session.value === current) {
+      addressChanged.value = true
       return
     }
 
@@ -638,8 +805,17 @@ async function refreshAvailability() {
     const statuses = await response.json() as AccountSession['installations']
     if (session.value !== current || availabilityStopped)
       return
+    addressChanged.value = false
     for (const item of current.installations) {
       const status = statuses.find(status => status.id === item.id)
+      if (status?.slug && status.slug !== item.slug) {
+        // Account pages stay on Beacon and still have the old slug in their route.
+        if (item.id === state.installationId)
+          addressChanged.value = true
+        else
+          item.slug = status.slug
+      }
+
       item.online = status?.online ?? false
       item.updateRequired = status?.updateRequired ?? false
     }
@@ -694,6 +870,13 @@ function selectInstallation(id: string) {
     openInstallation(selected)
 }
 
+const accountReturnUrl = computed(() => {
+  if (!installationSubdomains || !centralAccount || !accountPage || !session.value)
+    return undefined
+
+  return accountWorkspaceDestination(installation.value, session.value.installations, accountWorkspaceReturn, accountReturn, accountUrlParams.get(accountDraftReturnParam))
+})
+
 // Phones hide the installation bar: the Fil header and the Connection sheet carry it instead.
 provide(installationKey, {
   current: computed(() => installation.value && session.value
@@ -707,11 +890,16 @@ provide(installationKey, {
         options: installationOptions.value,
         email: session.value.account?.email || '',
         disabled: busy.value || methodBusy.value || state.redirecting,
+        returnTo: accountReturnUrl.value,
       }
     : null),
   select: selectInstallation,
   add: addInstallation,
-  accountSettings: () => void router.push('/settings/account'),
+  accountSettings: openAccountSettings,
+  returnToWorkspace: (destination: string, keyboard: boolean) => {
+    if (installation.value)
+      void navigateInstallation(installation.value, destination, keyboard)
+  },
   signOut,
 })
 
@@ -728,12 +916,18 @@ onMounted(async () => {
     return
 
   const url = new URL(window.location.href)
+  pruneBeaconOAuthReturns()
   // OAuth callbacks return to the beacon root. Restore this tab's explicit
   // account or installation page before the session chooses an installation.
   try {
-    const destination = sessionStorage.getItem(beaconReturnKey)
-    if (url.pathname === '/' && destination) {
-      sessionStorage.removeItem(beaconReturnKey)
+    const returnId = url.pathname === '/' ? url.searchParams.get(beaconOAuthReturnParam) : null
+    if (returnId !== null) {
+      url.searchParams.delete(beaconOAuthReturnParam)
+      window.history.replaceState(window.history.state, '', url.href)
+    }
+
+    const destination = takeBeaconOAuthReturn(returnId)
+    if (destination) {
       const target = new URL(destination, beaconOrigin)
       const returningToLogin = installationSubdomains && centralAccount && target.pathname === '/' && target.searchParams.has('return_to')
       const allowedPath = destination === '/claim' || /^\/authorize(?:\?|$)/.test(destination) || /^\/plugins\/oauth\/callback(?:\?|$)/.test(destination) || /^\/installations\/[\w-]+\//.test(destination) || returningToLogin
@@ -764,7 +958,7 @@ onMounted(async () => {
       await openMethods()
     error.value = oauthErrors[signInError]!
     url.searchParams.delete('sign_in_error')
-    window.history.replaceState(null, '', url)
+    window.history.replaceState(window.history.state, '', url)
   }
 })
 </script>
@@ -779,8 +973,9 @@ onMounted(async () => {
     :current-installation-id="rememberedInstallation(session.account?.id)"
   />
   <div v-else-if="session?.authenticated && installation" class="flex h-dvh min-h-0 flex-col bg-canvas text-ink">
-    <!-- While an update is required the workspace is unavailable, so phones keep this bar. -->
-    <header class="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2 text-sm phone:gap-2 phone:px-3" :class="{ 'phone:hidden': !installation.updateRequired && !state.protocolError }" aria-label="Current installation">
+    <!-- The workspace sidebar holds the installation. While an update is required the workspace is
+         unavailable, so this bar keeps the installation, its settings and the account. -->
+    <header v-if="installation.updateRequired || state.protocolError" class="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2 text-sm phone:gap-2 phone:px-3" aria-label="Current installation">
       <VirtualSelect
         v-if="session.installations.length > 1"
         :model-value="installation.id"
@@ -822,30 +1017,48 @@ onMounted(async () => {
       <AccountMenu
         :email="session.account?.email || ''"
         :disabled="busy || methodBusy || state.redirecting"
-        @settings="router.push('/settings/account')"
+        @settings="openAccountSettings"
         @sign-out="signOut"
       />
     </header>
-    <div v-if="claimCode" class="grid gap-3 border-b border-line px-4 py-3">
+    <div v-if="claimCode || claimPending" class="grid gap-3 border-b border-line px-4 py-3">
       <label>Installation command<textarea
-        :value="installationCommand"
+        ref="installationCommandField"
+        :value="claimCode ? installationCommand : ''"
+        placeholder="Generating installation command…"
         readonly
         autocomplete="off"
         rows="4"
         spellcheck="false"
         class="w-full font-mono text-xs"
       /></label>
-      <label>Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
-      <p class="text-sm text-muted">
+      <label v-if="claimCode">Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
+      <p v-if="claimCode" class="text-sm text-muted">
         {{ installationInstructions }}
       </p>
-      <UiButton size="small" :disabled="busy" @click="loadSession">
+      <UiButton
+        v-if="claimCode"
+        size="small"
+        :disabled="busy"
+        @click="loadSession"
+      >
         Refresh installations
       </UiButton>
-      <UiButton size="small" :disabled="busy" @click="claimCode = ''">
+      <UiButton
+        v-if="claimCode"
+        size="small"
+        :disabled="busy"
+        @click="claimCode = ''"
+      >
         Close
       </UiButton>
     </div>
+    <UiAlert v-if="addressChanged" class="mx-4 my-2">
+      This installation moved. Copy any unsent drafts before opening its new address.
+      <UiButton size="small" @click="openCurrentAddress">
+        Open current address
+      </UiButton>
+    </UiAlert>
     <UiAlert v-if="error" class="mx-4 my-2">
       {{ error }}
     </UiAlert>
@@ -855,9 +1068,18 @@ onMounted(async () => {
     <p v-if="navigationPending" role="status" class="px-6 py-4 text-muted">
       Opening installation…
     </p>
-    <App v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))" @new-composer="showIdentityConfirmation = false">
+    <App
+      v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))"
+      :key="`${state.accountId}:${installation.id}`"
+      @new-composer="showIdentityConfirmation = false"
+    >
       <template #settings-account>
-        <UiButton v-if="installationSubdomains && centralAccount" size="small" @click="openInstallation(installation)">
+        <UiButton
+          v-if="installationSubdomains && centralAccount"
+          size="small"
+          :disabled="busy || methodBusy || state.redirecting"
+          @click="accountReturnUrl ? navigateInstallation(installation, accountReturnUrl, $event.detail === 0) : openInstallation(installation)"
+        >
           Back to installation
         </UiButton>
         <section aria-label="Profile" class="border-b border-line py-6">
@@ -886,7 +1108,7 @@ onMounted(async () => {
             @clear-error="error = ''"
             @oauth="oauth"
             @session-updated="session = $event"
-            @signed-out="redirect('/')"
+            @signed-out="accountSessionEnded"
           />
         </div>
         <section aria-label="Account security" class="border-b border-line py-6">
@@ -895,7 +1117,7 @@ onMounted(async () => {
             :passkeys="options.passkeys"
             embedded
             @confirm-identity="openIdentityConfirmation('Confirm identity before revoking other devices')"
-            @signed-out="redirect('/')"
+            @signed-out="accountSessionEnded"
           />
         </section>
       </template>
@@ -943,6 +1165,39 @@ onMounted(async () => {
             </UiButton>
             <UiButton :disabled="busy" @click="editingName = false">
               Cancel
+            </UiButton>
+          </form>
+        </section>
+        <section v-if="installationHost && installation.role === 'owner'" aria-label="Web address" class="border-b border-line py-6">
+          <h2>Web address</h2>
+          <form class="mt-4 grid gap-3 text-sm" @submit.prevent="saveSubdomain">
+            <label>
+              Installation subdomain
+              <span class="mt-1 flex items-center gap-1">
+                <input
+                  v-model="subdomain"
+                  required
+                  maxlength="63"
+                  autocapitalize="none"
+                  autocomplete="off"
+                  :spellcheck="false"
+                  class="min-w-0 max-w-sm"
+                  :disabled="busy"
+                  aria-describedby="subdomain-help"
+                  @input="subdomainError = ''"
+                >
+                <span aria-hidden="true" class="text-muted">.{{ domainSuffix }}</span>
+              </span>
+            </label>
+            <p id="subdomain-help" class="max-w-prose text-muted">
+              Use lowercase letters, digits and internal hyphens. Old addresses stay reserved and redirect here.
+              Save any browser drafts before changing the address. They stay on the old site.
+            </p>
+            <UiAlert v-if="subdomainError">
+              {{ subdomainError }}
+            </UiAlert>
+            <UiButton class="justify-self-start" type="submit" :disabled="busy || !subdomain || subdomain === installationHost">
+              Save subdomain
             </UiButton>
           </form>
         </section>
@@ -1045,7 +1300,7 @@ onMounted(async () => {
           return-label="Back to settings"
           @close="showIdentityConfirmation = false"
           @confirmed="identityConfirmed"
-          @signed-out="redirect('/')"
+          @signed-out="accountSessionEnded"
         />
       </div>
     </Modal>
@@ -1080,7 +1335,7 @@ onMounted(async () => {
       @close="showIdentityConfirmation ? showIdentityConfirmation = false : showSecurity = false"
       @confirm-identity="openIdentityConfirmation('Confirm identity before revoking other devices')"
       @confirmed="identityConfirmed"
-      @signed-out="redirect('/')"
+      @signed-out="accountSessionEnded"
     />
     <AccountMethods
       v-else-if="session?.authenticated && showMethods"
@@ -1093,14 +1348,14 @@ onMounted(async () => {
       @clear-error="error = ''"
       @oauth="oauth"
       @session-updated="session = $event"
-      @signed-out="redirect('/')"
+      @signed-out="accountSessionEnded"
       @close="showMethods = false; changeEmail()"
     />
     <template v-else-if="session?.authenticated">
       <h1 class="font-heading text-2xl mb-3">
         {{ installation?.name || (session.installations.length ? 'Your installations' : 'No installations yet') }}
       </h1>
-      <p class="text-muted mb-5">
+      <p class="text-muted mb-5 wrap-anywhere">
         You’re signed in as {{ session.account?.email }}.
       </p>
       <PendingInvitations @accepted="id => openInstallation({ id, name: '' })" />
@@ -1171,17 +1426,19 @@ onMounted(async () => {
             {{ claimStatus }}
           </p>
         </form>
-        <div v-if="claimCode" class="grid gap-3 mb-6 rounded-xl border border-line bg-inset p-4">
+        <div v-if="claimCode || claimPending" class="grid gap-3 mb-6 rounded-xl border border-line bg-inset p-4">
           <label>Installation command<textarea
-            :value="installationCommand"
+            ref="installationCommandField"
+            :value="claimCode ? installationCommand : ''"
+            placeholder="Generating installation command…"
             readonly
             autocomplete="off"
             rows="4"
             spellcheck="false"
             class="w-full font-mono text-xs"
           /></label>
-          <label>Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
-          <p class="text-xs text-muted">
+          <label v-if="claimCode">Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
+          <p v-if="claimCode" class="text-xs text-muted">
             {{ installationInstructions }}
           </p>
         </div>

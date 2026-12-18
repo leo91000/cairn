@@ -21,6 +21,7 @@ mod notifications;
 mod oauth;
 mod passkeys;
 mod plugin_oauth;
+mod provider_webhooks;
 mod relay;
 mod sharing;
 pub mod stun;
@@ -164,7 +165,39 @@ pub async fn router_with_installation_hosts(
     trusted_proxies: TrustedProxies,
     push: Option<Arc<dyn PushSender>>,
 ) -> Result<Router, sqlx_core::migrate::MigrateError> {
+    let (router, _) =
+        router_and_push_pool(pool, sender, hosts, oauth, relay, trusted_proxies, push).await?;
+
+    Ok(router)
+}
+
+/// Return the dedicated delivery pool so callers can drain it before database teardown.
+pub async fn router_and_push_pool(
+    pool: PgPool,
+    sender: Arc<dyn EmailSender>,
+    mut hosts: InstallationHosts,
+    oauth: OAuthProviders,
+    relay: Relay,
+    trusted_proxies: TrustedProxies,
+    push: Option<Arc<dyn PushSender>>,
+) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
     let origin = hosts.origin().to_owned();
+    if hosts.enabled() {
+        hosts.reserve_service_host(pool.connect_options().get_host());
+        hosts.reserve_endpoint(&relay.stun_url(&origin));
+        for provider in [&oauth.github, &oauth.google].into_iter().flatten() {
+            hosts.reserve_endpoint(&provider.authorization_url);
+            hosts.reserve_endpoint(&provider.token_url);
+            hosts.reserve_endpoint(&provider.userinfo_url);
+            if let Some(url) = &provider.emails_url {
+                hosts.reserve_endpoint(url);
+            }
+        }
+        if let Some(url) = &oauth.google_jwks_url {
+            hosts.reserve_endpoint(url);
+        }
+    }
+
     sqlx_macros::migrate!("./migrations").run(&pool).await?;
 
     // Provider waits retain sharing locks but never borrow the account/API pool.
@@ -183,7 +216,7 @@ pub async fn router_with_installation_hosts(
         relay,
         push,
         push_receipts: Arc::default(),
-        push_pool,
+        push_pool: push_pool.clone(),
     };
     let router = Router::new()
         .route("/.well-known/assetlinks.json", get(passkeys::assetlinks))
@@ -332,6 +365,10 @@ pub async fn router_with_installation_hosts(
             post(installations::approve_device),
         )
         .route(
+            "/api/installations/{installation}/subdomain",
+            axum::routing::put(installations::set_subdomain),
+        )
+        .route(
             "/api/installations/{installation}/detach",
             post(installations::detach),
         )
@@ -385,6 +422,12 @@ pub async fn router_with_installation_hosts(
                 )
                 .route("/api/relay/claim", post(installations::claim))
                 .route(
+                    "/api/relay/{installation}/live",
+                    get(relay::live::available)
+                        .post(relay::live::manage)
+                        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+                )
+                .route(
                     "/api/relay/{installation}/native-authority",
                     get(sharing::native_authority),
                 )
@@ -412,6 +455,15 @@ pub async fn router_with_installation_hosts(
                     "/api/relay/device-claim/poll",
                     post(installations::poll_device),
                 )
+                .route(
+                    "/api/relay/{installation}/provider-webhooks",
+                    axum::routing::put(provider_webhooks::synchronize)
+                        .layer(axum::extract::DefaultBodyLimit::max(1_500_000)),
+                )
+                .route(
+                    "/api/provider-webhooks/{installation}/{connection}/{provider}",
+                    post(provider_webhooks::receive),
+                )
                 .route("/api/relay/{installation}/connect", get(relay::upgrade))
                 .route(
                     "/api/relay/{installation}/nodes/connect",
@@ -434,7 +486,7 @@ pub async fn router_with_installation_hosts(
             trusted_proxies,
             network::client_peer,
         ));
-    Ok(hosts.layer(router, pool))
+    Ok((hosts.layer(router, pool), push_pool))
 }
 
 const EMAIL_CHALLENGE_ATTEMPT_LIMIT: i32 = 5;
@@ -778,6 +830,7 @@ async fn create_session(
             "authenticated": true,
             "account": { "id": account_id, "email": email },
             "csrf": csrf,
+            "installationSubdomains": service.hosts.enabled(),
             "installations": installations::list(&mut *connection, account_id, &service.relay).await?,
         })),
     )
@@ -793,6 +846,7 @@ async fn session(State(service): State<Service>, headers: HeaderMap) -> Result<R
             "authenticated": true,
             "account": { "id": id, "email": email },
             "csrf": csrf,
+            "installationSubdomains": service.hosts.enabled(),
             "installations": installations::list(&service.pool, &id, &service.relay).await?,
         }),
         None => json!({
@@ -900,6 +954,16 @@ async fn consume_limit_on(
         ));
     }
 
+    Ok(())
+}
+
+/// Reclaim events and receipts after the full delivery and deduplication window.
+pub async fn cleanup_provider_webhooks(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
+    query(
+        "DELETE FROM provider_webhook_deliveries WHERE accepted_at <= now() - interval '24 hours'",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

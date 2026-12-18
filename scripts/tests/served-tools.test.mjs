@@ -58,11 +58,6 @@ describe('served release tools', () => {
     })
   })
 
-  it('omits engines an image built before they were resolved does not record', async () => {
-    const fetch = registry({ env: ['APP_CODEX_VERSION=0.164.0', 'APP_GH_VERSION=2.103.2'] })
-    expect(await servedTools('https://cairn.example', { fetch })).toEqual({ codex: '0.164.0', gh: '2.103.2' })
-  })
-
   it('refuses a mutable image, registry content that misses its digest, or no linux/amd64 image', async () => {
     const env = ['APP_OPENCODE_VERSION=1.19.4']
     await expect(servedTools('https://cairn.example', { fetch: registry({ env, release: { image: 'ghcr.io/leo91000/cairn:latest' } }) }))
@@ -79,9 +74,9 @@ describe('served release tools', () => {
 })
 
 describe('rollback targets', () => {
-  it('uses each engine\'s legacy release for images built before it was resolved', () => {
-    expect(rollbackTargets({ codex: '0.164.0', gh: '2.103.2' })).toEqual({ claude: '2.1.280', opencode: '1.19.0' })
+  it('uses the engine releases the served image records, and never guesses one', () => {
     expect(rollbackTargets({ claude: '2.1.308', opencode: '1.19.4' })).toEqual({ claude: '2.1.308', opencode: '1.19.4' })
+    expect(() => rollbackTargets({ codex: '0.164.0', claude: '2.1.308' })).toThrow('The served image does not record its OpenCode release')
   })
 
   it('qualifies the served release only when it is known, supported and different', () => {

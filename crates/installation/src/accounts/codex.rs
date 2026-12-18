@@ -212,7 +212,7 @@ impl RateLimits {
         self.rate_limits_by_limit_id.iter().flatten()
     }
 
-    fn usage(&self) -> Usage {
+    fn usage(&self, checked_at: i64) -> Usage {
         let mut windows = Vec::new();
         if let Some(general) = &self.rate_limits {
             general.add_windows("main", &[], &mut windows);
@@ -234,7 +234,7 @@ impl RateLimits {
                 .as_ref()
                 .is_none_or(|v| v != false),
             windows,
-            checked_at: Some(now()),
+            checked_at: Some(checked_at),
             resets,
             ..Usage::default()
         }
@@ -246,7 +246,7 @@ impl RateLimits {
 pub fn normalize(limits: &Value) -> Value {
     RateLimits::deserialize(limits)
         .unwrap_or_default()
-        .usage()
+        .usage(now())
         .to_value()
 }
 
@@ -484,8 +484,11 @@ async fn read_usage(
         &tokio::fs::read(home.join("auth.json")).await?,
     )?)?;
     let tokens = Tokens::of(&auth);
+    // A turn may run out while the monitor is waiting for the RPC.
+    // Only a reading started after that refusal can restore the account.
+    let checked_at = now();
     let limits = read_limits(rpc, &tokens).await?;
-    let current = limits.usage();
+    let current = limits.usage(checked_at);
     let mut account = s.accounts.account(s, id).await?;
     let fingerprint = fingerprint(&tokens, &identity, &limits)?;
     if account.identity.as_ref().is_some_and(|i| *i != fingerprint) {
@@ -502,13 +505,7 @@ async fn read_usage(
     let model = account.exhausted_model(model);
     let redemption = reset(s, &account, model, rpc, &tokens).await?;
     let mut account = s.accounts.account(s, id).await?;
-    // A confirmed banked reset restores capacity before usage reports lower readings.
-    if redemption.confirmed && redemption.usage.available(account.exhausted_model("")) {
-        account.exhausted = None;
-    }
-    account.usage = Some(redemption.usage);
-    account.reset_error = Some(redemption.error);
-    super::replenish(&mut account, &Codex);
+    redemption.apply(&mut account, checked_at);
     save(s, &account).await
 }
 
@@ -576,12 +573,49 @@ struct Redemption {
 }
 
 impl Redemption {
+    fn apply(self, account: &mut Account, started_at: i64) {
+        // A reset can precede a newer refusal, even if its response arrives later.
+        if self.confirmed
+            && account
+                .exhausted
+                .as_ref()
+                .is_some_and(|failure| failure.at < started_at)
+            && self.usage.available(account.exhausted_model(""))
+        {
+            account.exhausted = None;
+        }
+        account.usage = Some(self.usage);
+        account.reset_error = Some(self.error);
+        super::replenish(account, &Codex);
+    }
+
     fn new(usage: Usage, error: &str, confirmed: bool) -> Self {
         Self {
             usage,
             error: error.into(),
             confirmed,
         }
+    }
+}
+
+#[test]
+fn a_codex_refresh_in_flight_cannot_lift_a_newer_quota_refusal() {
+    let limits = RateLimits::parse(json!({
+        "ordinaryUsageAllowed": true,
+        "rateLimits": { "primary": { "usedPercent": 10 } },
+    }))
+    .unwrap();
+    for confirmed in [false, true] {
+        let mut account = Account::new(Provider::Codex, "Codex", AccountState::Ready);
+        account.exhausted = Some(super::Exhaustion {
+            at: 20,
+            model: "fixture".into(),
+            usage: None,
+        });
+        Redemption::new(limits.usage(10), "", confirmed).apply(&mut account, 10);
+        assert!(account.exhausted.is_some());
+        Redemption::new(limits.usage(30), "", confirmed).apply(&mut account, 30);
+        assert!(account.exhausted.is_none());
     }
 }
 
@@ -725,7 +759,8 @@ async fn redeem(
                     json!({ "id": account.id, "outcome": outcome }),
                 )
                 .await?;
-            let current = read_limits(rpc, tokens).await?.usage();
+            let checked_at = now();
+            let current = read_limits(rpc, tokens).await?.usage(checked_at);
             let confirmed = restored(&current, &attempt.model);
             if confirmed {
                 s.store.delete(key).await?;

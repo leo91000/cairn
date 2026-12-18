@@ -1,4 +1,4 @@
-//! Provision before opening journals, including under an older installed unit.
+//! Raise the open-file limit for native workloads.
 use std::io;
 
 const MIN_OPEN_FILES: libc::rlim_t = 65_536;
@@ -60,9 +60,6 @@ mod tests {
             let observed = unsafe { observed.assume_init() };
             assert_eq!(observed.rlim_cur, limits.rlim_cur.max(MIN_OPEN_FILES));
             assert_eq!(observed.rlim_max, limits.rlim_max);
-            if mode == "low" {
-                retained_journal_generations();
-            }
             return;
         }
         for mode in ["low", "high", "insufficient"] {
@@ -78,27 +75,5 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "Open-file budget child failed: {mode}");
         }
-    }
-
-    fn retained_journal_generations() {
-        use crate::storage::{Disk, LazyDisk};
-
-        let root = tempfile::tempdir().unwrap();
-        let manifest = serde_json::json!({
-            "version": 1,
-            "size": 4194304,
-            "blockSize": 4194304,
-            "blocks": [{ "offset": 0, "size": 4194304, "hash": null }]
-        });
-        let disk = LazyDisk::create(root.path(), &manifest).unwrap();
-        for generation in 0..1500u64 {
-            disk.write_at(0, &generation.to_le_bytes()).unwrap();
-            disk.seal_completed().unwrap();
-        }
-        drop(disk);
-        let disk = LazyDisk::open(root.path()).unwrap();
-        let mut bytes = [0; 8];
-        disk.read_at(0, &mut bytes).unwrap();
-        assert_eq!(u64::from_le_bytes(bytes), 1499);
     }
 }

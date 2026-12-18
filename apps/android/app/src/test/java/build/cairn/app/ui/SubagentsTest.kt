@@ -1,7 +1,7 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.Chat
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,21 +12,24 @@ import org.junit.Test
 /** Mirrors the web subagent cases so both clients fold the same events the same way. */
 class SubagentsTest {
     private var serial = 0L
+    /** Every event of the test, as the server reads a subagent's steps from them when it opens. */
+    private val recorded = mutableListOf<ChatEvent>()
 
-    private fun event(type: String, payload: JsonObject, runId: String = "run"): RunEvent {
+    private fun event(type: String, payload: JsonObject, chatId: String = "run"): ChatEvent {
         val id = ++serial
-        return RunEvent(
-            id = id,
-            createdAt = id * 1000,
-            type = type,
-            text = "",
-            payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
-            runId = runId,
-        )
+        return ChatEvent(
+                id = id,
+                createdAt = id * 1000,
+                type = type,
+                text = "",
+                payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
+                chatId = chatId,
+            )
+            .also { recorded += it }
     }
 
-    private fun item(type: String, runId: String = "run", body: JsonObjectBuilder.() -> Unit) =
-        event(type, buildJsonObject { put("item", buildJsonObject(body)) }, runId)
+    private fun item(type: String, chatId: String = "run", body: JsonObjectBuilder.() -> Unit) =
+        event(type, buildJsonObject { put("item", buildJsonObject(body)) }, chatId)
 
     private fun user(text: String) =
         event(
@@ -40,10 +43,10 @@ class SubagentsTest {
     private fun subagent(
         type: String,
         id: String,
-        runId: String = "run",
+        chatId: String = "run",
         body: JsonObjectBuilder.() -> Unit = {},
     ) =
-        item(type, runId) {
+        item(type, chatId) {
             put("id", id)
             put("type", "subagent")
             put("name", id)
@@ -77,11 +80,46 @@ class SubagentsTest {
 
     private fun turn(type: String) = event(type, buildJsonObject { put("type", type) })
 
-    private fun teams(events: List<RunEvent>) =
+    private fun teams(events: List<ChatEvent>) =
         fixtureEntries(events, chat = true).filter { it.agents.isNotEmpty() }.map { it.agents }
 
-    private fun Subagent.commands() = steps.map {
-        (it as SubagentStep.Action).activity.command to it.activity.state
+    /** The steps the subagent shows once opened. */
+    private fun Subagent.commands() =
+        withOpenedSteps(recorded).steps.map {
+            (it as SubagentStep.Action).activity.command to it.activity.state
+        }
+
+    @Test
+    fun `a shortened prompt and report name the events that hold them whole`() {
+        fun agent(type: String, block: JsonObjectBuilder.() -> Unit) =
+            item(type) {
+                put("id", "agent")
+                put("type", "subagent")
+                put("name", "Reviewer")
+                block()
+            }
+        val started =
+            agent("item.started") {
+                put("prompt", "Review…")
+                put("status", "in_progress")
+                put("detail_omitted", true)
+            }
+        // A working subagent's updates repeat its shortened prompt: the first event still holds it.
+        val update =
+            agent("item.updated") {
+                put("prompt", "Review…")
+                put("status", "in_progress")
+                put("activity", "Reading")
+                put("detail_omitted", true)
+            }
+        val done =
+            agent("item.completed") {
+                put("result", "Short report")
+                put("status", "completed")
+            }
+        val reviewer = teams(listOf(started, update, done)).single().single()
+        assertEquals(started.id, reviewer.promptEvent)
+        assertEquals(0L, reviewer.resultEvent)
     }
 
     @Test
@@ -177,8 +215,9 @@ class SubagentsTest {
             proposals.map { it.events.single().id },
         )
         assertEquals("run:${replay.id}", proposals.first().proposalSourceId)
+        // Proposals of subagents outside the loaded history are their steps, not the agent's.
         assertEquals(
-            listOf(child, otherChild),
+            emptyList<ChatEvent>(),
             timeline.filterNot { it.proposal }.flatMap { it.events },
         )
     }
@@ -293,11 +332,14 @@ class SubagentsTest {
                     chat = true,
                 )
             assertEquals(listOf(own), timeline.filter { it.proposal }.flatMap { it.events })
-            val step = timeline.flatMap { it.agents }.single().steps.single() as SubagentStep.Action
+            val agent = timeline.flatMap { it.agents }.single()
+            val step = agent.withOpenedSteps(recorded).steps.single() as SubagentStep.Action
             assertEquals("Partial child approach", step.activity.output)
-            // Pagination may omit the spawning event, but cannot promote a child.
+            // Pagination may omit the spawning event, but cannot promote a child: it stays the
+            // step of a subagent, out of the agent's own timeline.
             val orphan = timelineEntries(listOf(child), chat = true)
             assertFalse(orphan.any { it.proposal })
+            assertTrue(orphan.isEmpty())
             assertEquals("Partial child approach", presentActivity(child).output)
             val paginated =
                 timelineEntries(
@@ -305,7 +347,10 @@ class SubagentsTest {
                     chat = true,
                 )
             assertEquals(listOf(own), paginated.filter { it.proposal }.flatMap { it.events })
-            assertEquals(listOf(child), paginated.filterNot { it.proposal }.flatMap { it.events })
+            assertEquals(
+                emptyList<ChatEvent>(),
+                paginated.filterNot { it.proposal }.flatMap { it.events },
+            )
         }
     }
 
@@ -502,8 +547,8 @@ class SubagentsTest {
                         subagent("item.started", "Previous"),
                         command("unfinished", "pnpm test", parent = "Previous", running = true),
                         turn("turn.failed"),
-                        event("turn.started", buildJsonObject {}, runId = "next-run"),
-                        subagent("item.started", "Previous", runId = "next-run"),
+                        event("turn.started", buildJsonObject {}, chatId = "next-run"),
+                        subagent("item.started", "Previous", chatId = "next-run"),
                     )
                 )
                 .flatten()
@@ -591,11 +636,19 @@ class SubagentsTest {
                 ),
                 chat = true,
             )
-        assertEquals(listOf("Earlier", "Nested", "New"), currentSubagents(timeline).map { it.name })
+        assertEquals(listOf("Earlier", "New"), currentSubagents(timeline).map { it.name })
         assertEquals(
-            listOf(listOf("Earlier", "Done"), listOf("Nested"), listOf("New")),
+            listOf(listOf("Earlier", "Done"), listOf("New")),
             subagentTeams(timeline).map { team -> team.map { it.name } },
         )
+        // A nested subagent is among the steps of its parent, reachable once the parent opens.
+        val earlier = subagentTeams(timeline).first().map { it.withOpenedSteps(recorded) }
+        assertEquals(
+            listOf(listOf("Earlier", "Done"), listOf("Nested")),
+            earlier.withNestedTeams().map { team -> team.map { it.name } },
+        )
+        // Until then, it is what its parent does.
+        assertEquals("Sous-agent · Nested", subagentTeams(timeline).first().first().summary(true))
     }
 
     @Test
@@ -764,15 +817,15 @@ class SubagentsTest {
         assertEquals(SubagentState.RUNNING, team.first().state(active = false))
 
         fun follow(chat: Chat?) = team.first().followed(chat).let { it.state to it.summary(false) }
-        val chat = Chat(id = "a", status = "running", runId = "child")
+        val chat = Chat(id = "a", status = "running")
         assertEquals(SubagentState.RUNNING to "En cours", follow(chat))
         assertEquals(
             SubagentState.RUNNING to "En attente d’un runner",
-            follow(chat.copy(status = "queued", runId = null)),
+            follow(chat.copy(status = "queued")),
         )
         assertEquals(
             SubagentState.STOPPED to "Arrêtée",
-            follow(chat.copy(status = "idle", runId = null)),
+            follow(chat.copy(status = "idle")),
         )
         assertEquals(
             SubagentState.RUNNING to "Pose une question",

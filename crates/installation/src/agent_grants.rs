@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 pub const EXCLUSIVE_NODES: &str = "exclusiveNodes";
 pub const PLUGINS: &str = "plugins";
+pub(crate) const ACCESS_REDUCED: &str = "Agent access was reduced after this run was queued. Run the task again with the current policy.";
 
 fn ids(value: &Value) -> Vec<String> {
     let mut ids = Vec::new();

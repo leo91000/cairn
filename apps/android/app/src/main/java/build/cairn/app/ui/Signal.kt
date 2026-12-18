@@ -459,7 +459,7 @@ internal val DockItems =
     listOf(
         DockItem("fil", "Fil", CairnIcons.Home),
         DockItem("rules", "Règles", CairnIcons.Orbit),
-        DockItem("atelier", "Atelier", CairnIcons.Grid),
+        DockItem("atelier", "Réglages", CairnIcons.Gear),
     )
 
 internal data class FilAttention(val needsYou: Int = 0, val toRead: Int = 0) {

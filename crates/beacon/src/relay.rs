@@ -1,4 +1,5 @@
 pub(crate) mod direct;
+pub(crate) mod live;
 pub(crate) mod nodes;
 
 #[cfg(test)]
@@ -68,11 +69,14 @@ struct Command {
 }
 
 struct Tunnel {
+    live_scope: String,
+    live_slots: Semaphore,
     commands: mpsc::Sender<Command>,
     control: mpsc::Sender<Frame>,
     signaling: mpsc::Sender<Frame>,
     access: Mutex<Access>,
     access_changed: Notify,
+    webhook_ready: Arc<Notify>,
     signing: ring::signature::Ed25519KeyPair,
     signaling_window: Mutex<SignalBudget>,
     signal_replies: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -110,11 +114,13 @@ impl Tunnel {
 
 #[derive(Clone, Default)]
 pub struct Relay {
+    live: Option<Arc<live::Bridge>>,
     #[cfg(test)]
     identity_checks: Arc<Mutex<session_expiry_tests::IdentityChecks>>,
     #[cfg(test)]
     identity_monitor: Arc<Mutex<session_stream_tests::IdentityMonitor>>,
     stun_url: Arc<Mutex<Option<String>>>,
+    pub(super) webhook_ingress: super::provider_webhooks::Ingress,
     connections: Arc<Mutex<HashMap<String, Arc<Tunnel>>>>,
     closing: Arc<AtomicBool>,
     mcp_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
@@ -137,6 +143,20 @@ struct StreamAccess {
 }
 
 impl Relay {
+    /// A deployment key kept outside Postgres. Without it, provider ingress is disabled.
+    pub fn with_webhook_key(mut self, key: [u8; 32]) -> Self {
+        self.webhook_ingress = super::provider_webhooks::Ingress::new(key);
+        self
+    }
+
+    pub(super) fn webhook_ready(&self, installation: &str) -> Option<Arc<Notify>> {
+        self.connections
+            .lock()
+            .unwrap()
+            .get(installation)
+            .map(|tunnel| tunnel.webhook_ready.clone())
+    }
+
     pub fn set_stun_url(&self, value: String) -> Result<(), &'static str> {
         if !value.starts_with("stun:") || value.len() > 256 {
             return Err("Invalid beacon STUN URL");
@@ -145,7 +165,7 @@ impl Relay {
         Ok(())
     }
 
-    fn stun_url(&self, origin: &str) -> String {
+    pub(super) fn stun_url(&self, origin: &str) -> String {
         self.stun_url
             .lock()
             .unwrap()
@@ -253,7 +273,7 @@ impl Relay {
     }
 }
 
-fn active_slots(
+pub(super) fn active_slots(
     registry: &Mutex<HashMap<String, Weak<Semaphore>>>,
     key: &str,
     maximum: usize,
@@ -379,11 +399,14 @@ async fn serve_socket(
         return;
     };
     let tunnel = Arc::new(Tunnel {
+        live_scope: crate::random_token(),
+        live_slots: Semaphore::new(8),
         commands,
         control,
         signaling,
         access: Mutex::new(Access::default()),
         access_changed: Notify::new(),
+        webhook_ready: Arc::default(),
         signing,
         signaling_window: Mutex::new(SignalBudget::default()),
         signal_replies: Mutex::new(HashMap::new()),
@@ -433,6 +456,14 @@ async fn serve_socket(
     ) {
         let _ = tunnel.stop.send(true);
     }
+
+    let webhook_worker = service.relay.webhook_ingress.key.as_ref().map(|_| {
+        tokio::spawn(drain_webhooks(
+            service.clone(),
+            installation.clone(),
+            tunnel.clone(),
+        ))
+    });
 
     // A database check must not block expiry or cancellation in the socket loop.
     let check_service = service.clone();
@@ -871,6 +902,9 @@ async fn serve_socket(
     }
     let _ = tunnel.stop.send(true);
     revocation.abort();
+    if let Some(worker) = webhook_worker {
+        worker.abort();
+    }
     // An old connection must never remove the replacement's registry entry.
     let mut connections = relay.connections.lock().unwrap();
     if connections
@@ -878,6 +912,54 @@ async fn serve_socket(
         .is_some_and(|current| Arc::ptr_eq(current, &tunnel))
     {
         connections.remove(&installation);
+    }
+}
+
+/// A tunnel drains its own queue. Ingress wakes it immediately, and an idle rescan
+/// recovers a delivery if the database committed without returning a receipt.
+async fn drain_webhooks(service: Service, installation: String, tunnel: Arc<Tunnel>) {
+    use super::provider_webhooks;
+    use cairn_protocol::provider_webhooks::DELIVERY_PATH;
+
+    loop {
+        if *tunnel.stop.borrow() {
+            return;
+        }
+        match provider_webhooks::next(&service, &installation).await {
+            Ok(provider_webhooks::NextDelivery::Empty) => {
+                tokio::select! {
+                    () = tunnel.webhook_ready.notified() => {},
+                    () = tokio::time::sleep(Duration::from_secs(30)) => {},
+                }
+            }
+            Ok(provider_webhooks::NextDelivery::RetryAfter(delay)) => {
+                tokio::select! {
+                    () = tunnel.webhook_ready.notified() => {},
+                    () = tokio::time::sleep(delay) => {},
+                }
+            }
+            Ok(provider_webhooks::NextDelivery::Due(pending)) => {
+                let request = provider_webhooks::relay_request(pending.body.clone());
+                let response = send(
+                    &service,
+                    Some(tunnel.clone()),
+                    0,
+                    String::new(),
+                    Capability::Maintenance,
+                    DELIVERY_PATH,
+                    request,
+                )
+                .await;
+                let accepted = matches!(response, Ok(response) if response.status().is_success());
+                if provider_webhooks::settle(&service, &installation, pending, accepted)
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
     }
 }
 
@@ -974,13 +1056,12 @@ pub(super) async fn refresh_task_authors(service: &Service, installation: &str) 
 }
 
 /// Ask the current installation immediately before a member's question push is admitted.
-/// Older installations lack this maintenance endpoint; absent evidence grants nothing.
 pub(super) async fn notification_recipients(
     service: &Service,
     installation: &str,
     chat: &str,
     question: &str,
-) -> Result<Option<cairn_protocol::NotificationRecipients>, ApiError> {
+) -> Result<cairn_protocol::NotificationRecipients, ApiError> {
     let tunnel = service
         .relay
         .connections
@@ -1011,15 +1092,6 @@ pub(super) async fn notification_recipients(
             "Notification recipients unavailable",
         )
     })??;
-    if matches!(
-        response.status(),
-        StatusCode::NOT_FOUND
-            | StatusCode::METHOD_NOT_ALLOWED
-            | StatusCode::FORBIDDEN
-            | StatusCode::NOT_IMPLEMENTED
-    ) {
-        return Ok(None);
-    }
     if !response.status().is_success() {
         return Err(ApiError::Http(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1034,7 +1106,7 @@ pub(super) async fn notification_recipients(
                 "Notification recipients unavailable",
             )
         })?;
-    decode_notification_recipients(&body).map(Some)
+    decode_notification_recipients(&body)
 }
 
 fn decode_notification_recipients(
@@ -1198,6 +1270,13 @@ pub(super) async fn public_artifact(
         response.extensions_mut().insert(PublicOfflinePage);
         return Ok(response);
     }
+    let file_navigation = (!conversation || artifact.is_some())
+        && request.method() == "GET"
+        && request
+            .headers()
+            .get("accept")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
     let mut target = if conversation {
         format!("/api/shared-conversations/{token}")
     } else {
@@ -1220,6 +1299,12 @@ pub(super) async fn public_artifact(
         request,
     )
     .await?;
+    if file_navigation && response.status() == StatusCode::NOT_FOUND {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            "This file is no longer available. It may have been deleted or its public link revoked.",
+        ).into_response());
+    }
     if conversation && artifact.is_none() && response.status().is_success() {
         response.extensions_mut().insert(PublicConversationPage);
     }

@@ -9,6 +9,8 @@ data class DelegateTaskInput(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val agentId: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val maxConcurrentTasks: Int? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val model: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val project: DelegationProject? = null,
@@ -26,6 +28,7 @@ data class DelegateTaskInput(
 ) {
     init {
         agentId?.let { java.util.UUID.fromString(it) }
+        maxConcurrentTasks?.let { require(it in 1..32) }
         model?.let { require(Regex("^[\\w./:\\[\\]-]*\$").containsMatchIn(it)) }
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))

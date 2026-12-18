@@ -6,15 +6,15 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class MoveToNodeInput(
+    val chatId: String,
     val discardWorkingFiles: Boolean = false,
     val nodeId: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val requiredTags: List<String>? = null,
-    val runId: String,
 ) {
     init {
+        java.util.UUID.fromString(chatId)
         java.util.UUID.fromString(nodeId)
         requiredTags?.let { require(it.size <= 32) }
-        java.util.UUID.fromString(runId)
     }
 }

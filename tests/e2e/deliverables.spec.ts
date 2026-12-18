@@ -3,6 +3,7 @@ import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import process from 'node:process'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -10,22 +11,36 @@ import {
   initializeRepository,
   openChatDetails,
   test,
+  useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 
-/** Completes a conversation turn and seeds deliverables directly into its run. */
-async function deliverableRun(workspace: Workspace) {
+test.use({
+  launchOptions: async ({ browserName, connectOptions, launchOptions }, use) => {
+    if (browserName !== 'webkit' || process.platform !== 'linux' || connectOptions)
+      return use(launchOptions)
+
+    // Even the silent MP4 probes host audio devices during metadata loading.
+    // Keep WebKit's media pipeline running without blocking on PipeWire.
+    const env = launchOptions.env ?? process.env
+    const rank = [env.GST_PLUGIN_FEATURE_RANK, 'fakeaudiosink:MAX'].filter(Boolean).join(',')
+    await use({ ...launchOptions, env: { ...env, GST_PLUGIN_FEATURE_RANK: rank } })
+  },
+})
+
+/** Completes a conversation turn and seeds deliverables directly into its execution. */
+async function deliverableChat(workspace: Workspace) {
   const fixtureStartedAt = performance.now()
   initializeRepository(workspace.projectPath)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Prepare a mobile review with screenshots and a short walkthrough.' })
   let detail: any
-  const readRun = async () => {
+  const readExecution = async () => {
     detail = await workspace.api(`/api/chats/${chat.id}`)
-    const run = detail.run
-    if (['failed', 'cancelled', 'interrupted'].includes(run?.status))
-      throw new Error(`Deliverable fixture run ${run.id} ${run.status}: ${run.error ?? 'No further details.'}`)
-    return run
+    const execution = detail.execution
+    if (['failed', 'cancelled', 'interrupted'].includes(execution?.status))
+      throw new Error(`Deliverable fixture conversation ${chat.id} ${execution.status}: ${execution.error ?? 'No further details.'}`)
+    return execution
   }
 
   // Preparation belongs to the fixture's existing case budget. Reserve the
@@ -33,21 +48,21 @@ async function deliverableRun(workspace: Workspace) {
   const completionTimeout = 7000
   const preparationTimeout = test.info().timeout - (performance.now() - fixtureStartedAt) - completionTimeout
   if (preparationTimeout <= 0)
-    throw new Error('No case budget remains to prepare the deliverable fixture run.')
+    throw new Error('No case budget remains to prepare the deliverable fixture conversation.')
 
   await expect.poll(async () => {
-    const run = await readRun()
-    return run?.status === 'succeeded' || (typeof run?.sessionId === 'string' && run.sessionId.length > 0)
+    const execution = await readExecution()
+    return execution?.status === 'succeeded' || (typeof execution?.sessionId === 'string' && execution.sessionId.length > 0)
   }, { timeout: preparationTimeout, message: 'Prepare the deliverable fixture provider session within the case budget' }).toBe(true)
-  await expect.poll(async () => (await readRun())?.status, { timeout: completionTimeout }).toBe('succeeded')
-  const runId: string = detail.run.id
+  await expect.poll(async () => (await readExecution())?.status, { timeout: completionTimeout }).toBe('succeeded')
+  const chatId: string = chat.id
   const directory = path.join(workspace.service.config.dataDir, 'artifacts')
   await mkdir(directory, { recursive: true })
   const files: Deliverable[] = []
   const publish = async (title: string, name: string, kind: Deliverable['kind'], bytes: Uint8Array, key = title, version = 1) => {
     const item: Deliverable = {
       id: randomUUID(),
-      runId,
+      chatId,
       messageId: null,
       key,
       version,
@@ -75,13 +90,13 @@ async function deliverableRun(workspace: Workspace) {
     files.push(item)
     await writeFile(path.join(directory, item.id), bytes)
     workspace.service.store.insertArtifact(item)
-    workspace.service.store.event(runId, 'artifact', title, { ...item })
+    workspace.service.store.event(chatId, 'artifact', title, { ...item })
     return item
   }
 
   return {
     chat,
-    runId,
+    chatId,
     files,
     publish,
   }
@@ -91,21 +106,21 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   test.setTimeout(60000)
   const {
     chat,
-    runId,
+    chatId,
     files,
     publish,
-  } = await deliverableRun(workspace)
+  } = await deliverableChat(workspace)
   const image = await readFile('docs/screenshots/model-selectors/chat-mobile-dark.png')
   await publish('Mobile · before', 'mobile-before.png', 'image', image, 'mobile', 1)
   const second = await publish('Mobile · refined', 'mobile.png', 'image', await readFile('docs/screenshots/chat-questions/questions-mobile-dark.png'), 'mobile', 2)
-  await publish('Review notes', 'review.md', 'markdown', new TextEncoder().encode('# Mobile review\n\nThe controls stay within reach.\n\n- More room for the conversation\n- A clear place for every deliverable\n\n**Ready for your feedback.**'))
+  await publish('Review notes', 'review.md', 'markdown', new TextEncoder().encode(`# Mobile review\n\nThe controls stay within reach.\n\n- More room for the conversation\n- A clear place for every deliverable\n\n**Ready for your feedback.**\n\n![Report screenshot](/api/chats/${chatId}/artifacts/${second.id})\n\n![Chat only](artifact:${second.id})`))
   await publish('Component changes', 'chat.ts', 'code', new TextEncoder().encode('export const preview = {\n  fullscreen: true,\n  persistent: true,\n}\n'))
   const video = await publish('A quick walkthrough', 'walkthrough.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
   await publish('Audio notes', 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
   await publish('Printable review', 'review.pdf', 'pdf', await readFile('tests/fixtures/artifacts/review.pdf'))
   const notes = files.find(item => item.kind === 'markdown')!
-  const answer = `The review is ready. [Read the report](/api/runs/${runId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/runs/${runId}/artifacts/missing)`
-  workspace.service.store.event(runId, 'item.completed', answer, { type: 'item.completed', item: { id: 'deliverable-answer', type: 'agent_message', text: answer } })
+  const answer = `The review is ready. [Read the report](/api/chats/${chatId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/chats/${chatId}/artifacts/missing)`
+  workspace.service.store.event(chatId, 'item.completed', answer, { type: 'item.completed', item: { id: 'deliverable-answer', type: 'agent_message', text: answer } })
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Fil', exact: true })).toBeVisible()
@@ -118,6 +133,10 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await page.getByRole('link', { name: 'Read the report', exact: true }).click()
   await expect(page.getByRole('dialog', { name: 'Deliverables viewer' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Mobile review', exact: true })).toBeVisible()
+  const embedded = page.getByRole('dialog').getByRole('img', { name: 'Report screenshot' })
+  await expect(page.getByRole('dialog').getByText('Chat only · File unavailable')).toBeVisible()
+  await embedded.scrollIntoViewIfNeeded()
+  await expect.poll(() => embedded.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
   await page.getByRole('button', { name: 'Share file', exact: true }).click()
   const sharing = page.getByRole('region', { name: 'File sharing' })
   await sharing.getByRole('button', { name: 'Enable public link', exact: true }).click()
@@ -134,7 +153,7 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
     const response = await guest.request.get(publicUrl)
     expect(response.status()).toBe(200)
     expect(await response.text()).toContain('Mobile review')
-    expect((await guest.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${notes.id}`)).status()).toBe(401)
+    expect((await guest.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${notes.id}`)).status()).toBe(401)
     await sharing.getByRole('button', { name: 'Disable public link', exact: true }).click()
     await expect(sharing.getByText('Private file', { exact: true })).toBeVisible()
     expect((await guest.request.get(publicUrl)).status()).toBe(404)
@@ -158,7 +177,7 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await expect(popup.getByRole('heading', { name: 'Documentation' })).toBeVisible()
   await popup.close()
   await page.getByRole('link', { name: 'Missing file', exact: true }).click()
-  await expect(page.getByRole('alert')).toContainText('This file is no longer available.')
+  await expect(page.getByText('This file is no longer available.', { exact: false })).toBeVisible()
   await page.getByRole('link', { name: 'Read the report', exact: true }).click()
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await expectSingleScroll(page)
@@ -202,27 +221,16 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await page.reload()
   await expect(page.getByRole('button', { name: 'Files: 6', exact: true })).toBeVisible()
-  const content = await page.request.get(`/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${video.id}`, { headers: { Range: 'bytes=0-31' } })
+  const content = await page.request.get(`/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${video.id}`, { headers: { Range: 'bytes=0-31' } })
   expect(content.status()).toBe(206)
   expect((await content.body()).length).toBe(32)
-  const download = await page.request.get(`/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${second.id}?download=1`)
+  const download = await page.request.get(`/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}?download=1`)
   expect(download.headers()['content-disposition']).toContain('attachment;')
-  await page.goto(workspacePath(`/runs/${runId}`))
-  await page.getByRole('button', { name: /^Conversation/ }).click()
-  await page.getByRole('link', { name: 'Read the report', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Mobile review', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
-  await page.getByRole('button', { name: 'Result', exact: true }).click()
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await expect(page.getByRole('button', { name: 'Open Mobile · refined', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Open Mobile · refined', exact: true }).click()
-  await expect(page.getByRole('dialog', { name: 'Deliverables viewer' })).toBeVisible()
-  await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
 })
 
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chat, publish } = await deliverableRun(workspace)
+  const { chat, publish } = await deliverableChat(workspace)
   const encode = (text: string) => new TextEncoder().encode(text)
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
   await publish('Launch page', 'launch.html', 'code', encode([
@@ -292,7 +300,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
 
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
   test.setTimeout(60000)
-  const { chat, publish } = await deliverableRun(workspace)
+  const { chat, publish } = await deliverableChat(workspace)
   await publish('Report draft', 'draft.txt', 'file', new TextEncoder().encode('First draft'), 'report', 1)
   await publish('Report final', 'final.txt', 'file', new TextEncoder().encode('Final report'), 'report', 2)
   await page.goto(workspacePath('/'))
@@ -323,4 +331,202 @@ test('conversation sharing defaults to one day, includes every private revision 
     expect((await anonymous.request.get(fileUrl)).status()).toBe(404)
   }
   finally { await anonymous.close() }
+})
+
+test('owners can cancel, delete one file with its versions, select files and clear the rest', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chatId, publish } = await deliverableChat(workspace)
+  const bytes = new TextEncoder().encode('Notes')
+  const old = await publish('Notes', 'old.md', 'markdown', bytes)
+  await publish('Revised', 'new.md', 'markdown', bytes, 'Notes', 2)
+  for (const title of ['One', 'Two', 'Keep'])
+    await publish(title, 'notes.md', 'markdown', bytes)
+  const answer = `[Original notes](/api/chats/${chatId}/artifacts/${old.id})`
+  workspace.service.store.event(chatId, 'item.completed', answer, {
+    type: 'item.completed',
+    item: { id: 'notes-link', type: 'agent_message', text: answer },
+  })
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chatId}`))
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const link = page.getByRole('link', { name: 'Original notes' })
+  await link.click()
+  // Links can open a different conversation. Only the live Files panel can clear it.
+  await button('All deliverables').click()
+  await expect(button('Clear artifacts')).toHaveCount(0)
+  await expect(button('Select files')).toHaveCount(0)
+  await button('Close viewer').click()
+  await link.click()
+  await button('Delete file').click()
+  await expect(page.getByText('All versions will be permanently deleted', { exact: false })).toBeVisible()
+  await button('Cancel').click()
+  await button('Delete file').click()
+  await button('Delete permanently').click()
+  await expect(button('Files: 3')).toBeVisible()
+  await link.click()
+  await expect(page.getByText('It may have been deleted.', { exact: false })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await button('Files: 3').click()
+  await button('Select files').click()
+  for (const title of ['One', 'Two'])
+    await page.getByRole('checkbox', { name: `Select ${title}` }).check()
+  await button('Delete selected (2)').click()
+  await button('Delete permanently').click()
+  await button('Files: 1').click()
+  await expect(page.getByRole('dialog', { name: 'Deliverables viewer' }).getByRole('button', { name: 'Open Keep', exact: true })).toBeVisible()
+  await button('Clear artifacts').click()
+  await button('Delete permanently').click()
+  await expect(page.getByRole('dialog', { name: 'Deliverables viewer' })).toBeHidden()
+  await page.reload()
+  await expect(link).toBeVisible()
+  expect(await workspace.api(`/api/chats/${chatId}/artifacts`)).toEqual([])
+})
+
+test('agent Markdown embeds scoped versions and replaces inaccessible images', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chatId, publish } = await deliverableChat(workspace)
+  const bytes = await readFile('tests/fixtures/artifacts/thumbnail.png')
+  const first = await publish('Original', 'original.png', 'image', bytes)
+  await publish('Updated', 'new.png', 'image', bytes, first.key, 2)
+  const clip = await publish('Video', 'clip.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const broken = await publish('Unreadable', 'broken.png', 'image', new Uint8Array([0]))
+  const otherChat = await workspace.api('/api/chats', 'POST', {})
+  const foreign = {
+    ...first,
+    chatId: otherChat.id,
+    id: randomUUID(),
+    title: 'Private title',
+  }
+  workspace.service.store.insertArtifact(foreign)
+  const requests: string[] = []
+  page.on('request', request => requests.push(request.url()))
+  const external = 'https://github.com/user-attachments/assets/private'
+  await page.context().route(external, route => route.fulfill({ status: 404 }))
+  const answer = [
+    `![Before & after](artifact:${first.id})`,
+    `![Walkthrough](artifact:${clip.id})`,
+    `![Legacy](/api/chats/${chatId}/artifacts/${first.id})`,
+    `![Wrong chat](/api/chats/${otherChat.id}/artifacts/${first.id})`,
+    `![Corrupt](artifact:${broken.id})`,
+    `![Foreign](artifact:${foreign.id})`,
+    `![Invalid](artifact:../${first.id})`,
+    `![Wrong installation](/api/installations/other/api/chats/${chatId}/artifacts/${first.id})`,
+    `![Private screenshot](${external})`,
+    `\`![Example](artifact:${first.id})\``,
+  ].join('\n\n')
+  workspace.service.store.event(chatId, 'item.completed', answer, {
+    type: 'item.completed',
+    item: { id: 'embedded-files', type: 'agent_message', text: answer },
+  })
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chatId}`))
+  const message = page.locator('.chat-message .markdown').filter({ hasText: 'Foreign' })
+  const image = message.getByRole('img', { name: 'Before & after' })
+  await expect(image).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
+  await expect(message.getByRole('img', { name: 'Legacy' })).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
+  await image.scrollIntoViewIfNeeded()
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
+  const video = message.locator('video[controls]')
+  await expect(video).toBeVisible()
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(0)
+  await expect(message.getByRole('link', { name: 'Private screenshot' })).toHaveAttribute('href', external)
+  await expect(message.locator('code')).toHaveText(`![Example](artifact:${first.id})`)
+  for (const label of ['Foreign', 'Invalid', 'Wrong chat', 'Wrong installation'])
+    await expect(message.getByText(`${label} · File unavailable`, { exact: true })).toBeVisible()
+  expect(requests.filter(url => url.includes(foreign.id) || url.includes('/installations/other/'))).toEqual([])
+  await expect(message).not.toContainText(foreign.title)
+
+  await expect(message.getByRole('link', { name: 'Preview unavailable · Open Corrupt' })).toBeVisible()
+  // A decoder error after loadedmetadata may already have replaced the video
+  // with its fallback. Dispatch only if the preview is still mounted.
+  await message.evaluate(root => root.querySelector('video[controls]')?.dispatchEvent(new Event('error')))
+  await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
+  await expect(page.getByRole('dialog').locator('video')).toBeVisible()
+  await page.getByRole('button', { name: 'Close viewer' }).click()
+  await image.click()
+  await expect(page.getByRole('dialog').getByRole('img', { name: 'Original' })).toBeVisible()
+  await page.getByRole('button', { name: 'Delete file', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete permanently' }).click()
+  await expect(message.getByText('Before & after · File unavailable')).toBeVisible()
+  await expect(image).toHaveCount(0)
+})
+
+test('Live sessions explain an unconfigured Beacon without opening a preview', async ({ page, workspace }) => {
+  const { chat } = await deliverableChat(workspace)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const details = await openChatDetails(page)
+  await details.action('Live sessions').click()
+  const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
+  await expect(dialog).toContainText('Live is unavailable on this Beacon')
+  await expect(dialog.getByRole('button', { name: 'Open' })).toHaveCount(0)
+})
+
+test('Live owner opens, explicitly shares, revokes and stops a preview', async ({ page, workspace }) => {
+  const { chat } = await deliverableChat(workspace)
+  const id = 'a'.repeat(32)
+  const entry = `https://${id}.live.example/_live/enter`
+  const actions: string[] = []
+  let shared = false
+  let stopped = false
+
+  await useRelayForHttpMocks(page)
+  await page.context().route(`${entry}*`, route => route.fulfill({ body: 'Test preview', contentType: 'text/html' }))
+  await page.route(`**/api/chats/${chat.id}/live`, (route) => {
+    const { action, chatId, id: selected } = route.request().postDataJSON()
+    expect(chatId).toBe(chat.id)
+    if (action !== 'list')
+      expect(selected).toBe(id)
+    actions.push(action)
+    if (action === 'list') {
+      const session = {
+        id,
+        title: 'Dashboard',
+        kind: 'web',
+        remaining: 100,
+        ready: true,
+        controlled: false,
+        shared,
+      }
+      return route.fulfill({ json: { sessions: stopped ? [] : [session] } })
+    }
+
+    if (action === 'share' || action === 'open') {
+      shared = action === 'share'
+      return route.fulfill({ json: { url: `${entry}#${action}` } })
+    }
+
+    if (action === 'revoke')
+      shared = false
+    if (action === 'stop')
+      stopped = true
+    return route.fulfill({ json: { ok: true } })
+  })
+
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const details = await openChatDetails(page)
+  await details.action('Live sessions').click()
+  const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
+  const click = (name: string) => dialog.getByRole('button', { name, exact: true }).click()
+  const opened = page.context().waitForEvent('page')
+  await click('Open')
+  const preview = await opened
+  await expect(preview).toHaveURL(`${entry}#open`)
+  await expect(preview.getByText('Test preview')).toBeVisible()
+  await preview.close()
+  await click('Share')
+  await expect(dialog.getByText(/Anyone with the link/)).toBeVisible()
+  expect(actions).toEqual(['list', 'open'])
+  await click('Create single-use link')
+  await expect(dialog.getByRole('textbox')).toHaveValue(`${entry}#share`)
+  await click('Revoke access')
+  await expect(dialog.getByRole('textbox')).toHaveCount(0)
+  await click('Stop')
+  await expect(dialog).toContainText('Ask the agent')
+  expect(actions).toEqual(['list', 'open', 'share', 'list', 'revoke', 'list', 'stop', 'list'])
 })

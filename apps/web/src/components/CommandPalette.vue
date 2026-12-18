@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
 
+import type { FilItem } from '../signal'
 import {
   computed,
   nextTick,
@@ -10,53 +11,56 @@ import {
   shallowRef,
   watch,
 } from 'vue'
-import { useRouter } from 'vue-router'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
-import { canUseAgent, defaultAgent } from '../agent-use'
-import { state } from '../api'
+import { defaultAgent } from '../agent-use'
+import { canStartChatAs, state } from '../api'
 import { chatList } from '../chat-list'
+import { paletteRunsHighlightedCommand } from '../command-palette-keys'
 import {
-  Activity,
   BookOpen,
   CalendarClock,
   CornerDownLeft,
   FolderGit2,
   Inbox,
   Keyboard,
-  Layers,
   Moon,
   Plug,
   Plus,
   Puzzle,
   Search,
   Settings,
-  Trash2,
   X,
 } from '../icons'
-import { localReads } from '../reads'
+import {
+  filConversationBack,
+  focusAndReveal,
+  focusIsUnclaimed,
+  focusResponsiveControl,
+  menuTrigger,
+  responsiveNavKey,
+} from '../navigation-focus'
 import { modifier } from '../shortcuts'
-import { filOf, filViews } from '../signal'
 import { setThemePreference, themePreference } from '../theme'
 import { chatPath } from '../workspace-links'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
 // Universal search with direct actions: conversations, agents, projects and skills.
+const props = defineProps<{ unread: FilItem[] }>()
 const emit = defineEmits<{
   close: []
   shortcuts: []
-  create: [text?: string]
-  createForAgent: [agentId: string]
-  trash: []
+  navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
+  create: [text: string, keyboard: boolean, opener: HTMLElement | null]
+  createForAgent: [agentId: string, keyboard: boolean, opener: HTMLElement | null]
 }>()
-const router = useRouter()
 const dialog = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
 const list = ref<HTMLElement>()
 const query = ref('')
 const active = ref(0)
 
-interface Command {
+type Command = {
   id: string
   group: string
   label: string
@@ -65,12 +69,9 @@ interface Command {
   avatar?: { name: string, key: string }
   keys?: string[]
   keywords?: string
-  run: () => unknown
-}
+} & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
 
-const go = (to: string) => () => router.push(to)
-
-const commands = computed<Command[]>(() => {
+const actions = computed<Command[]>(() => {
   const items: Command[] = [
     {
       id: 'new',
@@ -78,15 +79,7 @@ const commands = computed<Command[]>(() => {
       label: 'New conversation',
       icon: Plus,
       keys: ['C'],
-      run: () => emit('create'),
-    },
-    {
-      id: 'trash',
-      group: 'Navigation',
-      label: 'Conversation trash',
-      icon: Trash2,
-      keywords: 'deleted conversations restore recovery',
-      run: () => emit('trash'),
+      create: '',
     },
     {
       id: 'fil',
@@ -94,7 +87,7 @@ const commands = computed<Command[]>(() => {
       label: 'Go to the Fil',
       icon: Inbox,
       keys: ['G', 'F'],
-      run: go('/'),
+      to: '/',
     },
     {
       id: 'rules',
@@ -102,23 +95,16 @@ const commands = computed<Command[]>(() => {
       label: 'Go to Rules',
       icon: CalendarClock,
       keys: ['G', 'R'],
-      run: go('/rules'),
+      to: '/rules',
     },
     {
-      id: 'atelier',
+      id: 'settings',
       group: 'Actions',
-      label: 'Go to the Atelier',
-      icon: Layers,
-      keys: ['G', 'A'],
-      run: go('/atelier'),
-    },
-    {
-      id: 'journal',
-      group: 'Actions',
-      label: 'Open the run journal',
-      icon: Activity,
-      keywords: 'runs history activity',
-      run: go('/runs'),
+      label: 'Go to Settings',
+      icon: Settings,
+      keys: ['G', 'S'],
+      keywords: 'atelier notifications appearance password account agents projects skills',
+      to: '/settings',
     },
     {
       id: 'schedule-agent',
@@ -126,7 +112,7 @@ const commands = computed<Command[]>(() => {
       label: 'Schedule an agent',
       icon: CalendarClock,
       keywords: 'task schedule',
-      run: go('/rules?schedule=1'),
+      to: '/rules?schedule=1',
     },
     {
       id: 'theme',
@@ -142,7 +128,7 @@ const commands = computed<Command[]>(() => {
       label: 'Connections',
       icon: Plug,
       keywords: 'codex claude opencode antigravity gemini google accounts',
-      run: go('/connections'),
+      to: '/connections',
     },
     {
       id: 'plugins',
@@ -150,15 +136,7 @@ const commands = computed<Command[]>(() => {
       label: 'Plugins',
       icon: Puzzle,
       keywords: '1password secrets discord github bots packages',
-      run: go('/plugins'),
-    },
-    {
-      id: 'settings',
-      group: 'Actions',
-      label: 'Settings',
-      icon: Settings,
-      keywords: 'notifications appearance password',
-      run: go('/settings'),
+      to: '/plugins',
     },
     {
       id: 'keys',
@@ -171,46 +149,63 @@ const commands = computed<Command[]>(() => {
   ]
   if (state.installationRole === 'member') {
     for (let index = items.length - 1; index >= 0; index--) {
-      if (['connections', 'plugins', 'settings'].includes(items[index]!.id))
+      if (['connections', 'plugins'].includes(items[index]!.id))
         items.splice(index, 1)
     }
   }
 
-  const fil = filOf(chatList.value, localReads, undefined, state.usableAgents)
-  for (const item of filViews(fil).unread) {
+  return items
+})
+
+const recentChats = computed(() => chatList.value.toSorted((a, b) => b.updatedAt - a.updatedAt))
+
+function conversationCommands(limit = Number.POSITIVE_INFINITY) {
+  const items: Command[] = []
+  const needs = new Set(props.unread.map(item => item.key))
+  for (const chat of recentChats.value) {
+    if (needs.has(`chat:${chat.id}`))
+      continue
+    items.push({
+      id: `chat-${chat.id}`,
+      group: 'Conversations',
+      label: chat.title || 'New conversation',
+      hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
+      avatar: { name: chat.agentName, key: chat.agentId },
+      to: chatPath(chat),
+    })
+    if (items.length === limit)
+      break
+  }
+
+  return items
+}
+
+// Only build the full search index once the user enters a query.
+const commands = computed<Command[]>(() => {
+  const items = [...actions.value]
+  for (const item of props.unread) {
     items.push({
       id: `need-${item.key}`,
       group: 'To read',
       label: item.title,
       hint: item.preview || item.subtitle,
       avatar: { name: item.agent, key: item.agentKey },
-      run: go(item.to),
+      to: item.to,
     })
   }
 
-  const needs = new Set(filViews(fil).unread.map(item => item.key))
-  for (const chat of [...chatList.value].sort((a, b) => b.updatedAt - a.updatedAt)) {
-    if (!needs.has(`chat:${chat.id}`)) {
-      items.push({
-        id: `chat-${chat.id}`,
-        group: 'Conversations',
-        label: chat.title || 'New conversation',
-        hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
-        avatar: { name: chat.agentName, key: chat.agentId },
-        run: go(chatPath(chat)),
-      })
-    }
-  }
+  for (const chat of conversationCommands())
+    items.push(chat)
 
   // Members start conversations only with the agents they may use.
-  for (const agent of state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id))) {
+  for (const agent of state.agents.filter(agent => canStartChatAs(agent.id))) {
     items.push({
       id: `agent-${agent.id}`,
       group: 'Agents',
       label: `New conversation with ${agent.name}`,
       hint: agent.description,
       avatar: { name: agent.name, key: agent.id },
-      run: () => emit('createForAgent', agent.id),
+      createForAgent: agent.id,
     })
   }
 
@@ -221,7 +216,7 @@ const commands = computed<Command[]>(() => {
       label: project.name,
       hint: 'Project',
       icon: FolderGit2,
-      run: go('/projects'),
+      to: '/projects',
     })
   }
 
@@ -232,18 +227,18 @@ const commands = computed<Command[]>(() => {
       label: skill.name,
       hint: skill.description,
       icon: BookOpen,
-      run: go('/skills'),
+      to: '/skills',
     })
   }
 
   return items
 })
 
-function score(command: Command, text: string) {
+function score(command: Command, text: string, matchWord: boolean) {
   const label = command.label.toLowerCase()
   if (label.startsWith(text))
     return 100
-  if (label.split(/\s+/).some(word => word.replace(/\W/g, '').startsWith(text)))
+  if (matchWord && label.split(/\s+/).some(word => word.replace(/\W/g, '').startsWith(text)))
     return 80
   if (label.includes(text))
     return 60
@@ -254,15 +249,25 @@ function score(command: Command, text: string) {
 
 const results = computed(() => {
   const text = query.value.trim().toLowerCase()
-  if (!text) {
-    return [
-      ...commands.value.filter(item => item.group === 'Actions').slice(0, 4),
-      ...commands.value.filter(item => item.group === 'Needs you'),
-      ...commands.value.filter(item => item.group === 'Conversations').slice(0, 5),
-    ]
+  if (!text)
+    return [...actions.value.slice(0, 4), ...conversationCommands(5)]
+
+  // A sanitized word cannot contain a space or punctuation. Keep only the
+  // first screen of each score, preserving the original order of ties.
+  const matchWord = !/\W/.test(text)
+  const buckets: Command[][] = [[], [], [], [], []]
+  for (const command of commands.value) {
+    const value = score(command, text, matchWord)
+    if (!value)
+      continue
+    const bucket = buckets[(100 - value) / 20]!
+    if (bucket.length < 14)
+      bucket.push(command)
+    if (buckets[0]!.length === 14)
+      break
   }
 
-  const ranked = commands.value.map(item => ({ item, value: score(item, text) })).filter(entry => entry.value > 0).sort((a, b) => b.value - a.value).slice(0, 14).map(entry => entry.item)
+  const ranked = buckets.flat().slice(0, 14)
   // The conversation starts with the agent the composer would choose, if any is usable.
   const starting = defaultAgent(state.usableAgents, state.agents)
   if (!starting)
@@ -273,7 +278,7 @@ const results = computed(() => {
     label: `Start a conversation: “${query.value.trim()}”`,
     icon: Plus,
     hint: starting === MAIN_AGENT_ID ? 'With the main agent' : `With ${state.agents.find(agent => agent.id === starting)?.name ?? 'your agent'}`,
-    run: () => emit('create', query.value.trim()),
+    create: query.value.trim(),
   }
   return [...ranked, ask]
 })
@@ -324,17 +329,41 @@ watch(active, async () => {
   await nextTick()
   list.value?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
 })
-// Closing returns focus to the control that opened the palette.
-const previous = document.activeElement as HTMLElement | null
+const activeBeforePalette = document.activeElement
+const previous = (menuTrigger(activeBeforePalette) ?? activeBeforePalette) as HTMLElement | null
+// An opener can be remounted while the palette is open.
+const openerKey = responsiveNavKey(activeBeforePalette)
+const filOpener = !!previous?.closest('.fil')
+let handOffFocus = false
 onBeforeUnmount(() => {
-  // A modal dialog keeps the page inert until it closes.
   window.removeEventListener('pointerup', finishPointer)
   window.removeEventListener('click', releaseResults)
   window.removeEventListener('contextmenu', releaseResults)
   window.removeEventListener('pointercancel', releaseResults)
   window.removeEventListener('blur', releaseResults)
-  dialog.value?.close()
-  previous?.focus()
+  // Closing a native modal restores its opener. During a keyboard handoff,
+  // removing the dialog gives the destination ownership of focus.
+  if (!handOffFocus) {
+    dialog.value?.close()
+    if (!focusAndReveal(previous) && openerKey) {
+      const restoreOpener = () => {
+        if (document.activeElement !== previous && !focusIsUnclaimed(document))
+          return true
+
+        return focusResponsiveControl(document, openerKey)
+          || (filOpener && focusAndReveal(document.querySelector<HTMLElement>(filConversationBack)))
+      }
+
+      void nextTick(() => {
+        // The media-query change can mount the counterpart after this Vue update.
+        if (!restoreOpener()) {
+          requestAnimationFrame(() => {
+            void nextTick(restoreOpener)
+          })
+        }
+      })
+    }
+  }
 })
 onMounted(() => {
   window.addEventListener('pointerup', finishPointer)
@@ -346,9 +375,17 @@ onMounted(() => {
   input.value?.focus()
 })
 
-function run(command: Command) {
+function run(command: Command, keyboard = false) {
+  handOffFocus = ('create' in command || 'createForAgent' in command) || (keyboard && !('run' in command))
   emit('close')
-  void command.run()
+  if ('to' in command)
+    emit('navigate', command.to, keyboard, previous)
+  else if ('create' in command)
+    emit('create', command.create, keyboard, previous)
+  else if ('createForAgent' in command)
+    emit('createForAgent', command.createForAgent, keyboard, previous)
+  else
+    command.run()
 }
 
 function keydown(event: KeyboardEvent) {
@@ -361,11 +398,11 @@ function keydown(event: KeyboardEvent) {
     event.preventDefault()
     active.value = (active.value - 1 + total) % total
   }
-  else if (event.key === 'Enter' && !event.isComposing) {
+  else if (paletteRunsHighlightedCommand(event)) {
     event.preventDefault()
     const command = displayedResults.value[active.value]
     if (command)
-      run(command)
+      run(command, true)
   }
 }
 
@@ -381,8 +418,9 @@ function cancel() {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="command-palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
+      class="command-palette group/palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
       aria-label="Search and commands"
+      data-command-palette
       @cancel.prevent="cancel"
       @click="event => { if (event.target === dialog) emit('close') }"
       @keydown="keydown"
@@ -392,7 +430,7 @@ function cancel() {
         <input
           ref="input"
           v-model="query"
-          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none placeholder:text-subtle"
+          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none"
           placeholder="Search conversations or type a command…"
           aria-label="Search"
           role="combobox"
@@ -429,10 +467,10 @@ function cancel() {
             role="option"
             :aria-selected="active === index"
             :data-active="active === index"
-            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100"
-            :class="active === index ? 'bg-soft' : ''"
+            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100 focus-visible:inset-focus-ring"
+            :class="active === index ? 'bg-soft group-has-[input:focus]/palette:inset-focus-ring' : ''"
             @mousemove="active = index"
-            @click="run(command)"
+            @click="run(command, $event.detail === 0)"
           >
             <AgentAvatar
               v-if="command.avatar"
@@ -464,8 +502,9 @@ function cancel() {
 </template>
 
 <style scoped>
-.command-palette::backdrop { background: light-dark(#16151d4d, #000000a6); backdrop-filter: blur(3px); }
+/* A solid tint avoids blurring the entire workspace on each results resize. */
+.command-palette::backdrop { background: light-dark(#16151d61, #000000ad); }
 .command-palette[open] { animation: palette-in 0.24s var(--ease-spring); }
-@keyframes palette-in { from { opacity: 0; transform: translateY(-8px) scale(0.97); } }
+@keyframes palette-in { from { transform: translateY(-8px) scale(0.97); } }
 @media (prefers-reduced-motion: reduce) { .command-palette[open] { animation: none; } }
 </style>

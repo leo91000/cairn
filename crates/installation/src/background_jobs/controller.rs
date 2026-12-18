@@ -1,6 +1,6 @@
 //! Trusted per-attempt turn observations, separate from physical retirement.
 use super::{
-    channel::Channel,
+    channel::{Channel, StoragePaused},
     protocol::{Event, Request},
 };
 use crate::error::{Error, Result};
@@ -8,10 +8,17 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
 
+#[derive(Clone, Copy)]
+pub(crate) struct NativeResumeAdmission {
+    pub deadline: u64,
+    pub startup_space: super::protocol::NativeStartupSpace,
+}
+
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
 pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
 pub(crate) const UNSTARTED_TURN_FILE: &str = "unstarted-turn";
 pub(crate) const STOPPED_TURN_RECEIPT_FILE: &str = "stopped-turn-receipt";
+pub(crate) const NATIVE_RECOVERY_REFUSAL_FILE: &str = "native-recovery-refusal";
 
 pub(crate) fn turn_receipt_unavailable(message: impl Into<String>) -> Error {
     Error::coded(503, TURN_RECEIPT_TERMINAL, message)
@@ -38,8 +45,7 @@ pub(crate) async fn record_unregistered_turn(
     plan: &serde_json::Value,
     expected: Option<&str>,
 ) {
-    if plan["environmentProtocol"] == 1
-        && plan["chat"]["provider"] == "antigravity"
+    if plan["chat"]["provider"] == "antigravity"
         && let Some(turn) = plan["turnId"]
             .as_str()
             .filter(|turn| crate::validation::uuid(turn).is_ok())
@@ -81,6 +87,91 @@ async fn read_stop_record(path: &Path, limit: usize) -> Option<Vec<u8>> {
     crate::process::read_bounded(file, limit).await.ok()
 }
 
+const MAX_NATIVE_REFUSALS: usize = 4096;
+const MAX_NATIVE_REFUSAL_BYTES: usize = 4 * 1024 * 1024;
+
+type NativeRefusals = HashMap<String, super::protocol::NativeRecoveryRefusal>;
+
+async fn read_native_refusals(path: &Path) -> Result<NativeRefusals> {
+    let file = match tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata().await?.is_file() {
+        return Err(Error::unavailable(
+            "Native refusal ledger is not a regular file.",
+        ));
+    }
+    let bytes = crate::process::read_bounded(file, MAX_NATIVE_REFUSAL_BYTES).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+// The caller holds the per-attempt refusal ledger lock. A retry proof stays
+// sealed after subsequent polls choose other turn IDs.
+pub(crate) async fn record_native_recovery_refusal(
+    path: &Path,
+    attempt: &str,
+    turn: &str,
+    message: &str,
+    capacity: bool,
+) -> Result<()> {
+    let mut refusals = read_native_refusals(path).await?;
+    if let Some(recorded) = refusals.get(turn) {
+        if recorded.attempt_id != attempt || recorded.turn_id != turn {
+            return Err(Error::unavailable(
+                "Native refusal ledger contains a mismatched turn.",
+            ));
+        }
+        if recorded.capacity || !capacity {
+            return Ok(());
+        }
+    } else if refusals.len() >= MAX_NATIVE_REFUSALS {
+        return Err(Error::unavailable(
+            "Native refusal ledger reached its limit.",
+        ));
+    }
+    refusals.insert(
+        turn.into(),
+        super::protocol::NativeRecoveryRefusal {
+            attempt_id: attempt.into(),
+            turn_id: turn.into(),
+            message: message.into(),
+            capacity,
+        },
+    );
+    let bytes = serde_json::to_vec(&refusals)?;
+    if bytes.len() > MAX_NATIVE_REFUSAL_BYTES {
+        return Err(Error::unavailable(
+            "Native refusal ledger exceeded its size limit.",
+        ));
+    }
+    crate::native::atomic_write(path, &bytes).await
+}
+
+pub(crate) async fn native_recovery_refusal(
+    path: &Path,
+    attempt: &str,
+    turn: &str,
+) -> Result<Option<super::protocol::NativeRecoveryRefusal>> {
+    let mut refusals = read_native_refusals(path).await?;
+    let refusal = refusals.remove(turn);
+    if refusal
+        .as_ref()
+        .is_some_and(|entry| entry.attempt_id != attempt || entry.turn_id != turn)
+    {
+        return Err(Error::unavailable(
+            "Native refusal ledger contains a mismatched turn.",
+        ));
+    }
+    Ok(refusal)
+}
+
 pub(crate) async fn stopped_turn_receipt(
     path: &Path,
     attempt: &str,
@@ -112,6 +203,7 @@ enum StoppedTurn {
 
 #[derive(Default, Clone)]
 pub struct Control {
+    pub(crate) unstopped_uid: Arc<std::sync::OnceLock<u32>>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     transition: Arc<Mutex<()>>,
@@ -264,6 +356,19 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
+    pub(crate) async fn seal_native_admission(&self, expected: Option<&str>) -> bool {
+        let mut state = self.state.lock().await;
+        state.stopping = true;
+        expected.is_some_and(|turn| {
+            state.requested_turn.as_deref() != Some(turn) && !state.starts.contains_key(turn)
+        })
+    }
+
+    pub(crate) async fn native_turn_was_forwarded(&self, turn: &str) -> bool {
+        let state = self.state.lock().await;
+        state.requested_turn.as_deref() == Some(turn) || state.starts.contains_key(turn)
+    }
+
     pub(crate) async fn drain_antigravity_stop_to(
         &self,
         unstarted: &Path,
@@ -286,11 +391,10 @@ impl Control {
     async fn drain_antigravity_stop(&self, expected: Option<&str>) -> Option<StoppedTurn> {
         let turn = {
             let mut state = self.state.lock().await;
-            if !state.stopping
-                && !state
-                    .canonical_plan
-                    .as_ref()
-                    .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
+            if !state
+                .canonical_plan
+                .as_ref()
+                .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
             {
                 return None;
             }
@@ -374,7 +478,34 @@ impl Control {
         .map(StoppedTurn::Finished)
     }
 
-    pub async fn request(&self, mut request: Request) -> Result<Event> {
+    pub async fn request(&self, request: Request) -> Result<Event> {
+        if let Request::PauseTurn { turn_id, .. } = &request {
+            // The matching ResumeTurn can still be preparing files or
+            // awaiting admission. Never pause the preceding provider.
+            tokio::time::timeout(Duration::from_secs(5), self.start_offset(turn_id))
+                .await
+                .map_err(|_| Error::unavailable("Native turn start was not observed."))??;
+        }
+        self.request_with_storage_gate(request, None, std::future::ready(Ok(None)))
+            .await
+    }
+
+    pub(crate) async fn resume_with_storage_gate(
+        &self,
+        request: Request,
+        storage_paused: StoragePaused<'_>,
+        verify_storage: impl Future<Output = Result<Option<NativeResumeAdmission>>> + Send,
+    ) -> Result<Event> {
+        self.request_with_storage_gate(request, Some(storage_paused), verify_storage)
+            .await
+    }
+
+    async fn request_with_storage_gate(
+        &self,
+        mut request: Request,
+        storage_paused: Option<StoragePaused<'_>>,
+        verify_storage: impl Future<Output = Result<Option<NativeResumeAdmission>>> + Send,
+    ) -> Result<Event> {
         let _transition = if matches!(request, Request::ResumeTurn { .. } | Request::Close { .. }) {
             Some(self.transition.lock().await)
         } else {
@@ -416,6 +547,12 @@ impl Control {
                     }
                     updated["chat"] = chat;
                     updated["mcpEnv"] = plan["mcpEnv"].clone();
+                    if storage_paused.is_some() {
+                        updated["turnId"] = turn_id.clone().into();
+                        updated["resumeBeforeBootMs"] = plan["resumeBeforeBootMs"].clone();
+                        updated["nativeResumeQuotaRequired"] =
+                            plan["nativeResumeQuotaRequired"].clone();
+                    }
                     if let Some(origin) =
                         canonical["mcpEnv"][crate::plugins::cli::ORIGIN_ENV].as_str()
                     {
@@ -457,7 +594,27 @@ impl Control {
                     return Err(Error::unavailable("Native runtime file refresh failed."));
                 }
             }
-            self.mark_dispatch(&request).await?;
+            let storage = verify_storage.await;
+            let admission = storage.as_ref().ok().copied().flatten();
+            self.mark_dispatch(&request, storage_paused, storage.map(|_| ()))
+                .await?;
+            if let (Some(verified), Request::ResumeTurn { plan, .. }) = (admission, &mut request) {
+                plan["resumeBeforeBootMs"] = verified.deadline.into();
+                plan["nativeStartupSpace"] = serde_json::to_value(verified.startup_space)?;
+            }
+            if let Some(storage_paused) = storage_paused {
+                return channel
+                    .resume_with_storage_pause(request, storage_paused)
+                    .await;
+            }
+            // A native storage freeze can delay an observation. A late reply
+            // to a read can be discarded by its ID without fencing the guest.
+            if matches!(
+                request,
+                Request::JobStatus { .. } | Request::Activity { .. } | Request::LookupJob { .. }
+            ) {
+                return channel.observe(request).await;
+            }
             return channel.request(request).await;
         }
         if let Some(socket) = guest_socket {
@@ -479,7 +636,7 @@ impl Control {
                 // Host import paths and storage authority never cross into the guest.
                 *plan = crate::microvm::plan::Plan::new(plan.clone()).for_guest();
             }
-            self.mark_dispatch(&request).await?;
+            self.mark_dispatch(&request, None, Ok(())).await?;
             let reply = crate::microvm::host::guest_request(
                 &socket,
                 &crate::microvm::protocol::GuestRequest::Environment { request },
@@ -506,7 +663,12 @@ impl Control {
         Err(Error::unavailable("Execution environment is not ready."))
     }
 
-    async fn mark_dispatch(&self, request: &Request) -> Result<()> {
+    async fn mark_dispatch(
+        &self,
+        request: &Request,
+        storage_paused: Option<StoragePaused<'_>>,
+        storage: Result<()>,
+    ) -> Result<()> {
         if let Request::ResumeTurn { turn_id, .. } = request {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
@@ -515,12 +677,25 @@ impl Control {
             if state.stopping {
                 return Err(Error::conflict("The execution environment is stopping."));
             }
+            if storage.is_ok() && storage_paused.is_some_and(|paused| paused()) {
+                state.preparing_turn = None;
+                return Err(super::protocol::resume_paused_by_storage());
+            }
+            if storage.is_err() {
+                state.preparing_turn = None;
+                return storage;
+            }
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
         }
         Ok(())
+    }
+
+    pub(crate) async fn has_open_turn(&self) -> bool {
+        let state = self.state.lock().await;
+        state.failure.is_none() && state.starts.keys().any(|id| !state.turns.contains_key(id))
     }
 
     pub async fn begin(&self, turn: &str, offset: u64) -> Result<()> {
@@ -753,6 +928,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn planned_native_pause_waits_for_the_matching_admission() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let control = Control::for_plan(serde_json::json!({ "backend": "native" }));
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        control.begin("previous", 0).await.unwrap();
+        let mut pause = std::pin::pin!(control.request(Request::PauseTurn {
+            request_id: "pause".into(),
+            turn_id: "new".into(),
+        }));
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wire::read(&mut read))
+                .await
+                .is_err()
+        );
+        control
+            .finished("attempt", "previous", 0, 100)
+            .await
+            .unwrap();
+        control.begin("new", 100).await.unwrap();
+        let peer = async {
+            let frame = wire::read(&mut read).await.unwrap().unwrap();
+            assert_eq!(frame["operation"], "pause_turn");
+            assert_eq!(frame["turnId"], "new");
+            wire::write(
+                &mut write,
+                &Event::Accepted {
+                    request_id: "pause".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(&mut pause, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Ok(Event::Accepted { .. })));
+    }
+
+    #[tokio::test]
     async fn antigravity_stop_drains_a_turn_seen_before_its_admission_acknowledgement() {
         use crate::microvm::wire;
         use tokio::{io::BufReader, net::UnixStream};
@@ -893,6 +1116,81 @@ mod tests {
         );
         let error = control.start_offset("next-turn").await.unwrap_err();
         assert_eq!(error.code.as_deref(), Some(ANTIGRAVITY_TURN_NOT_ADMITTED));
+    }
+
+    #[tokio::test]
+    async fn storage_pressure_or_stop_during_file_refresh_refuses_before_dispatch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::UnixStream;
+
+        for (quota, stop) in [(false, false), (true, false), (false, true)] {
+            let plan = serde_json::json!({"id":"attempt","runId":"run","turnId":"previous-turn"});
+            let control = Control::for_plan(plan.clone());
+            let (manager, _peer) = UnixStream::pair().unwrap();
+            let (channel, _events) = Channel::attach(manager);
+            control.attach(channel, "generation".into()).await.unwrap();
+            control.begin("previous-turn", 0).await.unwrap();
+            control
+                .finished("attempt", "previous-turn", 0, 64)
+                .await
+                .unwrap();
+            let refresh = control.file_refresh.lock().await;
+            let paused = Arc::new(AtomicBool::new(false));
+            let launching = control.clone();
+            let pressure = paused.clone();
+            let admission = tokio::spawn(async move {
+                launching
+                    .resume_with_storage_gate(
+                        Request::ResumeTurn {
+                            request_id: "resume".into(),
+                            turn_id: "next-turn".into(),
+                            plan,
+                        },
+                        &|| pressure.load(Ordering::Acquire),
+                        async {
+                            if quota && pressure.load(Ordering::Acquire) {
+                                return Err(super::super::protocol::resume_waiting_for_quota());
+                            }
+                            Ok(None)
+                        },
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while control.state.lock().await.preparing_turn.as_deref() != Some("next-turn") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if stop {
+                assert!(control.seal_native_admission(Some("next-turn")).await);
+                assert!(!control.seal_native_admission(Some("previous-turn")).await);
+            } else {
+                paused.store(true, Ordering::Release);
+            }
+            drop(refresh);
+            let error = tokio::time::timeout(Duration::from_secs(2), admission)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let state = control.state.lock().await;
+            assert!(state.requested_turn.is_none());
+            if stop {
+                assert_eq!(error.message, "The execution environment is stopping.");
+            } else {
+                assert_eq!(
+                    error.code.as_deref(),
+                    Some(if quota {
+                        super::super::protocol::RESUME_WAITING_FOR_QUOTA
+                    } else {
+                        super::super::protocol::RESUME_PAUSED_BY_STORAGE
+                    })
+                );
+                assert!(state.preparing_turn.is_none());
+            }
+        }
     }
 
     #[tokio::test]

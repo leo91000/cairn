@@ -325,6 +325,7 @@ impl Executor {
         path: &str,
         body: &[u8],
     ) -> Result<Option<super::coordination::Operation>> {
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
         let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
         if let ["runs", attempt, "projects", project] = parts.as_slice() {
             let value: Value = serde_json::from_slice(body)?;
@@ -356,19 +357,25 @@ impl Executor {
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()
         {
-            let request: crate::background_jobs::protocol::Request = serde_json::from_slice(body)?;
-            if matches!(
-                request,
-                crate::background_jobs::protocol::Request::ResumeTurn { .. }
-            ) {
+            use crate::background_jobs::protocol::{Request, resume_paused_by_storage};
+            let request: Request = serde_json::from_slice(body)?;
+            if let Request::ResumeTurn {
+                plan: continuation, ..
+            } = request
+            {
+                let staging_error = |error: Error| {
+                    if self.native
+                        && error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL)
+                    {
+                        // This refusal precedes the local controller request.
+                        resume_paused_by_storage()
+                    } else {
+                        error
+                    }
+                };
                 let plan: Value = serde_json::from_slice(
                     &tokio::fs::read(plan_path(&self.data, attempt)).await?,
                 )?;
-                if plan["environmentProtocol"] != 1 {
-                    return Err(Error::conflict(
-                        "Environment does not support continuation.",
-                    ));
-                }
                 let _guard = self.preparation.lock(text(&plan, "runId")).await;
                 let home = self
                     .data
@@ -383,7 +390,45 @@ impl Executor {
                     json!({"kind":"runtime"}),
                     &home,
                 )
-                .await?;
+                .await
+                .map_err(staging_error)?;
+                // The first input travels in ResumeTurn, outside messages.json.
+                // The regular steer poll may never observe a change for this turn.
+                if self.native
+                    && let Some(files) = continuation["chat"]["execution"]["attachments"].as_array()
+                    && !files.is_empty()
+                {
+                    let inbox = self
+                        .data
+                        .join("runs")
+                        .join(text(&plan, "runId"))
+                        .join("chat-input");
+                    seed(
+                        client,
+                        master,
+                        token,
+                        attempt,
+                        json!({"kind":"inbox", "turnAttachments": files}),
+                        &inbox,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
+                            return resume_paused_by_storage();
+                        }
+                        tracing::warn!(attempt, %error, "Attachment staging refused before dispatch");
+                        Error::coded(
+                            502,
+                            crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE,
+                            "Attachments could not be prepared before starting the turn.",
+                        )
+                    })?;
+                    tracing::debug!(
+                        attempt,
+                        files = files.len(),
+                        "Retained turn attachments ready"
+                    );
+                }
                 let descriptor = fetch(
                     client,
                     master,
@@ -392,7 +437,8 @@ impl Executor {
                     "plan",
                     &json!({"credentialsOnly":true}),
                 )
-                .await?
+                .await
+                .map_err(staging_error)?
                 .json::<Value>()
                 .await
                 .map_err(Error::internal)?;

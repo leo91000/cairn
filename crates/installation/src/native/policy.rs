@@ -1,13 +1,14 @@
 //! Explicit host grants and bounded delegation from authenticated human requests.
 use crate::{
     error::{Error, Result},
+    runs::NativeParent,
     service::{Service, policy},
     store::Db,
     validation::text,
 };
 use serde_json::{Value, json};
 
-const MAX_AUTHORITY_DEPTH: usize = 16;
+const MAX_INSTALLATION_SCOPES: usize = 16;
 const AUTHORITY_TTL_MS: i64 = 60_000;
 const AUTHORITY_REFRESH_MS: i64 = 15_000;
 
@@ -210,22 +211,27 @@ pub(crate) fn provenance(db: &Db<'_>, source: &Origin) -> Result<Value> {
             let Some(run) = db.run(id)? else {
                 return Ok(unknown());
             };
-            if run["nativeProvenanceUnknown"] == true
+            // Unknown principals deny native execution. The caller is still
+            // known, so a VM cannot restart its installation depth at zero.
+            let mut grant = if run["nativeProvenanceUnknown"] == true
                 || principals(&run).as_array().is_none_or(Vec::is_empty)
             {
-                return Ok(unknown());
+                unknown()
+            } else {
+                json!({
+                    "nativePrincipals": run["nativePrincipals"],
+                    "nativeAuthorityNodes": run["nativeAuthorityNodes"],
+                    "nativeProvenanceUnknown": false,
+                })
+            };
+            grant["nativeParentChatId"] = id.clone().into();
+            grant["nativeParentAccess"] = if matches!(source, Origin::DelegatedTask(_)) {
+                "delegation"
+            } else {
+                "installation"
             }
-            Ok(json!({
-                "nativePrincipals": run["nativePrincipals"],
-                "nativeAuthorityNodes": run["nativeAuthorityNodes"],
-                "nativeParentRunId": id,
-                "nativeParentAccess": if matches!(source, Origin::DelegatedTask(_)) {
-                    "delegation"
-                } else {
-                    "installation"
-                },
-                "nativeProvenanceUnknown": false,
-            }))
+            .into();
+            Ok(grant)
         }
         Origin::Stored(value) => {
             if value["nativeProvenanceUnknown"] != false {
@@ -234,7 +240,7 @@ pub(crate) fn provenance(db: &Db<'_>, source: &Origin) -> Result<Value> {
             Ok(json!({
                 "nativePrincipals": value["nativePrincipals"],
                 "nativeAuthorityNodes": value["nativeAuthorityNodes"],
-                "nativeParentRunId": value["nativeParentRunId"],
+                "nativeParentChatId": value["nativeParentChatId"],
                 "nativeParentAccess": value["nativeParentAccess"],
                 "nativePluginGrants": value["nativePluginGrants"],
                 "nativeProvenanceUnknown": false,
@@ -247,7 +253,7 @@ pub(crate) fn apply(record: &mut Value, grant: &Value) {
     for key in [
         "nativePrincipals",
         "nativeAuthorityNodes",
-        "nativeParentRunId",
+        "nativeParentChatId",
         "nativeParentAccess",
         "nativeProvenanceUnknown",
         "nativePluginGrants",
@@ -360,6 +366,46 @@ enum Admission {
     Authority,
 }
 
+struct AuthorityPath {
+    seen: std::collections::HashSet<String>,
+    installation_scopes: usize,
+}
+
+impl AuthorityPath {
+    fn new(destination: Option<&str>) -> Self {
+        // Include the prospective edge's destination before reading stored parents.
+        Self {
+            seen: destination.into_iter().map(str::to_owned).collect(),
+            installation_scopes: 1,
+        }
+    }
+
+    fn follow(&mut self, parent: &NativeParent) -> Result<()> {
+        if !self.seen.insert(parent.chat_id.clone()) {
+            return Err(Error::forbidden(
+                "This directing action would create a cyclic native authority lineage.",
+            ));
+        }
+        // A task hop neither spends nor resets the installation authority budget.
+        if !parent.delegated {
+            self.installation_scopes += 1;
+            if self.installation_scopes > MAX_INSTALLATION_SCOPES {
+                return Err(Error::forbidden(
+                    "Native authority lineage is too deep to extend safely.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parent_edge(scope: &Value) -> Option<NativeParent> {
+    Some(NativeParent {
+        chat_id: scope["nativeParentChatId"].as_str()?.to_owned(),
+        delegated: scope["nativeParentAccess"] == "delegation",
+    })
+}
+
 fn allows_agent(
     db: &Db<'_>,
     run: &Value,
@@ -380,13 +426,8 @@ fn allows_agent(
         return Ok(false);
     }
     let mut scope = run.clone();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(id) = run["id"].as_str() {
-        // A prospective destination may not yet have this grant in storage.
-        // Do not validate a back edge by loading its old parentless version.
-        seen.insert(id.to_owned());
-    }
-    for _ in 0..MAX_AUTHORITY_DEPTH {
+    let mut path = AuthorityPath::new(run["chatId"].as_str());
+    loop {
         if scope["nativeProvenanceUnknown"] == true
             || !explicit(&scope["nativeAuthorityNodes"], text(node, "id"))
             || principals(&scope).as_array().is_none_or(Vec::is_empty)
@@ -402,13 +443,13 @@ fn allows_agent(
                 return Ok(false);
             }
         }
-        let Some(parent) = scope["nativeParentRunId"].as_str() else {
+        let Some(edge) = parent_edge(&scope) else {
             return Ok(true);
         };
-        if !seen.insert(parent.to_owned()) {
+        if path.follow(&edge).is_err() {
             return Ok(false);
         }
-        let Some(parent) = db.run(parent)? else {
+        let Some(parent) = db.run(&edge.chat_id)? else {
             return Ok(false);
         };
         let current = db
@@ -416,7 +457,7 @@ fn allows_agent(
             .unwrap_or_default();
         // Historical and management-created edges retain the installation requirement.
         // Only delegate_task records the narrower capability on its own parent edge.
-        let permission = if scope["nativeParentAccess"] == "delegation" {
+        let permission = if edge.delegated {
             "delegation"
         } else {
             "installation"
@@ -431,7 +472,6 @@ fn allows_agent(
         }
         scope = parent;
     }
-    Ok(false)
 }
 
 pub(crate) fn authorize_origin(db: &Db<'_>, agent: &Value, source: &Origin) -> Result<Value> {
@@ -479,38 +519,25 @@ pub(crate) fn authorize_origin_on_node(
 /// a currently parentless destination. The writer transaction serializes these
 /// checks with the grant and directing effect, including opposing requests.
 pub(crate) fn require_acyclic_parent(db: &Db<'_>, destination: &str, grant: &Value) -> Result<()> {
-    if destination.is_empty() {
-        // A conversation without a run receives a fresh run identity later.
-        return Ok(());
-    }
-    let mut seen = std::collections::HashSet::from([destination.to_owned()]);
-    let mut parent = grant["nativeParentRunId"].as_str().map(str::to_owned);
-    for _ in 0..MAX_AUTHORITY_DEPTH {
-        let Some(id) = parent else {
-            return Ok(());
-        };
-        if !seen.insert(id.clone()) {
-            return Err(Error::forbidden(
-                "This directing action would create a cyclic native authority lineage.",
-            ));
-        }
+    let mut path = AuthorityPath::new(Some(destination).filter(|id| !id.is_empty()));
+    let mut parent = parent_edge(grant);
+    while let Some(edge) = parent {
+        path.follow(&edge)?;
         // A missing parent cannot introduce a cycle. Native authority still
         // rejects it through the separate live admission checks.
-        parent = db.native_parent_run(&id)?;
+        parent = db.native_parent_run(&edge.chat_id)?;
     }
-    Err(Error::forbidden(
-        "Native authority lineage is too deep to extend safely.",
-    ))
+    Ok(())
 }
 
 pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<Value> {
     let agent = db
         .agent_snapshot(text(chat, "agentId"))?
         .unwrap_or_default();
-    let run = db.run(text(chat, "runId"))?.unwrap_or_default();
+    let run = db.run(text(chat, "id"))?.unwrap_or_default();
     if !supports(&agent, text(&policy(&run["snapshot"]["agent"]), "backend"))
         && policy(&agent)["backend"] != "auto"
-        && run["id"].is_string()
+        && run["chatId"].is_string()
     {
         return Err(Error::conflict(
             "Execution backend changed. Migrate this conversation from its execution-node details before continuing.",
@@ -519,12 +546,12 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
     // An automatic profile follows the concrete environment of this conversation.
     // New conversations retain provenance even when only a VM can admit it.
     let mut effective = agent.clone();
-    if policy(&agent)["backend"] == "auto" && run["id"].is_string() {
+    if policy(&agent)["backend"] == "auto" && run["chatId"].is_string() {
         effective["access"]["backend"] = policy(&run["snapshot"]["agent"])["backend"].clone();
     }
     // Directing one's own conversation retains its existing ancestry. Treating
-    // this as delegation would make the run its own parent and invalidate leases.
-    let directing_self = matches!(source, Origin::Run(id) if run["id"] == *id);
+    // this as delegation would make the conversation its own parent and invalidate leases.
+    let directing_self = matches!(source, Origin::Run(id) if run["chatId"] == *id);
     let retained;
     let source = if directing_self {
         retained = Origin::Stored(run.clone());
@@ -534,7 +561,7 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
     };
     let incoming = authorize_origin(db, &effective, source)?;
     if chat["id"].is_string()
-        && run["id"].is_string()
+        && run["chatId"].is_string()
         && !chat["nativeProvenanceUnknown"].is_boolean()
     {
         return Err(Error::conflict(
@@ -556,13 +583,13 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
             people.push(person.clone());
         }
     }
-    let parent = chat["nativeParentRunId"]
+    let parent = chat["nativeParentChatId"]
         .as_str()
-        .or(incoming["nativeParentRunId"].as_str())
+        .or(incoming["nativeParentChatId"].as_str())
         .map(str::to_owned);
-    if chat["nativeParentRunId"].is_string()
-        && incoming["nativeParentRunId"].is_string()
-        && chat["nativeParentRunId"] != incoming["nativeParentRunId"]
+    if chat["nativeParentChatId"].is_string()
+        && incoming["nativeParentChatId"].is_string()
+        && chat["nativeParentChatId"] != incoming["nativeParentChatId"]
     {
         if native(&effective) {
             return Err(Error::forbidden(
@@ -593,7 +620,7 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
         {
             continue;
         }
-        if chat["nativeParentRunId"].is_string()
+        if chat["nativeParentChatId"].is_string()
             && !explicit(&chat["nativeAuthorityNodes"], text(&node, "id"))
         {
             continue;
@@ -603,8 +630,8 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
     let mut grant = json!({
         "nativePrincipals": people,
         "nativeAuthorityNodes": nodes,
-        "nativeParentRunId": parent,
-        "nativeParentAccess": if chat["nativeParentRunId"].is_string() {
+        "nativeParentChatId": parent,
+        "nativeParentAccess": if chat["nativeParentChatId"].is_string() {
             chat["nativeParentAccess"].clone()
         } else {
             incoming["nativeParentAccess"].clone()
@@ -613,7 +640,17 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
     });
     grant["nativePluginGrants"] = incoming["nativePluginGrants"].clone();
     merge_plugin_grants(&mut grant, chat);
-    require_acyclic_parent(db, text(&run, "id"), &grant)?;
+    // The conversation has its identity before its first execution. On a
+    // mixed-origin VM the incoming action and the retained authority may
+    // have different parents or require different permissions.
+    let destination = text(chat, "id");
+    if incoming["nativeParentChatId"].is_string()
+        && (incoming["nativeParentChatId"] != grant["nativeParentChatId"]
+            || incoming["nativeParentAccess"] != grant["nativeParentAccess"])
+    {
+        require_acyclic_parent(db, destination, &incoming)?;
+    }
+    require_acyclic_parent(db, destination, &grant)?;
     if native(&effective) {
         let mut combined = json!({ "snapshot": { "agent": effective } });
         apply(&mut combined, &grant);
@@ -634,8 +671,8 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
 pub(crate) fn authorize_chat(db: &Db<'_>, chat: &mut Value, source: &Origin) -> Result<()> {
     let grant = chat_grant(db, chat, source)?;
     apply(chat, &grant);
-    if db.run(text(chat, "runId"))?.is_some() {
-        db.update_run_boundary(text(chat, "runId"), &grant)?;
+    if db.run(text(chat, "id"))?.is_some() {
+        db.update_run_boundary(text(chat, "id"), &grant)?;
     }
     Ok(())
 }
@@ -658,10 +695,11 @@ pub(crate) fn chat_authorization(
 /// Task runs have the same retained caller and delegation bounds as chat runs.
 /// This read-only grant can also constrain destination selection before a move.
 pub(crate) fn run_grant(db: &Db<'_>, run: &Value, source: &Origin) -> Result<Value> {
-    let chat = crate::chats::chat_for_run(db, text(run, "id"))?.unwrap_or_else(|| {
+    let chat_id = text(run, "chatId");
+    let chat = db.conversation_boundary(chat_id)?.unwrap_or_else(|| {
         let mut record = run.clone();
+        record["id"] = run["chatId"].clone();
         record["agentId"] = crate::nodes::run_agent(run).into();
-        record["runId"] = run["id"].clone();
         record
     });
     chat_grant(db, &chat, source)
@@ -670,15 +708,9 @@ pub(crate) fn run_grant(db: &Db<'_>, run: &Value, source: &Origin) -> Result<Val
 pub(crate) fn authorize_run_in(db: &Db<'_>, id: &str, source: &Origin) -> Result<()> {
     let run = crate::error::required(db.run(id)?, "Run not found")?;
     let grant = run_grant(db, &run, source)?;
-    if let Some(mut chat) = crate::chats::chat_for_run(db, id)? {
+    if let Some(mut chat) = db.conversation_boundary(id)? {
         apply(&mut chat, &grant);
         db.save_conversation_boundary(&chat)?;
-        if let Some(current) = chat["runId"].as_str()
-            && current != id
-            && db.run(current)?.is_some()
-        {
-            db.update_run_boundary(current, &grant)?;
-        }
     }
     db.update_run_boundary(id, &grant)?;
     Ok(())
@@ -805,7 +837,7 @@ async fn chat_agent(s: &Service, chat: &str) -> Result<Value> {
                 db.agent_snapshot(text(&chat, "agentId"))?,
                 "Agent not found",
             )?;
-            let run = db.run(text(&chat, "runId"))?.unwrap_or_default();
+            let run = db.run(text(&chat, "id"))?.unwrap_or_default();
             Ok(for_environment(agent, &run))
         })
         .await
@@ -850,7 +882,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
     }
     let reduces_execution = input.method == "POST"
         && match parts.as_slice() {
-            ["runs", _, "cancel" | "cleanup"] | ["chats", _, "stop"] => true,
+            ["chats", _, "stop"] => true,
             ["chats", _, "pause"] => input.body["paused"] == true,
             _ => false,
         };
@@ -859,7 +891,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
     }
     let agent = match parts.as_slice() {
         ["chats", id, ..] => chat_agent(s, id).await?,
-        ["runs", id, ..] | ["nodes", "placement", id, ..] => {
+        ["nodes", "placement", id, ..] => {
             let run = s.store.run(id).await?;
             if !native(&run["snapshot"]["agent"]) {
                 return Ok(());
@@ -879,7 +911,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
         .map(|identity| identity.account_id.clone());
     let (target, chat_target) = match parts.as_slice() {
         ["chats", id, ..] => ((*id).to_owned(), true),
-        ["runs", id, ..] | ["nodes", "placement", id, ..] => ((*id).to_owned(), false),
+        ["nodes", "placement", id, ..] => ((*id).to_owned(), false),
         _ => return Ok(()),
     };
     s.store

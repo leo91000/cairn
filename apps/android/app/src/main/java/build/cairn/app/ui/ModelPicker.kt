@@ -175,7 +175,7 @@ private val GeminiMark by lazy {
     )
 }
 
-private data class ConnectionObservation(val request: Long, val connected: Boolean?)
+private data class ConnectionObservation(val request: Long, val connected: Boolean)
 
 /**
  * One entry point for the coding agent, model, reasoning effort and Codex speed, shared by the
@@ -185,8 +185,7 @@ private data class ConnectionObservation(val request: Long, val connected: Boole
  * across model changes. With [catalogs], agents whose catalog says no account can run are not
  * offered, except the chosen one and [savedProvider], the conversation's or saved agent's: the
  * sheet names them and, with [openConnections], leads to Connections. Opening the sheet refreshes
- * every agent's availability with [refreshCatalog]. A new choice waits for that check, which may
- * omit the connection field on older installations.
+ * every agent's availability with [refreshCatalog]. A new choice waits for that check.
  */
 @Composable
 internal fun ModelPicker(
@@ -219,7 +218,7 @@ internal fun ModelPicker(
     val lastConnection = remember { mutableStateMapOf<String, ConnectionObservation>() }
     val verified = remember(open) { mutableStateMapOf<String, Boolean>() }
     var nextConnectionRequest by remember { mutableLongStateOf(0L) }
-    fun applyConnection(value: String, connected: Boolean?, request: Long) {
+    fun applyConnection(value: String, connected: Boolean, request: Long) {
         val previous = lastConnection[value]
         if (previous == null || request >= previous.request)
             lastConnection[value] = ConnectionObservation(request, connected)
@@ -230,16 +229,14 @@ internal fun ModelPicker(
             value == provider -> catalog.connected
             else -> catalogs?.get(value)?.connected
         }
-    val shownCatalog = catalog.copy(connected = connectionFor(provider))
     val inheritedModel =
-        if (inherit) defaultModel else shownCatalog.nativeDefaults?.model ?: defaultModel
+        if (inherit) defaultModel else catalog.nativeDefaults?.model ?: defaultModel
     val inheritedReasoning =
-        if (inherit) defaultReasoning
-        else shownCatalog.nativeDefaults?.reasoning ?: defaultReasoning
+        if (inherit) defaultReasoning else catalog.nativeDefaults?.reasoning ?: defaultReasoning
     val inheritedSpeedValue =
-        if (inherit) defaultSpeed else shownCatalog.nativeDefaults?.speed ?: defaultSpeed
-    val inheriting = inherit || shownCatalog.nativeDefaults != null
-    val disconnected = shownCatalog.connected == false
+        if (inherit) defaultSpeed else catalog.nativeDefaults?.speed ?: defaultSpeed
+    val inheriting = inherit || catalog.nativeDefaults != null
+    val disconnected = connectionFor(provider) == false
     val refreshingProviders = remember { mutableStateMapOf<String, Unit>() }
     val refreshErrors = remember { mutableStateMapOf<String, String>() }
     val refreshing = provider in refreshingProviders
@@ -259,20 +256,20 @@ internal fun ModelPicker(
             refreshingProviders.remove(provider)
         }
     }
-    val chosen = selectedModel(shownCatalog, model, inheritedModel)
+    val chosen = selectedModel(catalog, model, inheritedModel)
     // A pinned route offers its own reasoning levels; Auto offers those all routes share.
     val route = chosen?.route(model.ifBlank { inheritedModel })
     val selected =
         route?.let { chosen.copy(supportedReasoningEfforts = it.supportedReasoningEfforts) }
             ?: chosen
-    LaunchedEffect(provider, shownCatalog.models, model, inheritedModel, inheriting, disconnected) {
+    LaunchedEffect(provider, catalog.models, model, inheritedModel, inheriting, disconnected) {
         if (
             !disconnected && codingAgent(provider).requiresModel && model.isBlank() && !inheriting
         ) {
             onReasoningIntent(ResumeReasoningIntent.Untouched)
             val next =
-                shownCatalog.models.find { it.isDefault && !it.hidden }
-                    ?: shownCatalog.models.find { !it.hidden }
+                catalog.models.find { it.isDefault && !it.hidden }
+                    ?: catalog.models.find { !it.hidden }
             if (next != null) change(next.model, "")
         }
     }
@@ -285,7 +282,7 @@ internal fun ModelPicker(
         else selected?.defaultReasoningEffort.orEmpty()
     val effectiveEffort = pickerAppliedReasoning(selected, reasoning, inheritedEffort)
     // Speeds Codex names in this catalog, to label a saved speed the selected model lacks.
-    val knownTiers = shownCatalog.models.flatMap { it.serviceTiers.orEmpty() }
+    val knownTiers = catalog.models.flatMap { it.serviceTiers.orEmpty() }
     val inheritedSpeed = if (inheriting) inheritedSpeedValue else ""
     val currentSpeed = effectiveSpeed(speed, inheritedSpeed)
     val speedShown =
@@ -370,7 +367,7 @@ internal fun ModelPicker(
             // Claude lists its own "default" alias. When the default row already resolves to it,
             // show one row instead of two equivalent choices.
             val alias =
-                shownCatalog.models
+                catalog.models
                     .find { it.model == "default" }
                     ?.takeIf { !inheriting || inheritedModel.isBlank() }
             val defaultName =
@@ -378,7 +375,7 @@ internal fun ModelPicker(
                     provider == "claude" && it.isNotBlank() && !it.startsWith("Default")
                 }
             val visible =
-                shownCatalog.models.filter {
+                catalog.models.filter {
                     (!it.hidden || it.matches(model)) && (it != alias || model == it.model)
                 }
             val models = visible.filter {
@@ -603,7 +600,7 @@ internal fun ModelPicker(
                     )
                 if (visible.size > 6) SearchField("Rechercher un modèle", query) { query = it }
                 val fallback =
-                    selectedModel(shownCatalog, "", inheritedModel)?.let {
+                    selectedModel(catalog, "", inheritedModel)?.let {
                         it.displayName.ifBlank { it.model }
                     } ?: inheritedModel
                 if (
@@ -612,7 +609,7 @@ internal fun ModelPicker(
                 )
                     ModelCard(
                         if (inheriting) {
-                            if (!inherit && shownCatalog.nativeDefaults != null)
+                            if (!inherit && catalog.nativeDefaults != null)
                                 "Modèle de l’installation"
                             else if (conversationDefault) "Modèle de la conversation"
                             else "Modèle de l’agent"
@@ -701,7 +698,7 @@ internal fun ModelPicker(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                if (model.isNotBlank() && shownCatalog.models.none { it.matches(model) })
+                if (model.isNotBlank() && catalog.models.none { it.matches(model) })
                     ModelCard(
                         model,
                         "Modèle enregistré · absent du catalogue",
@@ -709,7 +706,7 @@ internal fun ModelPicker(
                         enabled,
                         reasoning = reasoningFor,
                     ) {}
-                if (shownCatalog.models.isEmpty())
+                if (catalog.models.isEmpty())
                     Field(
                         "Nom du modèle",
                         model,
@@ -719,9 +716,9 @@ internal fun ModelPicker(
                         },
                         keyboardOptions = InputKeyboards.Literal,
                     )
-                if (shownCatalog.stale || shownCatalog.error.isNotBlank())
+                if (catalog.stale || catalog.error.isNotBlank())
                     Text(
-                        shownCatalog.error.ifBlank {
+                        catalog.error.ifBlank {
                             "Catalogue enregistré ; actualisation en attente."
                         },
                         style = MaterialTheme.typography.bodySmall,

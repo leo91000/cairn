@@ -107,7 +107,7 @@ onBeforeUnmount(() => {
 
 async function choose(provider: Provider) {
   const selected = options.value
-  if (!selected?.runId || !selected.turnId || sending.value || switching.value)
+  if (!selected?.turnId || sending.value || switching.value)
     return
   const chatId = props.chatId
   const operation = lifetime
@@ -122,7 +122,6 @@ async function choose(provider: Provider) {
       method: 'POST',
       body: JSON.stringify({
         requestId: crypto.randomUUID(),
-        runId: selected.runId,
         turnId: selected.turnId,
         provider,
       }),

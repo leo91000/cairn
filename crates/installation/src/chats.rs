@@ -1,8 +1,13 @@
 pub(crate) mod coding_agent;
 pub(crate) mod continuation;
+pub(crate) mod wait_activity;
 
 use crate::worker::checkpoint::RunCheckpoint;
 use cairn_contracts::EventKind;
+
+mod fork;
+
+pub(crate) use fork::fork;
 
 mod handoff;
 pub(crate) mod question_storage;
@@ -22,7 +27,7 @@ use crate::{
     error::{Error, Result, required},
     provider::Provider,
     run_status::RunStatus,
-    service::{Service, task_projects},
+    service::{Service, chat_projects},
     store::Db,
     validation::text,
 };
@@ -47,12 +52,7 @@ const MAX_UNDELIVERED: usize = 20;
 const TITLE_CHARS: usize = 90;
 const PRIVATE_ANSWER_TEXT: &str = "Answered a private question.";
 
-const CONTINUED_MISSION: &str = concat!(
-    "This mission now continues as a chat; the unattended rule given earlier ",
-    "no longer applies."
-);
-
-use cairn_contracts::{ChatExecution, ConversationEnvironmentState as EnvironmentState};
+use cairn_contracts::ChatExecution;
 
 /// The `chatExecution.operation` of a context compaction.
 pub(crate) const COMPACT: &str = "compact";
@@ -113,8 +113,8 @@ pub(crate) fn conversation(db: &Db<'_>, id: &str) -> Result<Conversation> {
     required(db.conversation(id)?, "Chat not found")
 }
 
-pub(crate) fn chat_for_run(db: &Db<'_>, run_id: &str) -> Result<Option<Value>> {
-    db.conversation_for_run(run_id)?
+pub(crate) fn chat_for_run(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
+    db.conversation(chat_id)?
         .map(serde_json::to_value)
         .transpose()
         .map_err(Into::into)
@@ -150,7 +150,7 @@ fn can_join_current_turn(db: &Db<'_>, run: &Value) -> Result<bool> {
     if !run_is_active(run) {
         return Ok(false);
     }
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     if run["recoveryPending"] == true
         && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| saved.settled().is_some())
     {
@@ -185,8 +185,23 @@ pub(crate) fn view(db: &Db<'_>, chat: Value) -> Result<Value> {
 }
 
 fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts::Chat> {
-    let run = db.conversation_run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.conversation_run(&chat.id)?;
     conversation_view_with_run(db, chat, run.as_ref())
+}
+
+pub(crate) fn conversation_status(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<cairn_contracts::ConversationStatus> {
+    use cairn_contracts::ConversationStatus;
+    if let Some(run) = run {
+        return Ok(serde_json::from_value(run["status"].clone())?);
+    }
+    if chat.requested_by.is_some() && db.has_pending_messages(&chat.id)? {
+        return Ok(ConversationStatus::Queued);
+    }
+    Ok(ConversationStatus::Idle)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -218,7 +233,7 @@ fn conversation_view_with_run(
     chat: Conversation,
     run: Option<&Value>,
 ) -> Result<cairn_contracts::Chat> {
-    use cairn_contracts::{Chat, ChatRequester, ConversationStatus};
+    use cairn_contracts::{Chat, ChatRequester};
     let (pending_questions, question_at) = db.pending_question_summary(&chat.id)?;
     let last_activity_at = chat.last_activity_at.max(db.latest_question_at(&chat.id)?);
     let agent_name =
@@ -250,22 +265,7 @@ fn conversation_view_with_run(
             )
         })
         .transpose()?;
-    let pending_delegation = run.is_none()
-        && chat.requested_by.is_some()
-        && db.conversation_messages(&chat.id)?.iter().any(|message| {
-            matches!(
-                message.status,
-                MessageStatus::Queued | MessageStatus::Sending
-            )
-        });
-    let status = if pending_delegation {
-        ConversationStatus::Queued
-    } else {
-        run.as_ref()
-            .map(|run| serde_json::from_value(run["status"].clone()))
-            .transpose()?
-            .unwrap_or(ConversationStatus::Idle)
-    };
+    let status = conversation_status(db, &chat, run)?;
     let requester = chat
         .requested_by
         .as_ref()
@@ -289,6 +289,32 @@ fn conversation_view_with_run(
     )?;
     let compaction = Some(compaction_state(db, &chat, run)?);
     let coding_agent_switch = coding_agent::progress(db, &chat.id)?;
+    let unfinished_wait = chat.wakeup.is_some()
+        && run.is_some_and(|run| run["status"] != RunStatus::Succeeded || chat.environment_expired);
+    let conditional_wait = chat
+        .wakeup
+        .as_ref()
+        .is_some_and(|wakeup| wakeup.condition.is_some());
+    // Both the state and permission checks can require the full run snapshot.
+    let needs_wait_run = unfinished_wait || conditional_wait;
+    let wait_run_owned = match run {
+        Some(run) if needs_wait_run && !run["snapshot"]["agent"]["id"].is_string() => {
+            db.run(text(run, "chatId"))?
+        }
+        _ => None,
+    };
+    let wait_run = wait_run_owned
+        .as_ref()
+        .or_else(|| run.filter(|run| needs_wait_run && run["snapshot"]["agent"]["id"].is_string()));
+    let wait_resume = wait_run
+        .filter(|_| unfinished_wait)
+        .map(|run| continuation::resume_state(db, &chat, Some(run), now()))
+        .transpose()
+        .unwrap_or_else(|error| {
+            tracing::warn!(chat_id = %chat.id, error = %error, "Wait resume state unavailable");
+            None
+        })
+        .flatten();
     let failure = preparation_failure(db, &chat)?;
     let failure_at = failure.as_ref().map(|failure| failure.at);
     let error = failure.map(|failure| failure.message);
@@ -299,11 +325,22 @@ fn conversation_view_with_run(
         .and_then(|run| Provider::of_run(run).ok())
         .map(|provider| serde_json::from_value(Value::from(provider.as_str())))
         .transpose()?;
+    let mut wakeup = chat.wakeup;
+    if let Some(wakeup) = &mut wakeup {
+        if wait_resume.as_ref().is_some_and(|resume| {
+            resume.state == cairn_contracts::ChatWaitResumeState::EnvironmentLost
+        }) {
+            let run = required(wait_run, "Waiting run not found")?;
+            continuation::retired_outcomes(db, &chat.id, run, wakeup);
+        } else if conditional_wait {
+            let run = required(wait_run, "Waiting run not found")?;
+            wait_for::revalidate_wait_observations(db, run, wakeup);
+        }
+    }
     let mut view = Chat {
         next_selection: None,
-        can_request_new_session: crate::conversation_lifecycle::can_request_new_session(&chat, run),
         turn_returned: run
-            .map(|run| turn_returned(db, text(run, "id")))
+            .map(|run| turn_returned(db, text(run, "chatId")))
             .transpose()?
             .unwrap_or(false),
         finished_at: serde_json::from_value(run_field("finishedAt"))?,
@@ -320,19 +357,14 @@ fn conversation_view_with_run(
         title: chat.title,
         agent_id: chat.agent_id,
         project_id: chat.project_id,
-        run_id: chat.run_id,
         paused: chat.paused,
         lifecycle: chat.lifecycle,
         created_at: chat.created_at,
         updated_at: chat.updated_at,
         last_activity_at,
-        trashed_at: chat.trashed_at,
-        purge_at: chat.purge_at,
-        restored_at: chat.restored_at,
-        session_restart_requested: chat.session_restart_requested,
         unread: false,
         lifecycle_error: chat.lifecycle_error,
-        environment_state: chat.environment_state,
+        environment_expired: chat.environment_expired,
         environment_expired_at: chat.environment_expired_at,
         environment_expiration_cause: serde_json::from_value(run_field(
             "environmentExpirationCause",
@@ -340,7 +372,8 @@ fn conversation_view_with_run(
         .unwrap_or_default(),
         environment_error: chat.environment_error,
         requested_by: chat.requested_by,
-        wakeup: chat.wakeup,
+        wakeup,
+        wait_resume,
         requester,
         origin_rule,
         person_participated,
@@ -366,7 +399,8 @@ fn conversation_view_with_run(
         questions: Vec::new(),
         side_questions: Vec::new(),
         messages: Vec::new(),
-        run: None,
+        resolved_delivery_ids: None,
+        execution: None,
     };
     side_questions::view(db, &mut view, run)?;
     Ok(view)
@@ -404,7 +438,7 @@ fn compaction_blocker(
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Ok(Some("This conversation has been deleted.".into()));
     }
-    if chat.environment_state.is_some() {
+    if chat.environment_expired {
         return Ok(Some(
             "The working environment expired. Send a new message to start a fresh session.".into(),
         ));
@@ -435,16 +469,12 @@ fn compaction_blocker(
             "Continue or resolve the last turn before compacting.".into(),
         ));
     }
-    if let Err(error) = require_workspace_not_cleaned(run) {
-        return Ok(Some(error.message));
-    }
-    let (fresh_session, held_expired) = RunCheckpoint::compaction_flags_in(db, text(run, "id"))?;
-    if held_expired {
+    if RunCheckpoint::held_deadline_elapsed_in(db, text(run, "chatId"), now())? {
         return Ok(Some(
             "Wait for the previous environment to stop before compacting.".into(),
         ));
     }
-    if !run["sessionId"].is_string() || chat.session_restart_requested || fresh_session {
+    if !run["sessionId"].is_string() {
         return Ok(Some(
             "This conversation has no saved native session to compact.".into(),
         ));
@@ -474,7 +504,7 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
     let mut chat = conversation(db, chat_id)?;
     authorize_conversation(db, &mut chat, origin)?;
     require_live(&chat)?;
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     if run
         .as_ref()
         .is_some_and(|run| run_is_active(run) && is_compaction(run))
@@ -504,7 +534,7 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
     };
     continue_run(db, &chat, &run, &run, execution, None)?;
     db.event(
-        text(&run, "id"),
+        text(&run, "chatId"),
         &EventKind::Status,
         "Compacting the conversation context",
         Some(&json!({ "chatOperation": COMPACT })),
@@ -515,10 +545,18 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
 
 /// Active conversations. Deleted ones are skipped before their view is built.
 pub(crate) fn list(db: &Db<'_>) -> Result<Vec<Value>> {
+    let mut runs = db.active_conversation_runs()?;
     db.conversations()?
         .into_iter()
         .filter(|chat| chat.lifecycle == cairn_contracts::ConversationLifecycle::Active)
-        .map(|chat| Ok(serde_json::to_value(conversation_view(db, chat)?)?))
+        .map(|chat| {
+            let run = runs.remove(&chat.id);
+            Ok(serde_json::to_value(conversation_view_with_run(
+                db,
+                chat,
+                run.as_ref(),
+            )?)?)
+        })
         .collect()
 }
 
@@ -535,12 +573,15 @@ pub(crate) fn detail(db: &Db<'_>, id: &str) -> Result<Value> {
 
 fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     let chat = conversation(db, id)?;
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    let next_selection = if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active {
-        crate::coding_agent_configuration::next_selection(db, &chat.agent_id, run.as_ref())?
-    } else {
-        None
-    };
+    let run = db.run(&chat.id)?;
+    // An execution can have history without a frozen snapshot.
+    let can_select = run.as_ref().is_none_or(|run| run["snapshot"].is_object());
+    let next_selection =
+        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && can_select {
+            crate::coding_agent_configuration::next_selection(db, &chat.agent_id, run.as_ref())?
+        } else {
+            None
+        };
     let mut result = serde_json::to_value(conversation_view_with_run(db, chat, run.as_ref())?)?;
     if let Some(selection) = next_selection {
         result["nextSelection"] = serde_json::to_value(selection)?;
@@ -549,20 +590,27 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["questions"] = json!([]);
         result["sideQuestions"] = json!([]);
         result["messages"] = json!([]);
-        result["run"] = Value::Null;
+        result["execution"] = Value::Null;
         result["pendingQuestions"] = 0.into();
         result["pendingSideQuestions"] = 0.into();
         return Ok(result);
     }
     result["questions"] = serde_json::to_value(questions(db, id)?)?;
     result["sideQuestions"] = serde_json::to_value(side_questions::side_questions(db, id)?)?;
-    result["messages"] = if undelivered {
+    let mut messages = if undelivered {
         db.undelivered_messages(id)?
     } else {
         db.messages(id)?
+    };
+    // A reconnect can skip the entire queued -> cancelled -> resolved sequence.
+    // Send only the original IDs so another client can retire its local copies.
+    let resolved = db.resolved_delivery_ids(id)?;
+    if !resolved.is_empty() {
+        messages.retain(|message| !resolved.contains(text(message, "id")));
+        result["resolvedDeliveryIds"] = serde_json::to_value(resolved)?;
     }
-    .into();
-    result["run"] = run.unwrap_or(Value::Null);
+    result["messages"] = messages.into();
+    result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }
 
@@ -600,13 +648,18 @@ pub(crate) fn public_stream_detail(db: &Db<'_>, id: &str, window: bool) -> Resul
     Ok(result)
 }
 
-/// The run whose history an active conversation shows, without the rest of its detail.
+/// The conversation ID if an active conversation has execution history, empty otherwise.
 pub(crate) fn history_run(db: &Db<'_>, id: &str) -> Result<String> {
     let chat = conversation(db, id)?;
-    let run = chat.run_id.as_deref().unwrap_or("");
     Ok(
-        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && db.has_run(run)? {
-            run.to_owned()
+        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
+            && (db.has_run(&chat.id)?
+                || db
+                    .0
+                    .prepare_cached("SELECT 1 FROM events WHERE chat_id=? LIMIT 1")?
+                    .exists([id])?)
+        {
+            chat.id
         } else {
             String::new()
         },
@@ -632,6 +685,15 @@ fn changes_running_agent(message: &Message, run: &Value) -> Result<bool> {
         || (!message.speed.is_empty() && message.speed != running_speed))
 }
 
+// Older versions did not record which messages came from the Implement
+// buttons. Protect both historical prompts when no explicit marker exists.
+fn implementation_prompt(text: &str) -> bool {
+    matches!(
+        text,
+        "Implement the plan you proposed." | "Implémente le plan que tu as proposé."
+    )
+}
+
 fn retained_followup_key(message: &str) -> String {
     format!("retained-followup:{message}")
 }
@@ -653,7 +715,7 @@ fn message_provider(db: &Db<'_>, chat: &Conversation, message: &Message) -> Resu
     if !message.provider.is_empty() {
         return Ok(message.provider.clone());
     }
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     if steering_requested(db, message)?
         && let Some(run) = run.as_ref()
         && can_join_current_turn(db, run)?
@@ -702,7 +764,7 @@ fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
     if !steering_requested(db, message)? {
         return Ok(());
     }
-    let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? else {
+    let Some(run) = db.run(&chat.id)? else {
         return Ok(());
     };
     if !can_join_current_turn(db, &run)? {
@@ -795,21 +857,16 @@ fn require_sendable(
         "This agent is no longer available.",
     )?;
     crate::nodes::require_node(&agent)?;
-    task_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
-    if let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? {
-        require_workspace_not_cleaned(&run)?;
-    }
+    chat_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
     Ok(())
 }
 
-pub(crate) fn require_workspace_not_cleaned(run: &Value) -> Result<()> {
-    if !run["workspaceCleanedAt"].is_null() {
-        let message = if run["workspace"].is_string() {
-            "Workspace cleanup is in progress or incomplete. Finish cleanup before continuing."
-        } else {
-            "This workspace has been cleaned up. Start a new chat."
-        };
-        return Err(Error::conflict(message));
+pub(crate) fn require_workspace_access(run: &Value, agent: &Value) -> Result<()> {
+    // The workspace retains what earlier turns could reach.
+    if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
+        return Err(Error::conflict(
+            "Agent access was reduced. Start a new chat with the updated permissions.",
+        ));
     }
     Ok(())
 }
@@ -843,8 +900,8 @@ fn require_current_proposal(
     {
         return Err(stale());
     }
-    let run_id = chat.run_id.as_deref().ok_or_else(stale)?;
-    let run = db.run(run_id)?.ok_or_else(stale)?;
+    let chat_id = chat.id.as_str();
+    let run = db.run(chat_id)?.ok_or_else(stale)?;
     if run_is_active(&run) || run["recoveryPending"] == true {
         return Err(stale());
     }
@@ -854,12 +911,12 @@ fn require_current_proposal(
          THEN length(trim(json_extract(payload,'$.item.text'),char(9)||char(10)||char(13)||' '))>0
          ELSE 0 END,CASE WHEN json_type(payload,'$.item.request_id')='text'
          THEN json_extract(payload,'$.item.request_id') END
-         FROM events WHERE run_id=?
+         FROM events WHERE chat_id=?
          AND type IN ('item.started','item.updated','item.completed')
          AND json_extract(payload,'$.item.type')='proposed_plan'
          AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
          ORDER BY id DESC LIMIT 1",
-            [run_id],
+            [chat_id],
             |row| {
                 Ok(Proposal {
                     event_id: row.get(0)?,
@@ -878,7 +935,7 @@ fn require_current_proposal(
     } = event.ok_or_else(stale)?;
     if kind != "item.completed"
         || !has_content
-        || approval.source_id != format!("{run_id}:{event_id}")
+        || approval.source_id != format!("{chat_id}:{event_id}")
     {
         return Err(stale());
     }
@@ -891,8 +948,8 @@ fn require_current_proposal(
         db.0.query_row(
             "SELECT id,CASE WHEN json_type(payload,'$.messageId')='text'
              THEN json_extract(payload,'$.messageId') END
-             FROM events WHERE run_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
-            [run_id],
+             FROM events WHERE chat_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
+            [chat_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -904,12 +961,97 @@ fn require_current_proposal(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    AsRequested,
+    PreferSteer,
+}
+
+/// Decide in the insertion transaction. A fallback must stay queued even if
+/// the provider starts accepting steering before the next worker tick.
+fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<bool> {
+    use crate::worker::progress::Phase;
+
+    let Some(run) = db.run(&chat.id)? else {
+        return Ok(false);
+    };
+    if chat.paused
+        || run["status"] != RunStatus::Running
+        || !run["cancelRequestedAt"].is_null()
+        || run["providerTurnTerminal"] == true
+        || continuation::suspended(&run)
+        || run["sideQuestionsClosed"] == true
+        || run["sideQuestionsCompacting"] == true
+        || is_compaction(&run)
+        || crate::environment_expiration::pending(db, &chat.id)?
+        || db
+            .engine_switch(&chat.id)?
+            .is_some_and(|switch| switch.pending)
+    {
+        return Ok(false);
+    }
+
+    let Ok(provider) = Provider::of_run(&run) else {
+        return Ok(false);
+    };
+    // A resumed message can retain its previous launch while a replacement
+    // prepares. Only this attempt's provider can receive steering.
+    let checkpoint = RunCheckpoint::load_in(db, &chat.id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.turn_pending == Some(true))
+    {
+        return Ok(false);
+    }
+    if let Some(progress) = checkpoint.and_then(|saved| saved.progress) {
+        if !progress.bound_in(db, &chat.id)? || progress.phase == Phase::Finalizing {
+            return Ok(false);
+        }
+        // A replayed receipt can produce completed items without starting a
+        // provider. Claude announces side question availability (even false)
+        // at session initialization instead of emitting turn.started.
+        let started = match provider {
+            Provider::Claude => run["sideQuestions"].is_boolean(),
+            Provider::Codex | Provider::Opencode | Provider::Antigravity => {
+                continuation::latest_turn_boundary(db, &chat.id)?.is_some_and(|(_, kind, at)| {
+                    kind == "turn.started" && at >= progress.started_at
+                })
+            }
+        };
+        if !started {
+            return Ok(false);
+        }
+    } else if never_received(db, &run)? {
+        return Ok(false);
+    }
+
+    Ok(can_join_current_turn(db, &run)?
+        && !RunCheckpoint::held_steering_blocked_in(
+            db,
+            &chat.id,
+            crate::waits::execution_id(&run).as_str(),
+            now(),
+        )?
+        && steering_fits_turn(db, message, &run)?)
+}
+
 pub(crate) fn send(
+    db: &Db<'_>,
+    chat_id: &str,
+    values: Value,
+    answer: Option<(Question, Value)>,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    send_with_delivery(db, chat_id, values, answer, origin, Delivery::AsRequested)
+}
+
+pub(crate) fn send_with_delivery(
     db: &Db<'_>,
     chat_id: &str,
     mut values: Value,
     answer: Option<(Question, Value)>,
     origin: &crate::native::policy::Origin,
+    delivery: Delivery,
 ) -> Result<Value> {
     let mut chat = conversation(db, chat_id)?;
     authorize_conversation(db, &mut chat, origin)?;
@@ -935,19 +1077,28 @@ pub(crate) fn send(
         // A retry must not report a message that went back to its author, or was withdrawn,
         // as accepted (ADR-0091).
         if existing.status == MessageStatus::Cancelled {
-            return Err(Error::conflict(
-                "This message was cancelled. Send it again as a new message.",
-            ));
+            let reason = if existing.returned_to.is_some() {
+                "This message was cancelled and returned unsent. Its author can send the draft as a new message."
+            } else {
+                "Delivery was unconfirmed. Do not retry with a new ID. Check the conversation. Use resolve_chat_delivery only on explicit request if the notice is still open."
+            };
+            return Err(Error::conflict(reason));
         }
         return Ok(serde_json::to_value(existing)?);
     }
-    if let Some(approval) = approval {
-        require_current_proposal(db, &chat, &messages, &values, &approval)?;
+    if let Some(approval) = &approval {
+        require_current_proposal(db, &chat, &messages, &values, approval)?;
     }
     require_sendable(db, &chat, &messages, &values.id)?;
     // Questionnaire answers continue an accepted plan turn even if the feature was disabled.
     if values.plan && answer.is_none() {
         crate::chat_plan_settings::require_enabled(db)?;
+    }
+    if delivery == Delivery::PreferSteer {
+        values.mode = MessageMode::Steer;
+        if !can_steer_now(db, &chat, &values)? {
+            values.mode = MessageMode::Queue;
+        }
     }
     validate_speed(db, &chat, &values)?;
     validate_steer(db, &chat, &values)?;
@@ -965,32 +1116,23 @@ pub(crate) fn send(
     }
     touch(&mut chat);
     let created_at = now();
-    let retired_followup = if let Some(run_id) = chat.run_id.as_deref()
-        && RunCheckpoint::retained_input_deadline_in(db, run_id)?
-            .is_some_and(|deadline| created_at >= deadline)
+    let retired_followup = if RunCheckpoint::retained_input_deadline_in(db, &chat.id)?
+        .is_some_and(|deadline| created_at >= deadline)
     {
-        RunCheckpoint::held_deadline_elapsed_in(db, run_id, created_at)?
+        RunCheckpoint::held_deadline_elapsed_in(db, &chat.id, created_at)?
             || db
-                .run_state(run_id)?
+                .run_state(&chat.id)?
                 .is_some_and(|run| run.recovery_pending)
     } else {
         false
     };
-    let expiry_owns_wait = match (&chat.wakeup, chat.run_id.as_deref()) {
-        (Some(_), Some(run_id)) => {
-            RunCheckpoint::expired_hold_owns_wait_in(db, run_id, created_at)?
-        }
-        _ => false,
-    };
-    let superseded_wait = if expiry_owns_wait {
-        None
-    } else {
-        chat.wakeup.take()
-    };
-    db.save_conversation(&chat)?;
-    if let (Some(wakeup), Some(run_id)) = (superseded_wait, chat.run_id.as_deref()) {
-        continuation::settle_superseded_wait(db, run_id, &wakeup.id)?;
+    let expiry_owns_wait = chat.wakeup.is_some()
+        && RunCheckpoint::expired_hold_owns_wait_in(db, &chat.id, created_at)?;
+    if !expiry_owns_wait {
+        continuation::supersede_retired_wait(db, &chat)?;
+        chat.wakeup = None;
     }
+    db.save_conversation(&chat)?;
     if let Some((mut question, answers)) = answer {
         question.status = QuestionStatus::Answering;
         question.message_id = Some(values.id.clone());
@@ -1002,6 +1144,15 @@ pub(crate) fn send(
     values.status = MessageStatus::Queued;
     values.created_at = created_at;
     let saved = db.save_message(&values)?;
+    // Only a marker survives. Never retain or reuse the transient approval.
+    // Mark manually written copies of the old button labels as ordinary too.
+    if approval.is_some() || implementation_prompt(&saved.text) {
+        db.set(
+            &format!("message-approval:{}", saved.id),
+            &Value::Bool(approval.is_some()),
+            None,
+        )?;
+    }
     if retired_followup && saved.mode == MessageMode::Steer {
         // Keep the submitted mode for idempotent retries while the queue retains
         // the original admission decision through later provider turns.
@@ -1018,6 +1169,68 @@ pub(crate) fn send(
     Ok(serde_json::to_value(saved)?)
 }
 
+/// Decide once, inside the send transaction. Keep the original as an idempotency
+/// record: a late retry of its original UUID must never submit it again.
+pub(crate) fn resolve_delivery(
+    db: &Db<'_>,
+    chat_id: &str,
+    message_id: &str,
+    resend: bool,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    let chat = conversation(db, chat_id)?;
+    // Checking access must not add a directing principal on dismissal or
+    // idempotent retries. Only a new send commits execution provenance.
+    crate::native::policy::chat_grant(db, &serde_json::to_value(&chat)?, origin)?;
+    require_live(&chat)?;
+    let source = required(find_message(db, chat_id, message_id)?, "Message not found")?;
+    if source.status != MessageStatus::Cancelled || source.returned_to.is_some() {
+        return Err(Error::conflict("This message has no unconfirmed delivery."));
+    }
+
+    let key = format!("delivery-resolved:{message_id}");
+    if let Some(previous) = db.kv(&key)? {
+        if previous["resentMessageId"].is_string() != resend {
+            return Err(Error::conflict("This delivery was already resolved."));
+        }
+        return Ok(previous);
+    }
+
+    let resent_message_id = if resend {
+        if source.requires_plan_approval {
+            return Err(Error::conflict(
+                "Review and approve the current plan again before implementing it.",
+            ));
+        }
+        if source.question_id.is_some() {
+            return Err(Error::conflict(
+                "A questionnaire answer cannot be resent as a message.",
+            ));
+        }
+        let input = parse_message(json!({
+            "id": id(),
+            "text": source.text,
+            "attachmentIds": source.attachments.iter().map(|file| &file.id).collect::<Vec<_>>(),
+            "provider": source.provider,
+            "model": source.model,
+            "reasoning": source.reasoning,
+            "speed": source.speed,
+            "plan": source.plan,
+            "mode": "queue",
+        }))?;
+        let sent = send(db, chat_id, input, None, origin)?;
+        Some(text(&sent, "id").to_owned())
+    } else {
+        // Refresh live views without changing queue order or resuming a paused chat.
+        db.save_conversation(&chat)?;
+        None
+    };
+    let decision =
+        serde_json::to_value(cairn_contracts::ChatDeliveryResolution { resent_message_id })?;
+    db.set(&key, &decision, None)?;
+    Ok(decision)
+}
+
 /// Deletes a queued ordinary message. Submitted questionnaire answers are immutable.
 fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
     if message.question_id.is_some() {
@@ -1026,10 +1239,12 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
         ));
     }
     db.delete(&retained_followup_key(&message.id))?;
+    db.delete(&format!("message-approval:{}", message.id))?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
     )?;
+    db.refresh_dependency_after_queue_change(chat_id, true)?;
     Ok(json!({ "deleted": true }))
 }
 
@@ -1042,7 +1257,7 @@ pub(crate) fn parse_message(input: Value) -> Result<Value> {
 }
 
 /// Parses an edited message. A speed or plan request the editor did not send stays as
-/// stored: an editor predating them never turns a plan request into an ordinary turn.
+/// stored.
 pub(crate) fn parse_edit(input: Value) -> Result<Value> {
     let kept = ["speed", "plan"].map(|field| input.get(field).is_none());
     let mut values = parse_message(input)?;
@@ -1115,15 +1330,15 @@ pub(crate) fn edit_as(
         return Err(Error::conflict("This message is already being sent."));
     }
     crate::conversation_writers::record_message_before_change(db, &current)?;
-    if let Some(run_id) = chat.run_id.as_deref()
-        && let Some(run) = db.run(run_id)?
+    if let Some(run) = db.run(&chat.id)?
         && run["chatExecution"]["messageId"] == current.id
-        && Provider::of_run(&run).ok() == Some(Provider::Antigravity)
+        && (run["chatMessageDigest"].is_string()
+            || Provider::of_run(&run).ok() == Some(Provider::Antigravity))
     {
         // Reusing an ID or reverting an edit does not restore the execution
         // that froze the earlier input and its writer.
         db.change_run(
-            run_id,
+            &chat.id,
             crate::runs::RunChanges {
                 boundary: Some(json!({ "chatMessageChanged": true })),
                 ..Default::default()
@@ -1143,12 +1358,23 @@ pub(crate) fn edit_as(
         return Err(Error::conflict("A submitted answer cannot be edited."));
     }
     crate::attachments::message(db, chat_id, &mut values)?;
-    // An edit without a speed, from an editor predating speeds, keeps the stored one while the
+    // An edit without a speed keeps the stored one while the
     // message still goes to Codex.
     let kept_speed = values.get("speed").is_none();
     let kept_plan = values.get("plan").is_none();
     let was_plan = current.plan;
     let next: cairn_contracts::ChatMessage = serde_json::from_value(values)?;
+
+    // The fallback for older messages follows the original button label.
+    // Preserve that decision if an edit crosses the label boundary.
+    let was_implementation = implementation_prompt(&current.text);
+    if was_implementation != implementation_prompt(&next.text) {
+        let key = format!("message-approval:{}", current.id);
+        if db.kv(&key)?.is_none() {
+            db.set(&key, &Value::Bool(was_implementation), None)?;
+        }
+    }
+
     current.text = next.text;
     current.provider = next.provider;
     current.model = next.model;
@@ -1171,6 +1397,15 @@ pub(crate) fn edit_as(
         crate::chat_plan_settings::require_enabled(db)?;
     }
     require_plan_support(db, &chat, &current)?;
+    // Steering joins the running turn: like a new message, it replaces the scheduled wait.
+    if steering_requested(db, &current)?
+        && chat.wakeup.is_some()
+        && let Some(run) = db.run(&chat.id)?
+        && can_join_current_turn(db, &run)?
+        && !RunCheckpoint::expired_hold_owns_wait_in(db, &chat.id, now())?
+    {
+        continuation::supersede_wakeup(db, chat_id)?;
+    }
     let saved = db.save_message(&current)?;
     // An edit counts as an entry of whoever edits.
     crate::conversation_writers::record_message(
@@ -1188,7 +1423,10 @@ mod service;
 mod turns;
 
 use turns::*;
-pub(crate) use turns::{returned_key, select_agent, skips_replay, turn_held, turn_returned};
+pub(crate) use turns::{
+    resume_native_queue, returned_key, select_agent, settle_turn, skips_replay, turn_held,
+    turn_returned,
+};
 
 pub(crate) fn create_as(
     db: &Db<'_>,
@@ -1224,14 +1462,13 @@ pub(crate) fn create_as_writer(
         "title": "New chat",
         "agentId": input.agent_id,
         "projectId": input.project_id,
-        "runId": null,
         "paused": false,
         "createdAt": created_at,
         "updatedAt": created_at,
         "lastActivityAt": created_at,
     });
     crate::native::policy::authorize_chat(db, &mut chat, origin)?;
-    task_projects(&agent, &chat, &db.projects()?)?;
+    chat_projects(&agent, &chat, &db.projects()?)?;
     let chat: Conversation = serde_json::from_value(chat)?;
     let saved = db.save_conversation(&chat)?;
     crate::conversation_writers::record_creation(db, &saved, writer)?;
@@ -1247,11 +1484,57 @@ pub(crate) fn send_as_in(
     send(db, chat, parse_message(input)?, None, origin)
 }
 
+pub(crate) fn held_answers_key(id: &str) -> String {
+    format!("stopped-answers:{id}")
+}
+
+/// Explicit Stop holds answers already in the queue. A new answer can still
+/// start a turn during an ordinary pause.
+pub(crate) fn hold_queued_answers(db: &Db<'_>, id: &str) -> Result<()> {
+    let answers: Vec<_> = db
+        .conversation_messages(id)?
+        .into_iter()
+        .filter(|message| {
+            message.question_id.is_some()
+                && matches!(
+                    message.status,
+                    MessageStatus::Queued | MessageStatus::Sending
+                )
+        })
+        .map(|message| message.id.clone())
+        .collect();
+    if !answers.is_empty() {
+        db.set(&held_answers_key(id), &json!(answers), None)?;
+    }
+    Ok(())
+}
+
+fn held_answers(db: &Db<'_>, id: &str, paused: bool) -> Result<HashSet<String>> {
+    if paused && let Some(entries) = db.kv(&held_answers_key(id))? {
+        return Ok(serde_json::from_value(entries)?);
+    }
+    Ok(HashSet::new())
+}
+
 pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     let mut chat = conversation(db, id)?;
     require_live(&chat)?;
+    // Resume can arrive between the terminal update and the next tick.
+    // Settle now so the tick cannot undo the accepted unpause.
+    if !paused
+        && let Some(run) = db.run(id)?
+        && needs_attention(&chat, Some(&run))
+        && resume_native_queue(db, &run)?
+    {
+        settle_turn(db, id, &run)?;
+        // Settlement can pause the held input and advance this revision.
+        chat = conversation(db, id)?;
+    }
     if chat.last_activity_at.is_none() {
         chat.last_activity_at = Some(chat.updated_at);
+    }
+    if !paused {
+        db.delete(&held_answers_key(id))?;
     }
     chat.paused = paused;
     chat.updated_at = now();
@@ -1268,7 +1551,6 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
     if conversation(db, id)?.agent_id != prepared.agent_id {
         return Ok(());
     }
-    pause_in(db, id, true)?;
     let shown = if error.status < 500 {
         error.message
     } else {
@@ -1281,7 +1563,9 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
             at: now(),
         })?,
         None,
-    )
+    )?;
+    pause_in(db, id, true)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -65,7 +65,7 @@ class FilesTest {
                 home.csrf = "first-account"
                 work.csrf = "first-account"
                 otherAccount.csrf = "second-account"
-                val path = "/runs/restored-run/artifacts/same-file"
+                val path = "/chats/restored-chat/artifacts/same-file"
 
                 assertEquals("Maison", files.fetch(home, path, "note.txt").readText())
                 assertEquals("Bureau", files.fetch(work, path, "note.txt").readText())
@@ -73,12 +73,12 @@ class FilesTest {
                 assertEquals("Bureau", files.fetch(work, path, "note.txt").readText())
                 assertEquals(3, server.requestCount)
                 assertEquals(
-                    "/api/installations/home/api/runs/restored-run/artifacts/same-file",
+                    "/api/installations/home/api/chats/restored-chat/artifacts/same-file",
                     server.takeRequest().path,
                 )
                 repeat(2) {
                     assertEquals(
-                        "/api/installations/work/api/runs/restored-run/artifacts/same-file",
+                        "/api/installations/work/api/chats/restored-chat/artifacts/same-file",
                         server.takeRequest().path,
                     )
                 }

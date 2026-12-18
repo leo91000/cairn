@@ -3,6 +3,7 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityEntry } from './activity'
 import type { UsableAgents } from './agent-use'
+import { providers } from '../../../packages/contracts/accounts'
 import { canDirectChat } from './agent-use'
 import { isQuotaWait } from './chat-quota'
 import { waitTarget } from './chat-wait'
@@ -22,7 +23,7 @@ export function identityColor(key: string) {
 
 export const initial = (name: string) => name.trim().match(/[\p{L}\p{N}]/u)?.[0]?.toUpperCase() ?? '?'
 
-export type FilKind = 'question' | 'failed' | 'review' | 'unread' | 'running' | 'queued' | 'waiting' | 'snoozed' | 'paused' | 'suspended' | 'recent'
+export type FilKind = 'question' | 'reconnect' | 'failed' | 'review' | 'unread' | 'running' | 'queued' | 'waiting' | 'snoozed' | 'paused' | 'suspended' | 'recent'
 
 export interface FilItem {
   key: string
@@ -88,6 +89,11 @@ export function tomorrowMorning(now = Date.now()) {
 /** Finished work waiting to be read, as opposed to what needs an answer or a decision. */
 export const isUnread = (item: FilItem) => item.unread ?? (item.kind === 'unread' || item.kind === 'review')
 
+export function filReadShortcutItem(items: FilItem[], focusedRowKey?: string, openChatId?: string | null) {
+  const key = focusedRowKey ?? (openChatId ? `chat:${openChatId}` : undefined)
+  return items.find(item => item.key === key && isUnread(item))
+}
+
 /**
  * What needs the user first (questions, failures, blocked conversations to review, then finished
  * work they have not read), then live work, waiting/snoozed conversations, then recent conversations.
@@ -152,6 +158,9 @@ export function filOf(
     }
     else if (chat.status === 'failed' || chat.status === 'interrupted' || (chat.paused && chat.error)) {
       forYou.push({ ...base, kind: 'failed', subtitle: chat.error || (chat.status === 'interrupted' ? 'Interrupted' : 'Failed') })
+    }
+    else if (['running', 'queued'].includes(chat.status) && chat.accountRequired) {
+      forYou.push({ ...base, kind: 'reconnect', subtitle: `${providers[chat.accountRequired].label} account needed` })
     }
     else if (blocked && (unread || !chat.wakeup || chat.paused)) {
       const item = {
@@ -235,8 +244,31 @@ export function filOf(
 /** Compact reception views: acknowledging a notification never changes its execution status. */
 export function filViews(fil: Fil) {
   const all = [...fil.forYou, ...fil.live, ...fil.waiting, ...fil.recent].sort((a, b) => b.at - a.at)
-  const ongoing = all.filter(item => ['question', 'running', 'queued', 'waiting', 'snoozed', 'suspended', 'review'].includes(item.kind))
+  const ongoing = all.filter(item => ['question', 'reconnect', 'running', 'queued', 'waiting', 'snoozed', 'suspended', 'review'].includes(item.kind))
   return { unread: all.filter(isUnread), ongoing, all }
+}
+
+export type FilSectionKey = 'needs' | 'unread' | 'running' | 'waiting' | 'recent'
+
+export interface FilSection {
+  key: FilSectionKey
+  label: string
+  items: FilItem[]
+}
+
+/**
+ * The Fil as one list in sections, most urgent first: what needs an answer or a decision,
+ * finished work not read yet, live work, waits, then everything else. Empty sections are left out.
+ */
+export function filSections(fil: Fil): FilSection[] {
+  const sections: FilSection[] = [
+    { key: 'needs', label: 'Needs you', items: fil.forYou.filter(item => item.kind !== 'unread') },
+    { key: 'unread', label: 'Unread', items: fil.forYou.filter(item => item.kind === 'unread') },
+    { key: 'running', label: 'Running', items: fil.live },
+    { key: 'waiting', label: 'Waiting', items: fil.waiting },
+    { key: 'recent', label: 'Recent', items: fil.recent },
+  ]
+  return sections.filter(section => section.items.length)
 }
 
 /**
@@ -244,32 +276,44 @@ export function filViews(fil: Fil) {
  * started it when both are listed. One that started without its requester in the list stays
  * in place and names it instead.
  */
-export function filThread(items: FilItem[]): { item: FilItem, nested: boolean }[] {
+export function filThread(items: FilItem[], depths?: ReadonlyMap<string, number>) {
+  if (!items.some(item => item.requester?.chatId))
+    return items.map(item => ({ item, nested: false, depth: 0 }))
+
   const byChat = new Map(items.map(item => [item.chatId, item]))
   const childrenOf = new Map<FilItem, FilItem[]>()
   const roots: FilItem[] = []
   for (const item of items) {
     const parent = item.requester?.chatId ? byChat.get(item.requester.chatId) : undefined
-    if (parent && parent !== item)
-      childrenOf.set(parent, [...childrenOf.get(parent) ?? [], item])
-    else
+    if (!parent || parent === item) {
       roots.push(item)
+      continue
+    }
+
+    const children = childrenOf.get(parent) ?? []
+    children.push(item)
+    childrenOf.set(parent, children)
   }
 
-  const rows: { item: FilItem, nested: boolean }[] = []
+  const rows: { item: FilItem, nested: boolean, depth: number }[] = []
   const placed = new Set<FilItem>()
-  const place = (item: FilItem, nested: boolean) => {
-    if (placed.has(item))
-      return
-    placed.add(item)
-    rows.push({ item, nested })
-    for (const child of childrenOf.get(item) ?? [])
-      place(child, true)
+  // A cycle has no root. Visit any remaining rows once, in their original order.
+  for (const root of [...roots, ...items]) {
+    if (placed.has(root))
+      continue
+    const stack = [{ item: root, depth: 0 }]
+    while (stack.length) {
+      const { item, depth } = stack.pop()!
+      if (placed.has(item))
+        continue
+      placed.add(item)
+      rows.push({ item, nested: depth > 0, depth: depths?.get(item.key) ?? depth })
+      const children = childrenOf.get(item) ?? []
+      for (let index = children.length - 1; index >= 0; index--)
+        stack.push({ item: children[index]!, depth: depth + 1 })
+    }
   }
 
-  roots.forEach(item => place(item, false))
-  // A requester cycle has no root: keep those rows rather than losing them.
-  items.forEach(item => place(item, false))
   return rows
 }
 

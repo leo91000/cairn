@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineNotice } from '../../../packages/contracts/generated/typescript/TimelineNotice'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityArtifact } from './activity'
@@ -113,7 +113,7 @@ export function noticeShown(notice: TimelineNotice, now = Date.now()) {
  * A notice card as an activity row. The run log shows every card; a conversation shows the
  * prominent ones. `source` is the raw event, kept only for the expandable record.
  */
-export function noticeArtifact(card: TimelineEntry, notice: TimelineNotice, source?: RunEvent): ActivityArtifact {
+export function noticeArtifact(card: TimelineEntry, notice: TimelineNotice, source?: ChatEvent): ActivityArtifact {
   const process = notice.code === 'diagnostic'
   // These events previously showed their recorded output in the run log. Keep
   // that diagnostic detail while their raw events remain available to C1.
@@ -125,7 +125,7 @@ export function noticeArtifact(card: TimelineEntry, notice: TimelineNotice, sour
   return {
     kind: 'notice',
     id: card.id,
-    sourceIds: [`${card.runId}:${card.position}`],
+    sourceIds: [`${card.chatId}:${card.position}`],
     time: card.createdAt,
     status: notice.state === 'error' ? 'error' : notice.state === 'info' ? 'info' : notice.state === 'running' ? 'running' : 'done',
     blocks,

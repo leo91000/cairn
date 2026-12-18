@@ -17,7 +17,6 @@ pub mod placement;
 pub mod relay;
 pub mod run_placement;
 pub(crate) mod settings;
-pub mod snapshots;
 pub mod storage;
 pub mod transport;
 pub mod workspace;
@@ -30,7 +29,7 @@ use crate::{
     config::{id, now},
     error::{Error, Result},
     http::{App, Input},
-    native::policy as native_policy,
+    native::{policy as native_policy, releases},
     service::Service,
     storage::policy::Policy,
     store::Db,
@@ -58,7 +57,7 @@ const ENROLLMENT_TTL_MS: i64 = 600_000;
 pub(crate) const EXECUTION_RELAY_HEAD_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
-/// Includes the separate retirement-protocol probe and the native relay exchange.
+/// Covers the native relay exchange and its durable receipt beyond the head timeout.
 pub(crate) const NATIVE_DISK_DELETE_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(90);
 
@@ -89,9 +88,6 @@ pub(crate) const PROJECT_OPEN_HEAD_TIMEOUT: std::time::Duration =
 /// Includes node-side seed reception and the final controller import.
 pub(crate) const PROJECT_OPEN_RELAY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(270);
-
-/// Local journal storage; the persisted wire tag predates local consolidation.
-pub(crate) const ON_DEMAND: &str = "on-demand";
 
 /// Whether this request is the bounded import used by `open_project`.
 pub(crate) fn is_project_import_request(method: &str, path: &str) -> bool {
@@ -266,14 +262,9 @@ pub(crate) fn is_active_attempt(attempt: &attempts::Attempt) -> bool {
 /// A disk kept on a node that no conversation needs there any more.
 struct StaleDisk {
     volume: Value,
-    /// The whole disk is stale, not only older copies set aside beside it.
-    whole: bool,
     mi_b: u64,
 }
 
-/// Disk kept on nodes that no conversation needs there any more: the whole disk of a
-/// conversation now running elsewhere (it may hold changes newer than the recovery
-/// point used to resume it), or older copies set aside beside a current disk.
 fn stale_disks(
     db: &Db<'_>,
     volumes: &[Value],
@@ -286,13 +277,11 @@ fn stale_disks(
         .filter(|attempt| is_active_attempt(attempt))
         .map(|attempt| (attempt.run_id.as_str(), attempt.node_id.as_str()))
         .collect();
-    // Inventory needs only move flags and checkpoint ownership. Frozen prompts,
-    // summaries and prepared checkpoints can be hundreds of KiB per volume.
+    // Read checkpoint ownership without loading the complete run document.
     let mut state = db.0.prepare_cached(
-        "SELECT r.placement_move_request IS NOT NULL OR r.placement_move_reservation IS NOT NULL,
-             CASE WHEN json_type(c.state,'$.nodeId')='text'
+        "SELECT CASE WHEN json_type(c.state,'$.nodeId')='text'
                   THEN json_extract(c.state,'$.nodeId') END
-         FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id WHERE r.id=?",
+         FROM conversation_executions r LEFT JOIN conversation_checkpoints c ON c.chat_id=r.chat_id WHERE r.chat_id=?",
     )?;
     let mut stale = Vec::new();
     for volume in volumes.iter().filter(|v| v["materialized"] == true) {
@@ -301,30 +290,16 @@ fn stale_disks(
         if active.contains(&(run, node)) {
             continue;
         }
-        let record: Option<(bool, Option<String>)> = state
-            .query_row([run], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        if record.as_ref().is_some_and(|(moving, _)| *moving) {
-            continue;
-        }
+        let record: Option<Option<String>> = state.query_row([run], |row| row.get(0)).optional()?;
         let total = volume["diskMiB"].as_u64().unwrap_or(0);
         let elsewhere = record
             .as_ref()
-            .and_then(|(_, current)| current.as_deref())
+            .and_then(Option::as_deref)
             .is_some_and(|current| current != node);
         if record.is_none() || elsewhere {
             stale.push(StaleDisk {
                 volume: volume.clone(),
-                whole: true,
                 mi_b: total,
-            });
-        } else if let Some(active) = volume["activeDiskMiB"].as_u64()
-            && total > active
-        {
-            stale.push(StaleDisk {
-                volume: volume.clone(),
-                whole: false,
-                mi_b: total - active,
             });
         }
     }
@@ -438,9 +413,7 @@ pub async fn typed_inventory(s: &Service) -> Result<Vec<ExecutionNode>> {
                 .collect::<Result<Vec<_>>>()?;
             timing.next("disk_accounting");
             for node in &mut nodes {
-                if node.capabilities.backend == NodeBackend::Native
-                    && node.disk_growth_protocol == Some(1)
-                {
+                if node.capabilities.backend == NodeBackend::Native {
                     node.disk_accounting = serde_json::from_value(disk_capacity::accounting(
                         db,
                         &serde_json::to_value(&*node)?,
@@ -475,29 +448,29 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
         .split('/')
         .collect::<Vec<_>>();
     let command = match (input.method.as_str(), segments.as_slice()) {
-        ("GET", ["nodes", "placement", run]) => {
-            Some(("get_conversation_placement", json!({"runId":run})))
+        ("GET", ["nodes", "placement", chat]) => {
+            Some(("get_conversation_placement", json!({"chatId": chat})))
         }
-        ("PUT", ["nodes", "placement", run]) => {
+        ("PUT", ["nodes", "placement", chat]) => {
             let mut body = input.body.clone();
             if !body.is_object() {
                 return Err(Error::bad("Invalid placement selection."));
             }
-            if body.get("runId").is_some_and(|id| id != *run) {
+            if body.get("chatId").is_some_and(|id| id != *chat) {
                 return Err(Error::bad("Conversation identity differs from path."));
             }
-            body["runId"] = (*run).into();
+            body["chatId"] = (*chat).into();
             Some(("configure_conversation_placement", body))
         }
-        ("POST", ["nodes", "placement", run, "move"]) => {
+        ("POST", ["nodes", "placement", chat, "move"]) => {
             let mut body = input.body.clone();
             if !body.is_object() {
                 return Err(Error::bad("Invalid movement request."));
             }
-            if body.get("runId").is_some_and(|id| id != *run) {
+            if body.get("chatId").is_some_and(|id| id != *chat) {
                 return Err(Error::bad("Conversation identity differs from path."));
             }
-            body["runId"] = (*run).into();
+            body["chatId"] = (*chat).into();
             Some(("move_to_node", body))
         }
         ("POST", ["nodes", _, "exclusive", reservation, "release"]) => Some((
@@ -615,31 +588,6 @@ pub(crate) async fn configure_storage_live(
     }
     let policy = request.storage;
     policy.validate().map_err(Error::bad)?;
-    let current = s.get_node(node).await?;
-    if current.revoked {
-        return Err(Error::conflict("Node revoked."));
-    }
-    if current.revision != request.revision {
-        return Err(Error::conflict(
-            "This node was changed elsewhere. Reload it before saving.",
-        ));
-    }
-    // Disks are local to their node: saving its limits needs no S3 bucket.
-    let secret = runner_secret(s).await?;
-    authorize.recheck().await?;
-    let response = s
-        .http
-        .post(format!("{}/storage-policy/probe", controller_url(s, node)))
-        .bearer_auth(secret)
-        .json(&policy)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|_| Error::unavailable("Node storage probe unavailable."))?;
-    if !response.status().is_success() {
-        return Err(Error::conflict("Node did not pass its storage probe."));
-    }
-    authorize.recheck().await?;
     let node = node.to_owned();
     let (value, configuration) = s
         .store
@@ -916,7 +864,7 @@ async fn delete_stale_disks(s: &Service, node: &str) -> Result<Value> {
         .await?;
     for disk in stale {
         let run = text(&disk.volume, "runId");
-        match crate::conversation_deletion::discard_stale_disk(s, run, node, disk.whole).await {
+        match crate::conversation_deletion::discard_stale_disk(s, run, node).await {
             Ok(()) => freed += disk.mi_b,
             Err(_) => failed += 1,
         }
@@ -938,12 +886,14 @@ struct Grants {
     confirm_native_administration: bool,
     /// Only grants the listed agents and never revokes, for example after adding a
     /// machine while an agent page grants it at the same time.
-    #[serde(default)]
     add: bool,
 }
 
 async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
     let request: Grants = decode(body)?;
+    if !request.add {
+        return Err(Error::bad("Node agent grants must use add: true."));
+    }
     for agent in &request.agent_ids {
         crate::validation::uuid(agent)?;
     }
@@ -959,23 +909,21 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
             }
             for profile in db.agents()? {
                 let agent = serde_json::to_value(&profile)?;
-                let granted = request
+                if !request
                     .agent_ids
                     .iter()
-                    .any(|id| *id == profile.id.to_string());
-                if request.add && !granted {
+                    .any(|id| *id == profile.id.to_string())
+                {
                     continue;
                 }
-                if granted
-                    && !crate::native::policy::supports(
-                        &agent,
-                        if record.capabilities.backend == NodeBackend::Native {
-                            "native"
-                        } else {
-                            "firecracker"
-                        },
-                    )
-                {
+                if !crate::native::policy::supports(
+                    &agent,
+                    if record.capabilities.backend == NodeBackend::Native {
+                        "native"
+                    } else {
+                        "firecracker"
+                    },
+                ) {
                     return Err(Error::bad(
                         "Choose agents configured for this node's execution backend.",
                     ));
@@ -986,9 +934,7 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     .is_some_and(|r| r.mode == cairn_contracts::NativeMode::Administrator)
                 {
                     let mut reviewed = record.native_reviewed_agents.clone();
-                    if !granted {
-                        reviewed.retain(|id| id != text(&agent, "id"));
-                    } else if owner_review
+                    if owner_review
                         && request.confirm_native_administration
                         && !reviewed.iter().any(|id| id == text(&agent, "id"))
                     {
@@ -1004,10 +950,8 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     }
                     record.native_reviewed_agents = reviewed;
                 }
-                set_node_grant(db, profile, &node, granted)?;
+                set_node_grant(db, profile, &node, true)?;
             }
-            // Revoking placement can also release exclusive reservations on
-            // this record. Persist only our admission field onto that new copy.
             let mut current = db.node(&node)?.unwrap();
             if current.native_reviewed_agents != record.native_reviewed_agents {
                 current.native_reviewed_agents = record.native_reviewed_agents;
@@ -1168,19 +1112,28 @@ pub(crate) async fn revoke_live(
 /// Clears pins and preferences naming `node`. A pinned conversation otherwise waits
 /// for a machine that can never return under this identity.
 fn release_placements(db: &Db<'_>, node: &str) -> Result<u64> {
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs
+    let mut stmt = db.0.prepare(
+        "SELECT chat_id, placement_pinned_node_id, placement_preferred_node_id
+         FROM conversation_executions
          WHERE placement_pinned_node_id=?1 OR placement_preferred_node_id=?1",
-        [node],
     )?;
+    let rows = stmt
+        .query_map([node], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut released = 0;
-    for run in runs {
+    for (chat_id, pinned, preferred) in rows {
         let changes = run_placement::PlacementChanges {
-            pinned_node_id: (run["pinnedNodeId"] == node).then_some(None),
-            preferred_node_id: (run["preferredNodeId"] == node).then_some(None),
+            pinned_node_id: (pinned.as_deref() == Some(node)).then_some(None),
+            preferred_node_id: (preferred.as_deref() == Some(node)).then_some(None),
             ..Default::default()
         };
-        db.update_run_placement(text(&run, "id"), changes)?;
+        db.update_run_placement(&chat_id, changes)?;
         released += 1;
     }
     Ok(released)
@@ -1225,16 +1178,12 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
 struct Enrollment {
     code: String,
     name: String,
-    protocol: u32,
     capabilities: Capabilities,
     runtime_id: String,
 }
 
 async fn enroll(s: &Service, body: Value) -> Result<Value> {
     let request: Enrollment = decode(body)?;
-    if request.protocol != 1 {
-        return Err(Error::conflict("Unsupported node protocol."));
-    }
     if request.runtime_id != component_runtime() {
         return Err(Error::conflict(
             "Node version mismatch; deploy manager and nodes at the same version.",
@@ -1297,7 +1246,7 @@ pub(crate) fn component_runtime() -> String {
 }
 
 fn matches_component_version(observation: &Value) -> bool {
-    observation["runtimeId"] == component_runtime() && observation["nodeProtocol"] == 2
+    observation["runtimeId"] == component_runtime()
 }
 
 /// What the master expects from a node before it may execute conversations.
@@ -1335,7 +1284,6 @@ struct HeartbeatReply {
     storage_policy: crate::storage::policy::Configuration,
     #[serde(skip_serializing_if = "Value::is_null")]
     disk_growth: Value,
-    native_capacity_report: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowance_release_epoch: Option<String>,
     heartbeat_interval_ms: i64,
@@ -1398,8 +1346,19 @@ fn record_heartbeat(
         .filter(|n| !n.revoked)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
     if !matches_component_version(body) {
+        // The node answers but cannot execute: show it as awaiting a runtime
+        // update, with the release it runs, rather than as offline.
         node.execution_ready = false;
+        if let Ok(runtime) = name(text(body, "runtimeId")) {
+            node.runtime_id = runtime;
+            node.last_seen = Some(now());
+        }
         db.save_node(&node)?;
+        if node.capabilities.backend == NodeBackend::Native
+            && releases::supervisor_outdated(node.update_error.as_deref())
+        {
+            return Ok(Err(releases::supervisor_refusal()));
+        }
         return Ok(Err(Error::conflict(
             "Node/controller version mismatch; deploy all components at the same version.",
         )));
@@ -1411,7 +1370,6 @@ fn record_heartbeat(
     node.usage = decode(body["usage"].clone())?;
     node.pressure = decode(body["pressure"].clone())?;
     node.budget_error = decode(body["budgetError"].clone())?;
-    node.exclusive_reservations = body["exclusiveReservations"] == true;
     if let Some(capabilities) = capabilities {
         let capabilities: Capabilities = decode(capabilities)?;
         if capabilities.backend != node.capabilities.backend {
@@ -1446,30 +1404,11 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let report = disk_capacity::heartbeat_report(body);
-    if node.capabilities.backend == NodeBackend::Native {
-        disk_capacity::observe_initial_report_support(
-            db,
-            &node_id,
-            body["nativeCapacityReport"] == true,
-        )?;
-    }
-    let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
-    {
-        disk_boundary["diskCapacity"] = Value::Null;
-        // An upgrade invalidates the controller's runtime-specific marker.
-        // Give it the negotiation response without granting from old capacity.
-        disk_capacity::request_extended_report(db, &node_id)?
-    } else {
-        disk_capacity::report(db, &mut disk_boundary, &report)?
-    };
-    node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
+    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;
-    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native
-        && body["nativeCapacityReport"] == true
-    {
+    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native {
         disk_capacity::allowance_release_epoch(db, &node_id)?
     } else {
         None
@@ -1480,7 +1419,6 @@ fn record_heartbeat(
             .ok_or_else(|| Error::not_found("Node missing."))?,
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
-        native_capacity_report: node.capabilities.backend == NodeBackend::Native,
         allowance_release_epoch,
         node_id,
         accepting: node.accepting,
@@ -1503,7 +1441,6 @@ fn execution_ready(node: &Value, body: &Value, expected: &Expectations) -> bool 
             && body["nativeMode"].is_object()
             && body["executionReady"] == true
             && body["backend"] == "native"
-            && body["nodeProtocol"] == 2
             && body["dataRoot"]
                 .as_str()
                 .is_some_and(|path| std::path::Path::new(path).is_absolute())
@@ -1612,7 +1549,7 @@ pub async fn refresh_local(s: &Service) -> Result<()> {
         .json::<Value>()
         .await
         .map_err(Error::internal)?;
-    if health["runtimeId"] != component_runtime() || health["nodeProtocol"] != 2 {
+    if health["runtimeId"] != component_runtime() {
         s.store
             .transaction(|db| {
                 if let Some(mut node) = db.node(LOCAL_NODE_ID)? {
@@ -1683,7 +1620,6 @@ pub async fn refresh_local(s: &Service) -> Result<()> {
                 && health["sharedResources"] == true
                 && health["budget"] == json!({ "slots": record.slots(), "limits": record.limits });
             record.budget_error = decode(budget_error)?;
-            record.exclusive_reservations = health["exclusiveReservations"] == true;
             record.last_seen = Some(now());
             record.runtime_slots = decode(health["pool"]["capacity"].clone())?;
             record.retained_runs = decode(health["pool"]["retained_runs"].clone())?;

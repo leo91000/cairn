@@ -111,13 +111,7 @@ Global legacy `tools` and V2 `permissions` rules are also refused. Custom
 formatter/LSP commands and their environment overrides are unsupported executable
 callbacks; disabling a built-in formatter or server remains available.
 
-For historical conversations without a native snapshot, the first configuration
-edit retains the previous effective selection defaults as a comparison baseline.
-Changing only a context or output preference keeps the conversation's model,
-reasoning and speed. Agent merges retain the original execution identity for this
-comparison, so the destination's existing defaults do not replace the transferred
-conversation selection.
-Edits from the ordinary agent model picker use the same comparison baseline.
+Agent merges retain the source execution identity in the frozen configuration.
 Choosing a mapped profile value replaces an older native customization for that
 property; clearing it restores installation inheritance without reviving a stale
 secondary-engine override or deletion.

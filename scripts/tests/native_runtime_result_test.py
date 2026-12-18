@@ -5,6 +5,7 @@ import http.server
 from contextlib import redirect_stderr
 import importlib.util
 import io
+import json
 import subprocess
 from pathlib import Path
 import sys
@@ -22,6 +23,18 @@ spec.loader.exec_module(runtime)
 
 
 class InstalledNodeMasterTest(unittest.TestCase):
+    def test_connector_comparison_uses_the_node_daemon_for_the_reference_binary(self):
+        identity = Path('/fixture/node')
+        daemon = ['node-daemon', str(identity)]
+        for reference, connector, expected in (
+            (False, False, daemon),
+            (True, False, ['native-controller']),
+            (True, True, daemon),
+        ):
+            with self.subTest(reference=reference, connector=connector):
+                self.assertEqual(runtime.fixture_entrypoint(identity,
+                    reference_fixture=reference, connector_reference=connector), expected)
+
     def test_offline_master_observes_heartbeat_without_applying_configuration(self):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), runtime.OfflineFixtureMaster)
         server.heartbeat_seen = threading.Event()
@@ -157,8 +170,8 @@ class FixtureDiskReservationsTest(unittest.TestCase):
         reservations.grow(api, 'run', 'attempt', 384)
         reservations.grow(api, 'run', 'attempt', 256)
         self.assertEqual(api.call_args_list, [
-            call('/disk-growth', dict(protocol=1, grants=[dict(attemptId='attempt', allowanceMiB=384, reason='granted')])),
-            call('/disk-growth', dict(protocol=1, grants=[dict(attemptId='attempt', allowanceMiB=256, reason='granted')])),
+            call('/disk-growth', dict(grants=[dict(attemptId='attempt', allowanceMiB=384, reason='granted')])),
+            call('/disk-growth', dict(grants=[dict(attemptId='attempt', allowanceMiB=256, reason='granted')])),
         ])
         # The same fixture ledger survives controller restarts, as it does in main.
         for _ in range(3):
@@ -230,6 +243,35 @@ class ControllerResultTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             runtime.require_finalization_failure(self.exit_file, {'StatusCode': 70})
 
+    def test_short_turn_close_accepts_normal_exit_and_fencing_with_finalization(self):
+        for code in (0, 143):
+            proof = {'StatusCode': code, 'PhysicalFinalized': True}
+            self.exit_file.write_text(json.dumps(proof))
+            runtime.require_clean_short_close(self.exit_file, proof)
+
+    def test_short_turn_close_requires_successful_physical_finalization(self):
+        for proof in (
+            {'StatusCode': 143},
+            {'StatusCode': 0, 'PhysicalFinalized': False},
+            {'StatusCode': 143, 'PhysicalFinalized': True, 'FinalizationFailed': True},
+            {'StatusCode': 70, 'FinalizationFailed': True},
+            {'StatusCode': 137, 'PhysicalFinalized': True},
+        ):
+            self.exit_file.write_text(json.dumps(proof))
+            with self.subTest(proof=proof), self.assertRaises(AssertionError):
+                runtime.require_clean_short_close(self.exit_file, proof)
+
+    def test_short_turn_close_requires_wait_and_saved_receipt_to_agree(self):
+        wait = {'StatusCode': 143, 'PhysicalFinalized': True}
+        for change in (
+            {'PhysicalFinalized': False},
+            {'FinalizationFailed': True},
+            {'StatusCode': 0},
+        ):
+            self.exit_file.write_text(json.dumps(wait | change))
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                runtime.require_clean_short_close(self.exit_file, wait)
+
     def test_only_true_flag_with_code_seventy_is_authenticated(self):
         for content, expected in [
             ('{"StatusCode":70}', False),
@@ -248,6 +290,128 @@ class ControllerResultTest(unittest.TestCase):
             with self.subTest(content=content):
                 with self.assertRaises(ValueError):
                     self.read(content)
+
+
+class FixturePoolPressureTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name)
+        self.pool = self.state / 'native-data'
+        self.pool.mkdir()
+        self.pressure = self.pool / '.fixture-pool-pressure'
+        self.budget = dict(limits=dict(diskMiB=8192), slots=2)
+        self.budgets = []
+        self.free = 4 * 1024**2
+        self.ticks = 0
+        self.paused = False
+        self.allocations = []
+        self.enterContext(patch.object(Path, 'is_mount', return_value=True))
+        self.enterContext(patch.object(runtime.os, 'statvfs', self.space))
+        self.enterContext(patch.object(runtime.os, 'posix_fallocate', self.allocate, create=True))
+        self.enterContext(patch.object(runtime.time, 'monotonic', lambda: self.ticks / 10))
+        self.enterContext(patch.object(runtime.time, 'sleep', self.sleep))
+
+    def space(self, pool):
+        self.assertEqual(pool, self.pool)
+        return types.SimpleNamespace(f_blocks=2048, f_frsize=4096, f_bavail=self.free // 4096)
+
+    def allocate(self, fd, offset, length):
+        self.assertEqual(offset, self.pressure.stat().st_size)
+        self.assertGreater(length, 0)
+        self.allocations.append(length)
+        runtime.os.ftruncate(fd, offset + length)
+        self.free -= length
+
+    def sleep(self, seconds):
+        self.assertEqual(seconds, 0.1)
+        self.ticks += 1
+        # The daemons release blocks after entry, before the next monitor sample.
+        if self.ticks in (2, 6):
+            self.free += 1024**2
+        if self.ticks % 10 == 0:
+            self.paused = self.free <= 1024**2
+
+    def api(self, path, body=None, **options):
+        if path == '/health':
+            return dict(budget=self.budget)
+        if path == '/node-budget':
+            self.budgets.append(body)
+            return
+        self.assertEqual(path, '/disks/docker/storage-status')
+        return dict(paused=self.paused, waitingFor='disk-space' if self.paused else None)
+
+    def assert_released(self):
+        self.assertFalse(self.pressure.exists())
+        self.assertEqual(self.budgets, [dict(limits=dict(diskMiB=16384), slots=2), self.budget])
+
+    def test_refills_released_blocks_until_the_monitor_confirms_disk_pause(self):
+        with runtime.fixture_pool_pressure(self.state, self.api, 'docker'):
+            self.assertTrue(self.paused)
+            self.assertEqual(self.ticks, 10)
+            self.assertEqual(self.allocations, [3584 * 1024, 1024**2, 1024**2])
+            self.assertEqual(self.free, 512 * 1024)
+        self.assert_released()
+
+    def test_does_not_accept_a_pause_if_pressure_lifted_during_the_status_read(self):
+        def stale_status(path, *args, **options):
+            result = self.api(path, *args, **options)
+            if path.endswith('/storage-status') and self.paused:
+                self.free += 1024**2
+            return result
+
+        with self.assertRaisesRegex(AssertionError, 'paused=True, diskWait=True'):
+            with runtime.fixture_pool_pressure(self.state, stale_status, 'docker', timeout=2):
+                self.fail('Accepted a stale pause after pressure lifted.')
+        self.assert_released()
+
+    def test_pressure_alone_or_pause_for_another_reason_cannot_qualify(self):
+        def wrong_status(path, *args, **options):
+            if path.endswith('/storage-status'):
+                if self.ticks % 2:
+                    return dict(paused=True, waitingFor='storage-observation')
+                return dict(paused=False, waitingFor='disk-space')
+            return self.api(path, *args, **options)
+
+        with self.assertRaisesRegex(AssertionError, 'freeBytes=524288, fills=3, statusErrors=0'):
+            with runtime.fixture_pool_pressure(self.state, wrong_status, 'docker'):
+                self.fail('Accepted a pause without confirmed disk pressure.')
+        self.assertEqual(self.ticks, 600)
+        self.assert_released()
+
+    def test_status_errors_are_bounded_and_do_not_leak_the_response(self):
+        def offline(path, *args, **options):
+            if path.endswith('/storage-status'):
+                self.assertGreater(options['timeout'], 0)
+                self.assertLessEqual(options['timeout'], 1 - self.ticks / 10)
+                raise OSError('private response')
+            return self.api(path, *args, **options)
+
+        with self.assertRaisesRegex(AssertionError, 'statusErrors=10') as failure:
+            with runtime.fixture_pool_pressure(self.state, offline, 'docker', timeout=1):
+                self.fail('Accepted missing status.')
+        self.assertNotIn('private response', str(failure.exception))
+        self.assert_released()
+
+    def test_refill_failure_propagates_and_releases_the_pressure_file_and_budget(self):
+        def fail_refill(fd, offset, length):
+            if offset:
+                raise OSError('allocation failed')
+            self.allocate(fd, offset, length)
+
+        with patch.object(runtime.os, 'posix_fallocate', fail_refill):
+            with self.assertRaisesRegex(OSError, 'allocation failed'):
+                with runtime.fixture_pool_pressure(self.state, self.api, 'docker'):
+                    self.fail('Accepted failed allocation.')
+        self.assert_released()
+
+    def test_does_not_remove_an_existing_pressure_file(self):
+        self.pressure.write_bytes(b'preserve')
+        with self.assertRaises(FileExistsError):
+            with runtime.fixture_pool_pressure(self.state, self.api, 'docker'):
+                self.fail('Reused another pressure file.')
+        self.assertEqual(self.pressure.read_bytes(), b'preserve')
+        self.assertEqual(self.budgets[-1], self.budget)
 
 
 class RunningLocalStorageTest(unittest.TestCase):
@@ -341,7 +505,7 @@ class RetainedHealthTest(unittest.TestCase):
 
 class CompletedLocalDiskTest(unittest.TestCase):
     def status(self):
-        return dict(storage='local-directory-v1', availability='available', paused=False)
+        return dict(mode='native', availability='available', localBytes=4096, paused=False, waitingFor=None)
 
     def receipt(self):
         return dict(storage='local-directory-v1', logicalBytes=4096, allocatedBytes=8192, files=1)
@@ -354,8 +518,8 @@ class CompletedLocalDiskTest(unittest.TestCase):
         api.assert_called_once_with('/disks/run/storage-status')
         manager.assert_called_once_with('inspect', run='run')
 
-    def test_legacy_missing_paused_or_unallocated_data_is_not_a_clean_close(self):
-        for change in (dict(storage='journal'), dict(availability='unavailable'), dict(paused=True)):
+    def test_vm_image_missing_paused_or_unallocated_data_is_not_a_clean_close(self):
+        for change in (dict(mode='vm-image'), dict(availability='unavailable'), dict(paused=True)):
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 runtime.completed_local_disk(Mock(return_value=self.status() | change), Mock(return_value=self.receipt()), 'run')
         for change in (dict(storage='journal'), dict(allocatedBytes=0)):

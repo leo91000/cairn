@@ -43,19 +43,7 @@ async fn administrator_admission(backend: &str) {
         .unwrap();
     let node_id = text(&f.node, "id");
     let path = format!("/api/nodes/{node_id}/native-mode");
-    let mut unsupported = f.node.clone();
-    unsupported["capabilities"]["nativeModeProtocol"] = 0.into();
-    f.service.store.put_node_fixture(unsupported).await.unwrap();
-    let (status, _) = f
-        .owner_call("POST", &path, json!({ "mode": "administrator" }))
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "Unsupported supervisors must not receive privileged work"
-    );
-    let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
+    let node = f.node.clone();
     f.service
         .store
         .put_node_fixture(node.clone())
@@ -320,9 +308,7 @@ impl Fixture {
             "runtimeId": "development",
             "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
             "capabilities": {
-                "nativeModeProtocol": 1,
                 "backend": "native",
-                "ublk": true,
                 "os": "linux",
                 "arch": "x86_64",
                 "cpu": 4,
@@ -436,7 +422,7 @@ impl Fixture {
         let run = self
             .service
             .store
-            .run(chat["runId"].as_str().unwrap())
+            .run(chat["id"].as_str().unwrap())
             .await
             .unwrap();
         assert_eq!(run["nativePrincipals"], json!([TRUSTED]));
@@ -445,8 +431,7 @@ impl Fixture {
 
     fn run(&self) -> Value {
         json!({
-            "id": id(),
-            "taskId": id(),
+            "chatId": id(),
             "projectId": "",
             "status": "queued",
             "createdAt": now(),
@@ -528,8 +513,7 @@ async fn unplaced_administrator_preview(backend: &str) {
         .await
         .unwrap();
     let node_id = text(&f.node, "id");
-    let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
+    let node = f.node.clone();
     f.service.store.put_node_fixture(node).await.unwrap();
     let first = f.run();
     common::add_run(&f.service.store, &first).await;
@@ -546,14 +530,14 @@ async fn unplaced_administrator_preview(backend: &str) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|run| run["id"] == vm["id"])
+            .any(|run| run["id"] == vm["chatId"])
     );
     assert!(
         preview["preview"]["conversations"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|run| run["id"] == first["id"])
+            .any(|run| run["id"] == first["chatId"])
     );
 
     let second = f.run();
@@ -576,7 +560,7 @@ async fn unplaced_administrator_preview(backend: &str) {
         .await;
     let listed = fresh["preview"]["conversations"].as_array().unwrap();
     assert_eq!(listed.len(), 2);
-    assert!(listed.iter().any(|run| run["id"] == second["id"]));
+    assert!(listed.iter().any(|run| run["id"] == second["chatId"]));
     let (status, pending) = f
         .owner_call(
             "POST",
@@ -599,13 +583,13 @@ async fn saved_native_conversation(f: &Fixture) -> Value {
     add_conversation_run_fixture(&f.service.store, &mut run).await;
     common::set_checkpoint(
         &f.service.store,
-        text(&run, "id"),
+        text(&run, "chatId"),
         json!({
             "launched": true, "prepared": { "cwd": "/saved/native/workspace" },
         }),
     )
     .await;
-    f.service.store.run(text(&run, "id")).await.unwrap()
+    f.service.store.run(text(&run, "chatId")).await.unwrap()
 }
 
 async fn resume_coordinator(f: &Fixture, traced: bool) -> (Value, Value) {

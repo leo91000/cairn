@@ -11,7 +11,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
@@ -35,7 +35,7 @@ class AgentStepsTest {
         started: Boolean = false,
         body: JsonObjectBuilder.() -> Unit,
     ) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = 1000 + id,
             type = if (started) "item.started" else "item.completed",
@@ -125,7 +125,7 @@ class AgentStepsTest {
         )
         val notice =
             presentActivity(
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1,
                     type = "run.started",

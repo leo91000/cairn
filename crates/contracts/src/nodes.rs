@@ -60,9 +60,8 @@ impl NodeResources {
         Ok(())
     }
 
-    /// Admission subtracts the pool reserve and journal from a configured disk
-    /// budget. Persist that derived allowance without reapplying the budget's
-    /// 128 MiB minimum, including when reading historical attempts.
+    /// Native admission can derive a workload allowance below a configured disk
+    /// budget's 128 MiB minimum. Persist that allowance without reapplying it.
     pub fn validate_allocation(&self) -> Result<(), &'static str> {
         if !(1..=4096).contains(&self.cpu)
             || !(128..=1_073_741_824).contains(&self.memory_mi_b)
@@ -79,25 +78,14 @@ impl NodeResources {
 pub struct NodeCapabilities {
     pub os: String,
     pub arch: String,
-    #[serde(default)]
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
     pub kvm: bool,
-    #[serde(default)]
-    pub ublk: bool,
-    /// Accepted from older supervisors during their update; no longer a capability.
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    #[ts(skip)]
-    pub vm_disks: bool,
-    #[serde(default)]
-    pub native_mode_protocol: u32,
     pub cpu: u32,
     #[ts(type = "number")]
     pub memory_mi_b: u64,
     #[ts(type = "number")]
     pub disk_mi_b: u64,
-    #[serde(default)]
     #[ts(type = "number")]
     pub disk_total_mi_b: u64,
 }
@@ -149,8 +137,6 @@ impl NodeCapabilities {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct NodeStoragePolicy {
     #[ts(type = "number")]
-    pub memory_cache_mi_b: u64,
-    #[ts(type = "number")]
     pub reserve_mi_b: u64,
     #[ts(type = "number")]
     pub reserve_percent: u64,
@@ -159,7 +145,6 @@ pub struct NodeStoragePolicy {
 impl Default for NodeStoragePolicy {
     fn default() -> Self {
         Self {
-            memory_cache_mi_b: 256,
             reserve_mi_b: 10240,
             reserve_percent: 5,
         }
@@ -168,8 +153,7 @@ impl Default for NodeStoragePolicy {
 
 impl NodeStoragePolicy {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !(4..=4096).contains(&self.memory_cache_mi_b)
-            || !(64..=16 * 1024 * 1024).contains(&self.reserve_mi_b)
+        if !(64..=16 * 1024 * 1024).contains(&self.reserve_mi_b)
             || !(1..=50).contains(&self.reserve_percent)
         {
             return Err("Invalid storage limits.");
@@ -179,19 +163,6 @@ impl NodeStoragePolicy {
 
     pub fn reserve(&self, total: u64) -> u64 {
         (self.reserve_mi_b * 1024 * 1024).max(total / 100 * self.reserve_percent)
-    }
-
-    pub fn pause_reason(
-        &self,
-        total: u64,
-        free: u64,
-        _dirty_since: Option<i64>,
-        _now: i64,
-    ) -> Option<&'static str> {
-        if free <= self.reserve(total) {
-            return Some("disk-space");
-        }
-        None
     }
 }
 
@@ -319,8 +290,6 @@ pub struct ExecutionNode {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub native_mode_status: Option<String>,
-    #[serde(default)]
-    pub exclusive_reservations: bool,
     // A10 owns the reservation state and its writer. This view has no authority.
     #[serde(default)]
     pub exclusive_reservation: Option<crate::ExclusiveReservation>,
@@ -370,9 +339,6 @@ pub struct ExecutionNode {
     // A11 owns disk-growth accounting. The observation is typed at its boundary.
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub disk_growth_protocol: Option<u32>,
-    #[serde(default)]
-    #[ts(optional = nullable)]
     pub disk_capacity: Option<NodeDiskObservation>,
     #[serde(default)]
     pub occupied_slots: u32,
@@ -395,7 +361,6 @@ impl ExecutionNode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeDiskObservation {
-    pub protocol: u8,
     #[ts(type = "number")]
     pub captured_at: i64,
     #[ts(type = "number")]
@@ -428,12 +393,6 @@ pub struct NodeDiskAccounting {
     pub unused_granted_bytes: u64,
     #[ts(type = "number")]
     pub host_free_bytes: u64,
-    #[ts(type = "number")]
-    pub host_reserve_bytes: u64,
-    #[ts(type = "number")]
-    pub pool_reserve_bytes: u64,
-    #[ts(type = "number")]
-    pub unconsolidated_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

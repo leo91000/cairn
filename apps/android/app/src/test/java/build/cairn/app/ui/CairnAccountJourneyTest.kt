@@ -26,6 +26,8 @@ class CairnAccountJourneyTest : CairnAccountCases() {
         androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
     }
 
+    @Test fun installationSubdomain() = ownerChangesTheWebAddressThroughBeacon()
+
     @Test
     fun emailCodeOpensInstallationAndLogsOut() =
         emailCodeOpensTheOnlyInstallationAndLogoutRevokesTheAccount()

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Run } from '../../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../../packages/contracts/contracts'
 import type { ExecutionNode } from '../../../../packages/contracts/nodes'
 import type { Placement } from '../placement'
 import {
@@ -35,7 +35,7 @@ import VirtualSelect from './VirtualSelect.vue'
 type Mode = 'automatic' | 'preferred' | 'fixed'
 
 const props = withDefaults(defineProps<{
-  run: Run
+  run: ConversationExecution
   /** `attention` shows the chip only while the node needs attention or is changing; routine sync stays in the menu. */
   variant?: 'chip' | 'attention'
   /** The visible control that takes focus when neither the opener nor the chip can. */
@@ -46,22 +46,16 @@ const emit = defineEmits<{ relevance: [relevant: boolean] }>()
 const nodes = ref<ExecutionNode[]>([])
 const nodeOptions = computed(() => nodes.value.map(node => ({ value: node.id, label: node.name })))
 const labels: Record<string, string> = {
-  'pausing': 'Pausing execution',
-  'saving': 'Saving the environment',
-  'restoring': 'Restoring the environment',
-  'resuming': 'Resuming the conversation',
   'waiting-for-node': 'Waiting for a compatible node',
   'updating': 'Updating the node',
 }
 const storageLabels: Record<string, string> = {
-  'storage-unavailable': 'Waiting for storage; resumes automatically',
   'disk-space': 'Paused until disk space is available',
-  'integrity': 'Paused: disk integrity needs attention',
+  'storage-observation': 'Paused until storage can be checked; resumes automatically',
 }
 const storageShort: Record<string, string> = {
-  'storage-unavailable': 'Waiting for storage',
   'disk-space': 'Disk full',
-  'integrity': 'Disk needs attention',
+  'storage-observation': 'Checking storage',
 }
 const modes: { value: Mode, label: string }[] = [{ value: 'automatic', label: 'Automatic' }, { value: 'preferred', label: 'Prefer a node' }, { value: 'fixed', label: 'Fix to a node' }]
 const modeHelp: Record<Mode, string> = { automatic: 'Picks an authorized node with a free slot and shared resource headroom.', preferred: 'Uses this node when it is available, otherwise fails over to another.', fixed: 'Waits for this machine; no automatic failover.' }
@@ -95,26 +89,23 @@ const position = ref<Record<string, string>>({ left: '16px', top: '80px', maxHei
 const sheet = ref(false)
 // With only the master runner there is nothing to choose, so stay out of the way unless something happens.
 const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCAL_NODE_ID)
-  || props.run.storage?.mode === 'on-demand'
+  || props.run.storage?.mode === 'vm-image'
   || nodes.value.some(candidate => !candidate.local)
   || !!error.value
   || (props.run.status === 'running' && !!props.run.suspendedByExclusive)
-  || !!(props.run.nodeState || props.run.movementError || props.run.restoredAt || props.run.capacityWaitUntil))
+  || !!(props.run.nodeState || props.run.capacityWaitUntil))
 watch(relevant, value => emit('relevance', value), { immediate: true })
 const destinations = computed(() => nodes.value.filter(candidate => candidate.id !== props.run.nodeId))
 const destinationOptions = computed(() => destinations.value.map(node => ({ value: node.id, label: `${node.name} · ${node.capabilities.backend === 'native' ? 'Native' : 'Firecracker VM'}` })))
 const canMove = computed(() => !busy.value && !!destination.value && destination.value !== props.run.nodeId)
 const changed = computed(() => mode.value !== savedPlacement.value.mode || (mode.value !== 'automatic' && selection.value !== savedPlacement.value.selection))
-const dirtyBytes = computed(() => props.run.storage?.dirtyBytes || 0)
 const localBytes = computed(() => props.run.storage?.localBytes)
-// The chip carries one state: the most serious thing going on, so a failure never hides behind a routine save.
-const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
+// The chip carries one state: the most serious thing going on.
+const status = computed((): { tone: 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
   const run = props.run
   const waiting = run.storage?.waitingFor
-  if (run.movementError)
-    return { tone: 'bad', label: 'Move failed' }
   if (waiting)
-    return { tone: waiting === 'integrity' ? 'bad' : 'warn', label: storageShort[waiting] || waiting }
+    return { tone: 'warn', label: storageShort[waiting] || waiting }
   // The attention chip names the node's own cause: the header already names a suspension.
   if (run.status === 'running' && run.suspendedByExclusive && props.variant === 'chip')
     return { tone: 'busy', label: 'Suspended for exclusive work' }
@@ -122,15 +113,13 @@ const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', lab
     return { tone: 'busy', label: labels[run.nodeState] || run.nodeState }
   if (run.capacityWaitUntil)
     return { tone: 'warn', label: 'Waiting for capacity' }
-  if (dirtyBytes.value)
-    return { tone: 'warn', label: `${formatBytes(dirtyBytes.value)} awaiting consolidation` }
   return { tone: 'idle', label: 'Local disk' }
 })
-// Failures, waits and moves interrupt the work; saving, unsaved bytes and sync age are routine.
+// Failures, waits and node changes interrupt the work; local disk usage is routine.
 // An exclusive suspension is the conversation's own status, which the header already names.
 const attention = computed(() => {
   const run = props.run
-  return relevant.value && !!(run.movementError || run.storage?.waitingFor || run.capacityWaitUntil || run.nodeState)
+  return relevant.value && !!(run.storage?.waitingFor || run.capacityWaitUntil || run.nodeState)
 })
 // A chip whose panel is open stays until it closes, so focus can return to it.
 // The first placement answered, or failed: either way the node's state is known for now.
@@ -144,7 +133,6 @@ watch(showChip, async (shown) => {
   props.fallbackFocus?.()?.focus()
 })
 const chipTone = {
-  bad: 'border-coral/40 bg-coral-soft text-coral',
   warn: 'border-warning/40 bg-warning-surface text-warning',
   busy: 'border-line bg-inset text-accent',
   ok: 'border-line bg-inset text-muted',
@@ -159,7 +147,7 @@ function applyPlacement(value: Placement) {
   loaded.value = true
 }
 
-watch(() => props.run.id, async (runId, _, onCleanup) => {
+watch(() => props.run.chatId, async (chatId, _, onCleanup) => {
   let cancelled = false
   onCleanup(() => {
     cancelled = true
@@ -170,7 +158,7 @@ watch(() => props.run.id, async (runId, _, onCleanup) => {
   open.value = false
   moving.value = false
   try {
-    const value = await loadPlacement(runId)
+    const value = await loadPlacement(chatId)
     if (cancelled)
       return
     applyPlacement(value)
@@ -182,7 +170,7 @@ watch(() => props.run.id, async (runId, _, onCleanup) => {
   }
 }, { immediate: true })
 
-watch([open, () => props.run.id, () => props.run.executionBackend], ([isOpen, runId, backend], _, onCleanup) => {
+watch([open, () => props.run.chatId, () => props.run.executionBackend], ([isOpen, chatId, backend], _, onCleanup) => {
   if (!isOpen || backend !== 'native')
     return
   let cancelled = false
@@ -195,7 +183,7 @@ watch([open, () => props.run.id, () => props.run.executionBackend], ([isOpen, ru
 
   async function refreshPrivileges() {
     try {
-      const value = await loadPlacement(runId)
+      const value = await loadPlacement(chatId)
       if (!cancelled) {
         // Refresh observation without overwriting an unsaved placement choice.
         nodes.value = value.nodes
@@ -228,7 +216,7 @@ async function request(operation: () => Promise<void>) {
 function savePreference() {
   const desired = { mode: mode.value, selection: selection.value }
   return request(async () => {
-    await configureConversationPlacement(api, { runId: props.run.id, selection: { pinnedNodeId: mode.value === 'fixed' ? selection.value : null, preferredNodeId: mode.value === 'preferred' ? selection.value : null } })
+    await configureConversationPlacement(api, { chatId: props.run.chatId, selection: { pinnedNodeId: mode.value === 'fixed' ? selection.value : null, preferredNodeId: mode.value === 'preferred' ? selection.value : null } })
     savedPlacement.value = desired
     saved.value = 'Preference saved. It applies the next time this conversation starts or recovers.'
   })
@@ -237,9 +225,9 @@ function savePreference() {
 function move() {
   return request(async () => {
     await moveConversationToNode(api, {
-      runId: props.run.id,
+      chatId: props.run.chatId,
       nodeId: destination.value,
-      discardWorkingFiles: props.run.environmentState !== 'expired',
+      discardWorkingFiles: !props.run.environmentExpired,
     })
     moving.value = false
     saved.value = 'Move requested.'
@@ -299,17 +287,17 @@ async function show(anchor?: HTMLElement) {
   panel.value?.showModal()
   panel.value?.focus()
   if (!changed.value && !busy.value) {
-    const runId = props.run.id
+    const chatId = props.run.chatId
     loaded.value = false
     try {
-      const value = await loadPlacement(runId)
-      if (props.run.id !== runId)
+      const value = await loadPlacement(chatId)
+      if (props.run.chatId !== chatId)
         return
       applyPlacement(value)
       error.value = ''
     }
     catch (e) {
-      if (props.run.id === runId)
+      if (props.run.chatId === chatId)
         error.value = e instanceof Error ? e.message : 'Unable to load placement'
     }
   }
@@ -358,7 +346,7 @@ onUnmounted(() => {
           class="shrink-0 animate-spin motion-reduce:animate-none"
         />
         <Icon
-          v-else-if="status.tone === 'bad' || status.tone === 'warn'"
+          v-else-if="status.tone === 'warn'"
           :name="TriangleAlert"
           :size="12"
           class="shrink-0"
@@ -392,10 +380,10 @@ onUnmounted(() => {
             </h2>
             <p class="m-0! mt-0.5!">
               <template v-if="run.executionBackend === 'native'">
-                Last execution: {{ nativeModeLabel(run.nativeMode?.mode ?? 'protected') }} · shared host GPU · {{ run.storage?.mode === 'native' ? 'checkpoints between turns' : 'files load on demand' }}
+                Last execution: {{ nativeModeLabel(run.nativeMode?.mode ?? 'protected') }} · shared host GPU{{ run.storage?.mode === 'native' ? ' · checkpoints between turns' : '' }}
               </template>
-              <template v-else-if="run.storage?.mode === 'on-demand'">
-                Files load on demand
+              <template v-else-if="run.storage?.mode === 'vm-image'">
+                Local VM disk image
               </template>
             </p>
             <p v-if="run.executionBackend === 'native' && (privilegeNotice || privilegeError)" role="status" class="m-0! mt-1!">
@@ -424,28 +412,18 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <BackendMigration :key="run.id" :run-id="run.id" @completed="loadPlacement(run.id).then(applyPlacement)" />
+        <BackendMigration :key="run.chatId" :chat-id="run.chatId" @completed="loadPlacement(run.chatId).then(applyPlacement)" />
         <section class="mt-3 border-t border-line pt-3">
           <div class="flex items-center justify-between gap-3">
             <h3 class="m-0! text-xs! font-semibold text-ink">
               Local workspace storage
             </h3>
-            <span v-if="status.label" :class="status.tone === 'bad' ? 'text-coral' : status.tone === 'warn' ? 'text-warning' : status.tone === 'busy' ? 'text-accent' : ''">{{ status.label }}</span>
+            <span v-if="status.label" :class="status.tone === 'warn' ? 'text-warning' : status.tone === 'busy' ? 'text-accent' : ''">{{ status.label }}</span>
           </div>
-          <template v-if="localBytes !== undefined">
-            <div class="mt-2 flex h-1.5 overflow-hidden rounded-full bg-inset" aria-hidden="true">
-              <span class="bg-accent" :style="{ width: `${localBytes ? 100 * Math.max(0, localBytes - dirtyBytes) / localBytes : 0}%` }" />
-              <span class="bg-warning" :style="{ width: `${localBytes ? 100 * Math.min(dirtyBytes, localBytes) / localBytes : 0}%` }" />
-            </div>
-            <p class="m-0! mt-1.5! flex flex-wrap gap-x-3">
-              <span>{{ formatBytes(localBytes) }} on this node</span>
-              <span v-if="dirtyBytes">{{ formatBytes(dirtyBytes) }} awaiting consolidation</span>
-            </p>
-          </template>
-          <p v-if="dirtyBytes" class="m-0! mt-1.5!">
-            The journal is durable on this node and consolidates locally in the background. There is no remote disk copy.
+          <p v-if="localBytes !== undefined" class="m-0! mt-1.5!">
+            {{ formatBytes(localBytes) }} on this node
           </p>
-          <p v-if="run.storage?.waitingFor" class="m-0! mt-1.5!" :class="run.storage.waitingFor === 'integrity' ? 'text-coral' : 'text-warning'">
+          <p v-if="run.storage?.waitingFor" class="m-0! mt-1.5! text-warning">
             {{ storageLabels[run.storage.waitingFor] || run.storage.waitingFor }}.
           </p>
           <p v-if="run.nodeState" class="m-0! mt-1.5!">
@@ -456,18 +434,12 @@ onUnmounted(() => {
             <p v-if="run.suspendedByExclusive.expiresAt">
               Reservation ends at {{ new Date(run.suspendedByExclusive.expiresAt).toLocaleTimeString() }}. Work resumes automatically after release when its other pauses are cleared.
             </p>
-            <RouterLink :to="`/runs/${run.suspendedByExclusive.ownerRunId}`">
+            <RouterLink :to="`/chats/${run.suspendedByExclusive.ownerChatId}`">
               View reservation owner
             </RouterLink>
           </div>
           <p v-if="run.capacityWaitUntil" class="m-0! mt-1.5!">
             Waiting for capacity until {{ new Date(run.capacityWaitUntil).toLocaleString() }}.
-          </p>
-          <p v-if="run.restoredAt" class="m-0! mt-1.5!">
-            Resumed from a recovery point of {{ new Date(run.restoredAt).toLocaleString() }}. More recent messages remain visible; restored files can be older.
-          </p>
-          <p v-if="run.movementError" class="m-0! mt-2! flex items-start gap-2 rounded-lg bg-coral-soft px-2.5 py-2 text-coral">
-            <Icon :name="TriangleAlert" :size="13" class="mt-0.5 shrink-0" /><span>{{ run.movementError }}</span>
           </p>
         </section>
 
@@ -525,14 +497,14 @@ onUnmounted(() => {
           placeholder="Select a node"
           :disabled="busy"
         />
-        <p v-if="run.environmentState !== 'expired'" class="m-0! mt-2!">
+        <p v-if="!run.environmentExpired" class="m-0! mt-2!">
           This conversation's working files will be lost. Its history, attachments and artifacts are kept.
         </p>
-        <p v-if="run.environmentState === 'expired'">
+        <p v-if="run.environmentExpired">
           The previous environment expired. Choose the node for its first admission.
         </p>
         <p v-else>
-          The current turn stops and open questions close. The next environment waits for capacity on this destination. Queued messages and scheduled waits continue there; otherwise the conversation waits for your next message.
+          The current turn stops and open questions close. The next environment waits for capacity on this destination. A completed turn’s scheduled wait can resume there. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
         </p>
         <div class="mt-3 flex justify-end">
           <UiButton size="small" :disabled="!canMove" type="submit">

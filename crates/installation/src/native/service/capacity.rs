@@ -1,8 +1,241 @@
 use super::super::capacity::Capacity;
+use super::super::disk_recovery::{Observation, Pressure};
+use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
+use crate::background_jobs::{
+    Outcome, Receipt, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
+};
 use std::os::unix::fs::MetadataExt;
 
+static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static RECOVERY_NOTICES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+struct DiskRecoverySample {
+    observation: Observation,
+    startup_space: NativeStartupSpace,
+    observed_boot_ms: u64,
+}
+
 impl Controller {
+    pub(super) async fn attempt_storage(
+        &self,
+        id: &str,
+    ) -> Option<Arc<super::super::directory::Volume>> {
+        let run = self
+            .capacity
+            .lock()
+            .await
+            .attempts
+            .get(id)
+            .map(|attempt| attempt.run.clone());
+        let mounted = self.mounted.lock().await;
+        run.as_ref()
+            .and_then(|run| mounted.get(run))
+            .map(|handle| handle.volume.clone())
+    }
+
+    pub(super) async fn observe_disk_failure(
+        &self,
+        id: &str,
+        job: Option<(&str, &Receipt)>,
+    ) -> Option<Outcome> {
+        let mut capacity = self.capacity.lock().await;
+        capacity.record_disk_failure(id, job);
+        job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
+    }
+
+    pub(super) async fn verify_resume_quota(
+        &self,
+        id: &str,
+        boot: &str,
+        cutoff: u64,
+        quota_required: bool,
+        storage_paused: impl Fn() -> bool,
+        quota_cutoff: &mut Option<u64>,
+    ) -> Result<Option<NativeResumeAdmission>> {
+        use crate::background_jobs::protocol::{
+            DISK_RECOVERY_WINDOW_MS, resume_deadline_elapsed, resume_paused_by_storage,
+            resume_waiting_for_quota,
+        };
+        let sample = if quota_required {
+            self.resume_quota_sample(id).await
+        } else {
+            None
+        };
+        let deadline = self.continuation_deadline(id, boot, cutoff).await;
+        let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
+            return Err(resume_deadline_elapsed());
+        };
+        if self.native_stop_pending(id) {
+            return Err(Error::conflict("The execution environment is stopping."));
+        }
+        if let Some(sample) = &sample
+            && matches!(
+                sample.observation.pressure,
+                Pressure::Available {
+                    quota_reached: true
+                }
+            )
+        {
+            // Anchor the window to the node's observation. Receipt write or
+            // transport delay must not grant an extra startup interval.
+            *quota_cutoff = Some(
+                deadline.min(
+                    sample
+                        .observed_boot_ms
+                        .saturating_add(DISK_RECOVERY_WINDOW_MS as u64),
+                ),
+            );
+            return Err(resume_waiting_for_quota());
+        }
+        if storage_paused()
+            || (quota_required
+                && sample.as_ref().is_none_or(|sample| {
+                    !matches!(
+                        sample.observation.pressure,
+                        Pressure::Available {
+                            quota_reached: false
+                        }
+                    )
+                }))
+        {
+            return Err(resume_paused_by_storage());
+        }
+        Ok(Some(NativeResumeAdmission {
+            deadline,
+            startup_space: sample
+                .map_or_else(NativeStartupSpace::default, |sample| sample.startup_space),
+        }))
+    }
+
+    pub(super) async fn wait_for_recovered_quota(
+        &self,
+        id: &str,
+        boot: &str,
+        cutoff: &mut u64,
+        quota_required: bool,
+        storage_paused: impl Fn() -> bool,
+        stop: &CancellationToken,
+    ) -> Result<Option<NativeResumeAdmission>> {
+        use crate::background_jobs::protocol::{
+            NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
+        };
+        loop {
+            let mut observed_cutoff = None;
+            let error = match self
+                .verify_resume_quota(
+                    id,
+                    boot,
+                    *cutoff,
+                    quota_required,
+                    &storage_paused,
+                    &mut observed_cutoff,
+                )
+                .await
+            {
+                Ok(deadline) => return Ok(deadline),
+                Err(error) => error,
+            };
+            if let Some(observed) = observed_cutoff {
+                *cutoff = (*cutoff).min(observed);
+            } else if error.code.as_deref() != Some(RESUME_PAUSED_BY_STORAGE) {
+                return Err(Error::coded(
+                    409,
+                    NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    error.message,
+                ));
+            }
+            tokio::select! {
+                () = stop.cancelled() => return Err(Error::coded(
+                    409, NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    "Execution stopped before the native continuation started.",
+                )),
+                () = tokio::time::sleep(Duration::from_millis(
+                    cutoff.saturating_sub(crate::nodes::boot_ms()).min(250)
+                )) => {}
+            }
+        }
+    }
+
+    async fn resume_quota_sample(&self, id: &str) -> Option<DiskRecoverySample> {
+        let run = self.capacity.lock().await.attempts.get(id)?.run.clone();
+        self.disk_recovery_sample(&run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+            .await
+            .filter(|sample| sample.observation.quota_bytes.is_some())
+    }
+
+    async fn disk_recovery_sample(
+        &self,
+        run: &str,
+        minimum_free_bytes: u64,
+        minimum_free_inodes: u64,
+    ) -> Option<DiskRecoverySample> {
+        let permit = QUOTA_PROBES.try_acquire().ok()?;
+        let (state, run) = (self.state.clone(), run.to_owned());
+        let sampled_at = std::time::Instant::now();
+        let sample = tokio::task::spawn_blocking(move || {
+            // Hold the permit in the blocking task. A stuck kernel read must
+            // not enqueue another read each time supervision gets a tick.
+            let _permit = permit;
+            let (free, reserve) = super::super::directory::work_pool_headroom(&state)?;
+            let available = free.saturating_sub(reserve);
+            if available == 0 || available < minimum_free_bytes {
+                return Ok((Pressure::PoolFull, None, reserve, 0));
+            }
+            let (pressure, quota) = super::super::quota::recovery_pressure(
+                &state,
+                &run,
+                minimum_free_bytes,
+                minimum_free_inodes,
+            )?;
+            if minimum_free_bytes > 0
+                && quota
+                    .as_ref()
+                    .is_some_and(|quota| available < quota.minimum_bytes)
+            {
+                return Ok((Pressure::PoolFull, None, reserve, 0));
+            }
+            // Stamp the result on the probing thread, before the async task
+            // or HTTP relay has a chance to defer its observation.
+            Ok::<_, Error>((pressure, quota, reserve, crate::nodes::boot_ms()))
+        });
+        let sample = tokio::time::timeout(Duration::from_millis(500), sample)
+            .await
+            .ok()?
+            .ok()?;
+        let (pressure, quota, pool_reserve, observed_boot_ms) =
+            sample.unwrap_or((Pressure::Unconfirmed, None, 0, 0));
+        Some(DiskRecoverySample {
+            observation: Observation {
+                pressure,
+                quota_bytes: quota.as_ref().map(|quota| quota.limit_bytes),
+                sampled_at,
+            },
+            startup_space: NativeStartupSpace {
+                pool_reserve,
+                minimum_bytes: quota.as_ref().map_or(0, |quota| quota.minimum_bytes),
+                soft_quota_may_mask_headroom: quota
+                    .is_some_and(|quota| quota.soft_quota_may_mask_headroom),
+            },
+            observed_boot_ms,
+        })
+    }
+
+    pub(super) async fn diagnose_disk_after_exit(&self, id: &str, run: &str) {
+        if self.capacity.lock().await.disk_recovery_pending(id)
+            && let Some(sample) = self.disk_recovery_sample(run, 0, 1).await
+        {
+            let diagnosis = self
+                .capacity
+                .lock()
+                .await
+                .observe_disk_recovery(id, sample.observation);
+            if let Some(message) = diagnosis {
+                tracing::info!(attempt = id, run, %message, "Native disk diagnosis after exit");
+            }
+        }
+    }
+
     pub(super) async fn monitor_capacity(
         &self,
         id: &str,
@@ -15,42 +248,36 @@ impl Controller {
         let filesystem = mounted.as_ref().map_or(self.disk_budget(plan), |handle| {
             handle.filesystem.load(std::sync::atomic::Ordering::Acquire)
         });
-        let (allowance, notice, negotiated) = {
+        let pending = self.capacity.lock().await.disk_recovery_pending(id);
+        let pressure = if pending {
+            Some(self.disk_recovery_sample(run, 0, 1).await.map_or_else(
+                || Observation {
+                    pressure: Pressure::ProbeUnavailable,
+                    quota_bytes: None,
+                    sampled_at: std::time::Instant::now(),
+                },
+                |sample| sample.observation,
+            ))
+        } else {
+            None
+        };
+        let (allowance, notice, recovery, configured) = {
             let mut capacity = self.capacity.lock().await;
             let (allowance, notice) = capacity
                 .observe(id, workspace, temporary, filesystem)
                 .unwrap_or((self.disk_budget(plan), None));
-            (allowance, notice, capacity.negotiated)
+            let recovery = pressure.and_then(|sample| capacity.observe_disk_recovery(id, sample));
+            (allowance, notice, recovery, capacity.configured)
         };
-        if let Some(mounted) = &mounted {
-            // Apply current grants even while geometry growth retries. Managed
-            // /tmp shares the task allowance and cannot finance journal writes.
+        let growing = configured && allowance > filesystem;
+        if let Some(mounted) = &mounted
+            && !growing
+        {
+            // Reassert the current quota, including the managed /tmp share.
+            // Increases go through the owned resize below and can be retried.
             mounted.volume.limit_backing(allowance)?;
         }
-        if let Some(notice) = notice {
-            let directory = self.data.join("runs").join(run).join("chat-input");
-            crate::nodes::workspace::publish_native_notice(
-                &directory,
-                &serde_json::to_vec(&notice)?,
-            )
-            .await?;
-            let event = json!({
-                "type": "runtime.disk_notice", "text": notice["text"],
-                "capacity": { "capturedAt": crate::config::now(), "workspaceBytes": workspace, "temporaryBytes": temporary,
-                    "allowanceBytes": allowance, "filesystemBytes": filesystem },
-            });
-            self.append(
-                id,
-                false,
-                format!("{event}\n").as_bytes(),
-                LogPurpose::Execution,
-            )
-            .await?;
-        }
-        if negotiated
-            && allowance > filesystem
-            && let Some(mounted) = mounted
-        {
+        if growing && let Some(mounted) = mounted {
             let attempt = id.to_owned();
             // The lifecycle lock pins the mount through the metadata commit and
             // resize, while supervision remains responsive to lease/cancellation.
@@ -67,7 +294,91 @@ impl Controller {
                 }
             });
         }
+        if let Some(message) = recovery {
+            // The provider may already have sealed its output range.
+            tracing::info!(attempt = id, run, %message, "Native disk recovery");
+        }
+        self.send_recovery_notice(id, run).await;
+        if let Some(notice) = notice {
+            let directory = self.data.join("runs").join(run).join("chat-input");
+            if let Err(error) = crate::nodes::workspace::publish_native_notice(
+                &directory,
+                &serde_json::to_vec(&notice)?,
+            )
+            .await
+            {
+                tracing::debug!(
+                    attempt = id,
+                    status = error.status,
+                    "Native capacity advice could not be delivered"
+                );
+            }
+            let event = json!({
+                "type": "runtime.disk_notice", "text": notice["text"],
+                "capacity": {
+                    "capturedAt": crate::config::now(), "workspaceBytes": workspace,
+                    "temporaryBytes": temporary, "allowanceBytes": allowance,
+                    "filesystemBytes": filesystem,
+                },
+            });
+            if let Err(error) = self
+                .append(
+                    id,
+                    false,
+                    format!("{event}\n").as_bytes(),
+                    LogPurpose::CapacityNotice,
+                )
+                .await
+            {
+                tracing::debug!(
+                    attempt = id,
+                    status = error.status,
+                    "Native capacity advice could not be recorded"
+                );
+            }
+        }
         Ok(allowance)
+    }
+
+    async fn send_recovery_notice(&self, id: &str, run: &str) {
+        let Ok(permit) = RECOVERY_NOTICES.try_acquire() else {
+            return;
+        };
+        let Some(notice) = self.capacity.lock().await.claim_recovery_notice(id) else {
+            return;
+        };
+        let capacity = self.capacity.clone();
+        let directory = self.data.join("runs").join(run).join("chat-input");
+        let attempt = id.to_owned();
+        tokio::spawn(async move {
+            let payload = notice.to_string();
+            let owner = attempt.clone();
+            let result = async {
+                super::super::cleanup::spawn(async move {
+                    let _permit = permit;
+                    crate::nodes::workspace::publish_disk_recovery(
+                        &directory,
+                        &owner,
+                        payload.as_bytes(),
+                    )
+                    .await
+                })?
+                .await
+                .map_err(Error::internal)?
+            }
+            .await;
+            capacity
+                .lock()
+                .await
+                .finish_recovery_notice(&attempt, &notice, result.is_ok());
+            if let Err(error) = result {
+                tracing::debug!(
+                    attempt,
+                    status = error.status,
+                    "Native disk recovery notice publication delayed"
+                );
+            }
+        });
     }
 
     pub(super) fn disk_budget(&self, plan: &Value) -> u64 {
@@ -93,18 +404,12 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
-        let enable_active_only =
-            reply["protocol"] == 1 && reply["nativePoolActiveAllowancesOnly"] == true;
         {
             let mut current = self.capacity.lock().await;
             let mut proposed = current.clone();
             proposed.apply(reply, limit);
             let active_only = disk::active_allowances_only(&self.state);
-            let reconcile = if active_only {
-                proposed.promised_bytes() > current.promised_bytes()
-            } else {
-                enable_active_only
-            };
+            let reconcile = !active_only || proposed.promised_bytes() > current.promised_bytes();
             if !reconcile {
                 current.apply(reply, limit);
                 return Ok(());
@@ -129,9 +434,8 @@ impl Controller {
             }
             Err(error) => return Err(error),
         };
-        if enable_active_only {
-            disk::use_active_allowances(&self.state).await?;
-        }
+        // Persist the runtime's reconciliation under the same gate as admission.
+        disk::use_active_allowances(&self.state).await?;
         let limit = self.disk_limit().await?;
         let current = Arc::new(self.capacity.lock().await.clone());
         let mut proposed = (*current).clone();
@@ -174,41 +478,71 @@ impl Controller {
                 disk::committed_usage(&data, &state, Some(&capacity))?
             };
             let pending_pool = usage.uncovered_pool_preparations;
-            let raw_headroom = disk::physical_headroom_after_preparations(
+            let free = disk::physical_headroom_after_preparations(
                 &state,
                 &filesystem,
                 &storage::policy::Policy::default(),
-                pending_pool,
+                0,
             )?
             .saturating_sub(disk::METADATA_RESERVE);
+            let raw_headroom = i128::from(free) - i128::from(pending_pool);
             let charged = usage.used_with_uncovered_preparations();
             let basis = usage.dedicated_pool.and_then(|pool_used| {
                 let owners = capacity
                     .attempts
                     .iter()
                     .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                super::super::quota::exclusive_usage_with_storage(&state, owners, pool_used)
-                    .ok()
-                    .flatten()
-                    .map(|basis| (basis, charged.saturating_sub(pool_used)))
+                super::super::quota::exclusive_usage_with_storage(
+                    &state,
+                    owners,
+                    pool_used,
+                    |_, _| {},
+                )
+                .ok()
+                .flatten()
+                .map(|basis| (basis, charged.saturating_sub(pool_used)))
             });
             let promised = capacity.promised_bytes();
-            let partitioned = basis.is_some();
-            let (logical, physical) = if let Some((basis, outside)) = basis {
-                let work = basis.unowned_pool_bytes.saturating_add(promised);
-                (
-                    limit.saturating_sub(work.saturating_add(outside)),
-                    raw_headroom.min(
-                        basis
-                            .usable_pool_bytes
-                            .saturating_sub(work.saturating_add(pending_pool)),
-                    ),
-                )
-            } else {
-                (
-                    limit.saturating_sub(charged.saturating_add(promised)),
-                    raw_headroom.saturating_sub(promised),
-                )
+            let reflink = basis.is_some()
+                && std::fs::File::open(&filesystem)
+                    .ok()
+                    .and_then(|pool| super::super::quota::reflink(&pool).ok())
+                    .unwrap_or(true);
+            let partitioned = basis.is_some() && !reflink;
+            let (logical, physical) = match basis {
+                Some((mut basis, outside)) if reflink => {
+                    // Both observations exclude pending preparations. Charging those
+                    // before bounding the credit would let staging back a live grant.
+                    basis.outside_pool_bytes = outside;
+                    let backed = match &start {
+                        Some(start) => basis.start_backing(
+                            charged,
+                            free,
+                            promised.saturating_add(start.granted),
+                        ),
+                        None => basis.backed_bytes(charged, free),
+                    };
+                    let remaining = promised.saturating_sub(backed);
+                    (
+                        i128::from(limit) - i128::from(charged) - i128::from(remaining),
+                        raw_headroom - i128::from(remaining),
+                    )
+                }
+                Some((basis, outside)) => {
+                    let work = basis.unowned_pool_bytes.saturating_add(promised);
+                    (
+                        i128::from(limit) - i128::from(work) - i128::from(outside),
+                        raw_headroom.min(
+                            i128::from(basis.usable_pool_bytes)
+                                - i128::from(work)
+                                - i128::from(pending_pool),
+                        ),
+                    )
+                }
+                None => (
+                    i128::from(limit) - i128::from(charged) - i128::from(promised),
+                    raw_headroom - i128::from(promised),
+                ),
             };
             let mut headroom = AllowanceHeadroom {
                 logical,
@@ -253,16 +587,14 @@ impl Controller {
             )
             .await?;
         let additional = granted.saturating_sub(headroom.reuse).max(incoming);
-        if additional > headroom.logical {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
-            ));
-        }
-        if additional > headroom.physical {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
+        if !headroom.fits(additional) {
+            let deficit = |available: i128| {
+                let missing = (i128::from(additional) - available).max(0);
+                u64::try_from(missing).unwrap_or(u64::MAX)
+            };
+            return Err(crate::nodes::disk_capacity::preparation_refusal(
+                deficit(headroom.logical),
+                deficit(headroom.physical),
             ));
         }
         Ok(())
@@ -305,13 +637,13 @@ impl Controller {
                 headroom.pending_pool,
             )?
             .saturating_sub(disk::METADATA_RESERVE)
-            .min(headroom.physical)
+            .min(headroom.physical.max(0) as u64)
         } else {
             disk::physical_headroom(&self.state, filesystem, policy, None)?
                 .saturating_sub(disk::METADATA_RESERVE)
         };
         Ok((
-            headroom.logical.saturating_sub(disk::METADATA_RESERVE),
+            (headroom.logical.max(0) as u64).saturating_sub(disk::METADATA_RESERVE),
             physical,
             headroom.used,
         ))
@@ -336,20 +668,20 @@ impl Controller {
     ) -> Result<PreparationSpace> {
         let run = text(plan, "runId");
         let root = workspace::directory(&self.state, run)?;
-        let has_journal = block::exists(&self.state, run).await?;
-        let current = if has_journal {
-            0
+        let workload = workspace::workload(&self.state, run)?;
+        let retained = directory::exists(&self.state, run).await?;
+        let current = if retained {
+            super::super::quota::usage(&workload)?
         } else {
-            disk::bytes_if_present(&root.join("data")).await?
+            disk::bytes_if_present(&workload.join("data")).await?
         };
-        let assigned_base = has_journal && root.join("file-owner.json").exists();
         let mut base_key = None;
         let mut spare_key = None;
         let mut project_bytes = None;
-        let seed = if assigned_base {
-            0
-        } else if !root.join("initialized").exists()
-            && !root.join("data/.cairn-seed-complete").exists()
+        let prepared_base = retained && root.join("file-owner.json").exists();
+        let seed = if !prepared_base
+            && !root.join("initialized").exists()
+            && !workload.join("data/.cairn-seed-complete").exists()
         {
             let source = Plan::new(plan.clone())
                 .imports()
@@ -365,9 +697,9 @@ impl Controller {
                 let size = plan["resources"]["diskMiB"]
                     .as_u64()
                     .ok_or_else(|| Error::bad("Missing native disk size."))?;
-                if let Some(base) = self.bases().lookup(&descriptors, size).await? {
+                if !retained && let Some(base) = self.bases().lookup(&descriptors, size).await? {
                     base_key = Some(base.key.clone());
-                    if !has_journal && self.bases().claimable_spare(run, &base.key)? {
+                    if self.bases().claimable_spare(run, &base.key)? {
                         spare_key = Some(base.key);
                         0
                     } else {
@@ -417,21 +749,23 @@ impl Controller {
         let mut usage = load_usage().await?;
         let growth = disk::available(limit, usage.used_with_uncovered_preparations());
         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-        let headroom = |usage: disk::Usage| {
+        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
+        let shortfall = |usage: disk::Usage| {
             let (state, policy) = (self.state.clone(), policy.clone());
             let pending = active.as_ref().map(|_| usage.uncovered_pool_preparations);
             async move {
                 let sample = tokio::task::spawn_blocking(move || {
                     let pool = workspace::data_root(&state);
                     if !pool.try_exists()? {
-                        return Ok(u64::MAX);
+                        return Ok::<_, Error>(0);
                     }
-                    if let Some(pending) = pending {
-                        return disk::physical_headroom_after_preparations(
-                            &state, &pool, &policy, pending,
-                        );
-                    }
-                    disk::data_pool_headroom(&state, &policy, None)
+                    let peers = match pending {
+                        Some(bytes) => bytes,
+                        None => disk::physical_preparations(&state, &pool, None)?,
+                    };
+                    let (free, deficit, _) =
+                        disk::physical_headroom_and_deficit(&state, &pool, &policy, peers)?;
+                    Ok(physical_need.saturating_add(deficit).saturating_sub(free))
                 });
                 tokio::time::timeout(Duration::from_secs(5), sample)
                     .await
@@ -441,32 +775,26 @@ impl Controller {
                     .map_err(Error::internal)?
             }
         };
-        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
-        let mut physical = headroom(usage).await?;
-        if (incoming > growth || physical_need > physical)
+        let mut missing = shortfall(usage).await?;
+        if (incoming > growth || missing > 0)
             && super::super::spares::discard_unclaimed(&self.state, spare_key.as_deref()).await?
         {
             usage = load_usage().await?;
-            physical = headroom(usage).await?;
+            missing = shortfall(usage).await?;
         }
-        if physical_need > physical {
+        if missing > 0 {
             // Cache allocation can be shared with retained reflink clones.
             // Recheck actual free space before relying on an eviction's credit.
             let bases = self.bases();
             loop {
-                let credited = bases
-                    .trim(u64::MAX, physical_need - physical, base_key.as_deref())
-                    .await?;
-                physical = headroom(usage).await?;
-                if physical >= physical_need || credited == 0 {
+                let credited = bases.trim(u64::MAX, missing, base_key.as_deref()).await?;
+                missing = shortfall(usage).await?;
+                if missing == 0 || credited == 0 {
                     break;
                 }
             }
-            if physical < physical_need {
-                return Err(Error::new(
-                    507,
-                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
-                ));
+            if missing > 0 {
+                return Err(crate::nodes::disk_capacity::preparation_refusal(0, missing));
             }
             usage = load_usage().await?;
         }
@@ -482,9 +810,13 @@ impl Controller {
         if incoming > disk::available(limit, usage.used_with_uncovered_preparations())
             || usage.used_with_uncovered_preparations() > limit
         {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
+            let required = usage
+                .used_with_uncovered_preparations()
+                .saturating_add(incoming)
+                .saturating_add(disk::METADATA_RESERVE);
+            return Err(crate::nodes::disk_capacity::preparation_refusal(
+                required.saturating_sub(limit),
+                0,
             ));
         }
         if let Some(active) = active {
@@ -591,7 +923,7 @@ impl Controller {
             "Wrong native artifact scope.",
             move |controller, run, stop, admitted| async move {
                 let plan = controller.plan(&attempt).await?;
-                let view = block::view(&controller.state, &run).await?;
+                let view = directory::view(&controller.state, &run)?;
                 let path = Path::new(text(&value, "path"));
                 let project_root = Path::new(text(&plan, "projectRoot"));
                 let (source, allowed) = if let Ok(relative) = path.strip_prefix(project_root) {
@@ -604,7 +936,7 @@ impl Controller {
                 ) {
                     (view.output.join(relative), view.output.clone())
                 } else if let Ok(relative) = path.strip_prefix("/tmp") {
-                    let temporary = block::temporary(&controller.state, &run).await?;
+                    let temporary = directory::temporary(&controller.state, &run)?;
                     (temporary.join(relative), temporary)
                 } else {
                     return Err(Error::forbidden(
@@ -672,15 +1004,15 @@ impl Controller {
                     if tokio::fs::canonicalize(&source).await? != source {
                         return Err(Error::bad("Native project seed changed location."));
                     }
-                    let view = block::view(&controller.state, &run).await?;
+                    let view = directory::view(&controller.state, &run)?;
                     let target = view.workspace.join(&project);
                     if !target.exists() {
-                        let data = view.filesystem_of(&view.workspace)?;
+                        let data = &view.data;
                         // Stage on the mounted filesystem so installation is an atomic
                         // rename, and do not walk all lazy files to estimate free space.
                         let staged = tempfile::tempdir_in(data)?;
                         let received = staged.path().join("project");
-                        let remaining = block::free_bytes(data)?;
+                        let remaining = directory::free_bytes(data)?;
                         let pool = workspace::data_root(&controller.state);
                         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
                         let (reservation, budget) = controller
@@ -754,6 +1086,21 @@ impl Controller {
         };
 
         uuid(id)?;
+        // A request already in the control channel can still be waiting for
+        // exec, including in a frozen cgroup. Revoke its startup permission first.
+        if self.revoke_native_startup(id).await.is_err()
+            && let Some(attempt) = self.active.lock().await.get(id)
+        {
+            attempt.stop.cancel();
+        }
+        let control = self.environments.lock().await.get(id).cloned();
+        let mut sealed_unstarted = if let Some(control) = &control {
+            // A retained request can still be refreshing files or proving quota.
+            // Close admission immediately, independently of storage writes.
+            control.seal_native_admission(turn).await
+        } else {
+            false
+        };
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
         let written = tokio::time::timeout(
@@ -769,6 +1116,12 @@ impl Controller {
                 "Could not persist the native stop marker.",
             ));
         }
+        // Cover publication while the environment directory was still registering.
+        if self.revoke_native_startup(id).await.is_err()
+            && let Some(attempt) = self.active.lock().await.get(id)
+        {
+            attempt.stop.cancel();
+        }
         // A dropped request may interrupt the drain, but must still stop the
         // owned unit through its existing attempt cancellation token.
         let (_stop_on_drop, unregistered) = {
@@ -776,14 +1129,36 @@ impl Controller {
             let stop = active
                 .get(id)
                 .map(|attempt| attempt.stop.clone().drop_guard());
-            let unregistered = stop.is_none()
-                && ["run", "active", "exit", "log"]
-                    .into_iter()
-                    .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)));
+            let unregistered = stop.is_none() && self.was_never_registered(id);
             (stop, unregistered)
         };
-        if !self.stop.is_cancelled() {
+        // Registration publishes the control while holding the active lock.
+        // With the stop marker written and that lock observed, the second read
+        // also seals a control that was still registering at the first read.
+        let control = if control.is_none() {
             let control = self.environments.lock().await.get(id).cloned();
+            if let Some(control) = &control {
+                sealed_unstarted = control.seal_native_admission(turn).await;
+            }
+            control
+        } else {
+            control
+        };
+        if let Some(turn) = turn {
+            // A startup returning a canonical capacity refusal owns this
+            // lock until it has sealed and published the stronger evidence.
+            let start = if control.is_none() && unregistered {
+                tokio::time::timeout(Duration::from_secs(1), self.starting.lock(id))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if sealed_unstarted || (start.is_some() && self.was_never_registered(id)) {
+                let _ = self.record_native_no_start(id, turn).await;
+            }
+        }
+        if !self.stop.is_cancelled() {
             let path = self.file(id, UNSTARTED_TURN_FILE);
             if let Some(control) = control {
                 control
@@ -845,11 +1220,18 @@ impl Controller {
         if preparing {
             self.abort_disk(id).await?;
         }
-        if let Err(error) = systemd::stop(id).await {
-            self.abort_disk(id).await?;
-            return Err(error);
+        let refused_before_start = self.was_never_registered(id)
+            && self
+                .native_start_refusal_owner(id)
+                .await
+                .is_ok_and(|owner| owner.is_some());
+        if !refused_before_start {
+            if let Err(error) = systemd::stop(id).await {
+                self.abort_disk(id).await?;
+                return Err(error);
+            }
+            self.wait_stopped(id).await?;
         }
-        self.wait_stopped(id).await?;
         if let Err(error) = super::super::bases::release_attempt(&self.data, id).await {
             tracing::debug!(
                 status = error.status,
@@ -903,6 +1285,9 @@ impl Controller {
                     };
                     return Some((result, (controller, id, true)));
                 }
+                if released && let Some(receipt) = controller.native_start_refusal(&id).await {
+                    return Some((Ok(Bytes::from(receipt.to_string())), (controller, id, true)));
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let stopped = controller.stop.is_cancelled();
                 Some((Ok(Bytes::from_static(b" ")), (controller, id, stopped)))
@@ -924,8 +1309,9 @@ struct StartupCommitment {
 }
 
 struct AllowanceHeadroom {
-    logical: u64,
-    physical: u64,
+    // Keep deficits below zero until the incoming demand has been included.
+    logical: i128,
+    physical: i128,
     used: u64,
     reuse: u64,
     work_device: u64,
@@ -934,7 +1320,7 @@ struct AllowanceHeadroom {
 
 impl AllowanceHeadroom {
     fn fits(&self, additional: u64) -> bool {
-        additional <= self.logical.min(self.physical)
+        i128::from(additional) <= self.logical.min(self.physical)
     }
 }
 

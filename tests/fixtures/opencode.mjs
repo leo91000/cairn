@@ -345,6 +345,12 @@ async function main() {
     }
 
     if (request.method === 'GET' && url.pathname === '/event') {
+      if (config.fixtureHoldSubscription) {
+        await writeFile(path.join(root, 'subscribing'), 'waiting')
+        while (!(await readFile(path.join(root, 'release-subscription')).catch(() => null)))
+          await new Promise(resolve => setTimeout(resolve, 10))
+      }
+
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
       response.write('data: {"type":"server.connected","properties":{}}\n\n')
       streams.add(response)
@@ -408,7 +414,36 @@ async function main() {
       return
     }
 
+    if (route[2] === '/abort' && config.fixtureAbortError) {
+      const error = { name: config.fixtureAbortError, data: { message: 'Interrupted' } }
+      const info = {
+        id: id('msg'),
+        sessionID: session.id,
+        parentID: session.messages.at(-1).info.id,
+        role: 'assistant',
+        error,
+        time: { created: Date.now(), completed: Date.now() },
+      }
+      session.messages.push({ info, parts: [] })
+      await persist()
+      if (config.fixtureAbortBeforeEvents) {
+        // Withhold the event stream until after the adapter has to decide.
+        // The committed message history is already visible over HTTP.
+        json(200, true)
+        return
+      }
+
+      emit('session.error', { sessionID: session.id, error })
+      emit('message.updated', { info })
+      emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      json(200, true)
+      return
+    }
+
     if (route[2] === '/prompt_async') {
+      if (config.fixtureHoldSubscription)
+        await writeFile(path.join(root, 'prompt-after-stop'), 'sent')
       response.writeHead(204)
       response.end()
       const fail = () => emit('session.error', { sessionID: session.id, error: { name: 'FixtureError' } })

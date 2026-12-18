@@ -1050,6 +1050,37 @@ async fn native_questions_are_denied_with_the_common_tool_instructions() {
 }
 
 #[tokio::test]
+async fn planned_native_pause_drains_a_buffered_claude_result() {
+    let root = TempDir::new().unwrap();
+    let config = setup(&root);
+    let mut input = plan(&root, "fixture:queued-result");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    // Backpressure keeps the adapter behind its terminal frame until Stop.
+    let (tx, mut rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move { claude_process::run(&config, input, tx, stop).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.path().join("queued-result").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let mut completed = false;
+    while let Some(event) = rx.recv().await {
+        completed |= event["type"] == "turn.completed";
+    }
+    task.await.unwrap().unwrap();
+    assert!(completed);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Already finished"
+    );
+}
+
+#[tokio::test]
 async fn cancellation_and_provider_errors_do_not_complete_the_turn() {
     for prompt in ["fixture:hang", "fixture:fail", "fixture:background"] {
         let root = TempDir::new().unwrap();
@@ -2146,17 +2177,24 @@ async fn restored_background_results_cannot_complete_an_undelivered_prompt() {
     );
 }
 
-/// Runs one turn within eight seconds and checks that it completed exactly once.
+/// Drains one turn while the adapter flushes its receipt and closes the child.
 async fn run_events(c: &Config, p: Value) -> Vec<Value> {
-    let (tx, rx) = mpsc::channel(128);
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        claude_process::run(c, p, tx, CancellationToken::new()),
-    )
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut events = Vec::new();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        let collect = async {
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+        };
+        tokio::join!(
+            claude_process::run(c, p, tx, CancellationToken::new()),
+            collect
+        )
+    })
     .await
-    .unwrap()
-    .unwrap();
-    let events = drain(rx).await;
+    .unwrap_or_else(|_| panic!("Claude fixture did not finish: {events:?}"));
+    result.unwrap();
     assert_eq!(
         events
             .iter()
@@ -2192,6 +2230,128 @@ async fn stopped_background_tasks_do_not_wait_for_a_notification_that_never_arri
 }
 
 #[tokio::test]
+async fn stopped_children_release_only_their_own_unprojected_tools() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:subagent-unprojected-tools")).await;
+    let activity: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "chat.unprojected_tools")
+        .map(|(index, event)| (index, event["active"].as_bool().unwrap()))
+        .collect();
+    let closed: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "item.updated"
+                && event["item"]["type"] == "subagent"
+                && event["item"]["status"] == "stopped"
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|(_, active)| *active)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert_eq!(closed.len(), 2);
+    assert!(activity[0].0 < closed[0] && closed[1] < activity[1].0);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["item"]["activity"] == "Late nested progress")
+    );
+}
+
+#[tokio::test]
+async fn replayed_completed_replies_keep_the_original_item_identity() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:replayed-reply")).await;
+    let replies: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["text"] == "Repeated reply block"
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["item"]["id"], "replayed-provider-message-0");
+    let distinct: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["text"] == "Identical but distinct"
+        })
+        .map(|event| text(&event["item"], "id"))
+        .collect();
+    assert_eq!(distinct, ["two-provider-blocks-0", "two-provider-blocks-1"]);
+    let identified: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed"
+                && event["item"]["text"] == "Separate identified blocks"
+        })
+        .map(|event| text(&event["item"], "id"))
+        .collect();
+    assert_eq!(
+        identified,
+        ["separate-provider-blocks-0", "separate-provider-blocks-1"]
+    );
+    let partial: Vec<_> = events
+        .iter()
+        .filter(|event| event["item"]["id"] == "replayed-partial-message-0")
+        .map(|event| (text(event, "type"), text(&event["item"], "text")))
+        .collect();
+    assert_eq!(
+        partial,
+        [
+            ("item.started", ""),
+            ("item.updated", "Partial reply"),
+            ("item.updated", "Partial reply continues"),
+        ]
+    );
+    let active: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "chat.unprojected_tools")
+        .map(|event| event["active"].as_bool().unwrap())
+        .collect();
+    assert_eq!(active, [true, false]);
+    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
+}
+
+#[tokio::test]
+async fn a_foreground_childs_terminal_notification_does_not_finish_the_call() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:foreground-child-tool-result")).await;
+    let opened = events
+        .iter()
+        .position(|event| event["type"] == "chat.unprojected_tools" && event["active"] == true)
+        .unwrap();
+    let child_stopped = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.updated"
+                && event["item"]["id"] == "foreground-child"
+                && event["item"]["status"] == "stopped"
+        })
+        .unwrap();
+    let result = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.completed" && event["item"]["id"] == "foreground-child"
+        })
+        .unwrap();
+    let settled = events
+        .iter()
+        .position(|event| event["type"] == "chat.unprojected_tools" && event["active"] == false)
+        .unwrap();
+    assert!(opened < child_stopped && child_stopped < result && result < settled);
+}
+
+#[tokio::test]
 async fn failed_stops_and_unrelated_results_still_wait_for_background_followups() {
     for prompt in [
         "fixture:stopped-background failed-stop",
@@ -2212,6 +2372,9 @@ async fn background_work_and_its_followup_finish_before_the_run_completes() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
     let events = run_events(&c, plan(&root, "fixture:background")).await;
+    let task_signal = position(&events, "chat.background_tasks");
+    assert_eq!(events[task_signal]["active"], true);
+    assert!(task_signal < position(&events, "turn.waiting"));
     let waits: Vec<_> = events
         .iter()
         .filter(|e| e["type"] == "turn.waiting")
@@ -2816,7 +2979,7 @@ async fn usage_is_sanitized_cached_and_preserved_on_failure_without_changing_con
     s.accounts.refresh(&s, &id).await.unwrap();
     let running = view(&s, &id).await;
     assert!(running["usage"]["error"].is_null());
-    assert_eq!(running["activeRunIds"], json!([FIRST_RUN]));
+    assert_eq!(running["activeChatIds"], json!([FIRST_RUN]));
     assert_eq!(requests(), 3);
     s.accounts.release(&s, &lease).await.unwrap();
 
@@ -3079,7 +3242,7 @@ async fn parallel_runs_are_validated_and_lowering_them_keeps_current_runs() {
     .unwrap();
     assert_eq!(updated["maxConcurrentRuns"], 1);
     assert_eq!(updated["status"], "full");
-    assert_eq!(updated["activeRunIds"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["activeChatIds"].as_array().unwrap().len(), 2);
     assert!(
         acquire(&s, "33333333-3333-4333-8333-333333333333", "")
             .await
@@ -3250,10 +3413,12 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
         .0
         .unwrap();
     std::fs::write(c.home.join(".claude/fixture-context-unanswered"), "").unwrap();
-    let p = compaction_plan(&root);
+    let mut p = compaction_plan(&root);
+    p["backend"] = "native".into();
     let (tx, mut rx) = mpsc::channel(64);
-    let task =
-        tokio::spawn(async move { claude_process::run(&c, p, tx, CancellationToken::new()).await });
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { claude_process::run(&c, p, tx, stop).await });
     let mut closed = false;
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -3269,6 +3434,9 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
                         .await
                         .is_err()
                 );
+                // A restart while only this optional report is missing
+                // must finish the successful turn without another request.
+                cancel.cancel();
             }
             if event["type"] == "turn.completed" {
                 assert!(closed);

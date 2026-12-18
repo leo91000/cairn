@@ -175,16 +175,20 @@ impl AccountUsage {
         if (!before.allowed && after.allowed) || (!before.uses_balance() && after.uses_balance()) {
             return true;
         }
-        // A decrease proves quota recovery only when every limiting window has
-        // capacity. The provider's paid balance is not measured by these windows.
+        // A refill may lift a spending block without changing the percentage.
+        // Every limiting window must have capacity, even with a paid balance.
         let window_capacity = !after.windows(model).any(|window| window.reached)
             && after.remaining(model).is_some_and(|left| left > 0.);
         window_capacity
             && after.windows(model).any(|current| {
                 before.windows(model).any(|old| {
-                old.id == current.id
-                    && matches!((old.used(), current.used()), (Some(old), Some(now)) if now < old)
-            })
+                    let unblocked = old.reached
+                        && !current.reached
+                        && current.left().is_some_and(|left| left > 0.);
+                    let decreased =
+                        matches!((old.used(), current.used()), (Some(old), Some(now)) if now < old);
+                    old.id == current.id && (unblocked || decreased)
+                })
             })
     }
 }

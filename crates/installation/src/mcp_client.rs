@@ -481,13 +481,21 @@ impl Client {
         } else {
             json!({})
         };
+
+        // Forwarded handshake metadata describes the caller's session with Cairn,
+        // not this upstream session; a legacy server rejects a mismatched version.
+        let handshake = modern_meta();
+        if let Some(meta) = params.get_mut("_meta").and_then(Value::as_object_mut) {
+            meta.retain(|key, _| !handshake.contains_key(key));
+        }
+
         if self.is_modern() {
             let meta = &mut params["_meta"];
             if !meta.is_object() {
                 *meta = json!({});
             }
             if let Some(meta) = meta.as_object_mut() {
-                meta.extend(modern_meta());
+                meta.extend(handshake);
             }
         }
         params
@@ -869,21 +877,11 @@ mod tests {
         let home = root.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let service = Service::new(Config {
-            data_dir: root.path().join("data"),
             home,
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
             codex_bin: "codex".into(),
             claude_bin: "claude".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..Config::for_test(root.path())
         })
         .await
         .unwrap();

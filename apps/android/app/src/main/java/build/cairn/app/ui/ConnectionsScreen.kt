@@ -25,7 +25,7 @@ import kotlinx.serialization.json.add
 
 /** The accounts coding agents run on, grouped by coding agent. */
 @Composable
-fun ConnectionsScreen(vm: CairnViewModel, state: Workspace, openRun: (String) -> Unit = {}) {
+fun ConnectionsScreen(vm: CairnViewModel, state: Workspace, openChat: (String) -> Unit = {}) {
     var view by remember { mutableStateOf<AccountsView?>(null) }
     var opened by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf<String?>(null) }
@@ -157,7 +157,7 @@ fun ConnectionsScreen(vm: CairnViewModel, state: Workspace, openRun: (String) ->
                 vm,
                 state,
                 account,
-                openRun,
+                openChat,
                 reconnect = {
                     opened = null
                     if (replacesKey(account)) {

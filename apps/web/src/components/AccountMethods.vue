@@ -137,7 +137,7 @@ async function enableEmail() {
 </script>
 
 <template>
-  <section aria-label="Sign-in methods" :aria-busy="busy">
+  <section class="min-w-0" aria-label="Sign-in methods" :aria-busy="busy">
     <AccountSecurity
       v-if="confirmingIdentity"
       :email="email"
@@ -153,7 +153,7 @@ async function enableEmail() {
       <component :is="embedded ? 'h2' : 'h1'" class="font-heading text-2xl mb-4">
         Sign-in methods
       </component>
-      <p class="text-muted mb-4">
+      <p class="text-muted mb-4 wrap-anywhere">
         {{ email }} · Keep at least one sign-in method.
       </p>
       <UiAlert v-if="error || externalError">

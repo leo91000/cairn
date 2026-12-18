@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::Fixture;
 use reqwest::StatusCode;
 use serde_json::json;
@@ -25,9 +27,8 @@ async fn rotating_ipv6_addresses_in_one_prefix_cannot_bypass_client_registration
                 "client_name": "Prefix quota",
                 "redirect_uris": ["https://client.example/callback"],
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             if attempt < 10 {
@@ -43,9 +44,8 @@ async fn rotating_ipv6_addresses_in_one_prefix_cannot_bypass_client_registration
         .post(format!("{}/oauth/register", app.url))
         .header("x-forwarded-for", "2001:db8:1234:5679::1")
         .json(&json!({ "redirect_uris": ["https://other.example/callback"] }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     app.close().await;
 }
@@ -104,9 +104,8 @@ async fn beacon_login_claim_and_token_quotas_share_each_ipv6_prefix() {
             } else {
                 request.json(&body)
             }
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
             assert_eq!(
                 response.status(),
                 if attempt < maximum {
@@ -148,9 +147,8 @@ async fn ipv4_mapped_addresses_and_untrusted_headers_cannot_select_fresh_buckets
                 .post(format!("{}/oauth/register", app.url))
                 .header("x-forwarded-for", forwarded)
                 .json(&json!({ "redirect_uris": ["https://client.example/callback"] }))
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             assert_eq!(
                 response.status(),
                 if attempt < 10 {
@@ -167,9 +165,8 @@ async fn ipv4_mapped_addresses_and_untrusted_headers_cannot_select_fresh_buckets
                 .post(format!("{}/oauth/register", app.url))
                 .header("x-forwarded-for", "192.0.2.2")
                 .json(&json!({ "redirect_uris": ["https://other.example/callback"] }))
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             assert_eq!(response.status(), StatusCode::CREATED);
         }
 

@@ -62,7 +62,6 @@ fn select(
         || node["accepting"] != true
         || node["nativeEnabled"] != true
         || node["executionReady"] != true
-        || node["diskGrowthProtocol"] != 1
         || node["runtimeId"] != nodes::component_runtime()
         || node["pressure"].is_string()
         || node["maintenance"].is_string()
@@ -81,7 +80,7 @@ fn select(
     };
     let slots = nodes::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
     let limit_mib = node["limits"]["diskMiB"].as_u64().unwrap_or(0);
-    let allowance_mib = native_default_disk_mib(limit_mib, 0);
+    let allowance_mib = native_default_disk_mib(limit_mib);
     if allowance_mib == 0 {
         return Ok(None);
     }
@@ -211,10 +210,7 @@ fn select(
             }
         } else if (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
             && related.iter().any(|attempt| {
-                attempt.node_id == id
-                    && attempt.released
-                    && attempt.role == super::AttemptRole::Execution
-                    && attempt.disk_materialized
+                attempt.node_id == id && attempt.released && attempt.disk_materialized
             })
         {
             let estimate = pressure.measurement_estimates.get(run).filter(matching);
@@ -341,10 +337,10 @@ mod tests {
                     "id": node_id, "accepting": true, "lastSeen": at, "nativeEnabled": true,
                     "nativeAccounts": [account],
                 "executionReady": true, "runtimeId": nodes::component_runtime(),
-                    "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+                    "capabilities": { "backend": "native" },
                     "nativeModeObserved": { "mode": "protected", "status": "applied" },
                 "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 200 * 1024 },
-                "slots": 4, "diskGrowthProtocol": 1,
+                "slots": 4,
             });
             db.put_node_fixture(&node)?;
             db.save_conversation_boundary(&json!({
@@ -355,20 +351,19 @@ mod tests {
                 (&busy, &busy_attempt, 2, "waiting"),
             ] {
                 let activity = at - age * crate::conversation_lifecycle::DAY;
+                db.save_conversation_boundary(&json!({
+                    "id": run, "lastActivityAt": activity,
+                }))?;
                 db.add_run_fixture(
                     &json!({
-                        "id": run, "taskId": id(), "trigger": "chat", "status": status,
+                        "chatId": run, "status": status,
                         "createdAt": activity, "finishedAt": activity, "nodeId": node_id,
                     }),
-                    None,
                 )?;
                 db.update_run_placement(run, nodes::run_placement::PlacementChanges {
                     node_id: Some(Some(node_id.clone())),
                     ..Default::default()
                 })?;
-                db.save_conversation_boundary(&json!({
-                    "id": id(), "runId": run, "lastActivityAt": activity,
-                }))?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt_id, "runId": run, "nodeId": node_id, "released": true,
                     "diskMaterialized": true, "createdAt": activity, "releasedAt": activity,
@@ -376,7 +371,7 @@ mod tests {
             }
 
             let report = |free, footprint| json!({
-                "protocol": 1, "capturedAt": at, "usedBytes": 100 * gib,
+                "capturedAt": at, "usedBytes": 100 * gib,
                 "freeBytes": free * gib, "observedFreeBytes": free * gib,
                 "ownedBytes": {}, "retainedBytes": { (&victim): 20 * gib, (&busy): 40 * gib },
                 "stamp": { "bootId": "fixture", "bootMs": 10 },
@@ -401,7 +396,9 @@ mod tests {
                 if wire["reclaimable"][&victim]["bytes"].is_null() {
                     wire["reclaimable"].as_object_mut().unwrap().remove(&victim);
                 }
-                disk_capacity::save_observation(db, node, &mut serde_json::from_value(wire)?)
+                let mut sample: disk_capacity::Observation = serde_json::from_value(wire)?;
+                let stamp = sample.stamp.take().expect("fixture samples are stamped");
+                disk_capacity::save_observation(db, node, &mut sample, &stamp)
             };
             let attempts = db.attempts()?;
             let excluded = HashSet::new();
@@ -426,7 +423,7 @@ mod tests {
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Measure(vec![victim.clone()])));
             disk_capacity::request_headroom_measurement(db, &node_id, std::slice::from_ref(&victim))?;
             assert_eq!(
-                disk_capacity::request_extended_report(db, &node_id)?["reclaimableMeasurementRuns"],
+                disk_capacity::growth_reply_without_grants(db, &node_id)?["reclaimableMeasurementRuns"],
                 json!([victim]),
             );
 
@@ -519,7 +516,7 @@ mod tests {
         }).await.unwrap();
 
         service.cleanup_conversations().await.unwrap();
-        assert!(service.store.run(&victim).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
 
         service
             .store
@@ -532,15 +529,15 @@ mod tests {
             .await
             .unwrap();
         service.cleanup_conversations().await.unwrap();
-        assert!(service.store.run(&victim).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
         assert_eq!(
             service
                 .store
                 .conversation_boundary(&due)
                 .await
                 .unwrap()
-                .unwrap()["environmentState"],
-            "expired",
+                .unwrap()["environmentExpired"],
+            true,
         );
         let next_due = id();
         service
@@ -552,8 +549,8 @@ mod tests {
             .unwrap();
         service.cleanup_conversation_pass(true).await.unwrap();
         assert_eq!(
-            service.store.run(&victim).await.unwrap()["environmentState"],
-            "expired"
+            service.store.run(&victim).await.unwrap()["environmentExpired"],
+            true
         );
         assert!(
             service
@@ -561,11 +558,11 @@ mod tests {
                 .conversation_boundary(&next_due)
                 .await
                 .unwrap()
-                .unwrap()["environmentState"]
-                .is_null(),
+                .unwrap()["environmentExpired"]
+                != true,
             "a reserve claim and routine expiration share the pass limit",
         );
-        assert!(service.store.run(&busy).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&busy).await.unwrap()["environmentExpired"] != true);
         service
             .store
             .read(move |db| {

@@ -1,4 +1,4 @@
-> Format et transport remplacés par [ADR-0088](0088-native-directories-and-direct-vm-images.md). Les règles de rétention, d’autorisation et de changement de node restent applicables.
+> Statut : Format et transport remplacés par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md). La migration du stockage des conversations existantes et sa cause d’expiration, le journal, sa consolidation et sa facturation ont été retirés par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`), et le cache mémoire des nodes par [#914](https://github.com/leo91000/cairn/pull/914) (`f30a23879`). Les règles de rétention, d’autorisation, de changement de node, de placement et de révocation restent applicables.
 
 # Disques de conversation locaux à leur node, sans S3
 

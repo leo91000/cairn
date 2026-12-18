@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::columns;
 
 /// What one action of a triggering did.
 #[derive(Clone, Copy)]
@@ -37,30 +38,32 @@ pub(super) struct Triggering {
     pub(super) created_at: i64,
 }
 
-pub(super) const COLUMNS: &str = "id,rule_id,version,event,status,cursor,pending,in_flight,actions,tool_calls,counted_at,verify,verify_since,created_at";
+const COLUMNS: &str = "id,rule_id,version,event,status,cursor,pending,in_flight,actions,tool_calls,counted_at,verify,verify_since,created_at";
 
-pub(super) fn triggering(row: &rusqlite::Row<'_>) -> rusqlite::Result<Triggering> {
-    let decode = |index: usize, error: serde_json::Error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    };
+fn triggering(row: &rusqlite::Row<'_>) -> rusqlite::Result<Triggering> {
     let event: String = row.get(3)?;
+    let status: String = row.get(4)?;
     let cursor: String = row.get(5)?;
+
+    // v40 used {} for imported history. Never reset a resumable execution.
+    let terminal = matches!(status.as_str(), "completed" | "failed" | "stopped");
+    let cursor = if terminal && cursor == "{}" {
+        Cursor::default()
+    } else {
+        columns::decode(5, &cursor)?
+    };
+
     let pending: Option<String> = row.get(6)?;
     Ok(Triggering {
         id: row.get(0)?,
         rule_id: row.get(1)?,
         version: row.get(2)?,
-        event: serde_json::from_str(&event).map_err(|e| decode(3, e))?,
-        status: row.get(4)?,
-        cursor: serde_json::from_str(&cursor).map_err(|e| decode(5, e))?,
+        event: columns::decode(3, &event)?,
+        status,
+        cursor,
         pending: pending
-            .map(|pending| serde_json::from_str(&pending))
-            .transpose()
-            .map_err(|e| decode(6, e))?,
+            .map(|pending| columns::decode(6, &pending))
+            .transpose()?,
         in_flight: row.get(7)?,
         actions: row.get(8)?,
         tool_calls: row.get(9)?,
@@ -335,5 +338,31 @@ impl Db<'_> {
             .prepare_cached("DELETE FROM hook_rule_quiet_hours WHERE rule_id=? AND hour<?")?
             .execute(params![rule, now() / 3_600_000 - 24 * 7])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_terminal_triggerings_accept_an_empty_cursor() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let read = |status: &str| {
+            connection.query_row(
+                "SELECT 'id','rule',1,'{}',?1,'{}',NULL,0,1,0,NULL,0,NULL,1",
+                [status],
+                triggering,
+            )
+        };
+        for status in ["completed", "stopped", "failed"] {
+            assert_eq!(read(status).unwrap().cursor, Cursor::default());
+        }
+        for status in ["running", "waiting", "retrying"] {
+            assert!(matches!(
+                read(status),
+                Err(rusqlite::Error::FromSqlConversionFailure(5, ..))
+            ));
+        }
     }
 }

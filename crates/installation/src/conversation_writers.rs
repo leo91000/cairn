@@ -50,19 +50,16 @@ CREATE TABLE IF NOT EXISTS conversation_entry_writers(
  digest TEXT NOT NULL CHECK(length(digest)=64),
  writer TEXT NOT NULL CHECK(writer IN ('person','rule','agent','unknown')),
  account_id TEXT,
- rule_id TEXT,
- written_at INTEGER NOT NULL CHECK(written_at BETWEEN 0 AND 9007199254740991)
+ rule_id TEXT
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS conversation_entry_writers_chat ON conversation_entry_writers(chat_id);
 CREATE TABLE IF NOT EXISTS conversation_turn_entries(
- run_id TEXT NOT NULL,
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  message_id TEXT NOT NULL,
  grant_digest TEXT,
  instruction_source TEXT NOT NULL CHECK(json_valid(instruction_source)),
- chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
- PRIMARY KEY(run_id,message_id)
+ PRIMARY KEY(chat_id,message_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS conversation_turn_entries_chat ON conversation_turn_entries(chat_id);
 CREATE TABLE IF NOT EXISTS conversation_skill_sources(
  chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  scope TEXT NOT NULL,
@@ -340,16 +337,6 @@ pub(crate) fn record_message_before_change(db: &Db<'_>, message: &Message) -> Re
     Ok(())
 }
 
-/// Delivery state changes do not update the time of the last content entry.
-pub(crate) fn message_written_after(db: &Db<'_>, message: &Message, at: i64) -> Result<bool> {
-    Ok(db
-        .0
-        .prepare_cached(
-            "SELECT 1 FROM conversation_entry_writers WHERE chat_id=? AND message_id=? AND written_at>?",
-        )?
-        .exists(params![message.chat_id, message.id, at])?)
-}
-
 /// Attests who wrote a message as it is now stored: sent, edited or answered.
 pub(crate) fn record_message(
     db: &Db<'_>,
@@ -362,8 +349,8 @@ pub(crate) fn record_message(
         "Message not found",
     )?;
     let (kind, account, rule) = writer.columns();
-    db.0.prepare_cached("INSERT INTO conversation_entry_writers VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET chat_id=excluded.chat_id,digest=excluded.digest,writer=excluded.writer,account_id=excluded.account_id,rule_id=excluded.rule_id,written_at=excluded.written_at")?
-        .execute(params![message, conversation, entry_digest(&stored)?, kind, account, rule, now()])?;
+    db.0.prepare_cached("INSERT INTO conversation_entry_writers VALUES(?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET chat_id=excluded.chat_id,digest=excluded.digest,writer=excluded.writer,account_id=excluded.account_id,rule_id=excluded.rule_id")?
+        .execute(params![message, conversation, entry_digest(&stored)?, kind, account, rule])?;
     record_entry(db, conversation, writer)
 }
 
@@ -421,8 +408,8 @@ fn record_followed(db: &Db<'_>, run: &str, entry: &str, chat: &str) -> Result<()
         )?;
     }
     db.0.prepare_cached(
-        "INSERT INTO conversation_turn_entries VALUES(?,?,NULL,?,?) ON CONFLICT(run_id,message_id) DO NOTHING",
-    )?.execute(params![run,entry,serde_json::to_string(&frozen)?,chat])?;
+        "INSERT INTO conversation_turn_entries(chat_id,message_id,grant_digest,instruction_source) VALUES(?,?,NULL,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+    )?.execute(params![chat,entry,serde_json::to_string(&frozen)?])?;
     for skill in stored["snapshot"]["skills"]
         .as_array()
         .into_iter()
@@ -461,7 +448,7 @@ pub(crate) async fn record_skill_read(
     s.store
         .transaction(move |db| {
             let run = crate::installation_mcp::authorize_in(db, &bearer)?;
-            let Some(chat) = db.conversation_for_run(text(&run, "id"))? else {
+            let Some(chat) = db.conversation(text(&run, "chatId"))? else {
                 return Ok(());
             };
             let history = skill_writes(db, &scope, &name, &root)?;
@@ -492,7 +479,7 @@ pub(crate) fn bind_launch(
         return Ok(());
     };
     db.0.prepare_cached(
-        "UPDATE conversation_turn_entries SET grant_digest=? WHERE run_id=? AND message_id=? AND grant_digest IS NULL",
+        "UPDATE conversation_turn_entries SET grant_digest=? WHERE chat_id=? AND message_id=? AND grant_digest IS NULL",
     )?
     .execute(params![grant, run, message])?;
     Ok(())
@@ -844,12 +831,18 @@ fn eligible_run(
     grant: &str,
     eligibility: &Eligibility,
 ) -> Result<Eligible> {
-    // Tasks (scheduled, manual or delegated) and missions never qualify.
-    let run_id = text(run, "id");
+    // Delegated conversations never qualify.
+    let chat_id = text(run, "chatId");
+    if db
+        .kv(&crate::delegation::tree::key(chat_id))?
+        .is_some_and(|entry| entry["formerTask"] == true)
+    {
+        return Err(refused("Delegated tasks cannot write rules."));
+    }
     let chat = db
-        .conversation_for_run(run_id)?
-        .filter(|chat| run["trigger"] == "chat" && chat.requested_by.is_none())
-        .ok_or_else(|| refused("This run is not a conversation."))?;
+        .conversation(chat_id)?
+        .filter(|chat| chat.requested_by.is_none())
+        .ok_or_else(|| refused("This execution is not a conversation."))?;
 
     let created = db
         .0
@@ -907,9 +900,9 @@ fn eligible_run(
     let launched_by = run["chatExecution"]["messageId"].as_str().unwrap_or("");
     let bound: Option<Option<String>> =
         db.0.prepare_cached(
-            "SELECT grant_digest FROM conversation_turn_entries WHERE run_id=? AND message_id=?",
+            "SELECT grant_digest FROM conversation_turn_entries WHERE chat_id=? AND message_id=?",
         )?
-        .query_row(params![run_id, launched_by], |row| row.get(0))
+        .query_row(params![chat_id, launched_by], |row| row.get(0))
         .optional()?;
     let launched = bound.flatten().is_some_and(|bound| bound == grant)
         && run["chatExecution"]["operation"].is_null()
@@ -965,8 +958,11 @@ fn instructions_written_by(
         check_instruction_source(db, &source, &body, person, since, true)?;
     }
     let encoded: String = db.0.query_row(
-        "SELECT instruction_source FROM conversation_turn_entries WHERE run_id=? AND message_id=?",
-        params![text(run, "id"), text(&run["chatExecution"], "messageId")],
+        "SELECT instruction_source FROM conversation_turn_entries WHERE chat_id=? AND message_id=?",
+        params![
+            text(run, "chatId"),
+            text(&run["chatExecution"], "messageId")
+        ],
         |row| row.get(0),
     )?;
     let current: FrozenInstructionSet = serde_json::from_str(&encoded)?;
@@ -977,7 +973,7 @@ fn instructions_written_by(
         ));
     }
     let chat = required(
-        db.conversation_for_run(text(run, "id"))?,
+        db.conversation(text(run, "chatId"))?,
         "Conversation not found",
     )?;
     let tainted: bool = db.0.query_row(
@@ -1108,7 +1104,7 @@ fn skills_written_by(
         .cloned()
         .unwrap_or_default();
     let mut skills = skills;
-    if let Some(chat) = db.conversation_for_run(text(run, "id"))? {
+    if let Some(chat) = db.conversation(text(run, "chatId"))? {
         skills.extend(
             db.0.prepare_cached(
                 "SELECT scope,name,path,revision,writer_key FROM conversation_skill_sources WHERE chat_id=?",

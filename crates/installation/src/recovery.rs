@@ -231,7 +231,7 @@ pub(crate) async fn fence_authorized(
     run: &Value,
     authorize: crate::authorization::Authorization,
 ) -> Result<()> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     fence_attempt_authorized(s, run, checkpoint.as_ref(), authorize)
         .await
@@ -286,7 +286,7 @@ async fn fence_attempt_authorized(
     expected: Option<&RunCheckpoint>,
     authorize: crate::authorization::Authorization,
 ) -> Result<FenceDisposition> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     if !same_execution(checkpoint.as_ref(), expected) {
         return Err(Error::conflict(
@@ -344,6 +344,7 @@ async fn fence_attempt_authorized(
     let isolated =
         run["isolated"] == true || checkpoint.as_ref().is_some_and(RunCheckpoint::isolated);
     let mut confirmed_native_flush = false;
+    let _job_receipts;
     if isolated {
         let attempt = expected
             .and_then(RunCheckpoint::runner_id)
@@ -360,19 +361,12 @@ async fn fence_attempt_authorized(
             .map(|outcome| outcome.status)
             .filter(|status| matches!(status, RunStatus::Succeeded | RunStatus::Failed));
         let may_defer = settled_status == Some(RunStatus::Succeeded)
-            && run["trigger"] == "chat"
             && run["status"] == RunStatus::Succeeded
             && run["recoveryPending"] == true
             && checkpoint
                 .as_ref()
                 .and_then(RunCheckpoint::prepared)
                 .is_some_and(|plan| plan["backend"] == "native");
-        let may_wait_for_reuse = run["trigger"] == "chat"
-            && run["status"] == RunStatus::Queued
-            && run["cancelRequestedAt"].is_null()
-            && checkpoint
-                .as_ref()
-                .is_some_and(|saved| explicit_native_cleanup_retry(saved, attempt));
         let pending = checkpoint
             .as_ref()
             .and_then(RunCheckpoint::pending_native_cleanup);
@@ -387,7 +381,7 @@ async fn fence_attempt_authorized(
                 {
                     deferred.state = DeferredCleanupState::Unconfirmed;
                 }
-                FencedCleanup::Deferred(deferred)
+                FencedCleanup::Deferred(deferred, None)
             }
             None => {
                 fence_runner(
@@ -397,14 +391,29 @@ async fn fence_attempt_authorized(
                     &authorize,
                     settled_status,
                     may_defer,
-                    may_wait_for_reuse,
+                    checkpoint.as_ref(),
                 )
                 .await?
             }
         };
+        _job_receipts = if let Some(saved) = checkpoint
+            .as_ref()
+            .filter(|saved| saved.runner_id() == Some(attempt) && saved.native_execution(run))
+        {
+            // The owned controller briefly retains completed observations after the fence.
+            tokio::join!(
+                crate::worker::jobs::harvest_retiring_native_jobs(s, run, attempt),
+                crate::worker::held::harvest_fenced_native_disk_activity(s, run, attempt, saved),
+            );
+            // Commit receipts that already matched this attempt before replacing
+            // remaining provisional results with the retirement outcome.
+            Some(s.worker.lock_job_receipts(run_id).await.0)
+        } else {
+            None
+        };
         confirmed_native_flush = may_defer && matches!(cleanup, FencedCleanup::FlushedNative);
         if !matches!(cleanup, FencedCleanup::Clear | FencedCleanup::FlushedNative) {
-            if matches!(cleanup, FencedCleanup::Deferred(_)) {
+            if matches!(cleanup, FencedCleanup::Deferred(..)) {
                 authorize.recheck().await?;
             }
             let id = run_id.to_owned();
@@ -433,18 +442,15 @@ async fn fence_attempt_authorized(
                     let cleanup = match cleanup {
                         FencedCleanup::Clear | FencedCleanup::FlushedNative => return Ok(None),
                         FencedCleanup::Failed(result) => result,
-                        FencedCleanup::Deferred(pending) => {
+                        FencedCleanup::Deferred(pending, reason) => {
                             let state = db.run_state(&id)?;
                             let settles_completed_turn = state.as_ref().is_some_and(|state| {
-                                state.trigger == "chat"
-                                    && state.status == RunStatus::Succeeded
-                                    && state.recovery_pending
+                                state.status == RunStatus::Succeeded && state.recovery_pending
                             });
                             let waits_for_reuse = pending.awaiting_retirement()
                                 && explicit_native_cleanup_retry(saved, &attempt)
                                 && state.is_some_and(|state| {
-                                    state.trigger == "chat"
-                                        && state.status == RunStatus::Queued
+                                    state.status == RunStatus::Queued
                                         && state.cancel_requested_at.is_none()
                                 });
                             let eligible = observed_pending.is_some()
@@ -462,6 +468,9 @@ async fn fence_attempt_authorized(
                                     });
                                     db.update_run_boundary(&id, &boundary)?;
                                 }
+                                if settles_completed_turn && let Some(reason) = reason {
+                                    saved.record_terminal_reason(db, &id, &attempt, reason)?;
+                                }
                                 saved.pending_native_cleanup = Some(pending);
                                 saved.process = None;
                                 saved.store_in(db, &id)?;
@@ -478,14 +487,27 @@ async fn fence_attempt_authorized(
                             pending.failure()
                         }
                     };
+                    let supervision_failed = matches!(
+                        cleanup.terminal_reason,
+                        Some(crate::runner::TerminalReason::UnstoppedProcess(_))
+                    );
+                    if supervision_failed
+                        && !cleanup.finalization_failed
+                        && saved.turn_pending == Some(true)
+                    {
+                        // A previous input's process failure is stale for this
+                        // turn. A pending disk fence still gates its workspace.
+                        return Ok(None);
+                    }
                     if !(cleanup.finalization_failed
                         && cleanup.native_cleanup.is_none()
                         && saved.acknowledged_finalization_failure_attempt.as_deref()
                             == Some(attempt.as_str()))
                         && (settled_status.is_some()
                             || (saved.managed()
-                                && cleanup.finalization_failed
-                                && cleanup.native_cleanup.is_none())
+                                && (supervision_failed
+                                    || (cleanup.finalization_failed
+                                        && cleanup.native_cleanup.is_none())))
                             || saved
                                 .prepared()
                                 .is_some_and(|plan| plan["backend"] == "native"))
@@ -576,7 +598,7 @@ pub(crate) async fn fence_retired(
             &crate::authorization::Authorization::default(),
             None,
             false,
-            false,
+            None,
         )
         .await?;
     }
@@ -588,7 +610,7 @@ pub(crate) async fn fence_retired(
 
 // Bound settlement of the completed turn while the manager observes retirement.
 const NATIVE_CLEANUP_FOLLOW_UP_MS: i64 = 5 * 60 * 1_000;
-const LEGACY_NATIVE_CLEANUP_GRACE: Duration = Duration::from_secs(7);
+const NATIVE_CLEANUP_GRACE: Duration = Duration::from_secs(7);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -632,7 +654,7 @@ enum FencedCleanup {
     Clear,
     FlushedNative,
     Failed(crate::runner::ControllerResult),
-    Deferred(PendingNativeCleanup),
+    Deferred(PendingNativeCleanup, Option<crate::runner::TerminalReason>),
 }
 
 /// Poll a durably fenced attempt without holding the run's preparation lock.
@@ -673,14 +695,6 @@ pub(crate) async fn observe_pending_native_cleanup(
                 && status["reusable"] == true
                 && (pending.awaiting_retirement() || status["flushed"] == true));
         }
-        if matches!(
-            status.status(),
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::SERVICE_UNAVAILABLE
-        ) {
-            // Older relays report an unsupported controller operation as 503.
-            // The retirement wait uses a route they already allow.
-            return Ok(observe_legacy_native_cleanup(s, &url, pending, &credential).await);
-        }
         Ok::<_, Error>(false)
     };
     // Keep the slot through the bounded manager-side request. Its timeout
@@ -716,41 +730,6 @@ pub(crate) async fn observe_pending_native_cleanup(
         .await
 }
 
-async fn observe_legacy_native_cleanup(
-    s: &Service,
-    url: &str,
-    pending: &PendingNativeCleanup,
-    credential: &str,
-) -> bool {
-    let observe = async {
-        let attempt = pending.attempt.as_str();
-        let result = crate::runner::read_cleanup_retirement(&s.http, url, credential).await?;
-        if crate::runner::client_cleanup_result(&result, attempt).is_none() {
-            return Ok(false);
-        }
-        if pending.awaiting_retirement()
-            && result["NativeCleanupReusable"]["attemptId"].as_str() == Some(attempt)
-        {
-            return Ok(true);
-        }
-        if result["NativeCleanup"]["retired"] != true {
-            return Ok(false);
-        }
-        confirm_native_retirement(
-            s,
-            url,
-            attempt,
-            credential,
-            &crate::authorization::Authorization::default(),
-        )
-        .await
-    };
-    matches!(
-        tokio::time::timeout(LEGACY_NATIVE_CLEANUP_GRACE, observe).await,
-        Ok(Ok(true))
-    )
-}
-
 async fn fence_runner(
     s: &Service,
     runner_url: &str,
@@ -758,7 +737,7 @@ async fn fence_runner(
     authorize: &crate::authorization::Authorization,
     settled_status: Option<RunStatus>,
     may_defer: bool,
-    may_wait_for_reuse: bool,
+    checkpoint: Option<&RunCheckpoint>,
 ) -> Result<FencedCleanup> {
     authorize.recheck().await?;
     if runner_url.is_empty() {
@@ -769,73 +748,67 @@ async fn fence_runner(
     let credential = secret(&s.config.data_dir, "runner-secret").await?;
     authorize.recheck().await?;
     let url = format!("{runner_url}/runs/{attempt}");
+    let turn = checkpoint.and_then(|saved| {
+        saved
+            .native_recovery_turn
+            .as_deref()
+            .or_else(|| saved.initial_native_input())
+    });
+    let delete_url = turn.map_or_else(|| url.clone(), |turn| format!("{url}?turn={turn}"));
     let response = s
         .http
-        .delete(&url)
+        .delete(delete_url)
         .bearer_auth(&credential)
         .timeout(Duration::from_secs(10))
         .send()
         .await;
     let mut cleanup = None;
+    let mut incomplete_reply = false;
     let confirmed = match response {
         Ok(response) if response.status().is_success() => {
-            let mut status_protocol = None;
-            if let Ok(value) = response.json::<Value>().await {
-                cleanup = crate::runner::client_cleanup_result(&value, attempt);
-                if may_defer
-                    && cleanup.is_none()
-                    && value["FinalizationFailed"] != true
-                    && value["NativeCleanupRetired"]["attemptId"].as_str() == Some(attempt)
-                {
-                    return Ok(FencedCleanup::FlushedNative);
-                }
-                status_protocol = value["NativeCleanup"]["cleanupStatusProtocol"].as_u64();
+            let expects_body = response.status() == reqwest::StatusCode::OK;
+            let body = response.json::<Value>().await;
+            incomplete_reply = expects_body && body.is_err();
+            if let Ok(value) = body {
+                cleanup = crate::runner::native_cleanup_failure(&value, attempt)
+                    .or_else(|| crate::runner::native_start_refusal(&value, attempt));
                 if cleanup.is_none() {
-                    cleanup = crate::runner::plain_finalization_failure(&value);
+                    cleanup = crate::runner::fence_failure(&value);
                 }
             }
             if let Some(message) = cleanup
                 .as_ref()
                 .and_then(|result| result.native_cleanup.as_ref())
             {
-                if status_protocol == Some(crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL)
-                    && (may_defer || may_wait_for_reuse)
-                {
-                    let state = if may_wait_for_reuse {
-                        // Older checkpoints lack the durable observation. The
-                        // controller can now prove reuse for this exact fence.
-                        DeferredCleanupState::AwaitingRetirement
-                    } else {
-                        DeferredCleanupState::Observing
-                    };
-                    return Ok(FencedCleanup::Deferred(PendingNativeCleanup {
-                        attempt: attempt.to_owned(),
-                        state,
-                        until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
-                        message: message.clone(),
-                    }));
+                if may_defer {
+                    return Ok(FencedCleanup::Deferred(
+                        PendingNativeCleanup {
+                            attempt: attempt.to_owned(),
+                            state: DeferredCleanupState::Observing,
+                            until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
+                            message: message.clone(),
+                        },
+                        cleanup.as_ref().and_then(|result| result.terminal_reason),
+                    ));
                 }
                 if settled_status == Some(RunStatus::Succeeded)
+                    && cleanup
+                        .as_ref()
+                        .is_some_and(|result| result.terminal_reason.is_none())
                     && confirm_late_native_cleanup(s, &url, attempt, &credential, authorize).await
                 {
                     return Ok(FencedCleanup::FlushedNative);
                 }
-            } else if cleanup.is_none() && settled_status.is_some() {
-                // Both controllers expose explicit flush failures through the
-                // terminal result. DELETE may only acknowledge that they stopped.
-                authorize.recheck().await?;
-                cleanup = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    crate::runner::observe_plain_finalization_failure(&s.http, &url, &credential),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten();
+            } else if may_defer
+                && cleanup.is_none()
+                && confirm_native_retirement(s, &url, attempt, &credential, authorize)
+                    .await
+                    .unwrap_or(false)
+            {
+                return Ok(FencedCleanup::FlushedNative);
             }
             true
         }
-        Ok(response) if response.status() == 404 => true,
         _ => false,
     };
     if !confirmed && !node_lease_expired(s, attempt).await? {
@@ -843,11 +816,36 @@ async fn fence_runner(
             "Waiting for the previous VM execution lease to expire.",
         ));
     }
+    let observe_outcome = if confirmed {
+        settled_status.is_some() || incomplete_reply
+    } else {
+        checkpoint
+            .and_then(RunCheckpoint::prepared)
+            .is_some_and(|plan| plan["backend"] == "native")
+    };
+    if cleanup.is_none() && observe_outcome {
+        // A stop response can be interrupted. After lease expiry, only proof
+        // that this exact attempt never started can amend the existing outcome.
+        authorize.recheck().await?;
+        cleanup = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::runner::observe_fence_outcome(&s.http, &url, &credential),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|result| {
+            confirmed
+                || result.terminal_reason
+                    == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
+        });
+    }
     Ok(cleanup.map_or(FencedCleanup::Clear, FencedCleanup::Failed))
 }
 
 /// Keep an acknowledged fence while giving a successful turn's close a short
-/// grace. The historical wait proves this attempt flushed. DELETE rechecks
+/// grace. The historical wait proves this attempt flushed. A status read rechecks
 /// the conversation's current quarantine before we discard the pending result.
 async fn confirm_late_native_cleanup(
     s: &Service,
@@ -872,7 +870,7 @@ async fn confirm_late_native_cleanup(
     };
     tokio::select! {
         () = s.shutdown.cancelled() => false,
-        result = tokio::time::timeout(LEGACY_NATIVE_CLEANUP_GRACE, observe) => {
+        result = tokio::time::timeout(NATIVE_CLEANUP_GRACE, observe) => {
             matches!(result, Ok(Ok(true)))
         }
     }
@@ -888,7 +886,8 @@ async fn confirm_native_retirement(
     authorize.recheck().await?;
     let response = s
         .http
-        .delete(url)
+        .get(format!("{url}/cleanup-status"))
+        .timeout(crate::nodes::EXECUTION_RELAY_HEAD_TIMEOUT)
         .bearer_auth(credential)
         .send()
         .await
@@ -897,7 +896,9 @@ async fn confirm_native_retirement(
         return Ok(false);
     }
     let result = response.json::<Value>().await.map_err(Error::internal)?;
-    Ok(result["NativeCleanupRetired"]["attemptId"].as_str() == Some(attempt))
+    Ok(result["attemptId"].as_str() == Some(attempt)
+        && result["flushed"] == true
+        && result["reusable"] == true)
 }
 
 /// An unreachable runner is only presumed stopped once its node lease has lapsed.

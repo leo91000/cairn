@@ -9,6 +9,7 @@ use crate::{error::Result, plugins::connections::Connection, store::Db};
 use cairn_contracts::{
     HookRuleDefinition, HookRuleProblem, HookRuleTrigger, HookRuleWarning,
     PluginContributionKind as Kind, RuleAction, RuleCondition, RuleNode, RuleValue, RuleValueScope,
+    StartAgentIfBound,
 };
 use cairn_plugin_api::Manifest;
 use serde_json::Value;
@@ -22,10 +23,12 @@ pub(crate) const MAX_LITERAL: usize = 16_384;
 pub(crate) const MAX_DEFINITION: usize = 120_000;
 pub(crate) const MAX_PROMPT_CHARS: usize = 50_000;
 // An escaped JSON character can occupy six bytes. Keep room for the action's
-// key and author while preserving the full size of a legacy mission brief.
+// key, author and full-length briefs.
 pub(crate) const MAX_START_AGENT_INPUT: usize = MAX_PROMPT_CHARS * 6 + 4096;
 const MAX_CLOCK_DEFINITION: usize = 320_000;
-pub(crate) const MAX_RULE_WRITE_BYTES: usize = 340_000;
+// Browsers expand 1e-6 to 0.000001. Allow four extra bytes per five
+// compiled bytes plus the request envelope, without raising storage limits.
+pub(crate) const MAX_RULE_WRITE_BYTES: usize = 800_000;
 pub(crate) const MAX_WAIT_SECONDS: u32 = 7 * 86_400;
 pub(crate) const MAX_TRIGGERINGS_PER_HOUR: u32 = 600;
 pub(crate) const MAX_CONVERSATIONS_PER_HOUR: u32 = 100;
@@ -67,13 +70,48 @@ impl Instances {
     }
 }
 
+/// Static action targets for access checks, grant indexes, native review and warnings.
+/// Handlers can direct a bound conversation and launch only their configured agent.
+pub(crate) fn targets(definition: &HookRuleDefinition) -> std::borrow::Cow<'_, [RuleNode]> {
+    let Some(handler) = &definition.handler else {
+        return std::borrow::Cow::Borrowed(&definition.steps);
+    };
+    let mut nodes = vec![RuleNode::Action {
+        id: "startAgent".into(),
+        label: String::new(),
+        action: RuleAction::StartAgent {
+            agent_id: handler
+                .start_agent_id
+                .unwrap_or(definition.execution_agent_id),
+            project_id: handler.project_id,
+            prompt: RuleValue::Literal { value: Value::Null },
+            key: None,
+            if_bound: Some(StartAgentIfBound::Steer),
+            author: None,
+            deduplication_key: None,
+        },
+    }];
+    for (index, tool) in handler.tools.iter().enumerate() {
+        nodes.push(RuleNode::Action {
+            id: format!("tool{index}"),
+            label: String::new(),
+            action: RuleAction::CallTool {
+                instance_id: tool.instance_id,
+                tool: tool.tool.clone(),
+                input: BTreeMap::new(),
+            },
+        });
+    }
+    std::borrow::Cow::Owned(nodes)
+}
+
 /// The instances whose manifest checking a definition needs.
 pub(crate) fn instance_ids(definition: &HookRuleDefinition) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     if let HookRuleTrigger::Plugin { instance_id, .. } = &definition.trigger {
         ids.insert(instance_id.to_string());
     }
-    visit_actions(&definition.steps, &mut |action| {
+    visit_actions(&targets(definition), &mut |action| {
         if let RuleAction::CallTool { instance_id, .. } = action {
             ids.insert(instance_id.to_string());
         }
@@ -134,7 +172,23 @@ impl Checker {
         } else {
             MAX_DEFINITION
         };
-        if serde_json::to_vec(definition).map_or(true, |bytes| bytes.len() > definition_limit) {
+        // Preserve the execution budget independently of the source. The
+        // immutable version column holds up to 512 KiB including both.
+        let total = serde_json::to_vec(definition).map_or(usize::MAX, |bytes| bytes.len());
+        let compiled_size = if definition.code.is_some() {
+            let mut snapshot = definition.clone();
+            snapshot.code = None;
+            serde_json::to_vec(&snapshot).map_or(usize::MAX, |bytes| bytes.len())
+        } else {
+            total
+        };
+        if total > 524_288 {
+            self.problem(
+                "/code",
+                "Code and compiled rule together must fit in 512 KiB.",
+            );
+        }
+        if compiled_size > definition_limit {
             self.problem(
                 "",
                 &format!(
@@ -177,6 +231,28 @@ impl Checker {
             }
         }
 
+        if let Some(handler) = &definition.handler {
+            if !definition.steps.is_empty()
+                || definition
+                    .code
+                    .as_deref()
+                    .is_none_or(|body| body.trim().is_empty() || body.len() > 320_000)
+            {
+                self.problem(
+                    "/code",
+                    "Provide a JavaScript handler up to 320 KB without steps.",
+                );
+            }
+            if handler.tools.len() > 50
+                || handler
+                    .tools
+                    .iter()
+                    .any(|entry| entry.tool.is_empty() || entry.tool.chars().count() > 200)
+            {
+                self.problem("/handler/tools", "Declare up to 50 named tools.");
+            }
+            return;
+        }
         if definition.steps.is_empty() {
             self.problem("/steps", "Add at least one step.");
         }
@@ -246,7 +322,21 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
     }
 
     let mut index = Vec::new();
-    actions_with_paths(&definition.steps, "/steps", &mut index);
+    let targets = targets(definition);
+    if definition.handler.is_some() {
+        for (i, node) in targets.iter().enumerate() {
+            if let RuleNode::Action { action, .. } = node {
+                let path = if i == 0 {
+                    "/handler".into()
+                } else {
+                    format!("/handler/tools/{}", i - 1)
+                };
+                index.push((path, action));
+            }
+        }
+    } else {
+        actions_with_paths(&targets, "/steps", &mut index);
+    }
     for (path, action) in index {
         match action {
             RuleAction::CallTool {
@@ -279,6 +369,13 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
                 project_id,
                 ..
             } => {
+                let agent_path = match &definition.handler {
+                    Some(handler) if handler.start_agent_id.is_some() => {
+                        "/handler/startAgentId".into()
+                    }
+                    Some(_) => "/executionAgentId".into(),
+                    None => format!("{path}/agentId"),
+                };
                 let id = agent_id.to_string();
                 uses.insert(Use {
                     kind: "startedAgent",
@@ -287,12 +384,12 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
                     name: String::new(),
                 });
                 let Some(profile) = db.agent(&id)? else {
-                    checker.problem(&format!("{path}/agentId"), "This agent no longer exists.");
+                    checker.problem(&agent_path, "This agent no longer exists.");
                     continue;
                 };
                 if !request.creator.uses_agent(db, &id)? {
                     checker.problem(
-                        &format!("{path}/agentId"),
+                        &agent_path,
                         "You don't have access to this agent. Ask the installation owner to give you access.",
                     );
                 }
@@ -302,7 +399,7 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
                 if let Err(error) =
                     crate::native::policy::authorize_origin(db, &snapshot, request.origin)
                 {
-                    checker.problem(&format!("{path}/agentId"), &error.message);
+                    checker.problem(&agent_path, &error.message);
                 }
                 if let Some(project) = project_id {
                     let project = project.to_string();
@@ -338,6 +435,19 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
     })
 }
 
+/// Whether an action sends input to the conversation of a key, whichever agent it has.
+pub(crate) fn directs_by_key(action: &RuleAction) -> bool {
+    matches!(
+        action,
+        RuleAction::SteerConversation { .. }
+            | RuleAction::AnswerQuestion { .. }
+            | RuleAction::StartAgent {
+                if_bound: Some(StartAgentIfBound::Steer),
+                ..
+            }
+    )
+}
+
 /// Warns the creator when anyone who triggers the hook may direct an agent with broad
 /// rights, because no condition tests the author (ADR-0075, « Conséquences »).
 pub(crate) fn warnings(
@@ -352,14 +462,11 @@ pub(crate) fn warnings(
     }
     let mut started = BTreeSet::new();
     let mut directs = false;
-    visit_actions(&definition.steps, &mut |action| match action {
-        RuleAction::StartAgent { agent_id, .. } => {
+    visit_actions(&targets(definition), &mut |action| {
+        if let RuleAction::StartAgent { agent_id, .. } = action {
             started.insert(agent_id.to_string());
         }
-        RuleAction::SteerConversation { .. } | RuleAction::AnswerQuestion { .. } => {
-            directs = true;
-        }
-        _ => {}
+        directs |= directs_by_key(action);
     });
     // Steering or answering by key directs the agents of the creator's bound
     // conversations as well.
@@ -544,6 +651,10 @@ fn check_tool(
             "The execution agent does not hold this tool. The installation owner grants it on the agent's page.",
         );
     }
+    // Handler inputs only exist at dispatch, where call_tool checks the full schema.
+    if request.definition.handler.is_some() {
+        return Ok(());
+    }
     let schema = &declaration.input_schema;
     let properties = schema["properties"].as_object();
     let closed =
@@ -615,7 +726,7 @@ fn identifier(name: &str) -> bool {
 }
 
 /// A name the rule chooses: a value's name may start with a capital, an item's not.
-fn name(name: &str, capital: bool) -> bool {
+pub(super) fn name(name: &str, capital: bool) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -773,6 +884,8 @@ impl Checker {
                 prompt,
                 key,
                 author,
+                if_bound,
+                deduplication_key,
                 ..
             } => {
                 let prompt_path = format!("{path}/prompt");
@@ -787,18 +900,34 @@ impl Checker {
                     self.value(prompt, &prompt_path, scope);
                 }
                 if let Some(key) = key {
-                    let key_path = format!("{path}/key");
-                    if self.clock {
-                        self.problem(
-                            &key_path,
-                            "Clock rules start a new conversation without a key.",
-                        );
-                    } else {
-                        self.key(key, &key_path, scope);
-                    }
+                    self.key(key, &format!("{path}/key"), scope);
                 }
                 if let Some(author) = author {
                     self.author(author, &format!("{path}/author"), scope);
+                }
+                if key.is_none() && *if_bound == Some(StartAgentIfBound::Steer) {
+                    self.problem(
+                        &format!("{path}/ifBound"),
+                        "Only a conversation key can be bound: add one, or start every time.",
+                    );
+                }
+                if let Some(deduplication) = deduplication_key {
+                    let deduplication_path = format!("{path}/deduplicationKey");
+                    if key.is_none() {
+                        self.problem(
+                            &deduplication_path,
+                            "A deduplication key applies to the conversation of a key: add one.",
+                        );
+                    }
+                    if let RuleValue::Literal { value } = deduplication
+                        && crate::rules::engine::conversations::deduplication_key(value).is_err()
+                    {
+                        self.problem(
+                            &deduplication_path,
+                            "A deduplication key is text of 1 to 200 characters.",
+                        );
+                    }
+                    self.value(deduplication, &deduplication_path, scope);
                 }
             }
             RuleAction::SteerConversation { key, message } => {

@@ -15,8 +15,8 @@ and verifies the embedded SHA-256 of `host.py` before installing it. No local pa
 is needed. The installation connects out using the existing claim and relay.
 
 Use a host with systemd. Install Docker Engine with its Compose plugin, Python 3 and curl first. Enable
-hardware virtualization, `/dev/kvm`, `/dev/net/tun` and a working `ublk_drv` kernel module
-(`/dev/ublk-control`, with io_uring enabled). The script checks each requirement before
+hardware virtualization, `/dev/kvm`, `/dev/net/tun` and io_uring
+(`/proc/sys/kernel/io_uring_disabled` set to `0`). The script checks each requirement before
 downloading or starting services, including a working Docker daemon and 16 GiB
 of free disk for runtime images and recovery staging. Conversation disks need
 additional space. It does not install Docker or change virtualization settings.
@@ -74,31 +74,9 @@ commits and save working files before changing nodes. See
 [conversation storage operations](CONVERSATION-STORAGE-OPERATIONS.md) for disk
 capacity, retention and recovery.
 
-New installations have no Garage service and need no bucket or S3 credentials.
-The intermediate local-disk release expires environments that depend on S3.
-The [historical migration and release note](migrations/0033-local-conversation-disks.md)
-describe which files to save beforehand. Push commits and save working files
-before that upgrade. The update leaves the old
-`data/storage-s3.json`, `garage.env`, `garage.toml`, Garage data, external buckets
-or environment values. Rerunning the installer preserves those files' contents.
-The update supervisor and installer reruns retain any existing Garage service
-and its saved configuration; this also lets a stopped legacy service start again.
-The installer repairs ownership of an existing legacy storage configuration left
-by an interrupted installation. If that installation has no saved `compose.json`,
-restore its previous Compose configuration from backup or recover it with the
-matching legacy installer before rerunning. This also applies when only its old
-image was saved before interruption: the installer refuses to start an unknown
-old image without its storage service. New local installations record their layout
-in the initial configuration, so an interruption before writing Compose remains
-recoverable without legacy storage.
-Once rollback is no
-longer needed, the operator can stop and remove that service and its data,
-credentials and bucket. Do not remove unrelated Docker services or volumes.
-
-Rollback requires a consistent manager database backup taken by the operator
-before the update and the matching bucket. Automatic updates create no backup;
-starting an older binary alone does not restore lost working files. Only their
-last published generation can be recovered from that backup and bucket.
+Installations have no Garage service and need no bucket or S3 credentials.
+Automatic updates create no backup; starting an older binary does not restore
+lost working files.
 
 ## Automatic approved updates
 
@@ -125,10 +103,9 @@ candidate pending for repair and retry. The supervisor does not start a previous
 binary against the data. The replacement's stop, readiness and verification
 bounds remain within the twenty-minute lease.
 
-The current database uses schema 39. Existing schema-38 installations can
-upgrade directly. For schema 37, verify a successful start on a compatible
-local-disk release, such as Cairn v0.80.0, before updating. For schemas 11–36,
-complete the intermediate upgrade first. Follow the
+The current database uses schema 45. Installations on schemas 39, 40, 41, 42, 43 and 44
+upgrade directly. An older installation needs an intermediate release that can
+open its database and bring it to schema 39 or later. Follow the
 [data-preserving upgrade procedure](PRODUCTION-CAIRN.md#data-preserving-upgrades)
 and retain a consistent database/WAL backup. Automatic updates create no backups.
 

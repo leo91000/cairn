@@ -267,6 +267,17 @@ pub enum RuleValueScope {
     Conversation,
 }
 
+/// What starting an agent does when its key is already bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum StartAgentIfBound {
+    /// Fail, so that the tree chooses to steer instead.
+    #[default]
+    Fail,
+    /// Send the prompt to the bound conversation, as `steerConversation` would.
+    Steer,
+}
+
 /// One effect. Each action does one thing; the tree chooses between alternatives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
@@ -285,7 +296,7 @@ pub enum RuleAction {
         input: BTreeMap<String, RuleValue>,
     },
     /// Start a conversation with an agent the creator may use, optionally bound to a key.
-    /// Fails when the key is already bound.
+    /// Fails when the key is already bound, unless `ifBound` is `steer`.
     StartAgent {
         agent_id: AgentId,
         prompt: RuleValue,
@@ -300,6 +311,17 @@ pub enum RuleAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         author: Option<RuleValue>,
+        /// With a key already bound: `fail` (the default), or `steer`, which sends the
+        /// prompt to that conversation in the same transaction instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<String>", pattern("^(fail|steer)$"))]
+        #[ts(optional = nullable)]
+        if_bound: Option<StartAgentIfBound>,
+        /// With a key: the conversation of the key receives at most one start or
+        /// message per deduplication key, whatever the rule or triggering that sends it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        deduplication_key: Option<RuleValue>,
     },
     /// Send a message to the conversation bound to a key.
     SteerConversation { key: RuleValue, message: RuleValue },
@@ -392,10 +414,42 @@ impl Default for HookRuleLimits {
     }
 }
 
+/// Static targets of a JavaScript event handler. Calls cannot select other grants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleHandler {
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub tools: Vec<RuleHandlerTool>,
+    /// Defaults to the execution agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleHandlerTool {
+    pub instance_id: PluginInstanceId,
+    #[schemars(length(min = 1, max = 200))]
+    pub tool: String,
+}
+
 /// Everything its creator writes. A saved definition becomes an immutable version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookRuleDefinition {
+    /// With handler, code is the async event body and steps must be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub handler: Option<RuleHandler>,
+    /// Event JavaScript, or the legacy definition builder when handler is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code: Option<String>,
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
@@ -404,6 +458,7 @@ pub struct HookRuleDefinition {
     pub trigger: HookRuleTrigger,
     /// Its rights frame the plugin hook the rule listens to and the tools it calls.
     pub execution_agent_id: AgentId,
+    #[serde(default)]
     #[schemars(length(max = 100))]
     pub steps: Vec<RuleNode>,
     pub limits: HookRuleLimits,
@@ -455,8 +510,6 @@ pub enum HookRuleSource {
     Duplicate,
     /// A rule template from a plugin.
     Template,
-    /// Migrated from a legacy mission (ADR-0094).
-    Migration,
 }
 
 /// What the person viewing the rule may do with it.
@@ -503,7 +556,7 @@ pub struct HookRule {
     pub native_authority: bool,
     #[schemars(
         with = "String",
-        pattern("^(app|publicMcp|installationAgent|duplicate|template|migration)$")
+        pattern("^(app|publicMcp|installationAgent|duplicate|template)$")
     )]
     pub source: HookRuleSource,
     /// The conversation in which an agent wrote this version.
@@ -557,7 +610,7 @@ pub struct HookRuleVersion {
     pub saved_by_account_id: String,
     #[schemars(
         with = "String",
-        pattern("^(app|publicMcp|installationAgent|duplicate|template|migration)$")
+        pattern("^(app|publicMcp|installationAgent|duplicate|template)$")
     )]
     pub source: HookRuleSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -655,8 +708,23 @@ pub struct DeleteHookRuleOutput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListHookRuleVersionsInput {
+    pub rule_id: HookRuleId,
+    /// The nextCursor of the previous page, omitted for the newest versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 10))]
+    #[ts(optional = nullable)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListHookRuleVersionsOutput {
     pub versions: Vec<HookRuleVersion>,
+    /// Present when older versions remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -666,7 +734,13 @@ pub struct ValidateHookRuleInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub rule_id: Option<HookRuleId>,
-    pub definition: HookRuleDefinition,
+    /// Provide code or an existing definition, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub definition: Option<HookRuleDefinition>,
 }
 
 /// A problem that prevents saving, located by a JSON Pointer into the definition.
@@ -680,6 +754,10 @@ pub struct HookRuleProblem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidateHookRuleOutput {
+    /// For source validation, pass this exact snapshot to create or replace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub definition: Option<HookRuleDefinition>,
     pub problems: Vec<HookRuleProblem>,
     pub warnings: Vec<HookRuleWarning>,
 }
