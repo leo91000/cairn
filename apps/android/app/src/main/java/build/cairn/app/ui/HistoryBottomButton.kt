@@ -38,8 +38,13 @@ internal fun BoxScope.HistoryBottomButton(
         enter = fadeIn(tween(durationMillis = 180, delayMillis = 120)),
         exit = fadeOut(tween(durationMillis = 120)),
     ) {
-        IconButton(onClick = onClick, enabled = visible, modifier = Modifier.size(48.dp)) {
-            Box {
+        // The badge sits outside the button: IconButton clips its content to a circle.
+        Box(Modifier.size(width = 56.dp, height = 52.dp)) {
+            IconButton(
+                onClick = onClick,
+                enabled = visible,
+                modifier = Modifier.align(Alignment.BottomCenter).size(48.dp),
+            ) {
                 Surface(
                     modifier = Modifier.size(36.dp),
                     shape = CircleShape,
@@ -52,22 +57,24 @@ internal fun BoxScope.HistoryBottomButton(
                         Icon(CairnIcons.Bottom, label, Modifier.size(20.dp))
                     }
                 }
-                if (unseen > 0) {
-                    Badge(
-                        Modifier.align(Alignment.TopEnd).offset(x = 10.dp, y = (-3).dp),
-                        containerColor = MaterialTheme.colorScheme.primary,
-                    ) {
-                        Text("+$unseen")
-                    }
-                } else if (streaming)
-                    Spacer(
-                        Modifier.align(Alignment.TopEnd)
-                            .size(11.dp)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
-                            .padding(2.dp)
-                            .background(MaterialTheme.colorScheme.primary, CircleShape)
-                    )
             }
+
+            if (unseen > 0) {
+                Badge(
+                    Modifier.align(Alignment.TopEnd),
+                    containerColor = MaterialTheme.colorScheme.primary,
+                ) {
+                    Text("+$unseen")
+                }
+            } else if (streaming)
+                Spacer(
+                    Modifier.align(Alignment.TopEnd)
+                        .offset(x = (-10).dp, y = 8.dp)
+                        .size(11.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                        .padding(2.dp)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape)
+                )
         }
     }
 }

@@ -76,7 +76,7 @@ const parts = computed(() => props.language && !['json', 'plaintext'].includes(p
       <Markdown
         v-else
         :content="part.text"
-        :streaming="streaming"
+        :streaming="streaming && index === parts.length - 1"
         :reply="reply"
         :resolve-artifact="resolveArtifact"
       />

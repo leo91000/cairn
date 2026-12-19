@@ -13,6 +13,11 @@ pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
 Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
 complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
 Les lignes suivantes apparaissent une fois terminées, jamais à moitié remplies.
+Cette retenue concerne les tableaux de premier niveau qui commencent par `|`, la
+forme produite par les agents ; un tableau cité ou sans barre initiale s’affiche
+tel qu’il arrive, comme avant. Un marqueur de bloc seul en fin de flux (`-`, `#`,
+`=`, `>`) attend la suite de sa ligne, et un texte entre crochets n’apparaît
+qu’une fois qu’on sait s’il s’agit d’un lien.
 Les cellules gardent gras, italique, code et texte barré.
 La largeur de départ tient compte des titres et de la première ligne, comme après
 rechargement. Sur un écran étroit, une limite de colonne tombe sur le bord droit.

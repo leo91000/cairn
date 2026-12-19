@@ -26,6 +26,17 @@ describe('provisional streaming text', () => {
     expect(streamingText('```js\nconst ids = [42')).toBe('```js\nconst ids = [42')
     expect(streamingText('* item *it')).toBe('* item *it*')
     expect(streamingText('See [^1]')).toBe('See [^1]')
+    expect(streamingText('See [1]')).toBe('See ')
+    expect(streamingText('See [1].')).toBe('See [1].')
+    expect(streamingText('Tasks:\n- [ ]')).toBe('Tasks:\n')
+    expect(streamingText('Tasks:\n- **')).toBe('Tasks:\n')
+  })
+
+  it('holds a lone block marker that would restyle the paragraph above', () => {
+    for (const marker of ['-', '- ', '=', '#', '>', '1.', '``'])
+      expect(streamingText(`Options:\n${marker}`)).toBe('Options:\n')
+    expect(streamingText('Options:\n- F')).toBe('Options:\n- F')
+    expect(streamingText('```\n-')).toBe('```\n-')
   })
 })
 

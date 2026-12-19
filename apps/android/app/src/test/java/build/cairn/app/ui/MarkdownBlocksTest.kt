@@ -34,6 +34,15 @@ class MarkdownBlocksTest {
         assertEquals("$table| B | 2 h |\n", streamingText("$table| B | 2 h |\n"))
         assertEquals("* item *it*", streamingText("* item *it"))
         assertEquals("See [^1]", streamingText("See [^1]"))
+        assertEquals("See ", streamingText("See [1]"))
+        assertEquals("See [1].", streamingText("See [1]."))
+        assertEquals("Tasks:\n", streamingText("Tasks:\n- [ ]"))
+        for (marker in listOf("-", "- ", "=", "#", ">", "1.", "``")) assertEquals(
+            "Options:\n",
+            streamingText("Options:\n$marker"),
+        )
+        assertEquals("Options:\n- F", streamingText("Options:\n- F"))
+        assertEquals("```\n-", streamingText("```\n-"))
         for (text in listOf("a | b", "| a |\n| b |\n", "```\n| a |\n")) assertEquals(
             text,
             streamingText(text),

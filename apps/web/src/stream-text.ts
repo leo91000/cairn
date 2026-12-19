@@ -33,6 +33,10 @@ function pendingTable(source: string, end: number, line: string) {
   return (rows.length || line) && table ? start : -1
 }
 
+// A lone block marker can turn the paragraph above into a heading (setext `-`, `=`)
+// or add an empty block. Hold it until the line has content.
+const lonelyMarker = /^[ \t]*(?:[-+*>]|\d{1,9}[.)]|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$/
+
 function openFence(text: string) {
   let fence = ''
   for (const part of text.split('\n')) {
@@ -54,12 +58,15 @@ export function streamingText(source: string) {
   const end = source.lastIndexOf('\n') + 1
   const line = source.slice(end)
   const table = pendingTable(source, end, line)
-  if ((table < 0 && !/[`*[~]/.test(line)) || line.length > 4096)
+  const lonely = lonelyMarker.test(line)
+  if ((table < 0 && !lonely && !/[`*[~]/.test(line)) || line.length > 4096)
     return source
   if (openFence(source.slice(0, end)) || /^ {0,3}(?:`{3,}|~{3,})/.test(line))
     return source
   if (table >= 0)
     return source.slice(0, table)
+  if (lonely)
+    return source.slice(0, end)
 
   if (/^(?: {4}|\t)/.test(line) || line.includes('\\'))
     return source
@@ -75,9 +82,14 @@ export function streamingText(source: string) {
   let visible = line
   const bracket = line.lastIndexOf('[')
   if (bracket >= codeEnd && line[bracket + 1] !== '^' && (bracket === 0 || /[!\s]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
+    // Show a link label once `](` proves it is one. Until then hold the bracketed
+    // text, so a citation or task box never loses its brackets for a frame.
     const tail = line.slice(bracket + 1)
-    if (!tail.includes(']') || /\](?:\([^)]*)?$/.test(tail))
-      visible = line.slice(0, bracket - Number(line[bracket - 1] === '!')) + tail.split(']')[0]
+    const start = bracket - Number(line[bracket - 1] === '!')
+    if (/\]\([^)]*$/.test(tail))
+      visible = line.slice(0, start) + tail.split(']')[0]
+    else if (!tail.includes(']') || tail.endsWith(']'))
+      visible = line.slice(0, start)
   }
 
   for (const delimiter of ['**', '~~', '*']) {
@@ -97,5 +109,6 @@ export function streamingText(source: string) {
     break
   }
 
-  return source.slice(0, end) + visible
+  // Hiding a bracket or delimiter can leave only a list marker behind.
+  return source.slice(0, end) + (lonelyMarker.test(visible) ? '' : visible)
 }

@@ -41,6 +41,11 @@ private fun pendingTable(source: String, end: Int, line: String): Int {
     return if ((rows.isNotEmpty() || line.isNotEmpty()) && table) start else -1
 }
 
+// A lone block marker can turn the paragraph above into a heading (setext `-`, `=`)
+// or add an empty block. Hold it until the line has content.
+private val lonelyMarker =
+    Regex("""^[ \t]*(?:[-+*>]|\d{1,9}[.)]|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$""")
+
 private fun openFence(text: String): Boolean {
     var fence = ""
     for (part in text.lineSequence()) {
@@ -60,7 +65,8 @@ internal fun streamingText(source: String): String {
     val end = source.lastIndexOf('\n') + 1
     val line = source.substring(end)
     val table = pendingTable(source, end, line)
-    if ((table < 0 && line.none { it in "`*[~" }) || line.length > 4096) return source
+    val lonely = lonelyMarker.matches(line)
+    if ((table < 0 && !lonely && line.none { it in "`*[~" }) || line.length > 4096) return source
     if (
         openFence(source.substring(0, end)) ||
             line.trimStart().startsWith("```") ||
@@ -68,6 +74,7 @@ internal fun streamingText(source: String): String {
     )
         return source
     if (table >= 0) return source.substring(0, table)
+    if (lonely) return source.substring(0, end)
 
     if (line.startsWith("    ") || line.startsWith("\t") || '\\' in line) return source
     if ("``" in line) return source
@@ -85,11 +92,12 @@ internal fun streamingText(source: String): String {
             ')' !in line.substring(bracket) &&
             line.getOrNull(bracket - 1) != '\\'
     ) {
+        // Show a link label once `](` proves it is one. Until then hold the bracketed
+        // text, so a citation or task box never loses its brackets for a frame.
         val tail = line.substring(bracket + 1)
-        if (']' !in tail || tail.endsWith("]") || "](" in tail)
-            visible =
-                line.take(if (line.getOrNull(bracket - 1) == '!') bracket - 1 else bracket) +
-                    tail.substringBefore(']')
+        val start = if (line.getOrNull(bracket - 1) == '!') bracket - 1 else bracket
+        if ("](" in tail) visible = line.take(start) + tail.substringBefore(']')
+        else if (']' !in tail || tail.endsWith("]")) visible = line.take(start)
     }
     for (marker in listOf("**", "~~", "*")) {
         val start = visible.lastIndexOf(marker)
@@ -103,7 +111,8 @@ internal fun streamingText(source: String): String {
         }
         break
     }
-    return source.take(end) + visible
+    // Hiding a bracket or delimiter can leave only a list marker behind.
+    return source.take(end) + if (lonelyMarker.matches(visible)) "" else visible
 }
 
 internal fun highlightSnippet(block: MarkdownBlock, syntax: RuleSyntax): MarkdownBlock {
