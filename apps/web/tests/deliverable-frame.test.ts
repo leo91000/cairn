@@ -10,10 +10,10 @@ function fixture() {
   const host = new EventTarget() as unknown as Window
   const sent: Array<{ message: unknown, origin: string }> = []
   const target = { postMessage: (message: unknown, origin: string) => sent.push({ message, origin }) }
-  const frame = Object.assign(new EventTarget(), { contentWindow: target }) as unknown as HTMLIFrameElement
-  const announce = (source: unknown, origin = 'null', type = 'cairn:deliverable-ready') => {
+  const frame = Object.assign(new EventTarget(), { contentWindow: target, src: 'https://cairnusercontent.com/#frame-1' }) as unknown as HTMLIFrameElement
+  const announce = (source: unknown, origin = 'null', type = 'cairn:deliverable-ready', name = 'frame-1') => {
     const event = new Event('message')
-    Object.assign(event, { data: { type }, origin, source })
+    Object.assign(event, { data: { type, frame: name }, origin, source })
     host.dispatchEvent(event)
   }
 
@@ -57,6 +57,9 @@ describe('deliverable frame', () => {
     announce({ postMessage() {} })
     announce(target, 'https://cairnusercontent.com')
     announce(target, 'null', 'other')
+    // A site the frame navigated to: same window and opaque origin, unknown name.
+    announce(target, 'null', 'cairn:deliverable-ready', '')
+    announce(target, 'null', 'cairn:deliverable-ready', 'guess')
     expect(sent).toEqual([])
   })
 

@@ -16,10 +16,10 @@ export interface DeliverableFrameOptions {
 
 /**
  * Sends `html` to the user content loader in `frame` each time it announces itself,
- * so a page that reloads itself (`location.reload()`, a link to `/`) renders again.
- * Other paths on that host are 404. The frame only ever receives its own deliverable.
+ * so a page that reloads itself (`location.reload()`) renders again.
  * The loader runs sandboxed without `allow-same-origin`, so its messages come from
- * the opaque origin `null`; anything else is not the frame Cairn created.
+ * the opaque origin `null`. It must also echo the random fragment of `frame.src`:
+ * a site the deliverable navigated its frame to runs there too, but cannot know it.
  */
 export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, options: DeliverableFrameOptions = {}) {
   const {
@@ -41,6 +41,9 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
     const target = frame.contentWindow
     if (!target || event.source !== target || event.origin !== 'null' || event.data?.type !== 'cairn:deliverable-ready')
       return
+    const token = new URL(frame.src).hash.slice(1)
+    if (!token || event.data.frame !== token)
+      return
     announced = true
     clearTimeout(timer)
     target.postMessage({ type: 'cairn:deliverable-render', html }, '*')
@@ -53,4 +56,9 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
     host.removeEventListener('message', listener)
     frame.removeEventListener('load', loaded)
   }
+}
+
+/** A fresh, unguessable frame name for the user content loader's URL fragment. */
+export function deliverableFrameUrl(origin: string) {
+  return `${origin}/#${crypto.randomUUID()}`
 }

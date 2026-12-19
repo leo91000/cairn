@@ -9,6 +9,10 @@ import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -209,6 +213,26 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun onlyDeliverablesRunHtmlScripts() {
+        val file = File.createTempFile("page", ".html")
+        file.writeText("<script>document.title = 'ran'</script>")
+        var runPages by mutableStateOf(false)
+        compose.setContent {
+            key(runPages) {
+                FileContent(file, "page.html", "text/html", "code", true, {}, runPages = runPages)
+            }
+        }
+        compose.waitUntil(5000) { findWebView(compose.activity.window.decorView) != null }
+        assertFalse(findWebView(compose.activity.window.decorView)!!.settings.javaScriptEnabled)
+
+        runPages = true
+        compose.waitUntil(5000) {
+            findWebView(compose.activity.window.decorView)?.settings?.javaScriptEnabled == true
+        }
+        file.delete()
+    }
+
+    @Test
     fun interactivePolicyFollowsTheDoctype() {
         val document = interactiveDocument("<!DOCTYPE html><html><body>Page</body></html>")
         assertTrue(
@@ -220,6 +244,10 @@ class ArtifactPreviewsTest {
             commented.startsWith(
                 "<!-- generated -->\n<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\""
             )
+        )
+        assertTrue(
+            interactiveDocument("\uFEFF<!DOCTYPE html><p>Page</p>")
+                .startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\"")
         )
     }
 

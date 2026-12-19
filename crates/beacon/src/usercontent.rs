@@ -258,8 +258,9 @@ fn loader(beacon_origin: &str, subdomains: bool) -> String {
     document.write(data.html)
     document.close()
   }})
+  // The fragment names this frame to the viewer; a site the frame navigates to cannot know it.
   if (parent !== window)
-    parent.postMessage({{ type: 'cairn:deliverable-ready' }}, '*')
+    parent.postMessage({{ type: 'cairn:deliverable-ready', frame: location.hash.slice(1) }}, '*')
 }})()
 </script>
 </body>

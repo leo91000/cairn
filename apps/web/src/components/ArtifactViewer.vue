@@ -13,7 +13,7 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
-import { feedDeliverableFrame, usercontentOrigin } from '../deliverable-frame'
+import { deliverableFrameUrl, feedDeliverableFrame, usercontentOrigin } from '../deliverable-frame'
 import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { highlight } from '../highlight'
 import {
@@ -159,6 +159,11 @@ const pageDocument = computed(() => {
   return inertDocument(`<!doctype html>${sanitized}`)
 })
 const pageFrame = ref<HTMLIFrameElement>()
+// One frame name per opened deliverable: re-rendering must not reload the frame.
+const pageFrameUrl = ref('')
+watch(() => current.value?.id, () => {
+  pageFrameUrl.value = usercontentOrigin ? deliverableFrameUrl(usercontentOrigin) : ''
+}, { immediate: true })
 // Deliverable whose user content frame did not load; it uses the inert preview.
 const unavailableFrame = ref('')
 watch([pageFrame, content], ([frame, page], _, cleanup) => {
@@ -563,7 +568,7 @@ onBeforeUnmount(() => {
               v-else-if="rendering === 'page' && !source && usercontentOrigin && unavailableFrame !== current.id"
               :key="`usercontent:${current.id}`"
               ref="pageFrame"
-              :src="`${usercontentOrigin}/`"
+              :src="pageFrameUrl"
               sandbox="allow-scripts allow-forms"
               referrerpolicy="no-referrer"
               :title="current.title"

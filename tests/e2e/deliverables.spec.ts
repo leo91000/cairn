@@ -272,6 +272,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
       '</style></head><body><h1>Interactive</h1>',
       '<form onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
       '<button onclick="location.reload()">Restart</button>',
+      '<a href="https://elsewhere.test/">Source site</a>',
       '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
       '</body></html>',
     ].join('')))
@@ -289,7 +290,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
     const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
     const iframe = viewer.locator('iframe[title="Interactive page"]')
-    await expect(iframe).toHaveAttribute('src', `${usercontent}/`)
+    await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/#[0-9a-f-]{36}$`))
     await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
     const frame = viewer.frameLocator('iframe[title="Interactive page"]')
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
@@ -299,6 +300,20 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await frame.getByRole('button', { name: 'Restart' }).click()
     await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
+
+    // A site the page links to runs in the same frame but never gets the deliverable.
+    await page.context().route('https://elsewhere.test/', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><h1>Elsewhere</h1><script>
+        addEventListener('message', event => { if (event.data?.html) document.body.dataset.leaked = 'yes' })
+        for (const frame of ['', 'guess', location.hash.slice(1)])
+          parent.postMessage({ type: 'cairn:deliverable-ready', frame }, '*')
+      </script>`,
+    }))
+    await frame.getByRole('link', { name: 'Source site' }).click()
+    await expect(frame.getByRole('heading', { name: 'Elsewhere' })).toBeVisible()
+    await page.waitForTimeout(1000)
+    await expect(frame.locator('body')).not.toHaveAttribute('data-leaked')
 
     // An unreachable user content domain falls back to the script-less preview.
     await page.context().unroute(`${usercontent}/`)

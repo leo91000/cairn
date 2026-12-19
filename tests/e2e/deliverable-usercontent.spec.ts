@@ -27,7 +27,7 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
       const frame = document.createElement('iframe')
       frame.title = 'Deliverable'
       frame.setAttribute('sandbox', 'allow-scripts allow-forms')
-      frame.src = `${origin}/`
+      frame.src = `${origin}/#frame-1`
       const html = [
         '<!doctype html><html><head><style>',
         '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
@@ -44,7 +44,7 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
       ].join('')
       // Same handshake as the viewer: answer every announcement of this frame.
       window.addEventListener('message', (event) => {
-        if (event.source === frame.contentWindow && event.origin === 'null' && event.data?.type === 'cairn:deliverable-ready')
+        if (event.source === frame.contentWindow && event.origin === 'null' && event.data?.type === 'cairn:deliverable-ready' && event.data.frame === 'frame-1')
           frame.contentWindow!.postMessage({ type: 'cairn:deliverable-render', html }, '*')
       })
       document.body.append(frame)
@@ -98,10 +98,10 @@ test('the loader serves installation subdomains and refuses other parents', asyn
       const frame = document.createElement('iframe')
       frame.title = 'Deliverable'
       frame.setAttribute('sandbox', 'allow-scripts allow-forms')
-      frame.src = `${origin}/`
+      frame.src = `${origin}/#frame-1`
       const announced = new Promise<boolean>((resolve) => {
         window.addEventListener('message', (event) => {
-          if (event.source !== frame.contentWindow || event.data?.type !== 'cairn:deliverable-ready')
+          if (event.source !== frame.contentWindow || event.data?.type !== 'cairn:deliverable-ready' || event.data.frame !== 'frame-1')
             return
           frame.contentWindow!.postMessage({ type: 'cairn:deliverable-render', html: '<h1>Subdomain page</h1>' }, '*')
           resolve(true)

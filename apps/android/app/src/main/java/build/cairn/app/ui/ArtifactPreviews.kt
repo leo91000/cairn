@@ -242,6 +242,8 @@ private val documentPrologue =
 
 /** Places the interactive page policy before the document's own content. */
 internal fun interactiveDocument(html: String): String {
+    // A byte order mark kept by the reader would precede the policy and force quirks mode.
+    val html = html.removePrefix("\uFEFF")
     val prologue = documentPrologue.find(html)?.value ?: ""
     val policy =
         "<meta http-equiv=\"Content-Security-Policy\" content=\"$INTERACTIVE_PAGE_POLICY\">"
