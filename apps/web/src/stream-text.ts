@@ -125,10 +125,38 @@ function maskLine(line: string) {
       masked = masked.slice(0, start + 2) + 'a'.repeat(close - start - 2) + masked.slice(close)
   }
 
+  // A bare address is an automatic link: its underscores and brackets are not Markdown.
+  masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<]*/g, url => 'a'.repeat(url.length))
+
   return { visible, masked }
 }
 
-const opensAfter = /[\s([{"'“‘*_~]/
+const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+// A letter or digit of a script that separates its words with spaces.
+const wordChar = (char: string) => /[\p{L}\p{N}]/u.test(char) && !cjk.test(char)
+
+// Emphasis opens after a space, any punctuation or symbol, or an emoji (two code
+// units). Bold also opens inside unspaced CJK text; `x**2` stays literal.
+function opens(before: string, char: string) {
+  const code = before.charCodeAt(0)
+  return /[\s\p{P}\p{S}\uFE0F]/u.test(before) || (code >= 0xD800 && code <= 0xDFFF) || (char === '*' && cjk.test(before))
+}
+
+// The `[` of the link whose destination is still streaming, else the last one.
+function lastBracket(masked: string) {
+  const pending = masked.lastIndexOf('](')
+  if (pending >= 0 && destinationOpen(masked.slice(pending + 2))) {
+    for (let at = pending - 1, depth = 0; at >= 0; at--) {
+      if (masked[at] === ']')
+        depth++
+      else if (masked[at] === '[' && !depth--)
+        return at
+    }
+  }
+
+  return masked.lastIndexOf('[')
+}
+
 const quote = /^(?: {0,3}>[ \t]?)+/
 
 // A quote marker alone, or followed by a lone marker, waits for the quoted text.
@@ -183,9 +211,9 @@ export function streamingText(source: string) {
 
   // A list or quote marker never opens emphasis.
   const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(masked)![0].length
-  const bracket = masked.lastIndexOf('[')
+  const bracket = lastBracket(masked)
   const label = masked.indexOf('](', bracket)
-  if (bracket >= marker && masked[bracket + 1] !== '^' && (bracket === 0 || /[!\s*_~(]/.test(masked[bracket - 1]!)) && (label < 0 || destinationOpen(masked.slice(label + 2)))) {
+  if (bracket >= marker && masked[bracket + 1] !== '^' && (bracket === 0 || !wordChar(masked[bracket - 1]!)) && (label < 0 || destinationOpen(masked.slice(label + 2)))) {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
     // An image waits for its destination: its alt text is never body text.
@@ -227,7 +255,7 @@ export function streamingText(source: string) {
     const closes = !/\s/.test(before)
     const nearest = open.findLastIndex(item => item.char === char)
     if (char === '~' && size !== 2) {
-      if (next === undefined && (!closes || nearest >= 0 || !/[\p{L}\p{N}]/u.test(before)))
+      if (next === undefined && (!closes || nearest >= 0 || !wordChar(before)))
         strip = index
     }
     else if (closes && nearest >= 0) {
@@ -248,7 +276,7 @@ export function streamingText(source: string) {
         }
       }
     }
-    else if (next !== undefined && !/\s/.test(next) && opensAfter.test(before)) {
+    else if (next !== undefined && !/\s/.test(next) && opens(before, char)) {
       open.push({
         index,
         end: after,
@@ -256,7 +284,7 @@ export function streamingText(source: string) {
         size,
       })
     }
-    else if (next === undefined && (!closes || !/[\p{L}\p{N}]/u.test(before))) {
+    else if (next === undefined && (!closes || !wordChar(before))) {
       strip = index
     }
 

@@ -125,8 +125,11 @@ private fun maskLine(line: String): Pair<String, String> {
         if (close < masked.length) for (at in start + 2 until close) masked.setCharAt(at, 'a')
         start = masked.indexOf("](", start + 2)
     }
-    return visible to masked.toString()
+    // A bare address is an automatic link: its underscores and brackets are not Markdown.
+    return visible to bareUrl.replace(masked) { "a".repeat(it.value.length) }
 }
+
+private val bareUrl = Regex("""(?:https?://|www\.)[^\s<]*""")
 
 private class Opener(val index: Int, val end: Int, val char: Char, var size: Int)
 
@@ -178,14 +181,12 @@ internal fun streamingText(source: String): String {
 
     // A list or quote marker never opens emphasis.
     val prefix = listMarker.find(masked)?.value?.length ?: 0
-    val bracket = masked.lastIndexOf('[')
+    val bracket = lastBracket(masked)
     val label = masked.indexOf("](", bracket)
     if (
         bracket >= prefix &&
             masked.getOrNull(bracket + 1) != '^' &&
-            (bracket == 0 ||
-                masked[bracket - 1].isWhitespace() ||
-                masked[bracket - 1] in "!*_~(") &&
+            (bracket == 0 || !wordChar(masked[bracket - 1])) &&
             (label < 0 || destinationOpen(masked.substring(label + 2)))
     ) {
         // Show a link label once `](` proves it is one. Until then hold the bracketed
@@ -221,8 +222,7 @@ internal fun streamingText(source: String): String {
         val closes = !before.isWhitespace()
         val nearest = open.indexOfLast { it.char == char }
         if (char == '~' && size != 2) {
-            if (next == null && (!closes || nearest >= 0 || !before.isLetterOrDigit()))
-                strip = index
+            if (next == null && (!closes || nearest >= 0 || !wordChar(before))) strip = index
         } else if (closes && nearest >= 0) {
             if (next == null && open[nearest].size > size) strip = index
             else {
@@ -237,9 +237,9 @@ internal fun streamingText(source: String): String {
                     if (open[at].size == 0) open.removeAt(at)
                 }
             }
-        } else if (next != null && !next.isWhitespace() && opensAfter(before)) {
+        } else if (next != null && !next.isWhitespace() && opens(before, char)) {
             open.add(Opener(index, after, char, size))
-        } else if (next == null && (!closes || !before.isLetterOrDigit())) {
+        } else if (next == null && (!closes || !wordChar(before))) {
             strip = index
         }
         index = after
@@ -258,7 +258,54 @@ internal fun streamingText(source: String): String {
     return source.take(end) + if (lonelyLine(visible) || taskBox.matches(visible)) "" else visible
 }
 
-private fun opensAfter(char: Char) = char.isWhitespace() || char in "([{\"'“‘*_~"
+private val cjkScripts =
+    setOf(
+        Character.UnicodeScript.HAN,
+        Character.UnicodeScript.HIRAGANA,
+        Character.UnicodeScript.KATAKANA,
+        Character.UnicodeScript.HANGUL,
+    )
+private val punctuationTypes =
+    setOf(
+        Character.CONNECTOR_PUNCTUATION,
+        Character.DASH_PUNCTUATION,
+        Character.START_PUNCTUATION,
+        Character.END_PUNCTUATION,
+        Character.INITIAL_QUOTE_PUNCTUATION,
+        Character.FINAL_QUOTE_PUNCTUATION,
+        Character.OTHER_PUNCTUATION,
+        Character.MATH_SYMBOL,
+        Character.CURRENCY_SYMBOL,
+        Character.MODIFIER_SYMBOL,
+        Character.OTHER_SYMBOL,
+    )
+
+private fun cjk(char: Char) =
+    !char.isSurrogate() && Character.UnicodeScript.of(char.code) in cjkScripts
+
+// A letter or digit of a script that separates its words with spaces.
+private fun wordChar(char: Char) = char.isLetterOrDigit() && !cjk(char)
+
+// Emphasis opens after a space, any punctuation or symbol, or an emoji (two code
+// units). Bold also opens inside unspaced CJK text; `x**2` stays literal.
+private fun opens(before: Char, char: Char) =
+    before.isWhitespace() ||
+        Character.getType(before).toByte() in punctuationTypes ||
+        before.isSurrogate() ||
+        before == '\uFE0F' ||
+        (char == '*' && cjk(before))
+
+// The `[` of the link whose destination is still streaming, else the last one.
+private fun lastBracket(masked: String): Int {
+    val pending = masked.lastIndexOf("](")
+    if (pending >= 0 && destinationOpen(masked.substring(pending + 2))) {
+        var depth = 0
+        for (at in pending - 1 downTo 0) {
+            if (masked[at] == ']') depth++ else if (masked[at] == '[' && depth-- == 0) return at
+        }
+    }
+    return masked.lastIndexOf('[')
+}
 
 internal fun highlightSnippet(block: MarkdownBlock, syntax: RuleSyntax): MarkdownBlock {
     val language = block.codeLanguage?.lowercase() ?: return block

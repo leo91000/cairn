@@ -28,7 +28,9 @@ y compris autour de code inline ; un caractère échappé laisse la ligne telle
 quelle. Un mot qui commence par `_` ou `*` en fin de flux (`_config.yml`) passe
 donc en italique jusqu’à la fin de sa ligne. Une image attend son adresse
 complète, une case à cocher vide son texte, et une clôture de bloc de code
-coupée entre deux fragments n’ajoute pas de ligne au code.
+coupée entre deux fragments n’ajoute pas de ligne au code. Comme en Markdown, une emphase
+ou un lien s’ouvre aussi après une ponctuation Unicode, un emoji ou du texte
+chinois, japonais ou coréen, et une adresse nue reste un lien automatique.
 Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
 ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
 La largeur de départ tient compte des titres et de la première ligne, comme après

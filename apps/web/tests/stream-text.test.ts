@@ -93,6 +93,19 @@ describe('provisional streaming text', () => {
     expect(streamingText('Prix (~')).toBe('Prix (')
   })
 
+  it('opens emphasis and links after Unicode punctuation, CJK text and emoji', () => {
+    expect(streamingText('注意：**重')).toBe('注意：**重**')
+    expect(streamingText('注意：**重要*')).toBe('注意：**重要**')
+    expect(streamingText('这是**重要*')).toBe('这是**重要**')
+    expect(streamingText('🚀**bold*')).toBe('🚀**bold**')
+    expect(streamingText('（~~删除')).toBe('（~~删除~~')
+    expect(streamingText('x**2')).toBe('x**2')
+    expect(streamingText('详见[官方文档](https://docs.exa')).toBe('详见官方文档')
+    expect(streamingText('参考：[文档](https://a')).toBe('参考：文档')
+    expect(streamingText('see [docs](https://a.b/?q=[1')).toBe('see docs')
+    expect(streamingText('see [a [b] c](https://x')).toBe('see a [b] c')
+  })
+
   it('holds a list number until its dot arrives', () => {
     expect(streamingText('1. First\n2')).toBe('1. First\n')
     expect(streamingText('1. First\n\n2')).toBe('1. First\n\n')
