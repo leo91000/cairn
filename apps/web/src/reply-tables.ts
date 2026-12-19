@@ -125,7 +125,8 @@ export class ReplyTables {
 
       const weights = this.sizes.get(table)!
       const total = tableWidth(weights, width)
-      table.style.minWidth = `${total}px`
+      // A table that fits follows its pane in CSS, without waiting for a resize callback.
+      table.style.minWidth = total > width ? `${total}px` : '100%'
       const shares = columnShares(weights, width)
       if (this.sharedWidths.get(table) !== width) {
         this.sharedWidths.set(table, width)

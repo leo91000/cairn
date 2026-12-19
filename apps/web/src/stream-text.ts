@@ -73,6 +73,9 @@ function openFence(text: string) {
   return fence
 }
 
+// A link label is its own inline context: its delimiter runs never pair outside it.
+const labelRuns = (text: string) => text.replace(/[*_~]/g, 'a')
+
 // The line as Markdown sees it: code spans and link destinations become neutral
 // letters, so their brackets and asterisks never count. Indices stay aligned.
 // An unclosed code span is closed with its own run, or dropped while empty.
@@ -153,10 +156,11 @@ function maskLine(line: string) {
   }
 
   // Brackets are resolved on that mask. For emphasis a complete link reads like a
-  // quoted word, so a run may open or close at its edges.
+  // quoted word, so a run may open or close at its edges. Runs inside its label
+  // belong to the label alone.
   const plain = masked
   for (const [open, start, close] of links)
-    masked = `${masked.slice(0, open)}"${masked.slice(open + 1, start)}aa${masked.slice(start + 2, close)}"${masked.slice(close + 1)}`
+    masked = `${masked.slice(0, open)}"${labelRuns(masked.slice(open + 1, start))}aa${masked.slice(start + 2, close)}"${masked.slice(close + 1)}`
   return { visible, masked, plain }
 }
 
@@ -284,11 +288,15 @@ export function streamingText(source: string) {
     while (visible[run] === before)
       run--
     const closer = '*_~'.includes(before) && run >= marker && !/\s/.test(visible[run]!)
-    const joins = closer || (before === '`' && visible[bracket + 1] === '`')
-    if (label >= 0 && !image && !joins)
+    const joins = closer || ('`*_~'.includes(before) && visible[bracket + 1] === before)
+    if (label >= 0 && !image && !joins) {
       keep(start, [bracket + 1, label])
-    else if (label >= 0 || !scan.slice(bracket).includes(']') || scan.endsWith(']'))
+      // The label is complete once `](` arrives.
+      masked = masked.slice(0, start) + labelRuns(masked.slice(start))
+    }
+    else if (label >= 0 || !scan.slice(bracket).includes(']') || scan.endsWith(']')) {
       keep(start)
+    }
   }
 
   // A lone `!` may be the start of an image.

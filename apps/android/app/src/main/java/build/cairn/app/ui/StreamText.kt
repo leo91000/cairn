@@ -84,6 +84,9 @@ private fun openFence(text: String): String {
 // The line as Markdown sees it: code spans and link destinations become neutral
 // letters, so their brackets and asterisks never count. Indices stay aligned.
 // An unclosed code span is closed with its own run, or dropped while empty.
+// A link label is its own inline context: its delimiter runs never pair outside it.
+private val labelRuns = Regex("[*_~]")
+
 private class MaskedLine(val visible: String, val masked: String, val plain: String)
 
 private fun maskLine(line: String): MaskedLine {
@@ -167,9 +170,11 @@ private fun maskLine(line: String): MaskedLine {
         from = stop + 1
     }
     // Brackets are resolved on that mask. For emphasis a complete link reads like a
-    // quoted word, so a run may open or close at its edges.
+    // quoted word, so a run may open or close at its edges. Runs inside its label
+    // belong to the label alone.
     val plain = masked.toString()
     for ((open, start, close) in links) {
+        for (at in open + 1 until start) if (masked[at] in "*_~") masked.setCharAt(at, 'a')
         masked.setCharAt(open, '"')
         masked.setCharAt(start, 'a')
         masked.setCharAt(start + 1, 'a')
@@ -259,9 +264,12 @@ internal fun streamingText(source: String): String {
         var run = start - 1
         while (run >= 0 && visible[run] == before) run--
         val closer = before in "*_~" && run >= prefix && !visible[run].isWhitespace()
-        val joins = closer || (before == '`' && visible.getOrNull(bracket + 1) == '`')
-        if (label >= 0 && !image && !joins) keep(start, bracket + 1 until label)
-        else if (label >= 0 || ']' !in scan.substring(bracket) || scan.endsWith("]")) keep(start)
+        val joins = closer || (before in "`*_~" && visible.getOrNull(bracket + 1) == before)
+        if (label >= 0 && !image && !joins) {
+            keep(start, bracket + 1 until label)
+            // The label is complete once `](` arrives.
+            masked = masked.take(start) + labelRuns.replace(masked.drop(start), "a")
+        } else if (label >= 0 || ']' !in scan.substring(bracket) || scan.endsWith("]")) keep(start)
     }
     // A lone `!` may be the start of an image.
     if (masked.endsWith("!") && (masked.length == 1 || !wordChar(masked[masked.length - 2])))

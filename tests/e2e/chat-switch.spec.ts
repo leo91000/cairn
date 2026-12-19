@@ -1189,7 +1189,8 @@ test('a changing plan preserves a paused reader and follows through a temporary 
     el.querySelector('[data-testid="agent-plan"]')!.after(reply)
   })
   await expect.poll(gap).toBeLessThan(2)
-  await scroller.evaluate(el => el.scrollTop -= 150)
+  // The conversation ends above the floating composer, so the boundary sits higher.
+  await scroller.evaluate(el => el.scrollTop -= 150 + (Number.parseFloat(getComputedStyle(el).getPropertyValue('--dock-overlap')) || 0))
   await expect(latest).toHaveCSS('opacity', '1')
   await plan.evaluate((card) => {
     const steps = card.querySelector(':scope > div') as HTMLElement
