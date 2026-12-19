@@ -107,6 +107,7 @@ for current behavior.
 | 0096 | [Remove restorable trash](0096-remove-restorable-trash.md) |
 | 0097 | [L'activité des outils arrive résumée ; le détail se lit à l'ouverture](0097-summarized-activity-on-the-conversation-wire.md) |
 | 0098 | [Forker une conversation à partir de ses messages](0098-conversation-forks.md) |
+| 0099 | [La fin d'un tour vaut achèvement ; seul le blocage se déclare](0099-implicit-completion.md) |
 
 ## Renumbered collisions
 

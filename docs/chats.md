@@ -62,7 +62,7 @@ the next save replaces it. A revision that moves between that read and the renam
 more; a second refusal from the installation is reported in the dialog. Public MCP
 and `cairn_installation` agents rename through `rename_chat`, with the same effect.
 
-When an agent reports completion, **Task completed** appears beneath the reply in the conversation. **View evidence** expands the report and supporting details, including clickable commit and workflow links; **Hide evidence** collapses it. Reports without evidence use **View details**. **Blocked** shows its reason immediately. An agent can ask a question from the same conversation. These are agent-reported outcomes, and a new reply clears the previous report. The composer remains available while reading the evidence.
+Completion is implicit: a reply that ends without a blocked report needs no badge ([ADR-0099](adr/0099-implicit-completion.md)). When an agent reports blocked work, **Blocked** appears beneath the reply with its reason. **View evidence** expands the supporting details, including clickable commit and workflow links; **Hide evidence** collapses it. Reports without evidence use **View details**. An agent can ask a question from the same conversation. These are agent-reported outcomes, and a new reply clears the previous report. The composer remains available while reading the evidence. A failed or interrupted run is reported by Cairn itself, never by the agent.
 
 The conversation reads like the Android app. Your messages sit in a tonal bubble; the agent's replies are plain text under its name. Short conversations sit just above the composer. The agent's actions between two messages collapse into one sentence (for example *Read 2 files, searched once, edited 2 files, ran 2 commands*) with the step count and any failures; expanding it shows a timeline where consecutive reads fold into one step, and each step opens a sheet with its command, output and technical details. While the agent works, the step in progress is left to the working indicator. Deliverables appear as a compact horizontal rail beside the reply. Connection status (**Reconnecting…**, **Updating…**) floats over the conversation instead of moving it.
 
@@ -155,8 +155,9 @@ replace a missing choice. Recommendations are visible and never preselected.
 Every question needs a response before the group is submitted in one operation.
 
 Questionnaires survive navigation, restarts, turn completion and coding-agent
-changes. A `completed` outcome retires unanswered questionnaires; `blocked`
-keeps them. Manual withdrawal supplies neither an answer nor approval. Answers
+changes. An explicit `completed` outcome, which an agent reports only to clear
+an earlier blocked report, retires unanswered questionnaires; `blocked` and a
+plain turn end keep them. Manual withdrawal supplies neither an answer nor approval. Answers
 steer an active turn or start a continuation, including when the ordinary queue
 is paused. Selected option IDs and labels remain separate from the comment in
 the message the agent receives. Submitted answers are immutable; corrections use

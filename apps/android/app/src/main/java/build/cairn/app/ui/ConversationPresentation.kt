@@ -266,37 +266,30 @@ internal fun chatDelivery(
 
 internal fun outcomeLabel(outcome: TaskOutcome) =
     when (outcome.status) {
-        "completed" -> "Tâche terminée"
         "blocked" -> "Tâche bloquée"
         else -> "Votre réponse est nécessaire"
     }
 
+/** Completion is implicit: only an outcome that needs attention appears beneath the reply. */
+internal fun visibleOutcome(outcome: TaskOutcome?) = outcome?.takeIf { it.status != "completed" }
+
 @Composable
-internal fun CompletionEvidence(
+internal fun AttentionOutcome(
     outcome: TaskOutcome,
     agent: String,
     actions: (@Composable () -> Unit)? = null,
 ) {
     var expanded by
         rememberSaveable(outcome.messageId, outcome.reportedAt) { mutableStateOf(false) }
-    val attention = outcome.status != "completed"
-    val color =
-        if (attention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    val color = MaterialTheme.colorScheme.error
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color =
-            if (attention) MaterialTheme.colorScheme.errorContainer
-            else MaterialTheme.colorScheme.background,
+        color = MaterialTheme.colorScheme.errorContainer,
         shape = RoundedCornerShape(16.dp),
     ) {
-        Column(Modifier.padding(horizontal = if (attention) 12.dp else 0.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    if (attention) Icons.Default.Info else Icons.Default.Check,
-                    null,
-                    Modifier.size(16.dp),
-                    tint = color,
-                )
+                Icon(Icons.Default.Info, null, Modifier.size(16.dp), tint = color)
                 Spacer(Modifier.width(8.dp))
                 Text(
                     outcomeLabel(outcome),
@@ -313,10 +306,9 @@ internal fun CompletionEvidence(
                     )
                 }
             }
-            if (attention) Markdown(outcome.reason)
-            if (attention) actions?.invoke()
+            Markdown(outcome.reason)
+            actions?.invoke()
             if (expanded) {
-                if (!attention) Markdown(outcome.reason)
                 outcome.evidence.forEach { evidence ->
                     HorizontalDivider(Modifier.padding(vertical = 12.dp))
                     Markdown(evidence)

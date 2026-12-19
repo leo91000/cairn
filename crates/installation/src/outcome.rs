@@ -10,17 +10,20 @@ use serde_json::{Value, json};
 pub fn tool() -> Value {
     json!({
         "name": "report_outcome",
-        "description": "Before your final response, report whether the user's current request was completed \
-            or blocked. When clarification from the user is needed, call cairn_workspace.ask_questions \
-            instead; a blocked outcome preserves pending questions while completed retires them. \
-            Include concrete validation/delivery evidence and a precise reason. Process exit success \
-            alone is not task completion. Replace your report if circumstances change. When the work \
-            is blocked, waitingOn says who must act next: user (the person using Cairn, the default), \
+        "description": "Report only work that ends blocked; a turn that ends without a blocked \
+            report counts as completed. Call it before your final response with blocked, a precise \
+            reason and concrete evidence when the user's current request cannot be delivered. A \
+            successful process or local commit is not a delivered request when an authorized push, \
+            CI check or release remains blocked. When clarification from the user is needed, call \
+            cairn_workspace.ask_questions instead: pending questions already wait for the user. \
+            waitingOn says who must act next: user (the person using Cairn, the default), \
             requester (the agent conversation that delegated this task, when it kept the remaining \
             steps for itself), or external (a CI run, a reviewer or another system that finishes on \
             its own). Use external only for work already underway that can finish without \
             intervention. Missing credentials, permissions or broken run access require repair by \
-            the user or requester; they are not outside checks.",
+            the user or requester; they are not outside checks. If the work gets unblocked in the \
+            same turn, report completed to clear the earlier blocked report; completed also \
+            retires pending questions.",
         "inputSchema": {
             "type": "object",
             "properties": {
