@@ -83,11 +83,22 @@ export function tableWidth(weights: number[], width: number) {
   return best
 }
 
+// Each column's share of the table width, in percent. Columns that fit get an
+// even minimum and share the spare room by weight.
+export function columnShares(weights: number[], width: number) {
+  const total = weights.reduce((sum, weight) => sum + weight, 0)
+  const slots = Math.max(1, Math.floor(width / 84))
+  if (weights.length > slots)
+    return weights.map(weight => 100 * weight / total)
+  return weights.map(weight => 100 * (1 / slots + (1 - weights.length / slots) * weight / total))
+}
+
 export class ReplyTables {
   constructor(private reconcile: (element: HTMLElement, next: HTMLElement, animate: boolean) => void) {}
   private panels = new Map<HTMLElement, () => void>()
   private sizes = new WeakMap<HTMLTableElement, number[]>()
   private paneWidths = new WeakMap<HTMLElement, number>()
+  private sharedWidths = new WeakMap<HTMLTableElement, number>()
   private picked = new WeakMap<HTMLTableElement, number>()
   private modal?: { original: HTMLElement, dialog: HTMLDialogElement, grid: HTMLElement }
   private viewport?: HTMLElement
@@ -115,9 +126,15 @@ export class ReplyTables {
       const weights = this.sizes.get(table)!
       const total = tableWidth(weights, width)
       table.style.minWidth = `${total}px`
+      const shares = columnShares(weights, width)
+      if (this.sharedWidths.get(table) !== width) {
+        this.sharedWidths.set(table, width)
+        for (const [index, cell] of [...table.tHead!.rows[0]!.cells].entries())
+          cell.style.width = index < shares.length ? `${shares[index]}%` : ''
+      }
+
       // Pin the first column only while it leaves room to scroll the others.
-      const first = total * weights[0]! / weights.reduce((sum, weight) => sum + weight, 0)
-      panel.classList.toggle('pin-first', first < width * 0.6)
+      panel.classList.toggle('pin-first', total * shares[0]! / 100 < width * 0.6)
     }
 
     for (const panel of this.panels.keys()) {
@@ -202,10 +219,6 @@ export class ReplyTables {
     }
 
     mark(this.picked.get(table) ?? -1)
-    const total = sizes.reduce((sum, weight) => sum + weight, 0)
-    cells.forEach((cell, index) => {
-      cell.style.width = index < sizes.length ? `${100 * sizes[index]! / total}%` : ''
-    })
     area.addEventListener('scroll', this.position, { passive: true, signal })
     this.resize.observe(area)
     this.resize.observe(table)
@@ -294,6 +307,7 @@ export class ReplyTables {
 
     this.panels.set(grid, () => {
       controller.abort()
+      this.sharedWidths.delete(table)
       grid.classList.remove('more-left', 'more-right', 'pin-first')
       const picked = table.querySelector('.row-picked')
       picked?.classList.remove('row-picked')

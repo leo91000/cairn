@@ -252,10 +252,14 @@ internal fun streamingText(source: String): String {
     ) {
         // Show a link label once `](` proves it is one. Until then hold the bracketed
         // text, so a citation or task box never loses its brackets for a frame.
-        // A label that would join the run before it (`` `a`[`b` ``) waits too.
+        // A label after a closing run waits too: without the bracket it could join
+        // that run (`` `a`[`b` ``) or stop it from closing (`**Source:**[docs`).
         val start = if (image) bracket - 1 else bracket
-        val after = visible.getOrNull(bracket + 1) ?: ' '
-        val joins = after in "`*_~" && visible.getOrNull(start - 1) == after
+        val before = visible.getOrNull(start - 1) ?: ' '
+        var run = start - 1
+        while (run >= 0 && visible[run] == before) run--
+        val closer = before in "*_~" && run >= prefix && !visible[run].isWhitespace()
+        val joins = closer || (before == '`' && visible.getOrNull(bracket + 1) == '`')
         if (label >= 0 && !image && !joins) keep(start, bracket + 1 until label)
         else if (label >= 0 || ']' !in scan.substring(bracket) || scan.endsWith("]")) keep(start)
     }

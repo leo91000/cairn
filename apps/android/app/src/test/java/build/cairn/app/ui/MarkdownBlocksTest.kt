@@ -76,6 +76,10 @@ class MarkdownBlocksTest {
                 "Voir https://ex.com/a_(b)_c et **gras" to
                     "Voir https://ex.com/a_(b)_c et **gras**",
                 "(a+b)*c + d" to "(a+b)*c + d",
+                "**Source:**[docs](https://a.b/c" to "**Source:**",
+                "_Note_[docs](https://a.b/c" to "_Note_",
+                "*(optional)*[docs](https://a.b" to "*(optional)*",
+                "`a`[docs](u" to "`a`docs",
                 "See ![a [" to "See ",
                 "See ![a [b] c" to "See ",
                 "Para\n\n_ " to "Para\n\n",
@@ -170,6 +174,8 @@ class MarkdownBlocksTest {
     @Test
     fun `table columns end the first view on an edge and keep line breaks`() {
         assertEquals(listOf(195f, 195f), tableWidths(listOf(10, 10), 390f, 84f))
+        val wide = tableWidths(listOf(10, 30), 420f, 84f)
+        assertEquals(84f + (420f - 168f) / 4, wide[0], 0.5f)
         val widths = tableWidths(listOf(24, 9, 9, 9, 9), 300f, 84f)
         assertTrue(widths.runningReduce(Float::plus).any { kotlin.math.abs(it - 300f) <= 1f })
         assertTrue(widths.min() >= 72f)

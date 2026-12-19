@@ -276,9 +276,15 @@ export function streamingText(source: string) {
   else if (bracket >= marker && plain[bracket + 1] !== '^' && (bracket === 0 || !wordChar(plain[bracket - 1]!)) && (label < 0 || destinationOpen(plain.slice(label + 2)))) {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
-    // A label that would join the run before it (`` `a`[`b` ``) waits too.
+    // A label after a closing run waits too: without the bracket it could join
+    // that run (`` `a`[`b` ``) or stop it from closing (`**Source:**[docs`).
     const start = bracket - Number(image)
-    const joins = '`*_~'.includes(visible[bracket + 1] ?? ' ') && visible[start - 1] === visible[bracket + 1]
+    const before = visible[start - 1] ?? ' '
+    let run = start - 1
+    while (visible[run] === before)
+      run--
+    const closer = '*_~'.includes(before) && run >= marker && !/\s/.test(visible[run]!)
+    const joins = closer || (before === '`' && visible[bracket + 1] === '`')
     if (label >= 0 && !image && !joins)
       keep(start, [bracket + 1, label])
     else if (label >= 0 || !scan.slice(bracket).includes(']') || scan.endsWith(']'))

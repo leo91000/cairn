@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { tableWidth } from '../src/reply-tables'
+import { columnShares, tableWidth } from '../src/reply-tables'
 import { streamingText } from '../src/stream-text'
 import { tableCsv, tableHtml } from '../src/table-csv'
 
@@ -114,6 +114,10 @@ describe('provisional streaming text', () => {
     expect(streamingText('_see https://a.com_ then')).toBe('_see https://a.com_ then')
     expect(streamingText('Voir https://ex.com/a_(b)_c et **gras')).toBe('Voir https://ex.com/a_(b)_c et **gras**')
     expect(streamingText('(a+b)*c + d')).toBe('(a+b)*c + d')
+    expect(streamingText('**Source:**[docs](https://a.b/c')).toBe('**Source:**')
+    expect(streamingText('_Note_[docs](https://a.b/c')).toBe('_Note_')
+    expect(streamingText('*(optional)*[docs](https://a.b')).toBe('*(optional)*')
+    expect(streamingText('`a`[docs](u')).toBe('`a`docs')
     expect(streamingText('See ![a [')).toBe('See ')
     expect(streamingText('See ![a [b] c')).toBe('See ')
     expect(streamingText('Para\n\n_ ')).toBe('Para\n\n')
@@ -172,6 +176,14 @@ describe('provisional streaming text', () => {
 describe('table width', () => {
   it('keeps a narrow table at the pane width', () => {
     expect(tableWidth([10, 10], 390)).toBe(390)
+  })
+
+  it('gives every fitting column an even minimum, as on Android', () => {
+    const shares = columnShares([9, 24, 24, 24], 358)
+    expect(shares.reduce((sum, share) => sum + share, 0)).toBeCloseTo(100)
+    expect(shares.every(share => Math.abs(share - 25) < 1e-9)).toBe(true)
+    const wide = columnShares([10, 30], 420)
+    expect(wide[0]! * 4.2).toBeCloseTo(420 / 5 + (420 - 420 / 5 * 2) / 4)
   })
 
   it('ends the first view on a column edge without a sliver below 72px', () => {
