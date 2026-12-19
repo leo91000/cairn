@@ -136,6 +136,7 @@ export function networkPhaseDiagnostics(output) {
 }
 
 export async function closeNetworkFixture(phases, {
+  testFailure,
   captureTransport,
   stopClients,
   browser,
@@ -169,6 +170,10 @@ export async function closeNetworkFixture(phases, {
     await attempt(operation)
   }
 
-  if (errors.length)
+  if (errors.length) {
+    // Throwing from finally would otherwise replace the original assertion.
+    if (testFailure !== undefined)
+      errors.unshift(testFailure)
     throw new AggregateError(errors, 'Network qualification cleanup failed')
+  }
 }

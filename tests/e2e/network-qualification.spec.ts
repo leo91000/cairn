@@ -235,6 +235,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     }
   }
 
+  let testFailure: unknown
   try {
     phases.enter('beacon-start')
     const beacon = fixture.beacon()
@@ -611,8 +612,13 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
 
     phases.enter('complete')
   }
+  catch (error) {
+    testFailure = error
+    throw error
+  }
   finally {
     await closeNetworkFixture(phases, {
+      testFailure,
       browser,
       fixture,
       stopClients: async () => {

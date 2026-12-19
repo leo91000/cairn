@@ -1,5 +1,6 @@
 import {
   linkSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -94,6 +95,33 @@ it('retains the qualification case and attempts the report even if closing Chrom
       'report-write',
       'complete',
     ])
+  }
+  finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it('preserves the original assertion alongside a deferred lifecycle journal failure', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cairn-network-phases-'))
+  try {
+    const journal = join(directory, 'journal')
+    mkdirSync(journal)
+    const phases = networkPhaseDiagnostics(join(journal, 'qualification.json'))
+    phases.enter('rust-request-recoverable')
+    rmSync(journal, { recursive: true })
+    phases.event('rust-closed')
+    mkdirSync(journal)
+
+    const testFailure = new Error('expected direct delivery')
+    const cleanup = closeNetworkFixture(phases, {
+      testFailure,
+      stopClients: async () => {},
+      fixture: { close: async () => {} },
+      writeReport: async () => {},
+    })
+    await expect(cleanup).rejects.toMatchObject({
+      errors: [testFailure, { message: 'Network lifecycle journal persistence failed' }],
+    })
   }
   finally {
     rmSync(directory, { recursive: true, force: true })
