@@ -44,8 +44,11 @@ private fun pendingTable(source: String, end: Int, line: String): Int {
 // A lone block marker can turn the paragraph above into a heading (setext `-`, `=`)
 // or add an empty block. Hold it until the line has content.
 // A bare number may be the start of the next list item, before its dot arrives.
+// Spaced markers (`* *`) may become a rule, a reference label its definition.
 private val lonelyMarker =
-    Regex("""^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$""")
+    Regex(
+        """^[ \t]*(?:[-+*>_]|\d{1,9}[.)]?|#{1,6}|=+|([-*_])(?:[ \t]*\1)+|`{1,2}|~{1,2}|\[[^\]]+\]:)[ \t]*$"""
+    )
 // An empty task box renders as literal brackets until its text arrives.
 private val taskBox = Regex("""^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ xX]?\]?[ \t]*$""")
 private val listItem = Regex("""^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t][\s\S]*)?$""")
@@ -230,9 +233,18 @@ internal fun streamingText(source: String): String {
 
     // A list or quote marker never opens emphasis.
     val prefix = listMarker.find(masked)?.value?.length ?: 0
-    val bracket = lastBracket(plain)
-    val label = plain.indexOf("](", bracket)
-    if (
+    // The brackets of a complete link never hold the line.
+    val bracket = lastBracket(masked)
+    val image = plain.getOrNull(bracket - 1) == '!'
+    // A complete link inside alt text is part of that text; elsewhere it starts a
+    // new bracketed text.
+    val scan = if (image) masked else plain
+    val label = scan.indexOf("](", bracket)
+    // An image waits for its destination: its alt text is never body text.
+    val alt = openImage(masked)
+    if (alt >= prefix) {
+        keep(alt - 1)
+    } else if (
         bracket >= prefix &&
             plain.getOrNull(bracket + 1) != '^' &&
             (bracket == 0 || !wordChar(plain[bracket - 1])) &&
@@ -240,11 +252,12 @@ internal fun streamingText(source: String): String {
     ) {
         // Show a link label once `](` proves it is one. Until then hold the bracketed
         // text, so a citation or task box never loses its brackets for a frame.
-        // An image waits for its destination: its alt text is never body text.
-        val image = plain.getOrNull(bracket - 1) == '!'
+        // A label that would join the run before it (`` `a`[`b` ``) waits too.
         val start = if (image) bracket - 1 else bracket
-        if (label >= 0 && !image) keep(start, bracket + 1 until label)
-        else if (label >= 0 || ']' !in plain.substring(bracket) || plain.endsWith("]")) keep(start)
+        val after = visible.getOrNull(bracket + 1) ?: ' '
+        val joins = after in "`*_~" && visible.getOrNull(start - 1) == after
+        if (label >= 0 && !image && !joins) keep(start, bracket + 1 until label)
+        else if (label >= 0 || ']' !in scan.substring(bracket) || scan.endsWith("]")) keep(start)
     }
     // A lone `!` may be the start of an image.
     if (masked.endsWith("!") && (masked.length == 1 || !wordChar(masked[masked.length - 2])))
@@ -357,6 +370,15 @@ private fun asciiPunctuation(char: Char) =
         char.code in 0x3A..0x40 ||
         char.code in 0x5B..0x60 ||
         char.code in 0x7B..0x7E
+
+// The `[` of the first image whose alt text is still open, else -1.
+private fun openImage(masked: String): Int {
+    val open = mutableListOf<Int>()
+    masked.forEachIndexed { at, char ->
+        if (char == '[') open.add(at) else if (char == ']') open.removeLastOrNull()
+    }
+    return open.firstOrNull { masked.getOrNull(it - 1) == '!' } ?: -1
+}
 
 // The `[` of the link whose destination is still streaming, else the last one.
 private fun lastBracket(masked: String): Int {

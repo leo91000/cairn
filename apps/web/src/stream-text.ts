@@ -36,7 +36,8 @@ function pendingTable(source: string, end: number, line: string) {
 // A lone block marker can turn the paragraph above into a heading (setext `-`, `=`)
 // or add an empty block. Hold it until the line has content.
 // A bare number may be the start of the next list item, before its dot arrives.
-const lonelyMarker = /^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$/
+// Spaced markers (`* *`) may become a rule, a reference label its definition.
+const lonelyMarker = /^[ \t]*(?:[-+*>_]|\d{1,9}[.)]?|#{1,6}|=+|([-*_])(?:[ \t]*\1)+|`{1,2}|~{1,2}|\[[^\]]+\]:)[ \t]*$/
 const listItem = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/
 // An empty task box renders as literal brackets until its text arrives.
 const taskBox = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ x]?\]?[ \t]*$/i
@@ -176,6 +177,19 @@ function opens(before: string, char: string, size: number, next: string) {
   return /[\s\p{P}\p{S}\uFE0F]/u.test(before) || (code >= 0xD800 && code <= 0xDFFF) || (char === '*' && cjk.test(before))
 }
 
+// The `[` of the first image whose alt text is still open, else -1.
+function openImage(masked: string) {
+  const open: number[] = []
+  for (let at = 0; at < masked.length; at++) {
+    if (masked[at] === '[')
+      open.push(at)
+    else if (masked[at] === ']')
+      open.pop()
+  }
+
+  return open.find(at => masked[at - 1] === '!') ?? -1
+}
+
 // The `[` of the link whose destination is still streaming, else the last one.
 function lastBracket(masked: string) {
   const pending = masked.lastIndexOf('](')
@@ -247,17 +261,27 @@ export function streamingText(source: string) {
 
   // A list or quote marker never opens emphasis.
   const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(masked)![0].length
-  const bracket = lastBracket(plain)
-  const label = plain.indexOf('](', bracket)
-  if (bracket >= marker && plain[bracket + 1] !== '^' && (bracket === 0 || !wordChar(plain[bracket - 1]!)) && (label < 0 || destinationOpen(plain.slice(label + 2)))) {
+  // The brackets of a complete link never hold the line.
+  const bracket = lastBracket(masked)
+  const image = plain[bracket - 1] === '!'
+  // A complete link inside alt text is part of that text; elsewhere it starts a
+  // new bracketed text.
+  const scan = image ? masked : plain
+  const label = scan.indexOf('](', bracket)
+  // An image waits for its destination: its alt text is never body text.
+  const alt = openImage(masked)
+  if (alt >= marker) {
+    keep(alt - 1)
+  }
+  else if (bracket >= marker && plain[bracket + 1] !== '^' && (bracket === 0 || !wordChar(plain[bracket - 1]!)) && (label < 0 || destinationOpen(plain.slice(label + 2)))) {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
-    // An image waits for its destination: its alt text is never body text.
-    const image = plain[bracket - 1] === '!'
+    // A label that would join the run before it (`` `a`[`b` ``) waits too.
     const start = bracket - Number(image)
-    if (label >= 0 && !image)
+    const joins = '`*_~'.includes(visible[bracket + 1] ?? ' ') && visible[start - 1] === visible[bracket + 1]
+    if (label >= 0 && !image && !joins)
       keep(start, [bracket + 1, label])
-    else if (label >= 0 || !plain.slice(bracket).includes(']') || plain.endsWith(']'))
+    else if (label >= 0 || !scan.slice(bracket).includes(']') || scan.endsWith(']'))
       keep(start)
   }
 

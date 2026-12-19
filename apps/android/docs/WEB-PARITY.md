@@ -35,6 +35,11 @@ une autre ponctuation ASCII, seule une paire (`**GET**/**POST**`) devant une let
 ou un chiffre s’ouvre, jamais après une parenthèse ou un crochet fermant : un
 calcul, un chemin ou une expression régulière (`(a+b)**2`, `src/*.ts`, `a.*b`)
 reste littéral pendant l’écriture.
+Un filet espacé (`* * *`) et une définition de lien (`[1]:`) attendent leur suite,
+et une image attend sa fin même si son texte contient un lien. Seule la dernière
+ligne est provisoire : une emphase ou un lien qui continue après un simple retour
+à la ligne, un libellé de lien qui contient lui-même des crochets et un `~` seul,
+souvent lu « environ », s’affichent tels qu’ils arrivent jusqu’à leur fermeture.
 Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
 ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
 La largeur de départ tient compte des titres et de la première ligne, comme après
