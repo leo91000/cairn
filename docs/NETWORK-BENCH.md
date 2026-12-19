@@ -284,3 +284,12 @@ recoverable DATA loss must deliver direct, three fresh Rust request and response
 pairs must all complete direct, and named starvation plans must recover precisely
 and safely. Its injector fails closed on unarmed, unobserved or uncorrelated loss.
 No retry or larger product/job deadline is introduced.
+
+For a qualification timeout, inspect `qualification.phases.json` alongside
+`qualification.json`. The latter can contain only the initial probes if Playwright
+interrupts the test before teardown finishes. The separate journal records fixed
+case and lifecycle labels with elapsed milliseconds. Count the Rust request and
+response entries in order to locate the sample. `testPhase` and `cleanupPhase`
+record the last steps entered independently. Neither proves successful completion.
+The journal retains at most 128 entries and replaces the previous snapshot only
+after writing the next one.

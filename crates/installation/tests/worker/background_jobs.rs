@@ -1617,6 +1617,10 @@ async fn verify_managed_job_wait(
     assert_eq!(job, repeated);
     let job_id = text(&job, "jobId");
     let wait = workspace_call(&plan,"wait_for",json!({"conditions":[{"type":"job_finished","jobId":job_id},{"type":"delay","seconds":45}],"mode":"any","timeoutSeconds":55,"reason":"Await measurement"}),72).await;
+    assert_eq!(
+        wait["wakeup"]["members"][0]["display"]["short"],
+        "measurement"
+    );
     assert_eq!(wait["deferred"], true);
     tokio::fs::write(state.root.join("finish-provider"), "")
         .await

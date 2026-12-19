@@ -1,4 +1,4 @@
-import type { ChatWakeup, WaitObservation } from '../../../packages/contracts/chats'
+import type { ChatWakeup, WaitCondition, WaitObservation } from '../../../packages/contracts/chats'
 import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { AgentPlan, PlanChange, PlanProgress } from './agent-plan'
@@ -755,6 +755,27 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
           time: event.createdAt,
           wait,
         })
+      }
+
+      // Preserve authorized labels when polling ends. A GitHub association can
+      // disappear, so only the resumed display can supply its link details.
+      if (wait.wakeup && wakeup.condition && wait.wakeup !== wakeup) {
+        const original = wait.wakeup
+        const conditions = wakeup.condition.type === 'group' ? wakeup.condition.conditions : []
+        const registered = (display: ChatWakeup['display'], condition?: WaitCondition) => {
+          if (display && condition?.type === 'plugin' && condition.pluginId === 'github' && ['github_workflow', 'github_pr_checks'].includes(condition.conditionType))
+            return { ...display, details: [] }
+          return display
+        }
+
+        wait.wakeup = {
+          ...original,
+          display: wakeup.display ?? registered(original.display, wakeup.condition),
+          members: (wakeup.members ?? original.members)?.map((member, index) => ({
+            ...member,
+            display: wakeup.members?.[index]?.display ?? registered(original.members?.[index]?.display, conditions[index]),
+          })),
+        }
       }
 
       wait.observation = wakeup.observation ?? wait.observation ?? null
