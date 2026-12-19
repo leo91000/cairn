@@ -90,6 +90,86 @@ async fn interactive_reply_preview_is_a_read_on_both_mcp_endpoints() {
 }
 
 #[tokio::test]
+async fn both_previews_keep_plan_mode_when_the_execution_is_truncated() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (_, client) = active_run(&s, &main).await;
+    let (target, _) = active_run(&s, &main).await;
+    let chat_id = text(&target, "chatId");
+    let mut execution = target["chatExecution"].clone();
+    execution["plan"] = true.into();
+    s.store
+        .update_run_boundary(chat_id, json!({"chatExecution": execution}))
+        .await
+        .unwrap();
+    s.store
+        .change_run(
+            chat_id,
+            cairn_installation::runs::RunChanges {
+                summary: Some("x".repeat(300_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let source = json!({
+        "version":1,"id":"state","summary":"Status",
+        "nodes":[{"id":"summary","kind":"text","bind":[{"kind":"plan","id":chat_id}]}]
+    });
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let bounded = invoke("get_chat", json!({"chatId":chat_id})).await;
+        assert!(result(&bounded)["chat"]["execution"].is_null());
+        let answer = invoke(
+            "preview_interactive_reply",
+            json!({"source":source.to_string()}),
+        )
+        .await;
+        let markdown = result(&answer)["markdown"].as_str().unwrap();
+        assert!(markdown.contains("plan turn yes"), "{markdown}");
+    }
+}
+
+#[tokio::test]
+async fn both_previews_include_revalidated_group_progress() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (_, client) = active_run(&s, &main).await;
+    let (target, _) = active_run(&s, &main).await;
+    let chat_id = text(&target, "chatId");
+    let mut chat = s.conversation_boundary(chat_id).await.unwrap();
+    chat["wakeup"] = json!(common::run_fixture::complete_wakeup_fixture(&json!({
+        "messageId":target["chatExecution"]["messageId"],
+        "condition":{"type":"group","mode":"all","conditions":[{"type":"delay","seconds":1},{"type":"delay","seconds":60}]},
+        "members":[{"observation":{"type":"delay","state":"completed"}},{}]
+    })));
+    s.store.save_conversation_boundary(chat).await.unwrap();
+    let source = json!({
+        "version":1,"id":"state","summary":"Status",
+        "nodes":[
+            {"id":"summary","kind":"text","bind":[{"kind":"wait","id":chat_id}]},
+            {"id":"detail","kind":"json","label":"Progress","bind":[{"kind":"wait","id":chat_id}]}
+        ]
+    });
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let answer = invoke(
+            "preview_interactive_reply",
+            json!({"source":source.to_string()}),
+        )
+        .await;
+        let markdown = result(&answer)["markdown"].as_str().unwrap();
+        assert!(markdown.contains("pending · 1/2"), "{markdown}");
+        assert!(
+            markdown.contains(r#""members":["completed","pending"]"#),
+            "{markdown}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn both_mcp_endpoints_steer_by_default_and_keep_explicit_queue_out_of_the_inbox() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();

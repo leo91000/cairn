@@ -345,7 +345,10 @@ private fun ReplyBlock(
                             for ((id, message) in errors) {
                                 TextButton({ state.target = id }) {
                                     Text(
-                                        replyError(message.jsonPrimitive.content),
+                                        replyError(
+                                            message.jsonPrimitive.content,
+                                            JsonPrimitive(id) in result.elements("authoredErrors"),
+                                        ),
                                         color = MaterialTheme.colorScheme.error,
                                     )
                                 }
@@ -412,22 +415,34 @@ private fun ReplyBlock(
 
 private data class ReplyPreview(val source: String, val edits: JsonObject, val output: JsonObject?)
 
-internal fun replyError(error: String): String =
-    when (error) {
-        "Invalid date" -> "Date invalide"
-        "Invalid time" -> "Heure invalide"
-        "Invalid zone" -> "Fuseau invalide"
-        "Invalid color" -> "Couleur invalide"
-        "Use up to 20 unique tags" -> "Saisissez au plus 20 étiquettes distinctes"
-        "Add more rows" -> "Ajoutez des lignes"
-        "Check the range" -> "Vérifiez les bornes"
-        "Required" -> "Champ obligatoire"
-        "Missing input" -> "Valeur manquante"
-        "Division by zero" -> "Division par zéro"
-        "Out of range" -> "Valeur hors limites"
-        "Choose a number on the scale" -> "Respectez les limites et le pas indiqués"
-        else ->
-            if (error.startsWith("Choose ") && error.endsWith(" options"))
-                "Choisissez ${error.removePrefix("Choose ")}"
-            else error
-    }
+internal fun replyError(error: String, authored: Boolean = false): String =
+    if (authored) error
+    else
+        when (error) {
+            "Invalid date" -> "Date invalide"
+            "Invalid time" -> "Heure invalide"
+            "Invalid zone" -> "Fuseau invalide"
+            "Invalid color" -> "Couleur invalide"
+            "Use up to 20 unique tags" -> "Saisissez au plus 20 étiquettes distinctes"
+            "Add more rows" -> "Ajoutez des lignes"
+            "Check the range" -> "Vérifiez les bornes"
+            "Commit or discard pending cells" -> "Validez ou annulez les modifications en attente"
+            "Check the date, unit or range" -> "Vérifiez la date, l’unité ou les bornes"
+            "Narrow the pivot to 400 cells" -> "Limitez le tableau croisé à 400 cellules"
+            "Use valid timestamps in start–end order" ->
+                "Vérifiez les dates et placez le début avant la fin"
+            "Use positive sizes" -> "Utilisez des valeurs positives"
+            "Include a non-zero size" -> "Utilisez au moins une valeur non nulle"
+            "Use nonnegative sizes" -> "Utilisez des valeurs positives ou nulles"
+            "Check lower, estimate and upper values" -> "Vérifiez les bornes et l’estimation"
+            "Required" -> "Champ obligatoire"
+            "Missing input" -> "Valeur manquante"
+            "Division by zero" -> "Division par zéro"
+            "Out of range" -> "Valeur hors limites"
+            "Choose a number on the scale" -> "Respectez les limites et le pas indiqués"
+            else ->
+                if (error.startsWith("Check ")) "Vérifiez " + error.removePrefix("Check ")
+                else if (error.startsWith("Choose ") && error.endsWith(" options"))
+                    "Choisissez ${error.removePrefix("Choose ")}"
+                else error
+        }

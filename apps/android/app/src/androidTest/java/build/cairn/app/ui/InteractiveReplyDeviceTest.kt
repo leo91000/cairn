@@ -193,13 +193,13 @@ class InteractiveReplyDeviceTest {
                 }
             }
         }
-        await("ms · sum · 11")
+        await("ms · Somme · 11")
         compose.onAllNodesWithContentDescription("Ligne one").onFirst().performClick()
-        await("ms · sum · 7")
+        await("ms · Somme · 7")
         compose.onNodeWithText("Zoom · 1×").performScrollTo().performClick()
         await("Zoom · 2×")
         compose.onAllNodesWithText("Désélectionner").onLast().performScrollTo().performClick()
-        await("ms · sum · 11")
+        await("ms · Somme · 11")
     }
 
     @Test

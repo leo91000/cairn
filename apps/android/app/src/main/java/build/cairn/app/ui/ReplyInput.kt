@@ -25,7 +25,7 @@ internal fun ReplyInput(node: JsonObject, state: ReplyState, enabled: Boolean, e
     val value = state.edits()[id] ?: node["value"]
     val current = (value as? JsonPrimitive)?.contentOrNull.orEmpty()
     val accessibility = Modifier.semantics {
-        if (error.isNotEmpty()) this.error(replyError(error))
+        if (error.isNotEmpty()) this.error(replyError(error, node.flag("customError")))
     }
 
     when (kind) {

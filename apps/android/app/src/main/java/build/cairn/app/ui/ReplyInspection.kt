@@ -11,6 +11,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
@@ -368,7 +369,8 @@ private fun InspectionControl(
     } else if (max != null) {
         val min = control.number("min")!!.toInt()
         val number = value.toIntOrNull()?.coerceIn(min, max) ?: min
-        var raw by remember(value) { mutableStateOf(value) }
+        var raw by remember(value, min, max) { mutableStateOf(value) }
+        val invalid = raw.toIntOrNull()?.let { it !in min..max } ?: true
         OutlinedTextField(
             raw,
             { next ->
@@ -377,7 +379,16 @@ private fun InspectionControl(
                     next.toIntOrNull()?.takeIf { it in min..max }?.let { edit(JsonPrimitive(it)) }
                 }
             },
+            modifier =
+                Modifier.onFocusChanged { focus ->
+                    if (!focus.isFocused && invalid) raw = value
+                },
             enabled = enabled,
+            isError = invalid,
+            supportingText =
+                if (invalid) {
+                    { Text("Valeur inchangée · $value") }
+                } else null,
             label = { Text("$label ($min–$max)") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),

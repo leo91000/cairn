@@ -372,6 +372,19 @@ export default (function interactive(input) {
     }
   }
 
+  // JSON object order has no meaning. Keep array order, because a reordered
+  // option or column can change what an existing decision refers to.
+  function signature(value) {
+    return JSON.stringify(value, (_, item) => {
+      if (!record(item))
+        return item
+      const ordered = dictionary()
+      for (const key of Object.keys(item).sort())
+        ordered[key] = item[key]
+      return ordered
+    })
+  }
+
   function signatures(doc) {
     const signatures = dictionary()
     const sources = dictionary()
@@ -382,6 +395,7 @@ export default (function interactive(input) {
       for (const node of nodes) {
         const key = id(node.id, 'id')
         if (has(types.inspection, node.kind))
+          // Inspector navigation can refer to an ordinal JSON entry.
           signatures[key] = JSON.stringify(node)
         if (has(types.data, node.kind)) {
           const deps = new Set([key])
@@ -395,11 +409,11 @@ export default (function interactive(input) {
           dependencies[key] = deps
           sources[key] = node
           // Keep the transitive source set flat. Duplicate joins cannot expand it.
-          signatures[key] = JSON.stringify([...deps].map(source => sources[source]))
+          signatures[key] = signature([...deps].map(source => sources[source]))
         }
 
         if (node.kind === 'repeat' || has(types.input, node.kind)) {
-          signatures[key] = JSON.stringify([
+          signatures[key] = signature([
             node.kind,
             node.label,
             node.options,
@@ -444,6 +458,7 @@ export default (function interactive(input) {
   const anchors = dictionary()
   const draft = []
   const exportExclusions = new Set()
+  const authoredErrors = []
   let edits
   let disabled
   let current
@@ -1078,7 +1093,7 @@ export default (function interactive(input) {
       visit(node.payload, node.compare, '', 0, true)
     }
     else if (kind === 'logs') {
-      spec('events', 'focus query severity attempt from to mode')
+      spec('events', 'focus query severity attempt from to mode toggled')
       const events = list(node.events, 100)
       events.forEach((event, index) => {
         path = `${location}.events[${index}]`
@@ -2159,8 +2174,10 @@ export default (function interactive(input) {
       if (node.validate !== undefined) {
         const pass = evaluate(node.validate, 'boolean', 'validate') ?? false
         check(typeof pass === 'boolean', 'supply a boolean validation rule')
-        if (!pass)
+        if (!pass && !errors[key]) {
+          out.customError = true
           issue(string(node.message, 160, false, 'message'))
+        }
       }
     }
     else if (group === 'repeating') {
@@ -2290,6 +2307,8 @@ export default (function interactive(input) {
         targets.push({ out, here })
       if (active) {
         anchors[key] = true
+        if (out.customError)
+          authoredErrors.push(key)
         result.push(out)
         if (group === 'input' || group === 'output') {
           const value = out.value
@@ -2588,6 +2607,7 @@ export default (function interactive(input) {
     const output = JSON.stringify({
       ...project(doc, request.source, nodes, valid),
       discarded,
+      authoredErrors,
       id: doc.id,
       summary,
       nodes,

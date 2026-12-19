@@ -12,23 +12,35 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.*
 
+private fun operationLabel(op: String) =
+    when (op) {
+        "count" -> "Nombre"
+        "sum" -> "Somme"
+        "min" -> "Minimum"
+        "max" -> "Maximum"
+        "mean" -> "Moyenne"
+        "percentile" -> "Centile"
+        else -> op
+    }
+
 @Composable
 private fun StatisticChoice(
     label: String,
     values: List<String>,
     selected: String,
     enabled: Boolean,
+    display: (String) -> String = { it },
     onSelect: (String) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
         OutlinedButton({ open = true }, enabled = enabled) {
-            Text(label + " · " + selected.ifEmpty { "—" })
+            Text(label + " · " + display(selected).ifEmpty { "—" })
         }
         DropdownMenu(open, { open = false }) {
             values.forEach { value ->
                 DropdownMenuItem(
-                    text = { Text(value.ifEmpty { "—" }) },
+                    text = { Text(display(value).ifEmpty { "—" }) },
                     onClick = {
                         onSelect(value)
                         open = false
@@ -66,6 +78,7 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
                     listOf("count", "sum", "min", "max", "mean", "percentile"),
                     op,
                     enabled,
+                    ::operationLabel,
                 ) {
                     op = it
                 }
@@ -74,7 +87,7 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
                     p,
                     { p = it.take(8) },
                     singleLine = true,
-                    label = { Text("Percentile") },
+                    label = { Text("Centile") },
                     enabled = enabled,
                 )
             TextButton(
@@ -113,7 +126,7 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
         Text(
             listOf(
                     spec.string("column"),
-                    spec.string("op"),
+                    operationLabel(spec.string("op")),
                     spec.string("p"),
                     analysis.getValue("total").displayValue(numbers),
                 )
@@ -131,7 +144,8 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
                     Text(spec.string("by") + " " + spec.string("pivot"), Modifier.width(120.dp))
                     analysis.elements("headings").forEach {
                         Text(
-                            if ("pivot" in spec) it.displayValue(numbers) else spec.string("op"),
+                            if ("pivot" in spec) it.displayValue(numbers)
+                            else operationLabel(spec.string("op")),
                             Modifier.width(120.dp),
                         )
                     }

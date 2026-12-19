@@ -88,7 +88,8 @@ impl Access<'_> {
                             "agent" if run["snapshot"]["agent"]["id"] == id => {
                                 Ok(run["snapshot"]["agent"].clone())
                             }
-                            "conversation" | "plan" | "wait" if run["chatId"] == id => {
+                            "wait" if run["chatId"] == id => wait_snapshot(db, &id),
+                            "conversation" | "plan" if run["chatId"] == id => {
                                 let chat = db.conversation(&id)?.ok_or_else(denied)?;
                                 Ok(json!({
                                     "title": chat.title,
@@ -171,6 +172,26 @@ impl Access<'_> {
                         account.clone(),
                     ))
                     .await?;
+                    if kind == "plan" {
+                        // The bounded get_chat response can omit a large execution.
+                        // Read the authorized turn without copying its body to the view.
+                        let chat = chat.clone();
+                        return s.store.read(move |db| {
+                            let conversation = crate::chats::conversation(db, &chat)?;
+                            let run = db.run(&chat)?;
+                            Ok(json!({
+                                "title":conversation.title,
+                                "status":crate::chats::conversation_status(db, &conversation, run.as_ref())?,
+                                "execution":{"chatExecution":{"plan":run.as_ref().map(crate::chats::planning)}},
+                            }))
+                        }).await;
+                    }
+                    if kind == "wait" {
+                        // get_chat above enforces the caller's scope but intentionally
+                        // omits member progress from its bounded list representation.
+                        let chat = chat.clone();
+                        return s.store.read(move |db| wait_snapshot(db, &chat)).await;
+                    }
                     if kind == "job" {
                         let chat = chat.clone();
                         let id = id.clone();
@@ -185,6 +206,12 @@ impl Access<'_> {
             },
         }
     }
+}
+
+fn wait_snapshot(db: &crate::store::Db<'_>, id: &str) -> Result<Value> {
+    let chat = crate::chats::conversation(db, id)?;
+    let view = crate::chats::conversation_view(db, chat)?;
+    Ok(json!({ "wakeup": view.wakeup, "title": view.title }))
 }
 
 fn denied() -> Error {
@@ -255,7 +282,7 @@ fn details(kind: &str, value: &Value) -> Result<Value> {
                 "scheduled": wait.is_object(),
                 "reason": wait["reason"],
                 "wakeAt": time(&wait["wakeAt"]),
-                "state": wait["observation"]["state"],
+                "state": wait["observation"]["state"].as_str().or_else(|| wait.is_object().then_some("pending")),
                 "members": members,
             }))
         }
@@ -282,7 +309,9 @@ fn describe(kind: &str, value: &Value) -> Result<String> {
             format!("{title} · {status}{paused} {outcome}")
         }
         "plan" => {
-            let planning = value["execution"]["chatExecution"]["plan"] == true;
+            let planning = value["execution"]["chatExecution"]["plan"]
+                .as_bool()
+                .map_or("unavailable", |plan| if plan { "yes" } else { "no" });
             format!("{title} · plan turn {planning} · {status}")
         }
         "wait" => {
@@ -290,11 +319,22 @@ fn describe(kind: &str, value: &Value) -> Result<String> {
             if wait.is_null() {
                 format!("{title} · no scheduled wait")
             } else {
+                let state = wait["observation"]["state"].as_str().unwrap_or("pending");
+                let progress = wait["members"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .map(|members| {
+                        let done = members
+                            .iter()
+                            .filter(|m| m["observation"].is_object())
+                            .count();
+                        format!(" · {done}/{}", members.len())
+                    })
+                    .unwrap_or_default();
                 format!(
-                    "{} · until {} · {}",
+                    "{} · until {} · {state}{progress}",
                     text(wait, "reason").chars().take(40).collect::<String>(),
                     time(&wait["wakeAt"]).unwrap_or_else(|| "unknown".into()),
-                    text(&wait["observation"], "state")
                 )
             }
         }

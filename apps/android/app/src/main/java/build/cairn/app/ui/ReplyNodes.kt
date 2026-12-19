@@ -239,7 +239,7 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
         if ("help" in node) Text(node.string("help"), style = MaterialTheme.typography.bodySmall)
         if (error.isNotEmpty())
             Text(
-                replyError(error),
+                replyError(error, node.flag("customError")),
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall,
             )

@@ -88,6 +88,13 @@ describe('reply inspection', () => {
     }
     expect(inspect(node, { mode: 'compare' }).entries).toMatchObject([{ count: 2, text: failure.text, related: [{ evidence: 'timeout' }] }])
     expect(inspect(node, { from: '10:05', severity: 'error' }).entries).toHaveLength(1)
+    for (const mode of ['group', 'compare']) {
+      const initial = inspect(node, { mode }).entries[0]!
+      expect(initial.folded).toBe(mode === 'group')
+      expect(inspect(node, { mode, toggled: ['0'] }).entries[0]!.folded).toBe(!initial.folded)
+      expect(preview(node, { mode, toggled: ['missing'] })).toHaveProperty('error')
+    }
+
     expect(preview({ ...node, events: [{ ...failure, time: '10:00', text: '\u001B[31mred' }] })).toHaveProperty('error')
   })
 

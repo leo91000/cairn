@@ -273,3 +273,42 @@ describe('snapshot handoff integrity', () => {
     expect(run(doc, { n: 20, t: { committed: [name, cost] } }).valid).toBe(true)
   })
 })
+
+it('retains edited cells and answers when JSON keys are reordered', () => {
+  const options = [{ id: 'one', label: 'One' }]
+  const rows = [{ id: 'a', cells: [10] }]
+  const doc = {
+    version: 1,
+    id: 'form',
+    summary: 'Example',
+    nodes: [
+      {
+        id: 'which',
+        kind: 'select',
+        label: 'Choose',
+        options,
+      },
+      {
+        id: 'grid',
+        kind: 'table',
+        source: 'Example',
+        label: 'Table',
+        rows,
+        columns: [{
+          id: 'count',
+          type: 'number',
+          label: 'Number',
+          editable: true,
+        }],
+      },
+    ],
+  }
+  const values = { which: 'one', grid: { committed: [{ column: 'count', row: 'a', value: '12' }] } }
+  const previous = JSON.stringify(doc)
+  options[0] = { label: 'One', id: 'one' }
+  rows[0] = { cells: [10], id: 'a' }
+  const result = run(doc, values, { previous, reconcile: true })
+  expect(result.values).toEqual(values)
+  expect(result.discarded).toBeUndefined()
+  expect(result.nodes[1].rows[0].cells).toEqual([12])
+})
