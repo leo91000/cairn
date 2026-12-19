@@ -2,6 +2,7 @@
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { artifactUrl } from '../../../../packages/contracts/artifacts'
+import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
 
 const props = defineProps<{ item: Deliverable }>()
@@ -32,6 +33,7 @@ async function change(visibility: 'private' | 'public') {
       body: JSON.stringify({ visibility }),
       signal: controller.signal,
     })
+    analytics.track('artifact_visibility_changed', { visibility })
     notify(visibility === 'public' ? 'Public link enabled for this version.' : 'Public link disabled.')
   }
   catch (e) {

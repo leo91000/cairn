@@ -7,6 +7,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ConfigurePlacementInput
 import build.cairn.contracts.ConversationPlacement as Placement
@@ -288,6 +289,7 @@ fun NodePlacement(vm: CairnViewModel, execution: ConversationExecution) {
                                 api.moveConversationToNode(
                                     MoveToNodeInput(chatId = chatId, nodeId = destination)
                                 )
+                                Analytics.track("conversation_node_changed")
                                 moving = false
                             },
                             "Destination enregistrée.",
@@ -321,6 +323,7 @@ fun NodePlacement(vm: CairnViewModel, execution: ConversationExecution) {
                             discardWorkingFiles = true,
                         )
                     )
+                    Analytics.track("conversation_node_changed")
                     confirmMove = false
                     moving = false
                 },

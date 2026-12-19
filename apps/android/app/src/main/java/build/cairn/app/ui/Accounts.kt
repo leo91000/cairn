@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AccountCodeInput
 import build.cairn.contracts.AccountInput
@@ -545,6 +546,7 @@ internal fun AccountSheet(
     }
     fun update(vararg fields: Pair<String, JsonPrimitive>) = vm.perform {
         val changes = fields.toMap()
+        val nextEnabled = changes["enabled"]?.content?.toBooleanStrict()
         api.replaceCodingAgentAccount(
             ReplaceAccountInput(
                 accountId = account.id,
@@ -552,13 +554,19 @@ internal fun AccountSheet(
                 settings =
                     AccountSettings(
                         name = changes["name"]?.content ?: account.name,
-                        enabled = changes["enabled"]?.content?.toBooleanStrict() ?: account.enabled,
+                        enabled = nextEnabled ?: account.enabled,
                         maxConcurrentRuns =
                             changes["maxConcurrentRuns"]?.content?.toLong()
                                 ?: account.maxConcurrentRuns,
                     ),
             )
         )
+        if (nextEnabled != null) {
+            Analytics.track(
+                "coding_agent_account_toggled",
+                mapOf("provider" to account.provider, "paused" to !nextEnabled),
+            )
+        }
         changed()
     }
     val quota = account.antigravityQuota
@@ -873,6 +881,10 @@ internal fun AccountSheet(
         ) {
             vm.perform {
                 api.deleteCodingAgentAccount(AccountInput(account.id)).requireCompleted()
+                Analytics.track(
+                    "coding_agent_account_deleted",
+                    mapOf("provider" to account.provider),
+                )
                 removing = false
                 changed()
                 close()
@@ -1211,6 +1223,13 @@ internal fun AccountSignInSheet(
                                     )
                                 )
                                 .requireConnection()
+                            Analytics.track(
+                                "coding_agent_account_added",
+                                mapOf(
+                                    "provider" to provider,
+                                    "auth_kind" to if (usesKey) "api_key" else "oauth",
+                                ),
+                            )
                         }
                         changed()
                         if (usesKey)

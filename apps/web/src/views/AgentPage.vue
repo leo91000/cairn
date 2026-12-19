@@ -69,6 +69,7 @@ import {
 } from '../agent-page-meta'
 import { useAgentPeople } from '../agent-people'
 import { accessSummary } from '../agent-use'
+import { analytics } from '../analytics'
 import {
   api,
   ApiError,
@@ -920,6 +921,7 @@ async function commit(reapprove: string[]) {
   try {
     await refresh()
     completed = true
+    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider })
     notify(isNew.value ? 'Agent created' : 'Agent saved')
   }
   catch (e) {
@@ -1018,6 +1020,7 @@ async function remove() {
   busy.value = true
   try {
     await deleteAgent(api, { agentId: id.value })
+    analytics.track('agent_deleted')
     await refresh()
     leaving.value = true
     notify('Agent removed')

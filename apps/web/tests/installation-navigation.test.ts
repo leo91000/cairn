@@ -61,6 +61,18 @@ async function navigationSetup() {
       provide() {},
     },
     'vue-router': { useRouter: () => ({}) },
+    './analytics': {
+      analytics: {
+        attachRouter: () => () => {},
+        configure() {},
+        identify() {},
+        reset() {},
+        setContext() {},
+        track() {},
+        trackScreen() {},
+        trackRoute() {},
+      },
+    },
     './api': api,
     './beacon-session': beaconSession,
     './beacon-location': {

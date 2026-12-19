@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.Performance
 import build.cairn.contracts.setAgentAvatar
@@ -238,6 +239,11 @@ class CairnApi(
             .url(url(path))
             .header("Origin", origin.toString().removeSuffix("/"))
             .header("X-CSRF-Token", csrf)
+            .apply {
+                if (!Analytics.enabled) {
+                    header("X-Cairn-Analytics-Opt-Out", "1")
+                }
+            }
 
     suspend inline fun <reified T> get(path: String): T {
         val response = request("GET", path)
@@ -268,7 +274,10 @@ class CairnApi(
         val request =
             builder(path).header("Accept", "application/json").method(method, payload).build()
         // Telemetry must not create measurements of its own uploads.
-        if (path == "/account/telemetry/performance")
+        if (
+            path == "/account/telemetry/performance" ||
+                path.startsWith("/account/analytics/posthog/")
+        )
             return exchange(request) {
                 checkResponse(it)
                 it.body.string()

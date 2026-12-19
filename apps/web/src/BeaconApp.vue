@@ -16,6 +16,7 @@ import {
   watch,
 } from 'vue'
 import { useRouter } from 'vue-router'
+import { analytics } from './analytics'
 import {
   accountSessionEnded,
   endUnauthenticatedBeaconSession,
@@ -103,8 +104,13 @@ let restoredDraftScope = ''
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
 const PluginOAuthCallback = defineAsyncComponent(() => import('./views/PluginOAuthCallback.vue'))
 const PerformanceSettings = defineAsyncComponent(() => import('./components/PerformanceSettings.vue'))
-const performanceDiagnostics = startClientPerformance(useRouter())
-onScopeDispose(() => performanceDiagnostics.stop())
+const appRouter = useRouter()
+const performanceDiagnostics = startClientPerformance(appRouter)
+const stopAnalyticsRouter = analytics.attachRouter(appRouter)
+onScopeDispose(() => {
+  performanceDiagnostics.stop()
+  stopAnalyticsRouter()
+})
 
 const session = ref<AccountSession | null>(null)
 const options = ref({ google: false, github: false, passkeys: false })
@@ -215,6 +221,9 @@ watch(session, (value) => {
   }
 
   if (!value?.authenticated) {
+    analytics.setContext({ installationRole: 'none', transportRoute: 'none' })
+    if (previousAccount)
+      analytics.reset()
     if (installationHost && !state.signingOut && !state.redirecting) {
       const login = new URL('/', beaconOrigin)
       login.searchParams.set('return_to', sanitizeWorkspaceReturnUrl(new URL(window.location.href)).href)
@@ -223,6 +232,12 @@ watch(session, (value) => {
 
     return
   }
+
+  if (previousAccount && state.accountId !== previousAccount)
+    analytics.reset()
+  if (value.account?.id)
+    analytics.identify(value.account.id, value.account.email || '')
+  analytics.setContext({ installationRole: installation.value?.role ?? 'none' })
 
   if (state.accountId && state.accountId !== previousAccount)
     rememberDraftAccount(state.accountId)
@@ -346,8 +361,13 @@ async function loadSession() {
       return current
     })
     const [account, available] = await Promise.all([request, read('options')])
+    analytics.configure(available?.posthog)
     session.value = account
     options.value = available
+    if (!account?.authenticated && !privacyPage && !claimPage && !authorizePage)
+      analytics.trackScreen('sign_in')
+    else
+      analytics.trackRoute(appRouter.currentRoute?.value)
     ready.value = true
     state.ready = true
   }
@@ -373,6 +393,7 @@ async function submit() {
       stopResendTimer()
     }
     else {
+      analytics.track('sign_in_started', { method: 'email' })
       const value = await accountRequest('email-code', { email: email.value })
       challenge.value = value.challenge
       startResendCooldown()
@@ -468,6 +489,7 @@ async function passkey() {
     if (!window.PublicKeyCredential?.parseCreationOptionsFromJSON || !PublicKeyCredential.parseRequestOptionsFromJSON)
       throw new Error('Passkeys are unavailable in this browser. Use another sign-in method.')
     const start = await accountRequest('passkeys/login/start', {})
+    analytics.track('sign_in_started', { method: 'passkey' })
     const credential = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(start.options.publicKey) })
     if (!(credential instanceof PublicKeyCredential))
       throw new Error('Passkey operation cancelled. Please try again.')
@@ -645,6 +667,7 @@ async function oauth(provider: 'google' | 'github') {
       savedReturnId = returnId
     }
 
+    analytics.track('sign_in_started', { method: provider })
     const start = await accountRequest(`oauth/${provider}/start`, { returnId })
     window.location.assign(start.url)
   }
@@ -866,8 +889,10 @@ onScopeDispose(() => {
 
 function selectInstallation(id: string) {
   const selected = session.value?.installations.find(item => item.id === id)
-  if (selected)
+  if (selected) {
+    analytics.track('installation_switched', { role: selected.role, online: selected.online })
     openInstallation(selected)
+  }
 }
 
 const accountReturnUrl = computed(() => {

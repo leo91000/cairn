@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AnswerChatQuestionInput
 import build.cairn.contracts.ChatInput
@@ -292,6 +293,13 @@ internal fun QuestionDialog(
                                                     ),
                                             )
                                         )
+                                    Analytics.track(
+                                        "conversation_question_answered",
+                                        mapOf(
+                                            "question_count" to question.fields.size,
+                                            "has_comment" to answers.values.any { it.isNotBlank() },
+                                        ),
+                                    )
                                     review?.report(response, submission)
                                 } catch (e: Exception) {
                                     if (review != null) {

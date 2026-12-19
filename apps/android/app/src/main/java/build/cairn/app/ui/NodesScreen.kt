@@ -7,6 +7,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.GetNodeRuntimeSettingsInput
 import build.cairn.contracts.ReleaseExclusiveInput
@@ -456,6 +457,7 @@ fun NodesScreen(
                                         ?.let { put("managerUrl", it) }
                                 },
                             )
+                        Analytics.track("node_token_created", mapOf("backend" to backend))
                     }
                 },
             ) {
@@ -506,6 +508,7 @@ fun NodesScreen(
         RuntimeSettingsEditor(settings, state, { recovery = null }) { value ->
             vm.perform {
                 api.saveNodeRuntimeSettings(value)
+                Analytics.track("node_updated")
                 recovery = null
             }
         }
@@ -638,6 +641,7 @@ fun NodesScreen(
                     "/nodes/${node.id}/revoke",
                     buildJsonObject { put("discardWorkingFiles", true) },
                 )
+                Analytics.track("node_deleted")
                 revoking = null
                 load()
             }
@@ -655,6 +659,7 @@ fun NodesScreen(
                             put("discardWorkingFiles", true)
                         },
                     )
+                Analytics.track("node_deleted")
                 retiring = null
                 notify(
                     when (result.releasedPlacements) {

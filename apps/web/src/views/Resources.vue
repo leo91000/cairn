@@ -23,6 +23,7 @@ import { importProject } from '../../../../packages/contracts/generated/importPr
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { replaceProject } from '../../../../packages/contracts/generated/replaceProject'
 import { accessSummary } from '../agent-access'
+import { analytics } from '../analytics'
 import {
   api,
   canStartChatAs,
@@ -245,6 +246,7 @@ async function save() {
   let phase: 'save' | 'refresh' = 'save'
   try {
     const importing = importSource.value
+    const wasNew = !editing.value
     await resourceSave.save<Project>(`/${props.kind}`, {
       body: () => form.value,
       request: projectRequest,
@@ -270,6 +272,7 @@ async function save() {
     })
     phase = 'refresh'
     await refresh()
+    analytics.track(wasNew ? 'project_created' : 'project_updated', wasNew ? { source: importing ? 'plugin' : 'manual' } : undefined)
     open.value = false
     notify('Project saved')
   }
@@ -300,10 +303,15 @@ async function remove() {
     return
 
   try {
-    if (isAgent.value)
+    if (isAgent.value) {
       await deleteAgent(api, { agentId: deleting.value.id })
-    else
+      analytics.track('agent_deleted')
+    }
+    else {
       await deleteProject(api, { projectId: deleting.value.id })
+      analytics.track('project_deleted')
+    }
+
     await refresh()
     deleting.value = null
     notify('Removed')

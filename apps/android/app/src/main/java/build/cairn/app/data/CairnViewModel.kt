@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.analytics.PostHogOptions
 import build.cairn.contracts.AccountSignInMethod
 import build.cairn.contracts.ConversationSnoozeAction
 import build.cairn.contracts.GetInstallationOverviewInput
@@ -201,6 +203,7 @@ internal constructor(
     val notifications = NotificationPreferences(application)
 
     override fun onCleared() {
+        Analytics.flushAsync()
         connection?.closeStreams()
         accountConnection?.closeStreams()
     }
@@ -208,11 +211,34 @@ internal constructor(
     private val preferences = Preferences(application)
     val theme = preferences.theme
     val telemetryEnabled = preferences.telemetryEnabled
+    val analyticsEnabled = preferences.analyticsEnabled
+
+    private suspend fun configureAnalytics(
+        origin: okhttp3.HttpUrl,
+        options: PostHogOptions?,
+        http: okhttp3.OkHttpClient,
+    ) {
+        if (options?.apiKey?.isNotBlank() != true) return
+        Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
+        Analytics.configure(origin, options, http)
+    }
 
     fun setTelemetryEnabled(enabled: Boolean) {
         viewModelScope.launch {
             try {
                 preferences.setTelemetryEnabled(enabled)
+                Analytics.track("performance_diagnostics_toggled", mapOf("enabled" to enabled))
+            } catch (e: Exception) {
+                report(e)
+            }
+        }
+    }
+
+    fun setAnalyticsEnabled(enabled: Boolean) {
+        Analytics.setEnabled(enabled, recordChange = true)
+        viewModelScope.launch {
+            try {
+                preferences.setAnalyticsEnabled(enabled)
             } catch (e: Exception) {
                 report(e)
             }
@@ -234,6 +260,7 @@ internal constructor(
         viewModelScope.launch {
             try {
                 preferences.setTheme(value)
+                Analytics.track("theme_changed", mapOf("theme" to value))
             } catch (e: Exception) {
                 report(e)
             }
@@ -472,8 +499,11 @@ internal constructor(
                 if (generation != readsGeneration || connection !== target) return@launch
                 if (change is ConversationSnoozeAction.B) {
                     localReads.remove("chat:$chatId")
+                    Analytics.track("conversation_unsnoozed")
                 } else if (saved.snoozedUntil == null) {
                     notify("La conversation a changé. Reportez sa dernière activité.")
+                } else {
+                    Analytics.track("conversation_snoozed")
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -607,6 +637,7 @@ internal constructor(
         }
 
         try {
+            Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
             val session =
                 try {
                     next.get<Session>("/account/session")
@@ -626,8 +657,10 @@ internal constructor(
                     } else throw error
                 }
             next.csrf = session.csrf.orEmpty()
+            configureAnalytics(next.origin, session.posthog, next.http)
             if (session.authenticated) openAccount(session)
             else {
+                Analytics.setContext(installationRole = "none", transportRoute = "none")
                 transitionScope(forgetSession = true, scheduleNotifications = false)
                 connection = null
                 mutable.update {
@@ -645,8 +678,12 @@ internal constructor(
 
     private var signInJob: kotlinx.coroutines.Job? = null
 
-    suspend fun accountOptions(): AccountOptions =
-        checkNotNull(accountConnection).get("/account/options")
+    suspend fun accountOptions(): AccountOptions {
+        val account = checkNotNull(accountConnection)
+        val options = account.get<AccountOptions>("/account/options")
+        configureAnalytics(account.origin, options.posthog, account.http)
+        return options
+    }
 
     suspend fun accountMethods(): List<AccountSignInMethod> =
         checkNotNull(accountConnection).listAccountMethods().methods
@@ -655,6 +692,13 @@ internal constructor(
         val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         signInJob = job
         mutable.update { it.copy(signingIn = true) }
+        val method =
+            when (provider) {
+                AccountProvider.Google -> "google"
+                AccountProvider.GitHub -> "github"
+                AccountProvider.Passkey -> "passkey"
+            }
+        Analytics.track("sign_in_started", mapOf("method" to method))
         try {
             val signIn = CairnAccountSignIn(checkNotNull(accountConnection), credentials)
             val session =
@@ -754,6 +798,7 @@ internal constructor(
     suspend fun setNativeNotifications(enabled: Boolean) {
         val registrar = NativeDeviceRegistrar(getApplication(), vault, beaconOrigin)
         if (enabled) registrar.enable() else registrar.disable()
+        Analytics.track("notifications_toggled", mapOf("enabled" to enabled))
     }
 
     suspend fun openNotification(cacheScope: String, accountId: String): Boolean {
@@ -775,6 +820,7 @@ internal constructor(
     suspend fun requestEmailCode(email: String) {
         val target = checkNotNull(accountConnection) { "Beacon n’est pas configuré." }
         val normalizedEmail = email.trim().lowercase(java.util.Locale.ROOT)
+        Analytics.track("sign_in_started", mapOf("method" to "email"))
         val request =
             target.send<EmailChallenge>(
                 "POST",
@@ -808,6 +854,8 @@ internal constructor(
         }
         val account = checkNotNull(accountConnection)
         account.csrf = session.csrf.orEmpty()
+        configureAnalytics(account.origin, session.posthog, account.http)
+        Analytics.identify(session.account.id, session.account.email)
         emailChallenge = null
         val saved = preferences.lastInstallation(state.value.origin, session.account.id)
         val installation =
@@ -829,6 +877,10 @@ internal constructor(
         val current = state.value
         val installation = current.session.installations.first { it.id == id }
         if (current.installation == installation) return
+        Analytics.track(
+            "installation_switched",
+            mapOf("role" to installation.role.value, "online" to installation.online),
+        )
         openInstallation(current.session, installation)
     }
 
@@ -849,10 +901,23 @@ internal constructor(
                     createApi(account.origin, installation.id).also { it.csrf = account.csrf }
                 }
             connection = next
+            Analytics.setContext(installationRole = installation.role.value)
             routeCollection = viewModelScope.launch {
                 launch {
+                    var lastTrackedRoute: String? = null
                     next.transport.route.collect { route ->
-                        if (connection === next) mutable.update { it.copy(transportRoute = route) }
+                        if (connection === next) {
+                            mutable.update { it.copy(transportRoute = route) }
+                            val name = if (route == "direct") "direct" else "relay"
+                            Analytics.setContext(transportRoute = name)
+                            if (lastTrackedRoute != null && lastTrackedRoute != name) {
+                                Analytics.track(
+                                    "transport_route_changed",
+                                    mapOf("route" to name),
+                                )
+                            }
+                            lastTrackedRoute = name
+                        }
                     }
                 }
                 launch {
@@ -964,6 +1029,8 @@ internal constructor(
                     /* Local logout wins over unavailable credential providers. */
                 }
                 transitionScope(clearStorage = false, forgetSession = true)
+                Analytics.setContext(installationRole = "none", transportRoute = "none")
+                Analytics.reset()
                 connection = null
                 mutable.update { Workspace(ready = true, origin = it.origin, busy = it.busy) }
             }

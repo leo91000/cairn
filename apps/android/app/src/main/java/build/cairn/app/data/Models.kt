@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.analytics.PostHogOptions
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -10,6 +11,7 @@ data class Session(
     val account: CairnAccount? = null,
     val installations: List<Installation> = emptyList(),
     val installationSubdomains: Boolean = false,
+    val posthog: PostHogOptions? = null,
 )
 
 @Serializable data class EmailChallenge(val challenge: String)
