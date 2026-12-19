@@ -215,6 +215,7 @@ class ArtifactPreviewsTest {
             client.shouldInterceptRequest(web, request("https://attacker.example", true)) != null
         )
         assertTrue(client.shouldOverrideUrlLoading(web, request("https://attacker.example", true)))
+        assertFalse(client.shouldOverrideUrlLoading(web, request(INTERACTIVE_PAGE_URL, true)))
     }
 
     @Test
@@ -226,11 +227,17 @@ class ArtifactPreviewsTest {
         compose.setContent {
             key(runPages, active) {
                 FileContent(file, "page.html", "text/html", "code", active, {}, runPages = runPages)
+                // A preloaded neighbour in the pager has no page at all until it is opened.
+                if (!active) FileContent(file, "page.txt", "text/plain", "code", true, {})
             }
         }
-        // A preloaded neighbour in the pager has no page at all until it is opened.
-        compose.waitForIdle()
-        Thread.sleep(200)
+        // The plain text sibling shows once the file has been read, so the page had its chance.
+        compose.waitUntil(5000) {
+            compose
+                .onAllNodesWithText("<script>", substring = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
         compose.waitForIdle()
         assertEquals(null, findWebView(compose.activity.window.decorView))
 

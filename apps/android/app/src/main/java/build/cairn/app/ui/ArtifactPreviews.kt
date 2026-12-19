@@ -224,7 +224,7 @@ internal fun htmlSourceChunks(text: String): List<String> = buildList {
 }
 
 // Same policy as the web's user content loader, sent as a response header the page cannot
-// outrun: an opaque origin, HTTPS resources only, no nested frames, form submissions or base URL
+// outrun: an opaque origin, HTTPS resources only, no framed URLs, form submissions or base URL
 // changes.
 internal const val INTERACTIVE_PAGE_POLICY =
     "sandbox allow-scripts allow-forms; default-src 'none'; " +
@@ -309,10 +309,13 @@ internal fun InertWebPage(
                                         return true
                                     }
 
+                                    // Only the interactive page's own reload may navigate.
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView,
                                         request: WebResourceRequest,
-                                    ) = true
+                                    ) =
+                                        !interactive ||
+                                            request.url.toString() != INTERACTIVE_PAGE_URL
 
                                     override fun shouldInterceptRequest(
                                         view: WebView,
