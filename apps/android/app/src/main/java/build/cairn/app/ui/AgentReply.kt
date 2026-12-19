@@ -68,7 +68,7 @@ internal fun AgentReply(
                         drafts,
                         position,
                         append.takeIf { parsed.first == text },
-                        streaming,
+                        streaming || parsed.first != text,
                     )
             }
         }

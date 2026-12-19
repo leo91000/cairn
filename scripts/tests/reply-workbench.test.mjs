@@ -312,3 +312,12 @@ it('retains edited cells and answers when JSON keys are reordered', () => {
   expect(result.discarded).toBeUndefined()
   expect(result.nodes[1].rows[0].cells).toEqual([12])
 })
+
+it('points to the authored nested range or individual template argument', () => {
+  const pattern = structuredClone(examples[1])
+  pattern.nodes[0].each[1].price = 'bad'
+  expect(run(pattern).error).toContain('nodes[0].each[1].price:')
+  const form = structuredClone(examples[0])
+  form.nodes[0].children[0].children[2].value = [1]
+  expect(run(form).error).toContain('nodes[0].children[0].children[2].value:')
+})

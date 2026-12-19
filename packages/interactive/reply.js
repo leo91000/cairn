@@ -197,8 +197,9 @@ export default (function interactive(input) {
     return { parts: result, snapshot }
   }
 
-  // Compare authored controls, never their current answers. IDs alone do
-  // not distinguish a repurposed field from an edit to explanatory prose.
+  // Track authored locations separately from the expanded, serializable tree.
+  const locations = new WeakMap()
+
   // Instantiate literal patterns before type checking. No recursion through
   // templates, property interpolation or expansion of reader-supplied values.
   function expand(doc) {
@@ -207,23 +208,32 @@ export default (function interactive(input) {
     check(record(templates) && record(datasets), 'use named template and dataset objects')
     let remaining = 96000
 
-    function instantiate(pattern, args, slots, prefix) {
+    function instantiate(pattern, args, slots, prefix, origin, template, instance) {
+      path = template
       check(record(pattern) && record(pattern.params) && Array.isArray(pattern.nodes), 'provide params and nodes for each template')
       known(pattern, 'params nodes')
-      check(record(args) && record(slots), 'use named arguments and slots')
+      path = instance
+      check(record(slots), 'use named slots', 'slots')
+      path = origin
+      check(record(args), 'use named arguments')
       for (const [name, type] of Object.entries(pattern.params)) {
-        id(name)
+        path = `${template}.params`
+        id(name, name)
+        check(has('string boolean number', type), 'choose a scalar parameter type', name)
+        path = origin
         const supplied = typeof args[name]
-        check(has('string boolean number', type) && owns(args, name) && supplied === type, `supply a ${type} for ${name}`)
+        check(owns(args, name) && supplied === type, `supply a ${type} for ${name}`, name)
       }
 
-      check(Object.keys(args).every(key => owns(pattern.params, key)), 'remove unknown template arguments')
+      for (const key of Object.keys(args))
+        check(owns(pattern.params, key), 'remove unknown template argument', key)
 
-      function replace(value) {
+      function replace(value, position) {
+        path = position
         if (Array.isArray(value)) {
           if (value[0] === 'local' && value.length === 2)
             return ['get', prefix + id(value[1])]
-          return value.map(replace)
+          return value.map((child, i) => replace(child, `${position}[${i}]`))
         }
 
         if (!record(value))
@@ -235,56 +245,71 @@ export default (function interactive(input) {
 
         if (owns(value, 'slot')) {
           const supplied = slots[id(value.slot)]
+          path = `${instance}.slots.${value.slot}`
           check(record(supplied), 'supply a component for each slot')
-          return supplied
+          const slot = { ...supplied }
+          locations.set(slot, path)
+          return slot
         }
 
         const item = dictionary()
         for (const [k, v] of Object.entries(value))
-          item[k] = replace(v)
+          item[k] = replace(v, `${position}.${k}`)
+        path = position
         if (item.kind && item.id)
           item.id = prefix + id(item.id)
         return item
       }
 
-      return pattern.nodes.map(replace)
+      return pattern.nodes.map((item, i) => replace(item, `${template}.nodes[${i}]`))
     }
 
-    function compile(nodes, allowUse, depth) {
+    function compile(nodes, allowUse, depth, parent) {
+      path = parent
       check(Array.isArray(nodes) && nodes.length <= limits.nodes && depth <= limits.depth, 'limit expanded layouts to six levels and 80 nodes')
       const result = []
-      for (const raw of nodes) {
+      for (const [ordinal, raw] of nodes.entries()) {
+        const here = locations.get(raw) ?? `${parent}[${ordinal}]`
+        path = here
         check(record(raw), 'use objects for nodes')
         if (raw.kind === 'use') {
           known(raw, 'id kind template args slots each')
-          check(allowUse && owns(templates, id(raw.template)), 'choose a non-recursive template')
-          check(!raw.each || !raw.args, 'use either each or args')
-          const items = raw.each ?? [raw.args ?? {}]
-          check(Array.isArray(items) && items.length > 0 && items.length <= limits.nodes, 'repeat one to 80 times')
+          check(allowUse && owns(templates, id(raw.template, 'template')), 'choose a non-recursive template', 'template')
+          check(!owns(raw, 'each') || !owns(raw, 'args'), 'use either each or args', 'each')
+          const items = owns(raw, 'each') ? raw.each : [owns(raw, 'args') ? raw.args : {}]
+          check(Array.isArray(items) && items.length > 0 && items.length <= limits.nodes, 'repeat one to 80 times', 'each')
           items.forEach((args, index) => {
-            const prefix = `${id(raw.id)}_${index}_`
-            const children = instantiate(templates[raw.template], args, raw.slots ?? {}, prefix)
-            result.push(...compile(children, false, depth))
+            path = here
+            const prefix = `${id(raw.id, 'id')}_${index}_`
+            const template = `templates.${raw.template}`
+            const origin = here + (raw.each ? `.each[${index}]` : '.args')
+            const children = instantiate(templates[raw.template], args, raw.slots ?? {}, prefix, origin, template, here)
+            result.push(...compile(children, false, depth, `${template}.nodes`))
           })
           continue
         }
 
         const node = { ...raw }
+        locations.set(node, here)
         if (owns(node, 'dataset')) {
-          const data = datasets[id(node.dataset)]
-          check(has('table chart', node.kind) && record(data), 'choose a named table dataset')
+          const data = datasets[id(node.dataset, 'dataset')]
+          check(has('table chart', node.kind) && record(data), 'choose a named table dataset', 'dataset')
+          path = `datasets.${node.dataset}`
           known(data, 'columns rows source')
+          path = here
           check(!owns(node, 'columns') && !owns(node, 'rows') && !owns(node, 'source'), 'use one data source')
           delete node.dataset
           Object.assign(node, data)
         }
 
         if (node.children)
-          node.children = compile(node.children, allowUse, depth + 1)
+          node.children = compile(node.children, allowUse, depth + 1, `${here}.children`)
+        path = here
         if (node.kind === 'range') {
-          const key = id(node.id)
+          const key = id(node.id, 'id')
           known(node, 'id kind label min max step value unit')
-          check(Array.isArray(node.value) && node.value.length === 2, 'supply both range ends')
+          check(Array.isArray(node.value) && node.value.length === 2, 'supply both range ends', 'value')
+          string(node.label, 150, false, 'label')
           const field = { kind: 'number', min: node.min, max: node.max }
           if (node.step !== undefined)
             field.step = node.step
@@ -311,6 +336,7 @@ export default (function interactive(input) {
               },
             ],
           })
+          locations.set(result.at(-1), here)
           continue
         }
 
@@ -322,7 +348,8 @@ export default (function interactive(input) {
       return result
     }
 
-    doc.nodes = compile(doc.nodes, true, 1)
+    doc.nodes = compile(doc.nodes, true, 1, 'nodes')
+    path = 'source'
     return doc
   }
 
@@ -2228,7 +2255,7 @@ export default (function interactive(input) {
     check(depth <= limits.depth && Array.isArray(nodes) && nodes.length && nodes.length <= limits.nodes, 'use 1–80 nodes and at most six levels')
     const result = []
     nodes.forEach((node, index) => {
-      const here = `${parent}[${index}]`
+      const here = locations.get(node) ?? `${parent}[${index}]`
       path = here
       check(record(node) && ++count <= limits.nodes, 'provide at most 80 nodes')
       const key = id(node.id, 'id')
