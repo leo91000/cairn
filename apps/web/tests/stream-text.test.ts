@@ -106,6 +106,19 @@ describe('provisional streaming text', () => {
     expect(streamingText('see [a [b] c](https://x')).toBe('see a [b] c')
   })
 
+  it('keeps bare addresses as links and ASCII math literal', () => {
+    expect(streamingText('See [https://a.com](https://a.com) for more')).toBe('See [https://a.com](https://a.com) for more')
+    expect(streamingText('[www.a.com](https://a.com) docs')).toBe('[www.a.com](https://a.com) docs')
+    expect(streamingText('See [https://a.com](https://a.co')).toBe('See https://a.com')
+    expect(streamingText('**see https://example.com** and more')).toBe('**see https://example.com** and more')
+    expect(streamingText('_see https://a.com_ then')).toBe('_see https://a.com_ then')
+    expect(streamingText('Voir https://ex.com/a_(b)_c et **gras')).toBe('Voir https://ex.com/a_(b)_c et **gras**')
+    expect(streamingText('(a+b)*c + d')).toBe('(a+b)*c + d')
+    expect(streamingText('glob src/*.ts files')).toBe('glob src/*.ts files')
+    expect(streamingText('the regex a.*b matches')).toBe('the regex a.*b matches')
+    expect(streamingText('Note:**bold*')).toBe('Note:**bold**')
+  })
+
   it('holds a list number until its dot arrives', () => {
     expect(streamingText('1. First\n2')).toBe('1. First\n')
     expect(streamingText('1. First\n\n2')).toBe('1. First\n\n')

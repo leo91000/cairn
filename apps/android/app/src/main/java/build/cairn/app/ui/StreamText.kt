@@ -126,10 +126,32 @@ private fun maskLine(line: String): Pair<String, String> {
         start = masked.indexOf("](", start + 2)
     }
     // A bare address is an automatic link: its underscores and brackets are not Markdown.
-    return visible to bareUrl.replace(masked) { "a".repeat(it.value.length) }
+    // As in GFM it starts after a space or delimiter and leaves trailing punctuation out.
+    var from = 0
+    while (from < masked.length) {
+        val before = masked.getOrNull(from - 1)
+        val address =
+            masked.startsWith("http://", from) ||
+                masked.startsWith("https://", from) ||
+                masked.startsWith("www.", from)
+        if (!address || (before != null && !before.isWhitespace() && before !in "*_~(")) {
+            from++
+            continue
+        }
+        var stop = from
+        while (stop < masked.length && !masked[stop].isWhitespace() && masked[stop] !in "<]") stop++
+        while (stop > from && masked[stop - 1] in "*_~?!.,:;'\"") stop--
+        while (
+            stop > from &&
+                masked[stop - 1] == ')' &&
+                masked.substring(from, stop).count { it == '(' } <
+                    masked.substring(from, stop).count { it == ')' }
+        ) stop--
+        for (at in from until stop) masked.setCharAt(at, 'a')
+        from = stop + 1
+    }
+    return visible to masked.toString()
 }
-
-private val bareUrl = Regex("""(?:https?://|www\.)[^\s<]*""")
 
 private class Opener(val index: Int, val end: Int, val char: Char, var size: Int)
 
@@ -286,14 +308,18 @@ private fun cjk(char: Char) =
 // A letter or digit of a script that separates its words with spaces.
 private fun wordChar(char: Char) = char.isLetterOrDigit() && !cjk(char)
 
-// Emphasis opens after a space, any punctuation or symbol, or an emoji (two code
-// units). Bold also opens inside unspaced CJK text; `x**2` stays literal.
+// Emphasis opens after a space, an opening bracket or quote, other punctuation or
+// symbols beyond ASCII, or an emoji (two code units). Bold also opens inside
+// unspaced CJK text; `x**2` stays literal.
+// ASCII math, paths and regexes (`)*`, `.*`, `/*`) stay literal.
 private fun opens(before: Char, char: Char) =
-    before.isWhitespace() ||
-        Character.getType(before).toByte() in punctuationTypes ||
-        before.isSurrogate() ||
-        before == '\uFE0F' ||
-        (char == '*' && cjk(before))
+    if (before.code < 0x80) before.isWhitespace() || before in "([{\"'*_~:;,"
+    else
+        before.isWhitespace() ||
+            Character.getType(before).toByte() in punctuationTypes ||
+            before.isSurrogate() ||
+            before == '\uFE0F' ||
+            (char == '*' && cjk(before))
 
 // The `[` of the link whose destination is still streaming, else the last one.
 private fun lastBracket(masked: String): Int {

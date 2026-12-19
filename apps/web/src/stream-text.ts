@@ -126,7 +126,21 @@ function maskLine(line: string) {
   }
 
   // A bare address is an automatic link: its underscores and brackets are not Markdown.
-  masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<]*/g, url => 'a'.repeat(url.length))
+  // As in GFM it starts after a space or delimiter and leaves trailing punctuation out.
+  for (let start = 0; start < masked.length; start++) {
+    if ((start && !/[\s*_~(]/.test(masked[start - 1]!)) || !/^(?:https?:\/\/|www\.)/.test(masked.slice(start, start + 8)))
+      continue
+    let stop = start
+    while (stop < masked.length && !/[\s<\]]/.test(masked[stop]!))
+      stop++
+    while (stop > start && `*_~?!.,:;'"`.includes(masked[stop - 1]!))
+      stop--
+    const url = () => masked.slice(start, stop)
+    while (masked[stop - 1] === ')' && url().split('(').length < url().split(')').length)
+      stop--
+    masked = masked.slice(0, start) + 'a'.repeat(stop - start) + masked.slice(stop)
+    start = stop
+  }
 
   return { visible, masked }
 }
@@ -135,10 +149,14 @@ const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hang
 // A letter or digit of a script that separates its words with spaces.
 const wordChar = (char: string) => /[\p{L}\p{N}]/u.test(char) && !cjk.test(char)
 
-// Emphasis opens after a space, any punctuation or symbol, or an emoji (two code
-// units). Bold also opens inside unspaced CJK text; `x**2` stays literal.
+// Emphasis opens after a space, an opening bracket or quote, other punctuation or
+// symbols beyond ASCII, or an emoji (two code units). Bold also opens inside
+// unspaced CJK text; `x**2` stays literal.
+// ASCII math, paths and regexes (`)*`, `.*`, `/*`) stay literal.
 function opens(before: string, char: string) {
   const code = before.charCodeAt(0)
+  if (code < 0x80)
+    return /[\s([{"'*_~:;,]/.test(before)
   return /[\s\p{P}\p{S}\uFE0F]/u.test(before) || (code >= 0xD800 && code <= 0xDFFF) || (char === '*' && cjk.test(before))
 }
 
