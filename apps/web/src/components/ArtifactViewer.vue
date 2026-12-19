@@ -151,8 +151,9 @@ const pagePurifier = DOMPurify(window)
 pagePurifier.addHook('uponSanitizeElement', (node, data) => {
   // DOMPurify's XML heuristic drops a whole <style> whose CSS contains `<`, as in
   // `syntax: '<number>'`. The CSS escape `\3c ` is the same character to CSS.
-  if (data.tagName === 'style' && node instanceof HTMLStyleElement && node.textContent?.includes('<'))
-    node.textContent = node.textContent.replaceAll('<', '\\3c ')
+  // Only `<` before a name, `/` or `!` trips it; `width < 600px` must stay a comparison.
+  if (data.tagName === 'style' && node instanceof HTMLStyleElement && node.textContent)
+    node.textContent = node.textContent.replace(/<(?=[/\w!])/g, '\\3c ')
 })
 const pageDocument = computed(() => {
   const sanitized = pagePurifier.sanitize(content.value, {

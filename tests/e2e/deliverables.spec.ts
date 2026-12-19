@@ -337,7 +337,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
   await publish('Launch draft', 'draft.html', 'code', encode('<p>Draft</p>'), 'launch', 1)
   await publish('Launch page', 'launch.html', 'code', encode([
-    '<!doctype html><html><head><style>@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; } h1 { color: rgb(0, 128, 0) }</style></head><body>',
+    '<!doctype html><html><head><style>@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; } h1 { color: rgb(0, 128, 0) } @media (width < 100000px) { h1 { font-style: italic } }</style></head><body>',
     '<h1>Launch ready</h1><img alt="Tracker" src="https://example.test/pixel.png">',
     '<a href="https://example.test/escape">External link</a>',
     '<meta http-equiv="refresh" content="0;url=https://example.test/refresh">',
@@ -378,6 +378,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'Open Launch page', exact: true }).click()
   const frame = viewer.frameLocator('iframe[title="Launch page"]')
   await expect(frame.getByRole('heading', { name: 'Launch ready' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+  await expect(frame.getByRole('heading', { name: 'Launch ready' })).toHaveCSS('font-style', 'italic')
   await expect(viewer.locator('iframe')).toHaveAttribute('sandbox', '')
   expect(await frame.locator('body').evaluate(element => element.ownerDocument.compatMode)).toBe('CSS1Compat')
   await expect(frame.locator('body')).not.toHaveAttribute('data-ran', 'yes')

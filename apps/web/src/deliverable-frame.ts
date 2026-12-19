@@ -59,7 +59,7 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
   }
 }
 
-/** A fresh, unguessable frame name for the user content loader's URL fragment. */
+/** A fresh, unguessable frame name for the user content loader's `frame` query parameter. */
 export function deliverableFrameUrl(origin: string) {
   return `${origin}/?frame=${crypto.randomUUID()}`
 }
