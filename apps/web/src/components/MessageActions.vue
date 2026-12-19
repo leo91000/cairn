@@ -2,16 +2,17 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { notify } from '../api'
 import { Check, Copy, GitFork } from '../icons'
+import { replySnapshot } from '../interactive-reply'
 import { iconBase, iconButton } from '../ui'
 
-const props = defineProps<{ text: string, source?: number }>()
+const props = defineProps<{ text: string, source?: number, agentReply?: boolean }>()
 const emit = defineEmits<{ fork: [source: number] }>()
 const copied = ref(false)
 let timer: ReturnType<typeof setTimeout>
 
 async function copy() {
   try {
-    await navigator.clipboard.writeText(props.text)
+    await navigator.clipboard.writeText(props.agentReply ? replySnapshot(props.text) : props.text)
     copied.value = true
     clearTimeout(timer)
     timer = setTimeout(() => copied.value = false, 2000)

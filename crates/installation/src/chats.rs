@@ -184,7 +184,7 @@ pub(crate) fn view(db: &Db<'_>, chat: Value) -> Result<Value> {
     )?)?)
 }
 
-fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts::Chat> {
+pub(crate) fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts::Chat> {
     let run = db.conversation_run(&chat.id)?;
     conversation_view_with_run(db, chat, run.as_ref())
 }

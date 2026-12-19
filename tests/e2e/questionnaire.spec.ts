@@ -208,3 +208,56 @@ for (const invalid of ['missing IDs', 'duplicate IDs']) {
     await expect(page.getByRole('dialog')).not.toBeVisible()
   })
 }
+
+for (const outcome of ['answering', 'cancelled', 'cancelled on submit']) {
+  test(`interactive proposals expire on edits and reconcile an answer · ${outcome}`, async ({ page }) => {
+    const submitted: { id: string, answers: { plan: { comment: string } } }[] = []
+    await page.route('**/api/chats/chat', async (route) => {
+      await route.fulfill({
+        json: {
+          id: 'chat',
+          lifecycle: 'active',
+          title: 'Review',
+          agentName: 'Test agent',
+          questions: [{ id: 'question', status: submitted.length ? outcome : 'pending', messageId: submitted[0]?.id }],
+        },
+      })
+    })
+    await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
+      submitted.push(route.request().postDataJSON())
+      if (outcome === 'cancelled on submit') {
+        await route.fulfill({ json: { id: 'question', messageId: submitted[0]!.id, status: 'cancelled' } })
+        return
+      }
+
+      // The server received the POST, but its reply never reached the browser.
+      await route.fulfill({ status: 500 })
+    })
+    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+    await page.waitForFunction(() => window.reviewDecision)
+    await page.evaluate(() => {
+      window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+      window.reviewDecision('Proposal one')
+    })
+    const review = page.getByRole('button', { name: 'Review as question answer' })
+    const dialog = page.getByRole('dialog', { name: 'Your input' })
+    await review.click()
+    await expect(dialog.getByRole('textbox')).toHaveValue('Proposal one')
+    await page.evaluate(() => window.reviewDecision('Proposal two'))
+    await expect(dialog).toBeHidden()
+    expect(submitted).toHaveLength(0)
+    await review.click()
+    await expect(dialog.getByRole('textbox')).toHaveValue('Proposal two')
+    await dialog.getByRole('button', { name: 'Send answer' }).click()
+    if (outcome !== 'cancelled on submit') {
+      await expect(dialog).toContainText('Outcome unknown')
+      await dialog.getByRole('button', { name: 'Send answer' }).click()
+    }
+
+    await expect(dialog).toBeHidden()
+    await expect(page.getByText(outcome === 'answering' ? /Accepted · / : /Delivery unconfirmed · /)).toBeVisible()
+    await expect(review).toHaveCount(0)
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0]!.answers.plan.comment).toBe('Proposal two')
+  })
+}
