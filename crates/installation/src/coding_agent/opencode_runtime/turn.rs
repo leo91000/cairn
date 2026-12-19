@@ -208,6 +208,11 @@ fn has_tool_call(row: &Value) -> bool {
 // can terminate a step without finishing the answer. Keep walking back
 // through those steps until the last completed answer or the user boundary.
 fn needs_continuation(messages: &[Value], legacy_v1: bool) -> bool {
+    let has_v2_turn_marker = messages
+        .iter()
+        .take_while(|row| text(row, "type") != "user")
+        .any(|row| matches!(text(row, "type"), "synthetic" | "idle"));
+    let pure_legacy_v1 = legacy_v1 && !has_v2_turn_marker;
     let mut seen_failed_or_interrupted = false;
     for row in messages {
         if row["error"]["type"] == "output-limit" {
@@ -227,8 +232,8 @@ fn needs_continuation(messages: &[Value], legacy_v1: bool) -> bool {
                 // Native v2 needs a durable idle marker to confirm whether a
                 // tool-bearing stop step ended the turn or crashed before the
                 // next step; let settle(true) fail closed. Imported v1 has no
-                // idle marker and never completed a turn on a tool-bearing step.
-                return legacy_v1;
+                // idle or synthetic marker and never completed on a tool step.
+                return pure_legacy_v1;
             }
             "assistant" if row["finish"] == "length" => return true,
             "synthetic" => return true,
@@ -747,6 +752,9 @@ impl Turn<'_> {
         self.pending = self.submitted.clone();
 
         if let Some(wire) = wake {
+            if self.legacy_v1_recovery {
+                self.receipt.save(&self.receipt_path).await?;
+            }
             // A repeated prompt ID reconciles with the stored item before
             // waking execution. PATCH only changes a different delivery mode.
             self.server
@@ -775,6 +783,9 @@ impl Turn<'_> {
                 if !steered {
                     return Ok(Recovery::Submit);
                 }
+            }
+            if self.legacy_v1_recovery {
+                self.receipt.save(&self.receipt_path).await?;
             }
             self.continue_history(notice).await?;
         }

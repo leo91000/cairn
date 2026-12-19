@@ -908,7 +908,58 @@ async fn imported_v1_receipt_recovers_completed_text_and_continues_tool_stop() {
                 "expected terminal tool-bearing stop message: {continuation}"
             );
         }
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert!(persisted["sessionId"].is_string());
     }
+
+    // Even if a v1 receipt on disk still lacks sessionId after an interrupted v2
+    // continuation, an unconfirmed tool-bearing stop step after a synthetic row
+    // must fail closed rather than posting another continuation.
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let input = interrupted_turn(&root, &s, "unconfirmed").await;
+    let receipt_path = root.path().join("result.opencode-receipt.json");
+    let mut receipt: Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    receipt.as_object_mut().unwrap().remove("sessionId");
+    std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+    let history_path = Provider::Opencode
+        .driver()
+        .home(&s, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let mut history: Value =
+        serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
+    let messages = history
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap()["messages"]
+        .as_array_mut()
+        .unwrap();
+    messages.last_mut().unwrap()["content"] = json!([{
+        "type": "tool",
+        "id": "call_v2_step",
+        "name": "shell",
+        "state": { "status": "completed", "output": "ok" },
+    }]);
+    std::fs::write(&history_path, history.to_string()).unwrap();
+
+    let (result, events) = run(&s, input).await;
+    assert!(
+        result
+            .unwrap_err()
+            .message
+            .contains("without confirming completion")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "turn.completed" || e["type"] == "turn.started")
+    );
+    assert!(!root.path().join("result.md").exists());
 }
 
 #[tokio::test]

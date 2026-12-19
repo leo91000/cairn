@@ -741,6 +741,8 @@ impl Catalog {
         let native = json!({
             "share": "disabled",
             "autoupdate": false,
+            "update": "disable",
+            "automations": false,
             "plugin": [],
         });
         let server = Server::start(&s.config, &home, &home, &native, None, false).await?;
@@ -833,6 +835,8 @@ impl Catalog {
         let native = json!({
             "share": "disabled",
             "autoupdate": false,
+            "update": "disable",
+            "automations": false,
             "plugin": [],
         });
         let server = Server::start(
