@@ -91,7 +91,21 @@ local function repository(event: any): string
     return name :: string
 end
 
-local function workflow(event: any, instance: string?): any?
+-- Include a PR only when GitHub identifies one unambiguous base in this repository.
+local function associatedPull(run: any): number?
+    local pulls = run.pull_requests
+    if type(pulls) ~= "table" or #pulls ~= 1 then
+        return nil
+    end
+    local pr = pulls[1]
+    local base = pr.base and pr.base.repo
+    if base and run.repository and base.id and base.id == run.repository.id and type(pr.number) == "number" then
+        return pr.number
+    end
+    return nil
+end
+
+local function workflow(event: any, instance: string?): (any?, number?)
     local input = event.input
     local name = repository(event)
     local run, failure, status = github.get("/repos/" .. name .. "/actions/runs/" .. string.format("%d", input.runId), instance)
@@ -109,7 +123,7 @@ local function workflow(event: any, instance: string?): any?
         if not WORKFLOW_PENDING[run.status] then
             cairn.fail("Unknown GitHub workflow state.")
         end
-        return nil
+        return nil, associatedPull(run)
     end
     local conclusion = run.conclusion
     if not WORKFLOW_CONCLUSIONS[conclusion] then
@@ -136,6 +150,7 @@ local function workflow(event: any, instance: string?): any?
         state = "completed",
         repository = name,
         runId = run.id,
+        prNumber = associatedPull(run),
         headSha = lower(input.headSha),
         status = run.status,
         conclusion = conclusion,
@@ -561,19 +576,23 @@ local function prChecks(event: any, instance: string?): any?
     return evaluate(name, input, required, checks)
 end
 
-local function waiting(event: any): any
+local function waiting(event: any, pr: number?): any
     local input = event.input
     if event.condition == "pr_checks" then
         return {
             title = "Waiting for required checks on PR #" .. input.prNumber,
             short = "PR #" .. input.prNumber .. " checks",
-            details = cairn.array({ shortSha(input.headSha) }),
+            details = cairn.array({ shortSha(input.headSha), repository(event) }),
         }
+    end
+    local details = { "Run " .. string.format("%d", input.runId), shortSha(input.headSha), repository(event) }
+    if pr then
+        table.insert(details, "PR #" .. string.format("%d", pr))
     end
     return {
         title = "Waiting for a GitHub workflow run",
         short = "GitHub workflow",
-        details = cairn.array({ "Run " .. string.format("%d", input.runId), shortSha(input.headSha) }),
+        details = cairn.array(details),
     }
 end
 
@@ -581,7 +600,7 @@ return {
     condition = function(event)
         local instance = github.first(event.instances)
         local observe = if event.condition == "pr_checks" then prChecks else workflow
-        local ok, result = pcall(observe, event, instance)
+        local ok, result, pr = pcall(observe, event, instance)
         if not ok then
             if getmetatable(result) == Unavailable then
                 return { state = "unavailable", message = result.message }
@@ -589,7 +608,7 @@ return {
             error(result, 0)
         end
         if result == nil then
-            return { state = "waiting", display = waiting(event) }
+            return { state = "waiting", display = waiting(event, pr) }
         end
         return result
     end,

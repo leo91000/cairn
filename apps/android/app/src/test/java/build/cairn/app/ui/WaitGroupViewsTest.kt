@@ -133,8 +133,9 @@ class WaitGroupViewsTest {
         var theme by mutableStateOf("light")
         compose.setContent { Fixture(theme, opened) }
 
-        compose.onNodeWithText("Attente de 3 résultats").assertIsDisplayed()
-        compose.onNodeWithText("Tous").assertIsDisplayed()
+        compose.onNodeWithText("La tâche a échoué", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("wait-member").assertCountEquals(0)
+        compose.onNodeWithTag("wait-summary").performClick()
         compose.onNodeWithText("1/3").assertIsDisplayed()
         compose.onNodeWithText("La tâche a échoué").assertIsDisplayed()
         compose.onNodeWithText("PR #377 checks").assertIsDisplayed()
@@ -189,6 +190,7 @@ class WaitGroupViewsTest {
                 }
             }
         }
+        compose.onNodeWithTag("wait-summary").performClick()
         compose.onAllNodesWithText("Tâche déléguée")[0].assertIsDisplayed()
         compose.onNodeWithText("a11ce123").assertIsDisplayed()
         compose.onNodeWithText("La tâche a échoué · Review failed").assertIsDisplayed()
@@ -246,6 +248,177 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("Suivant").assertIsNotEnabled()
         compose.onNodeWithText("Précédent").performScrollTo().performClick()
         compose.onNodeWithText("11–20 sur 23").assertExists()
+    }
+
+    @Test
+    fun failureRemainsExplicitWhenDeadlinePasses() {
+        val due = pending.copy(wakeAt = now - 1000)
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(due, false)) {
+                    WaitCard(ActivityWait(due))
+                }
+            }
+        }
+        compose.onNodeWithText("La tâche a échoué · Reprise imminente").assertIsDisplayed()
+    }
+
+    @Test
+    fun completedWorkflowWithoutUniquePullDiscardsRegistrationLink() {
+        val workflow = buildJsonObject {
+            put("pluginId", "github")
+            put("type", "github_workflow")
+            put("runId", 42)
+        }
+        val result = JsonObject(workflow + ("repository" to JsonPrimitive("fixture/repo")))
+        val links = githubWaitLinks(workflow, listOf("fixture/repo", "PR #7"), result)
+        assertEquals(listOf("Actions #42"), links.map { it.label })
+    }
+
+    @Test
+    fun pausedJobKeepsItsNameAndStatusOutsideTheReceipt() {
+        val job =
+            wakeup(
+                    buildJsonObject {
+                        put("type", "job_finished")
+                        put("jobId", "android")
+                    }
+                )
+                .copy(
+                    display =
+                        build.cairn.contracts.WaitDisplay(
+                            short = "Tests Android",
+                            title = "Tests Android",
+                        )
+                )
+        val result = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            putJsonObject("jobResult") {
+                putJsonObject("receipt") {
+                    put("exitCode", 0)
+                    put("elapsedMs", 2000)
+                }
+            }
+        }
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(job, true)) {
+                    WaitCard(ActivityWait(job, result, observed = true))
+                }
+            }
+        }
+        compose
+            .onNodeWithText("Tests Android · Reprise quand vous reprendrez la conversation")
+            .assertIsDisplayed()
+        compose.onNodeWithText("Code 0", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Détails").performClick()
+        compose.onNodeWithText("Code 0", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun successfulTurnNeedingInputIsVisibleInTheSummary() {
+        val attention =
+            JsonObject(
+                finished(failedTask, "succeeded") +
+                    ("outcomeStatus" to JsonPrimitive("needs_input"))
+            )
+        val waiting =
+            wakeup(
+                group("all", task(failedTask), task(nextTask)),
+                buildJsonObject { put("observation", attention) },
+                JsonObject(emptyMap()),
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
+                    WaitCard(ActivityWait(waiting))
+                }
+            }
+        }
+        compose.onNodeWithText("Attend votre réponse", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("1/2").assertIsDisplayed()
+    }
+
+    @Test
+    fun immediateJobKeepsItsName() {
+        val result = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            putJsonObject("jobResult") { put("name", "Tests Android") }
+        }
+        assertEquals("Tests Android", observedTarget(result))
+        val group = buildJsonObject {
+            put("type", "group")
+            putJsonArray("members") {
+                addJsonObject {
+                    put("condition", result)
+                    put("result", result)
+                }
+            }
+        }
+        assertEquals("Tests Android", waitMembers(null, group).single().title)
+    }
+
+    @Test
+    fun retryAndWarningStayVisibleInEitherOrder() {
+        val blocked =
+            JsonObject(
+                finished(failedTask, "succeeded") + ("outcomeStatus" to JsonPrimitive("blocked"))
+            )
+        val taskProgress = buildJsonObject { put("observation", blocked) }
+        val retry = buildJsonObject { put("lastError", "Busy") }
+        val first = wakeup(group("all", task(failedTask), checks), taskProgress, retry)
+        val second = wakeup(group("all", checks, task(failedTask)), retry, taskProgress)
+        var waiting by mutableStateOf(first)
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
+                    WaitCard(ActivityWait(waiting))
+                }
+            }
+        }
+        val label = "Tâche bloquée · Contrôle échoué · nouvel essai"
+        compose.onNodeWithText(label, substring = true).assertIsDisplayed()
+        compose.runOnIdle { waiting = second }
+        compose.onNodeWithText(label, substring = true).assertIsDisplayed()
+        assertEquals(
+            "https://github.com/dev_team/repo/pull/377",
+            githubWaitLinks(checks, listOf("dev_team/repo"), null).single().url,
+        )
+        assertEquals(emptyList<WaitLink>(), githubWaitLinks(checks, listOf("../repo"), null))
+    }
+
+    @Test
+    fun unavailableWorkflowNeverShowsAnotherRunsLink() {
+        fun workflow(id: Int) = buildJsonObject {
+            put("type", "github_workflow")
+            put("pluginId", "github")
+            put("runId", id)
+        }
+        val waiting =
+            wakeup(
+                group("all", workflow(111), workflow(222)),
+                buildJsonObject { putJsonObject("observation") { put("state", "unavailable") } },
+                buildJsonObject {
+                    putJsonObject("display") {
+                        put("title", "Workflow")
+                        put("short", "Workflow")
+                        putJsonArray("details") { add("fixture/repo") }
+                    }
+                },
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
+                    WaitCard(ActivityWait(waiting))
+                }
+            }
+        }
+        compose.onNodeWithText("Résultat indisponible", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Actions #222").assertDoesNotExist()
+        compose.onNodeWithTag("wait-summary").performClick()
+        compose.onNodeWithText("Actions #222").assertIsDisplayed()
     }
 
     private fun shot(name: String) {

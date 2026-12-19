@@ -16,6 +16,33 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, timeout_at};
 
+/// Names live only as long as the worker's credential history. A wait snapshots
+/// the redacted label, never the command, in its existing display fields.
+pub(crate) struct JobContext {
+    history: crate::accounts::output_redactions::History,
+    pub(super) names: std::collections::HashMap<String, String>,
+}
+
+impl JobContext {
+    pub(super) fn new(history: crate::accounts::output_redactions::History) -> Self {
+        Self {
+            history,
+            names: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn display(&self, job_id: &str) -> Option<cairn_contracts::WaitDisplay> {
+        let name = self.names.get(job_id)?;
+        let safe = crate::run_output::redact(name, &self.history.snapshot());
+        let title = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(cairn_contracts::WaitDisplay {
+            short: title.clone(),
+            title,
+            details: vec![],
+        })
+    }
+}
+
 pub(crate) const SCHEMA: &str = "CREATE TABLE background_jobs(
  request_id TEXT PRIMARY KEY NOT NULL,
  chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -201,16 +228,16 @@ pub(super) async fn refresh_redacted(
     let mut secrets = history.to_vec();
     let known = s
         .worker
-        .job_redactions
+        .job_contexts
         .lock()
         .await
         .get(text(run, "chatId"))
-        .cloned();
+        .map(|context| context.history.clone());
     if let Some(account) = s.accounts.lease(s, text(run, "chatId")).await? {
         secrets.extend(s.accounts.redactions(s, &account).await?);
     }
     if s.worker
-        .job_redactions
+        .job_contexts
         .lock()
         .await
         .contains_key(text(run, "chatId"))
@@ -764,6 +791,20 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn wait_labels_are_scoped_and_redacted_before_publishing() {
+        let history = crate::accounts::output_redactions::History::default();
+        let mut context = JobContext::new(history.clone());
+        context
+            .names
+            .insert("job".into(), "Android\nprivate-value".into());
+        history.extend(["private-value".to_owned()]);
+        assert!(context.display("other").is_none());
+        let label = context.display("job").unwrap();
+        assert_eq!(label.short, "Android [redacted]");
+        assert_eq!(label.title, label.short);
     }
 
     #[test]

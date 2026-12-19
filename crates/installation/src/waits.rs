@@ -820,6 +820,23 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let grouped = matches!(request.condition, Some(WaitCondition::Group { .. }));
     let members = request.condition.as_ref().map(sources).unwrap_or_default();
     let count = members.len();
+    let mut job_displays = std::collections::HashMap::new();
+    if members
+        .iter()
+        .any(|c| matches!(c, WaitCondition::JobFinished { .. }))
+    {
+        let contexts = s.worker.job_contexts.lock().await;
+        if let Some(context) = contexts.get(text(&run, "chatId")) {
+            for member in &members {
+                if let WaitCondition::JobFinished { job_id } = member
+                    && let Some(display) = context.display(job_id)
+                {
+                    job_displays.insert(job_id.clone(), display);
+                }
+            }
+        }
+    }
+
     let checks = members
         .into_iter()
         .enumerate()
@@ -893,6 +910,9 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
                 checked.as_ref().and_then(|check| check.result.as_ref()).map(observed_from_wire).transpose()?
             };
             let mut slot = WaitMemberProgress { observation: result.clone(), ..Default::default() };
+            if let WaitCondition::JobFinished { job_id } = member {
+                slot.display = job_displays.remove(job_id);
+            }
             if result.is_none() && matches!(member, WaitCondition::Plugin { .. }) {
                 slot.next_check_at = Some(created);
                 slot.display = checked.as_ref().and_then(|check| check.display.as_ref())
@@ -913,7 +933,8 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         } else {
             results.pop().flatten()
         };
-        if let Some(observed) = observed {
+        if let Some(mut observed) = observed {
+            label_immediate_jobs(&mut observed, &slots);
             owner.wakeup = None;
             owner.save(db)?;
             let mut announced = serde_json::to_value(&observed)?;
@@ -967,6 +988,25 @@ fn settled(group: &WaitCondition, results: &[Option<WaitObservation>]) -> bool {
     match group {
         WaitCondition::Group { mode, .. } if mode == "any" => results.iter().any(Option::is_some),
         _ => !results.is_empty() && results.iter().all(Option::is_some),
+    }
+}
+
+// An immediate result has no wakeup to carry its already redacted job labels.
+fn label_immediate_jobs(observation: &mut WaitObservation, slots: &[WaitMemberProgress]) {
+    fn label(result: &mut WaitObservation, slot: &WaitMemberProgress) {
+        if let (Some(job), Some(display)) = (&mut result.job_result, &slot.display) {
+            job.0.insert("name".into(), display.short.clone().into());
+        }
+    }
+
+    if let Some(members) = observation.members.as_mut() {
+        for (member, slot) in members.iter_mut().zip(slots) {
+            if let Some(result) = member.result.as_deref_mut() {
+                label(result, slot);
+            }
+        }
+    } else if let Some(slot) = slots.first() {
+        label(observation, slot);
     }
 }
 
@@ -1619,7 +1659,13 @@ fn recheck_progress(
         .get_or_insert_with(WaitObservation::default);
     recheck_observation(db, run, wakeup_id, condition, observation, requester_error);
     if observation.state == "unavailable" {
-        progress.display = None;
+        // Lost supervision leaves the owner's native result intact. An access
+        // denial replaces that result, so it must also hide the job label.
+        let owned_job = matches!(condition, WaitCondition::JobFinished { job_id }
+            if observation.job_id.as_ref() == Some(job_id) && observation.job_result.is_some());
+        if !owned_job {
+            progress.display = None;
+        }
         progress.last_error = None;
     }
     if !has_result {
@@ -1808,6 +1854,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn immediate_jobs_keep_their_own_wait_labels() {
+        let slots: Vec<WaitMemberProgress> = serde_json::from_value(json!([
+            { "display": { "title": "Android", "short": "Android" } },
+            { "display": { "title": "Web", "short": "Web" } },
+        ]))
+        .unwrap();
+        let mut job: WaitObservation = serde_json::from_value(json!({
+            "state": "completed",
+            "type": "job_finished",
+            "jobResult": { "state": "finished" },
+        }))
+        .unwrap();
+        let mut group: WaitObservation = serde_json::from_value(json!({
+            "state": "completed",
+            "type": "group",
+            "members": [
+                { "condition": { "type": "job_finished", "jobId": "a" }, "result": null },
+                { "condition": { "type": "job_finished", "jobId": "b" }, "result": job },
+            ],
+        }))
+        .unwrap();
+        label_immediate_jobs(&mut job, &slots[..1]);
+        label_immediate_jobs(&mut group, &slots);
+        assert_eq!(json!(job)["jobResult"]["name"], "Android");
+        assert_eq!(
+            json!(group)["members"][1]["result"]["jobResult"]["name"],
+            "Web"
+        );
+    }
+
+    #[test]
     fn plugin_observations_preserve_opaque_messages_through_the_typed_wire() {
         for message in [
             json!("Ready"),
@@ -1838,6 +1915,59 @@ mod tests {
 #[cfg(test)]
 mod background_wait_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lost_supervision_keeps_the_label_only_for_the_authorized_job() {
+        use crate::common::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction(|db| {
+                let chat = id();
+                let job = id();
+                let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+                let run = db.add_run_fixture(&json!({
+                    "chatId": chat,
+                    "status": "running",
+                    "snapshot": { "agent": agent },
+                }))?;
+                let unknown = json!({"state": "unknown", "message": "Lost supervision"});
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'hash',?)",
+                    rusqlite::params![chat, job, unknown.to_string()],
+                )?;
+                let observation = crate::worker::jobs::result(db, &run, &job, false)?.unwrap();
+                let mut wakeup: ChatWakeup = serde_json::from_value(json!({
+                    "id": "wake",
+                    "messageId": null,
+                    "reason": "Build",
+                    "seconds": 1,
+                    "createdAt": 0,
+                    "wakeAt": 1000,
+                    "condition": { "type": "job_finished", "jobId": job },
+                    "display": { "title": "Android", "short": "Android" },
+                    "observation": observation,
+                }))?;
+                revalidate_wait_observations(db, &run, &mut wakeup);
+                assert_eq!(
+                    wakeup.progress.observation.as_ref().unwrap().state,
+                    "unavailable"
+                );
+                assert_eq!(wakeup.progress.display.as_ref().unwrap().short, "Android");
+
+                db.0.execute("DELETE FROM background_jobs WHERE job_id = ?", [job])?;
+                revalidate_wait_observations(db, &run, &mut wakeup);
+                assert!(wakeup.progress.observation.unwrap().job_result.is_none());
+                assert!(wakeup.progress.display.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn job_recovery_retains_the_exit_when_the_wait_deadline_arrives() {

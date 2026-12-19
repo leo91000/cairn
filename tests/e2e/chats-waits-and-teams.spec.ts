@@ -415,7 +415,9 @@ test('a large grouped wait pages through every condition and resumes once all ar
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
     const card = page.locator('.chat-wait')
-    await expect(card).toContainText('Waiting for 23 results')
+    await expect(card).toContainText('The task failed')
+    await expect(card.getByTestId('wait-member')).toHaveCount(0)
+    await card.getByRole('button', { name: /1\/23/ }).click()
     // The failure already counts as a result: Cairn records it while the other task is pending.
     await expect(card.getByTestId('wait-member')).toHaveCount(10)
     await expect(card.getByTestId('wait-member').first()).toContainText('The task failed')

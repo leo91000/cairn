@@ -47,7 +47,7 @@ pub struct Worker {
     resuming: Mutex<std::collections::HashSet<String>>,
     native_turns: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
     deferred_cleanup_observers: Mutex<schedule::DeferredCleanupObservers>,
-    pub(crate) job_redactions: Mutex<HashMap<String, crate::accounts::output_redactions::History>>,
+    pub(crate) job_contexts: Mutex<HashMap<String, jobs::JobContext>>,
     tick_lock: Mutex<()>,
     preparation: Arc<Mutex<()>>,
     run_preparation_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
