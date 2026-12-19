@@ -27,8 +27,8 @@ async fn an_idle_scheduler_pass_does_not_wake_live_subscribers() {
 }
 
 #[tokio::test]
-async fn failed_paused_chats_without_wakeups_do_not_need_the_writer() {
-    for status in ["failed", "cancelled"] {
+async fn idle_chats_without_wakeups_do_not_need_the_writer() {
+    for (status, paused) in [("failed", true), ("cancelled", true), ("succeeded", false)] {
         let root = tempfile::TempDir::new().unwrap();
         let service = Service::new(common::config(root.path())).await.unwrap();
         service
@@ -36,13 +36,19 @@ async fn failed_paused_chats_without_wakeups_do_not_need_the_writer() {
             .transaction(move |db| {
                 db.save_conversation_boundary(&json!({
                     "id": "chat",
-                    "paused": true,
+                    "paused": paused,
                     "wakeup": null,
                 }))?;
                 db.add_run_fixture(&json!({
                     "chatId": "chat",
                     "status": status,
                     "createdAt": 0,
+                }))?;
+                db.put_message(&json!({
+                    "id": "history",
+                    "chatId": "chat",
+                    "status": "delivered",
+                    "text": "Already delivered",
                 }))?;
                 Ok(())
             })
@@ -82,6 +88,81 @@ async fn failed_paused_chats_without_wakeups_do_not_need_the_writer() {
             before
         );
         assert!(!changes.has_changed().unwrap());
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
+async fn input_committed_after_an_idle_pass_is_admitted_once_the_worker_releases_the_chat() {
+    for status in ["queued", "sending"] {
+        let root = tempfile::TempDir::new().unwrap();
+        common::managed_codex_home(&root.path().join("home"));
+        let service = Service::new(cairn_installation::config::Config {
+            runner_url: "http://unused-runner:4311".into(),
+            ..common::config(root.path())
+        })
+        .await
+        .unwrap();
+        let chat = cairn_installation::config::id();
+        let message = cairn_installation::config::id();
+        common::add_run(
+            &service.store,
+            &json!({
+                "chatId": chat,
+                "status": "succeeded",
+                "createdAt": 0,
+                "snapshot": {},
+            }),
+        )
+        .await;
+
+        common::set_checkpoint(
+            &service.store,
+            &chat,
+            json!({ "completed": true, "launched": true }),
+        )
+        .await;
+
+        let pending = json!({
+            "chatId": chat,
+            "id": message,
+            "text": "Follow up",
+            "status": status,
+        });
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let store = service.store.clone();
+        let writer = tokio::spawn(async move {
+            store
+                .transaction(move |db| {
+                    db.put_message(&pending)?;
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        ready.await.unwrap();
+
+        // The uncommitted input is invisible to this pass and must not block it.
+        let tick =
+            tokio::time::timeout(Duration::from_secs(1), service.chat_tick(&HashSet::new())).await;
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        tick.unwrap().unwrap();
+
+        service
+            .chat_tick(&HashSet::from([chat.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            service.store.run(&chat).await.unwrap()["status"],
+            "succeeded"
+        );
+        service.chat_tick(&HashSet::new()).await.unwrap();
+        let run = service.store.run(&chat).await.unwrap();
+        assert_eq!(run["status"], "queued", "{status}");
+        assert_eq!(run["chatExecution"]["messageId"], message);
         service.shutdown.cancel();
     }
 }

@@ -275,13 +275,44 @@ impl Db<'_> {
     }
 
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
+        self.ordered_conversations("", [])
+    }
+
+    /// Skip only empty or successful chats with no work. Keep all wakeups for
+    /// pruning, side questions even during deletion, and every other execution
+    /// for steering or settlement. This snapshot only selects candidates. The
+    /// scheduler rechecks admission and later commits are visible next tick.
+    pub(super) fn chat_tick_candidates(
+        &self,
+        side_open: &std::collections::HashSet<String>,
+    ) -> Result<Vec<Conversation>> {
+        self.ordered_conversations(
+            "WHERE id IN (SELECT value FROM json_each(?1))
+                OR id IN (SELECT chat_id FROM durable_wakeups)
+                OR EXISTS (SELECT 1 FROM conversation_executions
+                           WHERE chat_id=conversations.id AND status!='succeeded')
+                OR EXISTS (SELECT 1 FROM chat_messages
+                           WHERE chat_id=conversations.id AND status IN ('queued','sending'))",
+            [serde_json::to_string(side_open)?],
+        )
+    }
+
+    fn ordered_conversations(
+        &self,
+        filter: &'static str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Conversation>> {
         self.read_consistent(|db| {
             let mut records =
                 db.0.prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM conversations ORDER BY persisted_at DESC,id"
+                    "SELECT {COLUMNS} FROM conversations {filter} ORDER BY persisted_at DESC,id"
                 ))?
-                .query_map([], row)?
+                .query_map(params, row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if records.is_empty() {
+                return Ok(records);
+            }
+
             let mut wakeups = db.wakeups(None)?;
             let mut lineages = db.lineages()?;
             for record in &mut records {

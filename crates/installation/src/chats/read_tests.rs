@@ -1,6 +1,41 @@
 use super::*;
 
 #[tokio::test]
+async fn tick_candidates_keep_chat_order_and_include_side_questions_during_deletion() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            for id in ["queued", "empty", "deleted", "sending"] {
+                let lifecycle = if id == "deleted" { "deleted" } else { "active" };
+                db.save_conversation_boundary(&json!({
+                    "id": id,
+                    "lifecycle": lifecycle,
+                }))?;
+            }
+            for (index, status) in ["sending", "queued", "queued"].into_iter().enumerate() {
+                db.put_message(&json!({
+                    "id": format!("message-{index}"),
+                    "chatId": status,
+                    "status": status,
+                }))?;
+            }
+            db.0.execute(
+                "UPDATE conversations SET persisted_at=CASE WHEN id='sending' THEN 2 ELSE 1 END",
+                [],
+            )?;
+
+            let side_open = HashSet::from(["deleted".to_owned()]);
+            let chats = db.chat_tick_candidates(&side_open)?;
+            let ids: Vec<_> = chats.iter().map(|chat| chat.id.as_str()).collect();
+            assert_eq!(ids, ["sending", "deleted", "queued"]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn card_question_counts_preserve_visibility_without_reading_definitions() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
