@@ -405,6 +405,51 @@ class AttachmentViewsTest {
         }
     }
 
+    private class DocumentRegistry : ActivityResultRegistry(), ActivityResultRegistryOwner {
+        var requested: Int? = null
+        override val activityResultRegistry: ActivityResultRegistry
+            get() = this
+
+        override fun <I, O> onLaunch(
+            requestCode: Int,
+            contract: ActivityResultContract<I, O>,
+            input: I,
+            options: ActivityOptionsCompat?,
+        ) {
+            requested = requestCode
+        }
+    }
+
+    @Test
+    fun replyExportSurvivesRecreationWhileChoosingTheDestination() {
+        val vm = viewModel()
+        val destination = File(application.cacheDir, "reply-after-rotation.csv").apply { delete() }
+        val registry = DocumentRegistry()
+        val restoration = StateRestorationTester(compose)
+        lateinit var launch: ExportLauncher
+        restoration.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
+                launch = rememberReplyExport(vm)
+            }
+        }
+        compose.runOnIdle {
+            assertTrue(launch("items", ReplyDrafts.Export("chat", "csv", "Original")))
+        }
+        val request = checkNotNull(registry.requested)
+        restoration.emulateSavedInstanceStateRestore()
+        compose.runOnIdle {
+            registry.dispatchResult(
+                request,
+                Activity.RESULT_OK,
+                Intent().setData(Uri.fromFile(destination)),
+            )
+        }
+        compose.waitUntil(10000) {
+            destination.exists() && destination.readText() == "Original"
+        }
+        assertNull(vm.replyDrafts.takeExport())
+    }
+
     @Test
     fun savingRestoresThePendingFileAfterRecreation() {
         val vm = viewModel()
@@ -414,23 +459,8 @@ class AttachmentViewsTest {
             }
         val destination = File(application.cacheDir, "saved-after-rotation.txt").apply { delete() }
         val item = file(original.name, size = original.length())
-        val registry =
-            object : ActivityResultRegistry() {
-                var requested: Int? = null
-
-                override fun <I, O> onLaunch(
-                    requestCode: Int,
-                    contract: ActivityResultContract<I, O>,
-                    input: I,
-                    options: ActivityOptionsCompat?,
-                ) {
-                    requested = requestCode
-                }
-            }
-        val owner =
-            object : ActivityResultRegistryOwner {
-                override val activityResultRegistry = registry
-            }
+        val registry = DocumentRegistry()
+        val owner = registry
         val restoration = StateRestorationTester(compose)
         restoration.setContent {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {

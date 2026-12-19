@@ -41,6 +41,75 @@ Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
 déjà les versions et les octets via `list_chat_artifacts` et
 `read_chat_artifact`. Le partage et la suppression conservent leurs droits.
 
+## Réponses interactives
+
+Dans une réponse d’agent, les blocs `cairn-ui` utilisent le même évaluateur
+borné sur Android, le web et les outils MCP. Android dessine les contrôles
+en Compose et les graphiques sur un Canvas accompagné d’un tableau lisible.
+Seul le programme empaqueté avec l’application tourne dans QuickJS. Les
+messages, les données et les choix lui parviennent comme des valeurs JSON.
+Les fichiers, les citations et les liens gardent les lecteurs Markdown
+existants. La rédaction d’un suivi ne déclenche aucun envoi.
+
+Un bloc ouvert pendant la diffusion attend sa fermeture. Une nouvelle
+révision de la carte conserve les modifications locales compatibles grâce
+aux identifiants de carte, de bloc et de champ. Si le nouveau document les
+refuse, l’application signale leur réinitialisation. Un nouveau message
+commence avec ses propres valeurs. Sur Android le modèle de vue garde en
+mémoire les 32 derniers brouillons interactifs, y compris après rotation
+ou recyclage de la ligne. Un changement d’installation ou de compte efface
+ce cache. Le Web conserve les choix tant que le bloc reste monté.
+Le mode texte seul s’applique à toutes les réponses sur l’appareil.
+L’interaction ou la prise de focus d’un contrôle suspend le suivi automatique
+des nouvelles lignes. « Copier le message » copie le texte d’origine avec les
+résumés des blocs, sans inclure les choix ou les valeurs saisis localement.
+« Voir la source » conserve le document d’origine.
+
+Le tableau mobile fait défiler ses colonnes et ouvre les détails de la ligne
+dans la largeur du téléphone. Une pression sur un en-tête change le tri.
+« Ajouter au brouillon » ajoute un résumé modifiable au texte déjà saisi.
+Le bouton disparaît en lecture seule ou pendant la modification d’un
+message en attente. Un format inconnu conserve le résumé et la source.
+
+`InteractiveReplyDeviceTest` rejoue les exemples communs et vérifie le
+rendu à 320 dp, les modifications pendant la diffusion et la sélection
+de lignes. `ReplyDraftsTest` vérifie la séparation des brouillons.
+
+### Décisions et exploration de données
+
+Les deux applications conservent les valeurs locales quand une réponse est
+agrandie, ouverte dans un dialogue ou réduite. On peut annuler, rétablir,
+comparer trois scénarios et reprendre une copie. Les champs répétables, les
+étapes conditionnelles, le classement et les galeries utilisent le même document
+que le MCP. Android utilise des champs avec indications et suggestions, le web
+ajoute les sélecteurs du navigateur pour les dates, les heures et les couleurs.
+Les fuseaux sont des décalages UTC fixes. La révision désigne le contenu
+présenté et ne donne aucun droit.
+
+Les tableaux, graphiques et diagrammes proposent une sélection par ligne,
+une plage et des contrôles accessibles. Le web dessine en SVG et Android
+sur Canvas. Le détail reste lisible dans le tableau. La validation d’une
+grille reste locale. La revue de correctifs, les journaux, les régions d’image,
+les pages et les extraits temporels préparent une question. Une région
+annote le fichier original et ne masque pas les autres pixels. Seul un geste
+explicite ajoute une pièce jointe au brouillon.
+
+Les choix de ressources et les données CSV ou JSON proviennent d’un
+instantané construit par l’installation après contrôle des droits. Le texte de
+l’agent est séparé du statut de la conversation et des reçus. Un questionnaire
+actif s’ouvre dans le formulaire Cairn avec son commentaire proposé. Il faut
+toujours vérifier et envoyer la réponse. Les actions de brouillon, de fork et
+d’envoi conservent leurs contrôles habituels. Les outils utilisent
+`preview_interactive_reply`, les lectures autorisées et les commandes de
+question et de conversation existantes.
+
+Les exports CSV et JSON et la copie Markdown restent locaux. Android écrit
+le PDF dans le document choisi, le web utilise la boîte de dialogue
+d’impression. Le banc d’essai du dépôt est un outil de développement web.
+Le corpus, les tests Compose sur appareil et les parcours Playwright couvrent
+les mêmes calculs et les principaux gestes.
+
+
 ## Fork de conversation
 
 Sous chaque message, **Copier le message** copie le texte et **Forker à

@@ -39,6 +39,7 @@ pub mod execution;
 pub mod file_lock;
 pub mod http;
 mod installation_mcp;
+mod interactive_reply;
 pub mod live;
 mod live_sessions;
 pub mod mcp_client;

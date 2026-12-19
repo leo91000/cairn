@@ -10,6 +10,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store pnpm install --frozen-lockfile
 COPY apps/web ./apps/web
 COPY packages/contracts ./packages/contracts
+COPY packages/interactive ./packages/interactive
 RUN pnpm build
 
 FROM rust:1.97.1-bookworm AS backend
@@ -56,6 +57,7 @@ COPY crates/plugin-runtime ./crates/plugin-runtime
 COPY crates/rules-eval ./crates/rules-eval
 COPY plugins ./plugins
 COPY crates/installation ./crates/installation
+COPY packages/interactive ./packages/interactive
 COPY live/browser.py ./live/browser.py
 COPY crates/protocol ./crates/protocol
 COPY deploy/nodes ./deploy/nodes

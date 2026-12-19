@@ -1,0 +1,105 @@
+[
+  {
+    "version": 1,
+    "id": "delivery",
+    "summary": "Plan a release",
+    "assumptions": "The release window uses a fixed UTC offset.",
+    "nodes": [
+      {
+        "id": "plan",
+        "kind": "steps",
+        "children": [
+          {
+            "id": "schedule",
+            "kind": "card",
+            "label": "Schedule",
+            "children": [
+              { "kind": "input", "id": "day", "label": "Release date", "format": "date", "required": true },
+              { "kind": "input", "id": "zone", "label": "Time zone", "format": "zone", "value": "UTC", "suggestions": ["UTC", "UTC+01:00", "UTC-07:00"] },
+              { "kind": "range", "id": "hours", "label": "Window in hours", "min": 0, "max": 24, "value": [9, 12] }
+            ]
+          },
+          {
+            "id": "work",
+            "kind": "stack",
+            "label": "Scope",
+            "children": [
+              {
+                "kind": "multi",
+                "id": "priority",
+                "label": "Rank the priorities",
+                "format": "rank",
+                "min": 1,
+                "options": [
+                  { "id": "client", "label": "Mobile client" },
+                  { "id": "server", "label": "API" },
+                  { "id": "docs", "label": "Documentation" }
+                ]
+              },
+              {
+                "kind": "repeat",
+                "id": "checks",
+                "label": "Checks",
+                "fields": [
+                  { "id": "name", "label": "Name", "required": true },
+                  { "id": "owner", "label": "Owner" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "version": 1,
+    "id": "budget",
+    "summary": "Estimate monthly spend",
+    "assumptions": "Sample prices. Totals exclude tax.",
+    "templates": {
+      "service": {
+        "params": { "name": "string", "price": "number" },
+        "nodes": [
+          { "kind": "slider", "id": "units", "label": { "param": "name" }, "value": 2, "min": 0, "max": 20 },
+          { "kind": "metric", "id": "cost", "unit": "EUR", "label": "Monthly", "value": ["*", ["local", "units"], { "param": "price" }] }
+        ]
+      }
+    },
+    "nodes": [
+      {
+        "kind": "use",
+        "id": "estimate",
+        "template": "service",
+        "each": [
+          { "name": "Worker nodes", "price": 42 },
+          { "name": "Storage volumes", "price": 13 }
+        ]
+      },
+      { "kind": "bar", "id": "total", "label": "Total", "unit": "EUR", "max": 1100, "value": ["+", ["get", "estimate_0_cost"], ["get", "estimate_1_cost"]] }
+    ]
+  },
+  {
+    "version": 1,
+    "id": "checks",
+    "summary": "Compare test runs",
+    "datasets": {
+      "timings": {
+        "source": "Simulated · measured in minutes",
+        "columns": [
+          { "id": "step", "type": "string", "label": "Step" },
+          { "id": "before", "type": "number", "unit": "min", "label": "Before" },
+          { "id": "after", "type": "number", "unit": "min", "label": "After" }
+        ],
+        "rows": [
+          { "id": "setup", "cells": ["Setup", 4, 2] },
+          { "id": "unit", "cells": ["Unit tests", 6, 4] },
+          { "id": "ui", "cells": ["Browser", 8, 4] }
+        ]
+      }
+    },
+    "nodes": [
+      { "kind": "chart", "id": "chart", "plot": "bar", "label": "Duration per job", "dataset": "timings" },
+      { "kind": "metric", "id": "shown", "label": "Jobs shown", "value": ["field", ["get", "chart"], "count"] }
+    ]
+  }
+]

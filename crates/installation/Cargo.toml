@@ -18,6 +18,7 @@ name = "native_storage_qualifier"
 
 [dependencies]
 cairn-code-mode = { workspace = true }
+rquickjs = "=0.14.0"
 cairn-contracts = { workspace = true }
 cairn-protocol = { workspace = true }
 cairn-plugin-api = { workspace = true }
@@ -117,6 +118,7 @@ jsonc-parser = { version = "0.34", features = [
   "cst",
   "serde"
 ] }
+csv = "1.4"
 
 [dev-dependencies]
 tracing-core = "0.1"

@@ -1078,6 +1078,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "read_chat_activity",
         "read_chat_timeline",
         "read_chat_content",
+        "preview_interactive_reply",
     ]);
     public_names.extend(["get_chat_share", "set_chat_share", "revoke_chat_share"]);
     public_names.insert("upload_chat_attachment");
