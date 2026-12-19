@@ -13,7 +13,8 @@ pub fn tool() -> Value {
         "description": "Report blocked work: a turn without a blocked report counts as completed. \
             Work is blocked when the request cannot be delivered, including an authorized push, \
             CI check or release that did not succeed. Give a precise reason and concrete evidence. \
-            Ask the user with cairn_workspace.ask_questions instead of reporting a need for input. \
+            Ask the user with cairn_workspace.ask_questions; when the turn ends still waiting for \
+            an answer, also report blocked. \
             waitingOn names who acts next: user (default), requester (the delegating conversation \
             kept the remaining steps) or external (a check or reviewer already underway that \
             finishes on its own). Missing credentials, permissions or run access need the user or \

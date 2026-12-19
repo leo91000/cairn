@@ -1,3 +1,5 @@
+> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour les résultats : la fin d’un tour vaut achèvement et `completed` ne sert plus qu’à lever un blocage du même tour.
+
 # Un outil Cairn commun pour les questions des agents
 
 Cairn définit un outil de questionnement commun à Codex, Claude Code et OpenCode,

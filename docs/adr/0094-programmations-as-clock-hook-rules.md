@@ -1,3 +1,5 @@
+> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour les résultats : la fin d’un tour vaut achèvement et `completed` ne sert plus qu’à lever un blocage du même tour.
+
 # Les programmations sont des règles de hook déclenchées par l’Horloge
 
 Date : 2026-11-08.
@@ -103,8 +105,6 @@ démarrée par une règle.
 - `report_outcome` garde `completed` et `blocked`. `needs_input` disparaît : l’agent
   pose une question à la place. Comme le prévoit ADR-0074 pour `needs_input`, un
   résultat `blocked` conserve les questionnaires en attente ; `completed` les retire.
-  Depuis [ADR-0099](0099-implicit-completion.md), la fin du tour vaut achèvement et
-  `completed` ne sert plus qu’à lever un blocage du même tour.
 - Le résultat `blocked` fait remonter n’importe quelle conversation dans « Pour vous ».
 - Une conversation démarrée par une règle (programmation comprise) n’y apparaît que
   lorsqu’elle a besoin de quelqu’un : une question, un échec ou un résultat `blocked`.

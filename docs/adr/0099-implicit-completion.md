@@ -33,8 +33,9 @@ tâche est coincée.
 
 - Les preuves d'un travail terminé figurent dans la réponse de l'agent plutôt
   que dans un panneau séparé.
-- Un agent qui pose une question puis finit son tour laisse la conversation en
-  attente de la personne ; il retire lui-même une question devenue inutile avec
+- Un agent qui finit son tour en attendant la réponse à une question déclare
+  aussi `blocked`, pour que l'agent demandeur d'une tâche déléguée la voie
+  bloquée. Il retire lui-même une question devenue inutile avec
   `withdraw_question`.
 - Un agent qui oublie de déclarer un blocage laisse une conversation considérée
   comme terminée : l'instruction du prompt et la description de l'outil insistent
