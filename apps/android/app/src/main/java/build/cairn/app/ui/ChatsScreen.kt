@@ -243,6 +243,7 @@ internal fun ChatPage(
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
     var point by remember(id) { mutableStateOf<Long?>(null) }
+    var forkProposal by remember(id) { mutableStateOf<ForkProposal?>(null) }
     var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
     var unconfirmedExpanded by rememberSaveable(id) { mutableStateOf(false) }
@@ -1054,6 +1055,22 @@ internal fun ChatPage(
     CompositionLocalProvider(
         LocalSkillNames provides skillNames,
         LocalAttachmentReuse provides reuse,
+        LocalInspectionAttachment provides
+            if (composerEnabled && editing == null && chat?.lifecycle == "active") {
+                { staged ->
+                    // Apply the same draft limits as the other attachment entry points.
+                    if (vm.state.value.busy) false
+                    else
+                        try {
+                            reuseAttachment(attachments, staged.attachment)
+                            attachments = attachments + staged
+                            true
+                        } catch (e: IllegalArgumentException) {
+                            vm.report(e)
+                            false
+                        }
+                }
+            } else null,
         LocalActivityReader provides activityReader,
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
@@ -1182,6 +1199,7 @@ internal fun ChatPage(
                                         onClick = {
                                             menu = false
                                             point = null
+                                            forkProposal = null
                                             forking = true
                                         },
                                     )
@@ -1687,6 +1705,35 @@ internal fun ChatPage(
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
+                                                LocalDecisionChat provides
+                                                    chat?.let { owner ->
+                                                        DecisionChat(
+                                                            vm,
+                                                            state,
+                                                            owner,
+                                                            chosenProvider,
+                                                            steers,
+                                                            resumesOnSend,
+                                                            !readOnly &&
+                                                                !noAgent &&
+                                                                editing == null &&
+                                                                owner.lifecycle == "active",
+                                                            it.card
+                                                                ?.takeIf { card ->
+                                                                    canUseAgent(
+                                                                        state.usableAgents,
+                                                                        owner.agentId,
+                                                                    ) && card.canForkHere()
+                                                                }
+                                                                ?.source,
+                                                        ) { source, proposal ->
+                                                            point = source
+                                                            forkProposal = proposal
+                                                            forking = true
+                                                        }
+                                                    },
+                                                LocalReplyInteraction provides
+                                                    followGesture::pauseForReply,
                                                 LocalMessageFiles provides
                                                     if (it.message || it.proposal) messageFiles
                                                     else null,
@@ -1719,6 +1766,37 @@ internal fun ChatPage(
                                                         if (it.key == implementable)
                                                             ({ implementPlan(it) })
                                                         else null,
+                                                    appendResults =
+                                                        if (
+                                                            !composerEnabled ||
+                                                                editing != null ||
+                                                                chat?.lifecycle != "active"
+                                                        )
+                                                            null
+                                                        else
+                                                            { summary ->
+                                                                val combined =
+                                                                    listOf(draft, summary)
+                                                                        .filter { it.isNotEmpty() }
+                                                                        .joinToString("\n\n")
+                                                                if (combined.length > 50000) {
+                                                                    vm.report(
+                                                                        IllegalStateException(
+                                                                            "Raccourcissez le brouillon ou copiez une partie des résultats. Limite de 50 000 caractères."
+                                                                        )
+                                                                    )
+                                                                } else {
+                                                                    composer
+                                                                        .setTextAndPlaceCursorAtEnd(
+                                                                            combined
+                                                                        )
+                                                                    persistDraft()
+                                                                    if (fullscreen)
+                                                                        fullscreen = false
+                                                                    else if (selected)
+                                                                        composerFocus.requestFocus()
+                                                                }
+                                                            },
                                                     canImplement =
                                                         !readOnly &&
                                                             !state.busy &&
@@ -1739,6 +1817,7 @@ internal fun ChatPage(
                                                         ) && chat.lifecycle == "active",
                                                     ) { source ->
                                                         point = source
+                                                        forkProposal = null
                                                         forking = true
                                                     }
                                                 }
@@ -2465,6 +2544,7 @@ internal fun ChatPage(
                 key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }
+            LaunchedEffect(forking) { if (!forking) forkProposal = null }
             if (forking && chat != null && !readOnly) {
                 val points =
                     remember(live.entries) {
@@ -2478,6 +2558,7 @@ internal fun ChatPage(
                             }
                     }
                 var expanded by remember { mutableStateOf(false) }
+                val proposal = forkProposal
                 val request = remember(point) { UUID.randomUUID().toString() }
                 AlertDialog(
                     onDismissRequest = { if (!state.busy) forking = false },
@@ -2487,9 +2568,27 @@ internal fun ChatPage(
                             Text(
                                 "Copier les messages livrés et les réponses terminées avec le même agent et le même projet. La session et l’espace de travail seront neufs, avec les réglages de l’agent. Les fichiers et les tâches restent ici."
                             )
+                            if (proposal != null) {
+                                Text(
+                                    "Préparer ce brouillon pour ${chat.agentName} dans le fork. Vérifiez-le avant l’envoi."
+                                )
+                                Text(
+                                    proposal.text,
+                                    Modifier.heightIn(max = 144.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                )
+                                if (!state.busy && !proposal.current)
+                                    Text(
+                                        "La réponse a changé. Vérifiez-la à nouveau.",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                            }
                             Text("Copier jusqu’au message")
                             Box {
-                                TextButton({ expanded = true }, enabled = !state.busy) {
+                                TextButton(
+                                    { expanded = true },
+                                    enabled = !state.busy && proposal == null,
+                                ) {
                                     Text(
                                         points.find { it.first == point }?.second
                                             ?: "Dernier message"
@@ -2533,11 +2632,16 @@ internal fun ChatPage(
                                                 requestId = request,
                                             )
                                         )
+                                    if (proposal != null && vm.canSaveChatDraft(fork.id))
+                                        vm.chatDrafts.putIfAbsent(
+                                            fork.id,
+                                            ChatDraft(text = proposal.text),
+                                        )
                                     forking = false
                                     openChat(fork.id)
                                 }
                             },
-                            enabled = !state.busy,
+                            enabled = !state.busy && proposal?.current != false,
                         ) {
                             Text("Forker")
                         }
@@ -2797,7 +2901,7 @@ private fun TimelineCard.canForkHere(): Boolean =
     }
 
 @Composable
-private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
+internal fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val text = card.messageText()
     val showFork = canFork && card.canForkHere()
@@ -2811,6 +2915,7 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
             horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
         ) {
             if (text.isNotEmpty()) {
+                val scope = rememberCoroutineScope()
                 var copied by remember(card.source) { mutableStateOf(false) }
                 if (copied)
                     LaunchedEffect(Unit) {
@@ -2822,10 +2927,17 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
                     if (copied) Icons.Default.Check else CairnIcons.Copy,
                     compact = true,
                 ) {
-                    context
-                        .getSystemService(android.content.ClipboardManager::class.java)
-                        .setPrimaryClip(android.content.ClipData.newPlainText("Message", text))
-                    copied = true
+                    scope.launch {
+                        val snapshot =
+                            if (card.userMessage || !text.contains("```cairn-ui")) text
+                            else ReplyRuntime.snapshot(context.assets, text)
+                        context
+                            .getSystemService(android.content.ClipboardManager::class.java)
+                            .setPrimaryClip(
+                                android.content.ClipData.newPlainText("Message", snapshot)
+                            )
+                        copied = true
+                    }
                 }
             }
             if (showFork) {

@@ -170,11 +170,13 @@ internal constructor(
         }
 
     val files = Files(application)
+    internal val replyDrafts = ReplyDrafts()
     val chatDrafts = mutableMapOf<String, ChatDraft>()
     // Retained pages may still try to save on disposal after deletion.
     private val deletedChatDrafts = mutableSetOf<String>()
 
     fun discardDeletedChatDraft(chatId: String) {
+        replyDrafts.discard(chatId)
         deletedChatDrafts.add(chatId)
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
@@ -191,6 +193,7 @@ internal constructor(
 
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
+        replyDrafts.clear()
         chatDrafts.clear()
         deletedChatDrafts.clear()
     }

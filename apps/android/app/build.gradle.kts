@@ -66,6 +66,29 @@ require(releaseKeystore == null || beaconOrigin.startsWith("https://")) {
     "Signed distribution requires the fixed HTTPS CAIRN_BEACON_ORIGIN."
 }
 
+// Only the vetted evaluator ships in the application. Fixtures are instrumentation assets.
+abstract class PackageReply : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val program: RegularFileProperty
+    @get:OutputDirectory abstract val destination: DirectoryProperty
+
+    @TaskAction
+    fun packageProgram() {
+        program.get().asFile.copyTo(destination.file("reply.js").get().asFile, overwrite = true)
+    }
+}
+
+val replyAssets by
+    tasks.registering(PackageReply::class) {
+        program.set(rootProject.file("../../packages/interactive/reply.js"))
+        destination.set(layout.buildDirectory.dir("generated/interactive"))
+    }
+
+androidComponents.onVariants {
+    it.sources.assets?.addGeneratedSourceDirectory(replyAssets, PackageReply::destination)
+}
+
 android {
     namespace = "build.cairn.app"
     compileSdk = 37
@@ -91,6 +114,10 @@ android {
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
     sourceSets {
+        getByName("androidTest")
+            .assets
+            .directories
+            .add(rootProject.file("../../packages/interactive").path)
         getByName("test").kotlin.directories.add("src/scrollTest/java")
         getByName("androidTest").kotlin.directories.add("src/scrollTest/java")
     }
@@ -148,6 +175,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0")
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
     implementation("io.github.webrtc-sdk:android:150.7871.01")
+    implementation("io.github.dokar3:quickjs-kt-android:1.1.4")
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")

@@ -430,6 +430,8 @@ fn main() {
     export!(Deserialize, ReadLargeTimelineInput);
     export!(Serialize, TimelineChange);
     export!(Deserialize, ReadChatTimelineInput);
+    export!(Deserialize, PreviewInteractiveReplyInput);
+    export!(Serialize, PreviewInteractiveReplyOutput);
     export!(
         Serialize,
         ChatTimelineOutput,

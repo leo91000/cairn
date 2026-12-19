@@ -1,6 +1,175 @@
 use super::*;
 
 #[tokio::test]
+async fn interactive_reply_preview_is_a_read_on_both_mcp_endpoints() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let file_id = cairn_installation::config::id();
+    let data = "name,cost\na,42";
+    let file = common::deliverable(
+        chat,
+        &file_id,
+        &json!({
+            "name":"report.csv","size":data.len(),"digest":hex_digest(data),
+            "mediaType":"text/plain; charset=utf-8","kind":"code",
+        }),
+    );
+    let directory = s.config.data_dir.join("artifacts");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(&file_id), data).unwrap();
+    s.store
+        .transaction(move |db| db.insert_artifact(&file))
+        .await
+        .unwrap();
+
+    let name = "preview_interactive_reply";
+    let source = json!({
+        "version": 1,
+        "id": "ci",
+        "summary": "Estimate",
+        "nodes": [
+            { "kind": "toggle", "id": "fast", "label": "Parallel", "value": true },
+            {
+                "kind": "bar", "id": "duration", "label": "Time", "unit": "min",
+                "value": ["if", ["get", "fast"], 10, 18], "max": 18,
+            },
+        ],
+    })
+    .to_string();
+    let denied = public_call(&s, &["run"], name, json!({})).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let bound = json!({
+            "version":1,"id":"refs","summary":"Status",
+            "nodes":[
+                {"id":"who","kind":"select","label":"Agent","bind":[{"kind":"agent","id":MAIN_AGENT_ID}]},
+                {"id":"state","kind":"text","bind":[{"kind":"conversation","id":chat}]},
+                {"id":"cost","kind":"table","label":"Cost","columns":[
+                    {"id":"name","label":"Name","type":"string"},
+                    {"id":"cost","label":"Cost","type":"number"}
+                ],"bind":[{"kind":"artifact","id":file_id,"chatId":chat}]}
+            ]
+        });
+        let response = invoke(name, json!({"source":bound.to_string()})).await;
+        let materialized = result(&response);
+        let nodes = &materialized["preview"]["nodes"];
+        assert_eq!(
+            nodes[0]["options"][0]["resource"],
+            format!("agent:{MAIN_AGENT_ID}"),
+            "{response}"
+        );
+        assert!(nodes[1]["help"].as_str().unwrap().contains(chat));
+        assert_eq!(nodes[2]["rows"][0]["cells"], json!(["a", 42]));
+        assert!(
+            !materialized["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("\"bind\"")
+        );
+        let edited = invoke(
+            name,
+            json!({
+                "source": source,
+                "values": { "fast": false },
+            }),
+        )
+        .await;
+        assert_eq!(result(&edited)["preview"]["nodes"][1]["value"], 18);
+        assert_eq!(
+            result(&edited)["markdown"],
+            format!("```cairn-ui\n{source}\n```")
+        );
+        let original = invoke(name, json!({ "source": source })).await;
+        assert_eq!(result(&original)["preview"]["nodes"][1]["value"], 10);
+        assert_eq!(result(&edited)["markdown"], result(&original)["markdown"]);
+    }
+}
+
+#[tokio::test]
+async fn both_previews_keep_plan_mode_when_the_execution_is_truncated() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (_, client) = active_run(&s, &main).await;
+    let (target, _) = active_run(&s, &main).await;
+    let chat_id = text(&target, "chatId");
+    let mut execution = target["chatExecution"].clone();
+    execution["plan"] = true.into();
+    s.store
+        .update_run_boundary(chat_id, json!({"chatExecution": execution}))
+        .await
+        .unwrap();
+    s.store
+        .change_run(
+            chat_id,
+            cairn_installation::runs::RunChanges {
+                summary: Some("x".repeat(300_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let source = json!({
+        "version":1,"id":"state","summary":"Status",
+        "nodes":[{"id":"summary","kind":"text","bind":[{"kind":"plan","id":chat_id}]}]
+    });
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let bounded = invoke("get_chat", json!({"chatId":chat_id})).await;
+        assert!(result(&bounded)["chat"]["execution"].is_null());
+        let answer = invoke(
+            "preview_interactive_reply",
+            json!({"source":source.to_string()}),
+        )
+        .await;
+        let markdown = result(&answer)["markdown"].as_str().unwrap();
+        assert!(markdown.contains("plan turn yes"), "{markdown}");
+    }
+}
+
+#[tokio::test]
+async fn both_previews_include_revalidated_group_progress() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (_, client) = active_run(&s, &main).await;
+    let (target, _) = active_run(&s, &main).await;
+    let chat_id = text(&target, "chatId");
+    let mut chat = s.conversation_boundary(chat_id).await.unwrap();
+    chat["wakeup"] = json!(common::run_fixture::complete_wakeup_fixture(&json!({
+        "messageId":target["chatExecution"]["messageId"],
+        "condition":{"type":"group","mode":"all","conditions":[{"type":"delay","seconds":1},{"type":"delay","seconds":60}]},
+        "members":[{"observation":{"type":"delay","state":"completed"}},{}]
+    })));
+    s.store.save_conversation_boundary(chat).await.unwrap();
+    let source = json!({
+        "version":1,"id":"state","summary":"Status",
+        "nodes":[
+            {"id":"summary","kind":"text","bind":[{"kind":"wait","id":chat_id}]},
+            {"id":"detail","kind":"json","label":"Progress","bind":[{"kind":"wait","id":chat_id}]}
+        ]
+    });
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let answer = invoke(
+            "preview_interactive_reply",
+            json!({"source":source.to_string()}),
+        )
+        .await;
+        let markdown = result(&answer)["markdown"].as_str().unwrap();
+        assert!(markdown.contains("pending · 1/2"), "{markdown}");
+        assert!(
+            markdown.contains(r#""members":["completed","pending"]"#),
+            "{markdown}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn both_mcp_endpoints_steer_by_default_and_keep_explicit_queue_out_of_the_inbox() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
@@ -1297,13 +1466,14 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
             )
             .await
             .unwrap();
+        let reply = "Reply\n```cairn-ui\n{\"summary\":\"Forecast\",\"nodes\":[]}\n```\nConclusion";
         s.store
             .event(
                 chat,
                 &EventKind::ItemCompleted,
-                "Reply",
+                reply,
                 Some(json!({
-                    "item": { "id": "reply", "type": "agent_message", "text": "Reply" },
+                    "item": { "id": "reply", "type": "agent_message", "text": reply },
                 })),
             )
             .await
@@ -1369,7 +1539,7 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
         let timeline = invoke("read_chat_timeline", json!({ "chatId": fork })).await;
         assert_eq!(
             result(&timeline)["entries"][1]["entry"]["content"]["text"],
-            "Reply"
+            "Reply\n```text\nForecast\n```\nConclusion"
         );
         let copied = &result(&timeline)["entries"][3]["entry"]["content"];
         assert_eq!(copied["text"], answer);
