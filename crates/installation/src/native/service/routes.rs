@@ -787,23 +787,28 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 );
             };
             if starting {
-                match tokio::time::timeout(Duration::from_secs(20), control.start_offset(turn))
-                    .await
-                {
-                    Ok(offset) => json!({ "offset": offset? }),
-                    Err(_) => {
-                        let progress = controller.bootstrap.preparation_progress(id);
-                        let pressure = progress.is_some() && bootstrap::under_pressure();
-                        return Ok((
-                            axum::http::StatusCode::ACCEPTED,
-                            Json(json!({
-                                "pending": true,
-                                "nativePreparationProgress": progress,
-                                "nativePreparationPressure": pressure,
-                            })),
-                        )
-                            .into_response());
-                    }
+                let wait_for_cursor =
+                    request.uri().query() == Some(crate::runner::NATIVE_CURSOR_QUERY);
+                let (offset, elapsed) = control.native_start(turn, wait_for_cursor).await?;
+                let age = elapsed.map(|duration| duration.as_millis());
+                if let Some(offset) = offset {
+                    json!({
+                        "offset": offset,
+                        "nativeProviderElapsedMs": age,
+                    })
+                } else {
+                    let progress = controller.bootstrap.preparation_progress(id);
+                    let pressure = progress.is_some() && bootstrap::under_pressure();
+                    return Ok((
+                        axum::http::StatusCode::ACCEPTED,
+                        Json(json!({
+                            "pending": true,
+                            "nativePreparationProgress": progress,
+                            "nativePreparationPressure": pressure,
+                            "nativeProviderElapsedMs": age,
+                        })),
+                    )
+                        .into_response());
                 }
             } else {
                 match tokio::time::timeout(Duration::from_secs(20), control.wait(turn)).await {
