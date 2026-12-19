@@ -73,6 +73,16 @@ on the host. Verify the apex resolves and Traefik can issue a valid certificate.
 DNS-only apex records are described in
 [Cloudflare's apex-record documentation](https://developers.cloudflare.com/dns/manage-dns-records/how-to/create-zone-apex/).
 
+HTML deliverables run on a second registrable domain, `cairnusercontent.com`,
+never a subdomain of `cairn.build` (that would make it same-site with Cairn's
+sessions). In its own Cloudflare zone, point the apex **A** (and **AAAA** when
+served) at the same server, DNS only. The `cairn-usercontent` Traefik router
+sends that host to Beacon and obtains its certificate with the HTTP challenge
+resolver. Set `CAIRN_BEACON_USERCONTENT_ORIGIN=https://cairnusercontent.com`
+(and `CAIRN_USERCONTENT_HOST` if another domain is used); leave it empty to keep
+the script-less fallback. Beacon serves only the loader page and `robots.txt` on
+that host. See [HTML pages](DELIVERABLES.md#html-pages).
+
 If Cloudflare proxying is enabled later, use Full (strict) TLS, allow WebSockets,
 bypass caching for Cairn's dynamic endpoints, and review the complete trusted
 forwarded-header chain first. Do not add all public IP ranges to trusted proxies.

@@ -13,6 +13,7 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
+import { feedDeliverableFrame, usercontentOrigin } from '../deliverable-frame'
 import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { highlight } from '../highlight'
 import {
@@ -150,9 +151,17 @@ const pageDocument = computed(() => {
     WHOLE_DOCUMENT: true,
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base', 'meta', 'form'],
     FORBID_ATTR: ['href', 'xlink:href', 'action', 'formaction', 'target', 'ping'],
+    // The XML heuristic drops whole <style> blocks containing `<number>`-like CSS
+    // syntax. This document never runs scripts, so keep authored styles intact.
+    SAFE_FOR_XML: false,
   })
   // DOMPurify removes doctypes. Keep CSS layout in standards mode after sanitizing.
   return inertDocument(`<!doctype html>${sanitized}`)
+})
+const pageFrame = ref<HTMLIFrameElement>()
+watch([pageFrame, content], ([frame, page], _, cleanup) => {
+  if (frame && usercontentOrigin)
+    cleanup(feedDeliverableFrame(frame, page))
 })
 const formatted = computed(() => extension.value === 'json' ? formatJson(content.value) : content.value)
 const html = computed(() => highlight(formatted.value, language.value))
@@ -547,6 +556,16 @@ onBeforeUnmount(() => {
                 Preview limited to {{ table.rows.length }} rows and {{ table.columns }} columns. Download the original to see everything.
               </p>
             </div>
+            <iframe
+              v-else-if="rendering === 'page' && !source && usercontentOrigin"
+              :key="`usercontent:${current.id}`"
+              ref="pageFrame"
+              :src="`${usercontentOrigin}/`"
+              sandbox="allow-scripts"
+              referrerpolicy="no-referrer"
+              :title="current.title"
+              class="block size-full rounded-lg border border-line bg-white"
+            />
             <iframe
               v-else-if="rendering === 'page' && !source"
               :key="current.id"
