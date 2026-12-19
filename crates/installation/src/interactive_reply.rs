@@ -133,11 +133,16 @@ fn literal_end(line: &str) -> Option<&'static str> {
 /// instantiate a new form, interpret Markdown in a label, or carry edits over.
 /// Scan lines without starting a script runtime in the store transaction.
 pub(crate) fn fork_snapshot(text: String) -> String {
+    static LIST_FENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4})(`{3,}|~{3,})([^\n]*)")
+            .unwrap()
+    });
     if !text.contains("```cairn-ui") {
         return text;
     }
 
     let mut result = String::new();
+    let mut list_indent = 0;
     let mut literal = None;
     let mut marker: Option<(char, usize)> = None;
     let mut body = None;
@@ -145,7 +150,15 @@ pub(crate) fn fork_snapshot(text: String) -> String {
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        let trimmed = line.trim_start_matches(' ');
+        if list_indent > 0
+            && !line.trim().is_empty()
+            && line.len() - line.trim_start_matches([' ', '\t']).len() < list_indent
+        {
+            list_indent = 0;
+            marker = None;
+        }
+        let content = line.get(list_indent..).unwrap_or_default();
+        let trimmed = content.trim_start_matches(' ');
         if marker.is_none()
             && let Some(end) = literal.or_else(|| {
                 if line.len() - trimmed.len() <= 3 {
@@ -159,7 +172,17 @@ pub(crate) fn fork_snapshot(text: String) -> String {
             result.push_str(line);
             continue;
         }
-        if line.len() - trimmed.len() <= 3
+        if marker.is_none()
+            && let Some(item) = LIST_FENCE.captures(line)
+        {
+            if !item[2].starts_with('`') || !item[3].contains('`') {
+                list_indent = item[1].len();
+                marker = Some((item[2].chars().next().unwrap(), item[2].len()));
+            }
+            result.push_str(line);
+            continue;
+        }
+        if content.len() - trimmed.len() <= 3
             && let Some(ch @ ('`' | '~')) = trimmed.chars().next()
         {
             let tail = trimmed.trim_start_matches(ch);
@@ -167,6 +190,7 @@ pub(crate) fn fork_snapshot(text: String) -> String {
             match marker {
                 Some((open, size)) if open == ch && width >= size && tail.trim().is_empty() => {
                     marker = None;
+                    list_indent = 0;
                     if let Some(from) = body.take() {
                         result.push_str(&snapshot_label(&text[from..start]));
                         if line.ends_with('\n') {
@@ -175,7 +199,7 @@ pub(crate) fn fork_snapshot(text: String) -> String {
                         continue;
                     }
                 }
-                None if width >= 3 => {
+                None if width >= 3 && (ch != '`' || !tail.contains('`')) => {
                     marker = Some((ch, width));
                     if line.trim_end_matches([' ', '\t', '\r', '\n']) == "```cairn-ui" {
                         body = Some(offset);
@@ -231,6 +255,14 @@ mod tests {
         assert!(projected.ends_with("```\nConclusion"));
         assert_eq!(projected.matches("```cairn-ui").count(), 1);
         assert_eq!(fork_snapshot(projected.clone()), projected);
+    }
+
+    #[test]
+    fn list_examples_and_inline_code_do_not_swallow_the_next_reply() {
+        let prefix = "- ```sh\n  echo 1\n  ```\n\n```inline```\n";
+        let result = fork_snapshot(format!("{prefix}```cairn-ui\n{{}}\n```"));
+        assert!(result.starts_with(prefix));
+        assert!(!result.contains("cairn-ui"));
     }
 
     #[test]

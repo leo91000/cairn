@@ -37,6 +37,8 @@ internal object ReplyRuntime {
     // Longer and tilde fences keep quoted examples literal. Never include a partial body.
     private val fence = Regex(""" {0,3}(`{3,}|~{3,})([^\n]*)""")
 
+    private val listFence =
+        Regex("""( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4})(`{3,}|~{3,})([^\n]*)""")
     private val literalTag =
         Regex("""^ {0,3}<(pre|code|script|style|textarea)(?=[\s>]|$)""", RegexOption.IGNORE_CASE)
 
@@ -56,20 +58,38 @@ internal object ReplyRuntime {
         var interactive = false
         var start = 0
         var literal: String? = null
+        var listIndent = 0
         var offset = 0
         for (line in text.splitToSequence('\n')) {
             val position = offset
             offset += line.length + 1
+            if (listIndent > 0) {
+                if (line.isBlank()) continue
+                if (line.takeWhile { it == ' ' || it == '\t' }.length < listIndent) {
+                    marker = ""
+                    listIndent = 0
+                }
+            }
             if (marker.isEmpty()) {
                 val end = literal ?: literalEnd(line)
                 if (end != null) {
                     literal = end.takeUnless { line.contains(it, ignoreCase = true) }
                     continue
                 }
+                val item = listFence.matchEntire(line)
+                if (item != null) {
+                    val (_, indent, delimiter, info) = item.groupValues
+                    if (!delimiter.startsWith('`') || '`' !in info) {
+                        marker = delimiter
+                        listIndent = indent.length
+                    }
+                    continue
+                }
             }
-            val match = fence.matchEntire(line) ?: continue
+            val match = fence.matchEntire(line.drop(listIndent)) ?: continue
             val current = match.groupValues[1]
             if (marker.isEmpty()) {
+                if (current.startsWith('`') && '`' in match.groupValues[2]) continue
                 marker = current
                 interactive = match.value.trimEnd(' ', '\t', '\r') == "```cairn-ui"
                 if (interactive) {
@@ -82,6 +102,7 @@ internal object ReplyRuntime {
                     match.groupValues[2].isBlank()
             ) {
                 marker = ""
+                listIndent = 0
                 if (interactive) {
                     start = position + line.length
                     if (text[start - 1] == '\r') start--

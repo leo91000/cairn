@@ -77,3 +77,9 @@ it('keeps folded JSON readable at emoji boundaries', () => {
   expect(output).toContain(`${'x'.repeat(98)}…`)
   expect(output).not.toContain('\\ud83d')
 })
+
+it.each(['- ```sh\n  echo 1\n  ```\n\n', '12. ~~~sh\n    echo 1\n    ~~~\n\n', '```inline```\n'])('keeps the active fence after a literal %s', (example) => {
+  const block = `\`\`\`cairn-ui\n${fixtures[0]!.source}\n\`\`\``
+  expect(replyParts(example + block)).toMatchObject([{ text: example }, { pending: false }])
+  expect(replySnapshot(example + block)).toBe(example + JSON.parse(fixtures[0]!.source).summary)
+})

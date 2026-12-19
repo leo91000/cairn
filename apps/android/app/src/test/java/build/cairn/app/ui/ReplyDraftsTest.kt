@@ -86,6 +86,15 @@ class ReplyDraftsTest {
     }
 
     @Test
+    fun listExamplesAndInlineCodeDoNotSwallowTheNextReply() {
+        val prefix = "- ```sh\n  echo 1\n  ```\n\n```inline```\n"
+        assertEquals(
+            prefix + "[Réponse interactive]",
+            ReplyRuntime.fallbackSnapshot(prefix + "```cairn-ui\n{}\n```"),
+        )
+    }
+
+    @Test
     fun preserveLiteralHtmlInFallbackCopy() {
         val block = "```cairn-ui\n{}\n```"
         val quoted = "<PRE><code>\n$block\n</code></pre>\n<!--\n$block\n-->\n"

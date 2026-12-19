@@ -286,3 +286,29 @@ it('reports the exact authored entry for inspector paths and chart annotations',
   const annotations = [{ row: 'r0', label: 'One' }, { row: 'missing', label: 'Two' }]
   expect(run([{ ...chart('line'), annotations }]).error).toContain('nodes[0].annotations[1].row:')
 })
+
+it('points to nested field definitions and individual edge endpoints', () => {
+  const fields = ['a', 'b', 'c'].map(id => ({ id, label: id }))
+  fields[2].label = ''
+  expect(run([{
+    kind: 'repeat',
+    id: 'list',
+    label: 'List',
+    fields,
+  }]).error).toContain('nodes[0].fields[2].label:')
+  const edges = [['r0', 'r1'], ['r1', 'absent']]
+  expect(run([{ ...chart('graph'), edges }]).error).toContain('nodes[0].edges[1][1]:')
+})
+
+it.each([['date', '2026-02-29'], ['tags', 'a,a'], ['zone', 'UTC+20:00'], ['color', 'green'], ['time', '24:00']])('rejects invalid fixed %s defaults while allowing editable corrections', (format, value) => {
+  const field = {
+    kind: 'input',
+    id: 'fixed',
+    label: 'Default',
+    format,
+    value,
+    help: 'Fixed',
+  }
+  expect(run([{ ...field, disabled: true }]).error).toContain('nodes[0].value:')
+  expect(run([field])).toMatchObject({ valid: false, errors: { fixed: expect.any(String) } })
+})

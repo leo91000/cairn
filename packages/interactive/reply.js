@@ -101,12 +101,38 @@ export default (function interactive(input) {
     let displayEnd = -1
     const fence = /^ {0,3}(`{3,}|~{3,})([^\n]*)/
 
-    // An HTML literal block owns its lines, including Markdown fence examples.
+    // HTML and list-item code blocks own their lines, including fence examples.
     // Start fresh for each prose fragment scanned for reference definitions.
     function literalScanner() {
       let end = ''
+      let listIndent = 0
+      let listMarker = ''
       return (line) => {
+        if (listIndent) {
+          if (!line.trim())
+            return true
+          if (/^[ \t]*/.exec(line)[0].length >= listIndent) {
+            const closing = fence.exec(line.slice(listIndent))
+            if (closing?.[1].startsWith(listMarker) && !closing[2].trim())
+              listIndent = 0
+            return true
+          }
+
+          listIndent = 0
+        }
+
         if (!end) {
+          const item = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})(`{3,}|~{3,})([^\n]*)/.exec(line)
+          if (item && !(item[2][0] === '`' && item[3].includes('`'))) {
+            listIndent = item[1].length
+            listMarker = item[2]
+            return true
+          }
+
+          const opening = fence.exec(line)
+          if (opening?.[1][0] === '`' && opening[2].includes('`'))
+            return true
+
           const tag = /^ {0,3}<(pre|code|script|style|textarea)(?=[\s>]|$)/i.exec(line)
           if (tag)
             end = `</${tag[1].toLowerCase()}>`
@@ -435,7 +461,7 @@ export default (function interactive(input) {
     const format = node.format ?? 'search'
     if (node.suggestions !== undefined) {
       check(node.kind === 'input' && Array.isArray(node.suggestions) && node.suggestions.length <= 30, 'use up to 30 suggestions on a text field', 'suggestions')
-      out.suggestions = node.suggestions.map(item => string(item, 120))
+      out.suggestions = node.suggestions.map((item, i) => string(item, 120, false, `suggestions[${i}]`))
     }
 
     out.format = format
@@ -465,13 +491,19 @@ export default (function interactive(input) {
       zone: /^UTC(?:[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?$/,
       color: /^#[0-9a-f]{6}$/i,
     }
+
+    function invalid(message) {
+      check(node.disabled !== true, message, 'value')
+      issue(message)
+    }
+
     if (format === 'tags') {
       const tags = value.split(',').map(s => s.trim())
       if (tags.length > 20 || tags.some((tag, i) => !tag || tag.length > 40 || tags.indexOf(tag) !== i))
-        issue('Use up to 20 unique tags')
+        invalid('Use up to 20 unique tags')
     }
     else if (format !== 'search' && (!formats[format].test(value) || (format === 'date' && (!Number.isFinite(Date.parse(`${value}T00:00:00Z`)) || new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) !== value)))) {
-      issue(`Invalid ${format}`)
+      invalid(`Invalid ${format}`)
     }
   }
 
@@ -871,13 +903,19 @@ export default (function interactive(input) {
     const keys = choices(node.fields, 6, 'fields')
     const min = node.min ?? 0
     const max = node.max ?? 8
-    check(Number.isInteger(min) && Number.isInteger(max) && min >= 0 && max >= 1 && max >= min && max <= 12, 'use 0–12 repeatable rows')
-    out.fields = node.fields.map((item) => {
+    check(Number.isInteger(min) && min >= 0 && min <= 12, 'use 0–12 repeatable rows', 'min')
+    check(Number.isInteger(max) && max >= 1 && max >= min && max <= 12, 'use 1–12 repeatable rows', 'max')
+    check(node.disabled !== true || !min, 'allow an empty disabled group', 'min')
+    const parent = path
+    out.fields = node.fields.map((item, i) => {
+      path = `${parent}.fields[${i}]`
       known(item, 'id label required')
-      check(item.id !== 'id' && (item.required === undefined || typeof item.required === 'boolean'), 'use a unique field name and boolean required flag')
-      string(item.label, 80)
+      check(item.id !== 'id', 'use a unique field name', 'id')
+      check(item.required === undefined || typeof item.required === 'boolean', 'use a boolean required flag', 'required')
+      string(item.label, 80, false, 'label')
       return item
     })
+    path = parent
     out.min = min
     out.max = max
     const rows = edits[node.id] ?? []
@@ -885,16 +923,18 @@ export default (function interactive(input) {
     if (rows.length < min)
       issue('Add more rows')
     const ids = dictionary()
-    for (const row of rows) {
-      check(record(row) && !owns(ids, id(row.id)) && Object.keys(row).every(k => k === 'id' || owns(keys, k)), 'provide unique row IDs and named fields')
+    for (const [i, row] of rows.entries()) {
+      path = `values.${node.id}[${i}]`
+      check(record(row) && !owns(ids, id(row.id, 'id')) && Object.keys(row).every(k => k === 'id' || owns(keys, k)), 'provide unique row IDs and named fields')
       ids[row.id] = true
       for (const field of node.fields) {
-        const value = string(row[field.id] ?? '', 120, true)
+        const value = string(row[field.id] ?? '', 120, true, field.id)
         if (field.required && !value.trim())
           issue('Required')
       }
     }
 
+    path = parent
     out.value = rows
     variables[node.id] = rows
     values[node.id] = rows
@@ -1028,8 +1068,8 @@ export default (function interactive(input) {
       return items
     }
 
-    function integer(value, min = 1, max = 1000000) {
-      check(Number.isInteger(value) && value >= min && value <= max, `use a whole number from ${min} to ${max}`)
+    function integer(value, min = 1, max = 1000000, property) {
+      check(Number.isInteger(value) && value >= min && value <= max, `use a whole number from ${min} to ${max}`, property)
       return value
     }
 
@@ -1098,7 +1138,7 @@ export default (function interactive(input) {
       files.forEach((item, index) => {
         path = `${location}.files[${index}]`
         known(item, 'path text start symbols artifact')
-        const start = item.start === undefined ? 1 : integer(item.start)
+        const start = item.start === undefined ? 1 : integer(item.start, 1, 1000000, 'start')
         const lines = string(item.text, 12000, true, 'text').split('\n')
         lineCount += lines.length
         check(lineCount <= 200, 'provide excerpts of at most 200 lines in total')
@@ -1112,10 +1152,10 @@ export default (function interactive(input) {
         for (const [j, symbol] of symbols.entries()) {
           path = `${location}.files[${index}].symbols[${j}]`
           known(symbol, 'line name end')
-          const line = integer(symbol.line, start, last)
+          const line = integer(symbol.line, start, last, 'line')
           names[line] = string(symbol.name, 80, false, 'name')
           if (symbol.end !== undefined) {
-            const end = integer(symbol.end, line + 1, last)
+            const end = integer(symbol.end, line + 1, last, 'end')
             const mark = `${index}:${line}`
             foldable.push(mark)
             if (toggled.includes(mark))
@@ -1163,7 +1203,7 @@ export default (function interactive(input) {
         known(hunk, 'id path line severity before after')
         const anchor = id(hunk.id, 'id')
         check(!indexed.includes(anchor), 'use unique hunk IDs')
-        const label = `${hunk.path}#L${integer(hunk.line)} · ${string(hunk.severity, 32, false, 'severity')}`
+        const label = `${hunk.path}#L${integer(hunk.line, 1, 1000000, 'line')} · ${string(hunk.severity, 32, false, 'severity')}`
         const before = string(hunk.before, 6000, true, 'before')
         const after = string(hunk.after, 6000, true, 'after')
         const entry = {
@@ -1306,7 +1346,7 @@ export default (function interactive(input) {
         check(node.cues === undefined && state.start === undefined && state.end === undefined, 'use either PDF pages or timed captions')
         view.controls.pop()
         check(state.query === undefined, 'provide a transcript for search')
-        view.page = range('page', 1, 1, integer(node.pages, 1, 10000))
+        view.page = range('page', 1, 1, integer(node.pages, 1, 10000, 'pages'))
         view.selection = `${view.artifact} · p. ${view.page}`
       }
       else {
@@ -1316,8 +1356,8 @@ export default (function interactive(input) {
         cues.forEach((cue, index) => {
           path = `${location}.cues[${index}]`
           known(cue, 'at text')
-          previous = integer(cue.at, previous + 1, 86400)
-          const caption = string(cue.text, 500)
+          previous = integer(cue.at, previous + 1, 86400, 'at')
+          const caption = string(cue.text, 500, false, 'text')
           add({
             id: String(index),
             label: `${cue.at}s`,
@@ -1904,9 +1944,18 @@ export default (function interactive(input) {
     out.toggleSeries = metric && columns.length > 2 && plot !== 'band'
     check(!hidden.length || (out.toggleSeries && series.length), 'keep a visible series')
     const edges = node.edges === undefined ? [] : node.edges
-    check(Array.isArray(edges) && edges.length <= 100 && (graph || schedule || !edges.length), 'use up to 100 dependency edges')
-    for (const pair of edges)
-      check(Array.isArray(pair) && pair.length === 2 && pair[0] !== pair[1] && pair.every(key => owns(rowKeys, id(key))), 'connect existing, different row IDs')
+    check(Array.isArray(edges) && edges.length <= 100 && (graph || schedule || !edges.length), 'use up to 100 dependency edges', 'edges')
+    const edgeParent = path
+    for (const [i, pair] of edges.entries()) {
+      path = `${edgeParent}.edges[${i}]`
+      check(Array.isArray(pair) && pair.length === 2, 'supply a pair of row IDs')
+      for (const [j, key] of pair.entries()) {
+        path = `${edgeParent}.edges[${i}][${j}]`
+        check(owns(rowKeys, id(key)) && (j === 0 || key !== pair[0]), 'connect existing, different row IDs')
+      }
+    }
+
+    path = edgeParent
     if (schedule && edges.length) {
       // Validate every declared dependency, even for filtered or collapsed jobs.
       const parents = new Map()
@@ -2692,15 +2741,34 @@ export default (function interactive(input) {
           lines.push('')
         }
         else if (node.inspect) {
-          const chosen = node.inspect.review || node.inspect.selection
+          const view = node.inspect
+          const chosen = view.review || view.selection
           if (node.kind !== 'upload' && chosen) {
-            rows.push([result.id, result.revision, node.id, node.label, chosen, '', node.inspect.artifact || node.inspect.source || result.summary])
-            if (!node.inspect.review)
-              lines.push(`${cell(node.label)} · ${cell(chosen)}`, '')
+            const selected = view.entries.find(entry => entry.id === node.value.focus)
+            const reference = view.image || view.artifact || view.source || selected?.source
+            // A visual binding describes the primary artifact only, not the
+            // comparison image a reader can select instead.
+            const provenance = view.image && view.image !== view.artifact ? undefined : node.help
+            const source = [reference, provenance].filter(Boolean).join(' · ')
+            rows.push([result.id, result.revision, node.id, node.label, chosen, '', source || result.summary])
+            if (!view.review)
+              lines.push(`${cell(node.label)} · ${cell(chosen)}`)
+            if (source)
+              lines.push(cell(source))
+            lines.push('')
           }
         }
         else if (owns(node, 'value')) {
-          rows.push([result.id, result.revision, node.id, node.label, JSON.stringify(node.value), node.unit ?? '', result.summary])
+          const ids = Array.isArray(node.value) ? node.value : [node.value]
+          const references = (node.options ?? []).filter(option => ids.includes(option.id) && option.resource).map(option => option.resource)
+          const source = references.length ? [node.help, ...references].filter(Boolean).join(' · ') : result.summary
+          rows.push([result.id, result.revision, node.id, node.label, JSON.stringify(node.value), node.unit ?? '', source])
+          if (references.length)
+            lines.push(`${cell(node.label)} · ${cell(source)}`, '')
+        }
+        else if (node.kind === 'text' && node.help?.startsWith('Snapshot · ')) {
+          rows.push([result.id, result.revision, node.id, node.label, node.label, '', node.help])
+          lines.push(`${cell(node.label)} · ${cell(node.help)}`, '')
         }
 
         if (node.children)

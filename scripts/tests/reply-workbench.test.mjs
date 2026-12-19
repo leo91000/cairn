@@ -724,3 +724,59 @@ it.each(['payload', 'compare'])('keeps ordinal %s identity for controls derived 
   expect(result.values.other).toBe('Keep')
   expect(result.review).not.toContain('For a')
 })
+
+it.each(['markdown', 'json', 'csv'])('exports the selected source and snapshot provenance in %s', (format) => {
+  const snapshot = 'Snapshot · job:job-id · 2026-03-01T10:00:00Z'
+  const doc = {
+    version: 1,
+    id: 'assets',
+    summary: 'Example',
+    nodes: [
+      {
+        id: 'image',
+        kind: 'visual',
+        label: 'UI',
+        artifact: 'after',
+        before: 'before',
+        help: 'Snapshot · artifact:after',
+      },
+      {
+        id: 'job',
+        kind: 'json',
+        label: 'Job',
+        payload: { count: 1 },
+        help: snapshot,
+      },
+      {
+        id: 'source',
+        kind: 'sourceTree',
+        label: 'Code',
+        files: [{ path: 'a', text: 'line', artifact: 'file-ref' }],
+      },
+      {
+        id: 'logs',
+        kind: 'logs',
+        label: 'Tests',
+        events: [{
+          time: 'now',
+          text: 'pass',
+          severity: 'info',
+          artifact: 'log-ref',
+        }],
+      },
+    ],
+  }
+  const values = {
+    image: { image: 'before' },
+    job: { focus: '1' },
+    source: { focus: '0:1' },
+    logs: { focus: '0' },
+  }
+  const file = run(doc, values, { export: format }).text
+  expect(file).toContain(snapshot)
+  expect(file).toContain('file-ref')
+  expect(file).toContain('log-ref')
+  expect(file).not.toContain('after')
+  if (format === 'json')
+    expect(JSON.parse(file).rows.find(row => row[2] === 'image').at(-1)).toBe('before')
+})
