@@ -29,7 +29,7 @@ class RowArrivalsTest {
     private val duration = ARRIVAL_MS.toLong()
 
     private fun opened(): RowArrivals {
-        val arrivals = RowArrivals { now }
+        val arrivals = RowArrivals(clock = { now })
         arrivals.update(listOf("message:a"), still = false)
         now += OPENING_GRACE_MS
         return arrivals
@@ -37,7 +37,7 @@ class RowArrivalsTest {
 
     @Test
     fun rowsThatJoinWhileTheConversationOpensStayStill() {
-        val arrivals = RowArrivals { now }
+        val arrivals = RowArrivals(clock = { now })
         arrivals.update(listOf("message:a"), still = false)
         // The stream's first snapshot completes a restored copy.
         now = 300
@@ -90,6 +90,20 @@ class RowArrivalsTest {
     }
 
     @Test
+    fun aNoticeThatReturnsArrivesAgain() {
+        val arrivals = RowArrivals(clock = { now }, comesBack = { it == "notice" })
+        arrivals.update(listOf("message:a"), still = false)
+        now += OPENING_GRACE_MS
+        arrivals.update(listOf("message:a", "notice"), still = false, notice = "notice")
+        now += duration
+        arrivals.update(listOf("message:a"), still = false, notice = "notice")
+        now += duration
+        arrivals.update(listOf("message:a", "notice"), still = false, notice = "notice")
+
+        assertEquals(now, arrivals.startedAt("notice", duration))
+    }
+
+    @Test
     fun anArrivalContinuesUnderTheSameKeyAndEndsWithItsDuration() {
         val arrivals = opened()
         val started = now
@@ -115,7 +129,7 @@ class RowArrivalsTest {
     @Test
     fun anArrivingRowRisesIntoPlaceAndComesToRest() {
         compose.mainClock.autoAdvance = false
-        val arrivals = RowArrivals { compose.mainClock.currentTime }
+        val arrivals = RowArrivals(clock = { compose.mainClock.currentTime })
         arrivals.update(listOf("message:a"), still = false)
         compose.mainClock.advanceTimeBy(OPENING_GRACE_MS)
         arrivals.update(listOf("message:a", "message:b"), still = false)
@@ -142,7 +156,7 @@ class RowArrivalsTest {
         )
         try {
             compose.mainClock.autoAdvance = false
-            val arrivals = RowArrivals { compose.mainClock.currentTime }
+            val arrivals = RowArrivals(clock = { compose.mainClock.currentTime })
             arrivals.update(listOf("message:a"), still = false)
             compose.mainClock.advanceTimeBy(OPENING_GRACE_MS)
             arrivals.update(listOf("message:a", "message:b"), still = false)

@@ -36,9 +36,13 @@ internal const val OPENING_GRACE_MS = 700L
  * Which row of an open conversation is arriving. A row arrives when its key joins the end of the
  * conversation's data, not when the list first composes it: a row reached later by scrolling, an
  * older page, a row ahead of another, or one moved from the sending rows to the history never
- * arrives.
+ * arrives. A row that [comesBack] under the same key, such as a notice, arrives again each time it
+ * returns, as the web's new element does.
  */
-internal class RowArrivals(private val clock: () -> Long = SystemClock::uptimeMillis) {
+internal class RowArrivals(
+    private val clock: () -> Long = SystemClock::uptimeMillis,
+    private val comesBack: (Any) -> Boolean = { false },
+) {
     private val openedAt = clock()
     private val known = HashSet<Any>()
     private val arrivals = HashMap<Any, Long>()
@@ -63,6 +67,8 @@ internal class RowArrivals(private val clock: () -> Long = SystemClock::uptimeMi
             listOfNotNull(keys.lastOrNull(), keys.lastOrNull { it != notice })
                 .filterNot { it in known }
                 .forEach { arrivals[it] = now }
+
+        known.removeAll { comesBack(it) && it !in keys }
         known.addAll(keys)
     }
 

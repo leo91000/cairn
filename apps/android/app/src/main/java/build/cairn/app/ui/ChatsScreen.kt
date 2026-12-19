@@ -1728,7 +1728,14 @@ internal fun ChatPage(
                                             .isAtLeast(Lifecycle.State.RESUMED)
 
                                 val clock = LocalArrivalClock.current
-                                val arrivals = remember(id, shown) { RowArrivals(clock) }
+                                val arrivals =
+                                    remember(id, shown) {
+                                        // The notice and the quota card can leave and return.
+                                        RowArrivals(clock) {
+                                            it == "exclusive-suspended" ||
+                                                (it as? String)?.startsWith("quota:") == true
+                                        }
+                                    }
                                 val rowKeys =
                                     remember(
                                         timeline,
