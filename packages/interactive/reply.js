@@ -228,12 +228,13 @@ export default (function interactive(input) {
       for (const key of Object.keys(args))
         check(owns(pattern.params, key), 'remove unknown template argument', key)
 
-      function replace(value, position) {
+      function replace(value, position, context) {
         path = position
         if (Array.isArray(value)) {
-          if (value[0] === 'local' && value.length === 2)
+          if (context === 'expression' && value[0] === 'local' && value.length === 2)
             return ['get', prefix + id(value[1])]
-          return value.map((child, i) => replace(child, `${position}[${i}]`))
+          const element = context === 'children' ? 'node' : context === 'expressions' ? 'expression' : context
+          return value.map((child, i) => replace(child, `${position}[${i}]`, element))
         }
 
         if (!record(value))
@@ -243,7 +244,7 @@ export default (function interactive(input) {
           return args[value.param]
         }
 
-        if (owns(value, 'slot')) {
+        if (context === 'node' && owns(value, 'slot')) {
           const supplied = slots[id(value.slot)]
           path = `${instance}.slots.${value.slot}`
           check(record(supplied), 'supply a component for each slot')
@@ -253,15 +254,31 @@ export default (function interactive(input) {
         }
 
         const item = dictionary()
-        for (const [k, v] of Object.entries(value))
-          item[k] = replace(v, `${position}.${k}`)
+        for (const [k, v] of Object.entries(value)) {
+          // Data in an inspector is literal even if it happens to contain
+          // component-shaped records or expression-shaped arrays.
+          if (context === 'node' && value.kind === 'json' && has('payload compare hints', k)) {
+            item[k] = v
+            continue
+          }
+
+          let next = 'literal'
+          if (context === 'node' && k === 'children')
+            next = 'children'
+          else if (has('label visible disabled tone validate formula detail max', k) || (k === 'value' && value.kind !== 'range'))
+            next = 'expression'
+          else if (k === 'items' || k === 'cells')
+            next = 'expressions'
+          item[k] = replace(v, `${position}.${k}`, next)
+        }
+
         path = position
-        if (item.kind && item.id)
+        if (context === 'node' && item.id)
           item.id = prefix + id(item.id)
         return item
       }
 
-      return pattern.nodes.map((item, i) => replace(item, `${template}.nodes[${i}]`))
+      return pattern.nodes.map((item, i) => replace(item, `${template}.nodes[${i}]`, 'node'))
     }
 
     function compile(nodes, allowUse, depth, parent) {
@@ -421,9 +438,13 @@ export default (function interactive(input) {
       check(Array.isArray(nodes), 'reset incompatible edits')
       for (const node of nodes) {
         const key = id(node.id, 'id')
-        if (has(types.inspection, node.kind))
+        if (has(types.inspection, node.kind)) {
           // Inspector navigation can refer to an ordinal JSON entry.
-          signatures[key] = JSON.stringify(node)
+          signatures[key] = node.kind === 'json'
+            ? signature({ ...node, payload: JSON.stringify(node.payload), compare: JSON.stringify(node.compare) })
+            : signature(node)
+        }
+
         if (has(types.data, node.kind)) {
           const deps = new Set([key])
           for (const upstream of [node.from, node.link, ...(node.transform ?? []).map(step => step.from)]) {
@@ -1616,8 +1637,9 @@ export default (function interactive(input) {
               check(cell === null, 'use null placeholders for formula columns')
             if (column.formula !== undefined)
               path = `${location}.columns[${j}].formula`
-            const initial = evaluate(column.formula === undefined ? cell : column.formula, column.type)
-            const value = changes.has(key) ? changes.get(key) : initial
+            // The authored pass validated the expression. A locally committed
+            // replacement takes its place, including in downstream formulas.
+            const value = changes.has(key) ? changes.get(key) : evaluate(column.formula === undefined ? cell : column.formula, column.type)
             if (column.editable && !validCell(column, value))
               issue(`Check ${row.id} · ${column.label}`)
             rowScope[column.id] = { value, type: column.type }
@@ -1679,10 +1701,11 @@ export default (function interactive(input) {
       check(state.hidden === undefined && state.collapsed === undefined && state.trace === undefined && state.zoom === undefined, 'use chart controls on a chart')
     }
 
-    if (node.aggregate !== undefined)
-      out.analysis = aggregate(out.rows, out.columns, node.aggregate)
-    if (state.aggregate !== undefined)
-      out.analysis = aggregate(out.rows, out.columns, state.aggregate)
+    // The initial pass checks the authored default. A replacement must
+    // report only errors from the calculation the reader actually sees.
+    const calculation = state.aggregate === undefined ? node.aggregate : state.aggregate
+    if (calculation !== undefined)
+      out.analysis = aggregate(out.rows, out.columns, calculation)
     out.value = state
     values[node.id] = state
     bindings[node.id] = 'record'

@@ -7,6 +7,20 @@ import org.junit.Test
 
 class ReplyDraftsTest {
     @Test
+    fun reviewUsesPendingCellsAcrossPercentileNormalization() {
+        val raw =
+            """{"aggregate":{"op":"percentile","p":50.0},"pending":[{"row":"a","column":"cost","value":"7"}]}"""
+        val controls = Json.parseToJsonElement(raw).jsonObject
+        val node = buildJsonObject {
+            put("value", Json.parseToJsonElement(raw.replace("50.0", "50")))
+        }
+        assertTrue(reviewedGridCells(node, controls))
+        assertFalse(
+            reviewedGridCells(node, Json.parseToJsonElement(raw.replace("7", "8")).jsonObject)
+        )
+    }
+
+    @Test
     fun localizedDisplayRoundsTiesAwayFromZero() {
         val numbers = replyNumberFormat(java.util.Locale.FRANCE)
         assertEquals("0,007813", JsonPrimitive(0.0078125).displayValue(numbers))

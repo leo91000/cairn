@@ -345,6 +345,33 @@ class InteractiveReplyDeviceTest {
     }
 
     @Test
+    fun expandingADenseGridKeepsUnappliedPaste() {
+        val rows = (1..30).joinToString(",") { """{"id":"item$it","cells":[$it]}""" }
+        val content =
+            """```cairn-ui
+{"version":1,"id":"grid","summary":"Sheet","nodes":[{"kind":"table","id":"cost","label":"Costs","source":"Example","columns":[{"id":"qty","type":"number","editable":true,"label":"Quantity"}],"rows":[$rows]}]}
+```"""
+        val drafts = ReplyDrafts()
+        compose.setContent {
+            CairnTheme("light") {
+                Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                    AgentReply(content, false, "chat" to "sheet", drafts, null)
+                }
+            }
+        }
+        await("Coller ou remplir les cellules")
+        compose.onNodeWithText("Coller ou remplir les cellules").performScrollTo().performClick()
+        val editor = compose.onNode(hasSetTextAction() and hasText("Tabulations", substring = true))
+        editor.performScrollTo().performTextInput("1234")
+        compose.onNodeWithText("Agrandir").performScrollTo().performClick()
+        await("Retour à la conversation")
+        editor.assertTextContains("1234")
+        compose.onNodeWithText("Retour à la conversation").performClick()
+        await("Agrandir")
+        editor.assertTextContains("1234")
+    }
+
+    @Test
     fun recycledRowRejectsEditsForAnIncompatibleField() {
         val original =
             """{"version":1,"id":"survey","summary":"Survey","nodes":[{"kind":"input","label":"Notes","id":"answer"}]}"""

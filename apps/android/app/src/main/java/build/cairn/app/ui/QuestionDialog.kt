@@ -68,7 +68,9 @@ internal fun QuestionDialog(
                 Box(Modifier.weight(1f)) {
                     Page {
                         Text(
-                            if (question.blocking) "L’agent attend votre réponse."
+                            if (LocalDecisionChat.current?.chat?.exclusiveSuspended == true)
+                                "Suspendue (exclusivité)"
+                            else if (question.blocking) "L’agent attend votre réponse."
                             else "Répondez quand vous êtes prêt."
                         )
                         if (review != null)

@@ -7,7 +7,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -46,6 +45,7 @@ private class PlotMark(values: JsonArray) {
 @Composable
 internal fun ReplyPlot(
     node: JsonObject,
+    pane: ReplyPane,
     controls: JsonObject,
     selected: List<JsonElement>,
     enabled: Boolean,
@@ -134,8 +134,8 @@ internal fun ReplyPlot(
         val chartHeight = (width * (height / 480f)).coerceIn(30.dp, 4000.dp)
         Box(
             Modifier.heightIn(max = 300.dp)
-                .verticalScroll(rememberScrollState())
-                .horizontalScroll(rememberScrollState())
+                .verticalScroll(pane.chartVertical)
+                .horizontalScroll(pane.chartHorizontal)
         ) {
             Canvas(
                 Modifier.size(width, chartHeight).padding(5.dp).pointerInput(marks, selectable) {

@@ -88,6 +88,26 @@ internal fun Context.copyReply(text: String) {
         ?.setPrimaryClip(ClipData.newPlainText("Cairn", text))
 }
 
+/** Local editor state belongs to a node, not to the window presenting it. */
+internal class ReplyPane {
+    val rows = androidx.compose.foundation.lazy.LazyListState()
+    val files = androidx.compose.foundation.lazy.LazyListState()
+    val horizontal = androidx.compose.foundation.ScrollState(0)
+    val chartHorizontal = androidx.compose.foundation.ScrollState(0)
+    val chartVertical = androidx.compose.foundation.ScrollState(0)
+    val analysisHorizontal = androidx.compose.foundation.ScrollState(0)
+    val analysisVertical = androidx.compose.foundation.ScrollState(0)
+    val changesScroll = androidx.compose.foundation.ScrollState(0)
+    val inspecting = mutableStateOf("")
+    val bulkOpen = mutableStateOf(false)
+    val bulkText = mutableStateOf("")
+    val analysisOpen = mutableStateOf(false)
+    val analysisFields = mutableMapOf<String, MutableState<String>>()
+
+    fun field(key: String, initial: String) =
+        analysisFields.getOrPut(key) { mutableStateOf(initial) }
+}
+
 internal class ReplyState(
     val ask: (String) -> Unit,
     val summary: () -> String,
@@ -98,6 +118,10 @@ internal class ReplyState(
     val open: (String, String) -> Unit,
 ) {
     var target by mutableStateOf<String?>(null)
+    private val panes = mutableMapOf<String, ReplyPane>()
+
+    fun pane(id: String) = panes.getOrPut(id) { ReplyPane() }
+
     val galleries = mutableMapOf<String, ReplyGalleryState>()
     val uploads = mutableMapOf<String, ReplyUploadState>()
 
@@ -105,6 +129,7 @@ internal class ReplyState(
         for (upload in uploads.values) upload.clear()
         uploads.clear()
         galleries.clear()
+        panes.clear()
     }
 }
 

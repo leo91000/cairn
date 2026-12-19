@@ -1850,3 +1850,86 @@ test('interactive replies preserve owner selections and distinguish missing cell
   await expect(owner.getByLabel('Select b')).toHaveCount(0)
   await expect(owner.getByLabel('Select a')).toBeChecked()
 })
+
+test('interactive replies regression gallery with Arabic and French keyboard navigation', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply !== undefined)
+  const source = JSON.stringify({
+    version: 1,
+    id: 'travel',
+    summary: 'مقارنة الرحلات',
+    nodes: [{
+      kind: 'tabs',
+      id: 'cities',
+      label: 'الوجهة',
+      children: [
+        {
+          kind: 'stack',
+          id: 'first',
+          label: 'الرباط',
+          children: [{ kind: 'text', id: 'time', label: 'الوصول عند الساعة التاسعة' }],
+        },
+        {
+          kind: 'stack',
+          id: 'second',
+          label: 'Paris',
+          children: [{ kind: 'input', id: 'notes', label: 'Détails du voyage' }],
+        },
+      ],
+    }],
+  })
+  await page.evaluate((source) => {
+    document.documentElement.lang = 'ar'
+    document.documentElement.dir = 'rtl'
+    window.setReply(`\`\`\`cairn-ui\n${source}\n\`\`\``)
+  }, source)
+  const preview = page.getByRole('region', { name: 'Interactive reply' })
+  await expect(preview).toContainText('مقارنة الرحلات')
+  const first = preview.getByRole('tab', { name: 'الرباط' })
+  await first.focus()
+  await page.keyboard.press('ArrowLeft')
+  await expect(preview.getByRole('tab', { name: 'Paris' })).toBeFocused()
+  await preview.getByRole('textbox', { name: 'Détails du voyage' }).fill('Départ من الرباط')
+  await page.evaluate(() => document.fonts.ready)
+  expect(await preview.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(3)
+  await testInfo.attach('gallery-rtl', { body: await preview.screenshot(), contentType: 'image/png' })
+})
+
+test('interactive analysis keeps draft settings through recalculation and restores corrected specifications', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply !== undefined)
+  const show = (op: string, column: string) => page.evaluate(doc => window.setReply(`\`\`\`cairn-ui\n${JSON.stringify(doc)}\n\`\`\``), {
+    version: 1,
+    id: 'cost',
+    summary: 'Cost',
+    nodes: [{
+      kind: 'table',
+      id: 'jobs',
+      label: 'Jobs',
+      source: 'Example',
+      columns: [{ id: column, label: 'Value', type: 'number' }],
+      rows: [{ id: 'one', cells: [4] }, { id: 'two', cells: [12] }],
+      aggregate: { op, column },
+    }],
+  })
+  await show('sum', 'amount')
+  const analysis = page.getByRole('region', { name: 'Aggregation' })
+  await expect(analysis).toContainText('16')
+  await page.getByText('Group, pivot and total').click()
+  const statistic = page.getByLabel('Statistic')
+  await statistic.selectOption('min')
+  await page.getByLabel('Search rows').fill('4')
+  await expect(statistic).toHaveValue('min')
+  await page.getByLabel('Search rows').clear()
+  await show('mean', 'amount')
+  await expect(statistic).toHaveValue('mean')
+  await show('mean', 'duration')
+  await expect(page.getByRole('combobox', { name: 'Values' })).toHaveValue('duration')
+  await statistic.selectOption('max')
+  await page.getByRole('button', { name: 'Calculate' }).click()
+  await expect(analysis).toContainText('12')
+  await page.getByRole('button', { name: 'Restore', exact: true }).click()
+  await expect(statistic).toHaveValue('mean')
+  await expect(analysis).toContainText('8')
+})

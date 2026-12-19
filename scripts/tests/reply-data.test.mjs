@@ -183,3 +183,27 @@ describe('accessible chart and graph geometry', () => {
     expect(run([graph], { jobs: { collapsed: ['r0'] } }).nodes[0].rows.map(row => row.id)).toEqual(['r0', 'r3'])
   })
 })
+
+it('recovers after replacing a pivot that became too large following a local edit', () => {
+  const grid = {
+    ...table,
+    columns: [col('key'), col('category', 'number', { editable: true }), col('cost')],
+    rows: rows(Array.from({ length: 21 }, (_, i) => [i, i % 18, 1])),
+    aggregate: {
+      op: 'sum',
+      column: 'cost',
+      by: 'key',
+      pivot: 'category',
+    },
+  }
+  const committed = [18, 19].map(i => ({ row: `r${i}`, column: 'category', value: String(i) }))
+  const initial = run([grid], {}, {})
+  expect(initial.valid).toBe(true)
+  const oversized = run([grid], { jobs: { committed } }, initial.memo)
+  expect(oversized.errors.jobs).toContain('400')
+  const result = run([grid], { jobs: { committed, aggregate: { op: 'sum', column: 'cost' } } }, oversized.memo)
+  expect(result.nodes[0].analysis.total).toBe(21)
+  expect(result.errors).toEqual({})
+  expect(result.valid).toBe(true)
+  expect(result.draft).toContain('category')
+})

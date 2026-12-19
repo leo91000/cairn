@@ -7,7 +7,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,6 +26,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val numbers = replyNumbers()
     val context = LocalContext.current
     val id = node.string("id")
+    val pane = state.pane(id)
     val rows = node.items("rows")
     val columns = node.items("columns")
     val controls = (state.edits()[id] ?: node.getValue("value")).jsonObject
@@ -50,7 +50,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     )
     Text("Source · ${node.string("source")}", style = MaterialTheme.typography.bodySmall)
     if ("scene" in node) {
-        ReplyPlot(node, controls, node.elements("selected"), enabled, ::update, ::select)
+        ReplyPlot(node, pane, controls, node.elements("selected"), enabled, ::update, ::select)
     }
     if (selected.isNotEmpty()) {
         val summary =
@@ -114,7 +114,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     ) {
         Text("Réinitialiser la vue")
     }
-    ReplyAnalysis(node, enabled) { spec ->
+    ReplyAnalysis(node, pane, enabled) { spec ->
         state.edit(
             id,
             JsonObject(
@@ -122,7 +122,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
             ),
         )
     }
-    ReplyGridChanges(node, controls, if (selected.isEmpty()) rows else chosen, enabled) {
+    ReplyGridChanges(node, pane, controls, if (selected.isEmpty()) rows else chosen, enabled) {
         state.edit(id, it)
     }
     if (rows.isEmpty()) {
@@ -130,10 +130,10 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
         return
     }
 
-    var inspect by remember { mutableStateOf("") }
+    var inspect by pane.inspecting
     val width = 124.dp
     // Keep headings visible during vertical scroll and aligned with the body on small screens.
-    Column(Modifier.horizontalScroll(rememberScrollState())) {
+    Column(Modifier.horizontalScroll(pane.horizontal)) {
         Row {
             Spacer(Modifier.width(112.dp))
             columns.forEach { column ->
@@ -165,7 +165,10 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                 }
             }
         }
-        LazyColumn(Modifier.width(width * columns.size + 112.dp).heightIn(max = 300.dp)) {
+        LazyColumn(
+            Modifier.width(width * columns.size + 112.dp).heightIn(max = 300.dp),
+            state = pane.rows,
+        ) {
             items(rows, key = { it.string("id") }) { row ->
                 val key = row.getValue("id")
                 val checked = key in selected

@@ -4,7 +4,6 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -52,20 +51,25 @@ private fun StatisticChoice(
 }
 
 @Composable
-internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObject?) -> Unit) {
+internal fun ReplyAnalysis(
+    node: JsonObject,
+    pane: ReplyPane,
+    enabled: Boolean,
+    apply: (JsonObject?) -> Unit,
+) {
     val columns = node.items("columns")
     val analysis = node["analysis"] as? JsonObject
     val numbers = replyNumbers()
-    var edit by remember { mutableStateOf(false) }
+    var edit by pane.analysisOpen
     TextButton({ edit = !edit }) { Text("Regrouper, croiser et calculer") }
     if (edit) {
         val initial = analysis?.get("spec") as? JsonObject
         val ids = columns.map { it.string("id") }
-        var by by remember { mutableStateOf(initial?.string("by").orEmpty()) }
-        var pivot by remember { mutableStateOf(initial?.string("pivot").orEmpty()) }
-        var value by remember { mutableStateOf(initial?.string("column") ?: ids.first()) }
-        var op by remember { mutableStateOf(initial?.string("op") ?: "count") }
-        var p by remember { mutableStateOf(initial?.string("p")?.ifEmpty { "50" } ?: "50") }
+        var by by pane.field("by", initial?.string("by").orEmpty())
+        var pivot by pane.field("pivot", initial?.string("pivot").orEmpty())
+        var value by pane.field("value", initial?.string("column") ?: ids.first())
+        var op by pane.field("op", initial?.string("op") ?: "count")
+        var p by pane.field("p", initial?.string("p")?.ifEmpty { "50" } ?: "50")
         val numeric = columns.find { it.string("id") == value }?.string("type") == "number"
         val percentile = numeric && op == "percentile"
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -101,6 +105,7 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
                             if (percentile) put("p", p.toDouble())
                         }
                     )
+                    pane.analysisFields.clear()
                     edit = false
                 },
                 enabled =
@@ -113,6 +118,7 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
                 TextButton(
                     {
                         apply(null)
+                        pane.analysisFields.clear()
                         edit = false
                     },
                     enabled = enabled,
@@ -137,8 +143,8 @@ internal fun ReplyAnalysis(node: JsonObject, enabled: Boolean, apply: (JsonObjec
         if ("pivot" in spec || "by" in spec) {
             Column(
                 Modifier.heightIn(max = 240.dp)
-                    .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState())
+                    .verticalScroll(pane.analysisVertical)
+                    .horizontalScroll(pane.analysisHorizontal)
             ) {
                 Row {
                     Text(spec.string("by") + " " + spec.string("pivot"), Modifier.width(120.dp))
@@ -173,6 +179,14 @@ internal fun cellChange(row: JsonObject, column: JsonObject, value: String) = bu
     put("value", value)
 }
 
+// QuickJS canonicalizes numbers such as 50.0 to 50. Compare the cell
+// patches themselves, not unrelated table settings like the percentile.
+internal fun reviewedGridCells(node: JsonObject, controls: JsonObject): Boolean {
+    val evaluated = node["value"] as? JsonObject ?: return false
+    return evaluated["pending"] == controls["pending"] &&
+        evaluated["committed"] == controls["committed"]
+}
+
 internal fun mergeCells(before: List<JsonObject>, after: List<JsonObject>) =
     JsonArray(
         (before + after)
@@ -184,6 +198,7 @@ internal fun mergeCells(before: List<JsonObject>, after: List<JsonObject>) =
 @Composable
 internal fun ReplyGridChanges(
     node: JsonObject,
+    pane: ReplyPane,
     controls: JsonObject,
     targets: List<JsonObject>,
     enabled: Boolean,
@@ -193,10 +208,10 @@ internal fun ReplyGridChanges(
     val editable = node.items("columns").filter { it.flag("editable") }
     if (editable.isEmpty()) return
     val pending = controls.items("pending")
-    var edit by remember { mutableStateOf(false) }
+    var edit by pane.bulkOpen
     TextButton({ edit = !edit }) { Text("Coller ou remplir les cellules") }
     if (edit) {
-        var paste by remember { mutableStateOf("") }
+        var paste by pane.bulkText
         OutlinedTextField(
             paste,
             { paste = it.take(8000) },
@@ -235,7 +250,7 @@ internal fun ReplyGridChanges(
             "Vérifiez les modifications avant le calcul",
             style = MaterialTheme.typography.titleSmall,
         )
-        Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+        Column(Modifier.heightIn(max = 180.dp).verticalScroll(pane.changesScroll)) {
             review.forEach {
                 Text(
                     it.string("row") +
@@ -250,7 +265,7 @@ internal fun ReplyGridChanges(
             }
         }
         FlowRow {
-            val current = controls == node["value"]
+            val current = reviewedGridCells(node, controls)
             TextButton(
                 {
                     apply(

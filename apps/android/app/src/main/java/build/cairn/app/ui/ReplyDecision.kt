@@ -86,6 +86,7 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
             "pending" ->
                 when {
                     receipt.isNotBlank() -> receipt
+                    chat.exclusiveSuspended -> "En attente · Suspendue (exclusivité)"
                     active && question.blocking -> "En attente · L’agent attend votre réponse"
                     active -> "En attente · L’agent peut continuer"
                     else -> "En attente · Répondez à votre rythme"

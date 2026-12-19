@@ -1,17 +1,27 @@
 <script setup lang="ts">
 import type { Aggregate, Dataset } from '../interactive-reply'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { columnTitle, displayValue } from '../interactive-reply'
 
 const props = defineProps<{ node: Dataset }>()
 const emit = defineEmits<{ apply: [Aggregate | undefined] }>()
-const initial = props.node.analysis?.spec
-const by = ref(initial?.by ?? '')
-const pivot = ref(initial?.pivot ?? '')
-const value = ref(initial?.column ?? props.node.columns.find(c => c.type === 'number')?.id ?? props.node.columns[0]!.id)
-const op = ref(initial?.op ?? 'count')
+const by = ref('')
+const pivot = ref('')
+const value = ref('')
+const op = ref('count')
+const p = ref(50)
 const text = computed(() => props.node.columns.find(c => c.id === value.value)?.type === 'string')
-const p = ref(initial?.p ?? 50)
+
+// Avoid resetting an in-progress calculation on every row edit. A new
+// effective spec, changed schema or explicit restore owns the controls.
+watch(() => JSON.stringify([props.node.columns, props.node.analysis?.spec, props.node.value.aggregate]), () => {
+  const initial = props.node.analysis?.spec
+  by.value = initial?.by ?? ''
+  pivot.value = initial?.pivot ?? ''
+  value.value = initial?.column ?? props.node.columns.find(c => c.type === 'number')?.id ?? props.node.columns[0]!.id
+  op.value = initial?.op ?? 'count'
+  p.value = initial?.p ?? 50
+}, { immediate: true })
 
 function apply() {
   const operation = text.value ? 'count' : op.value

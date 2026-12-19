@@ -5,7 +5,6 @@ package build.cairn.app.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
@@ -87,7 +86,8 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
     val view = node.getValue("inspect").jsonObject
     val current = (state.edits()[id] ?: node.getValue("value")).jsonObject
     val entries = view.items("entries")
-    val list = rememberLazyListState()
+    val pane = state.pane(id)
+    val list = pane.rows
     fun edit(field: String, value: JsonElement) {
         val latest = (state.edits()[id] ?: current).jsonObject
         state.edit(id, inspectionEdit(latest, field, value))
@@ -99,7 +99,7 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
     )
     val files = view.items("tree")
     if (files.isNotEmpty()) {
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 180.dp)) {
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 180.dp), state = pane.files) {
             items(files, key = { it.string("path") }) { file ->
                 val name = file.string("path")
                 TextButton({ edit("file", JsonPrimitive(name)) }, enabled = enabled) {

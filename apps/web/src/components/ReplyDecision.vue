@@ -14,6 +14,7 @@ import {
   replyDestination,
   replyRoute,
 } from '../reply-decision'
+import { exclusiveSuspensionLabel, isExclusivelySuspended } from '../run-status'
 import ChatQuestions from './ChatQuestions.vue'
 import UiButton from './UiButton.vue'
 
@@ -45,6 +46,7 @@ const question = computed(() => chat.value?.questions?.find(q => q.id === props.
 const field = computed(() => question.value?.fields.find(f => props.questionField ? f.id === props.questionField : question.value?.fields.length === 1))
 const review = ref(false)
 const receipt = ref('')
+const suspended = computed(() => !!chat.value?.suspendedByExclusive || isExclusivelySuspended(chat.value?.execution))
 const active = computed(() => chat.value?.execution?.status === 'running')
 const destination = computed(() => chat.value && replyDestination(chat.value))
 const status = computed(() => {
@@ -59,6 +61,8 @@ const status = computed(() => {
     return 'Answered'
   if (q.status === 'answering')
     return 'Accepted · Delivery pending'
+  if (suspended.value)
+    return `Pending · ${exclusiveSuspensionLabel}`
   if (q.blocking && active.value)
     return 'Pending · Agent waiting for you'
   if (active.value)
@@ -99,6 +103,7 @@ watch([destination, () => chat.value?.id, () => chat.value?.agentId, () => props
             v-if="review"
             :questions="[question]"
             :active="active"
+            :suspended="suspended"
             :review="{ field: field.id, text: payload, destination: destination || '', agentId: chat.agentId }"
             @close="review = false"
             @receipt="receipt = $event"

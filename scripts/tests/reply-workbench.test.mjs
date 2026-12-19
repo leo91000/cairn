@@ -321,3 +321,121 @@ it('points to the authored nested range or individual template argument', () => 
   form.nodes[0].children[0].children[2].value = [1]
   expect(run(form).error).toContain('nodes[0].children[0].children[2].value:')
 })
+
+it('preserves local annotations across reserialized diffs and protects JSON ordinal selections', () => {
+  const hunk = {
+    id: 'h',
+    path: 'file.txt',
+    line: 1,
+    severity: 'low',
+    before: 'a',
+    after: 'b',
+  }
+  const doc = {
+    version: 1,
+    id: 'review',
+    summary: 'Example',
+    nodes: [{
+      id: 'patch',
+      label: 'Patch',
+      kind: 'diff',
+      hunks: [hunk],
+    }],
+  }
+  const previous = JSON.stringify(doc)
+  const values = { patch: { reviews: { h: { note: 'keep' } } } }
+  doc.nodes[0] = {
+    kind: 'diff',
+    id: 'patch',
+    hunks: [hunk],
+    label: 'Patch',
+  }
+  expect(run(doc, values, { previous, reconcile: true }).values.patch.reviews.h.note).toBe('keep')
+  const json = payload => ({
+    ...doc,
+    nodes: [{
+      id: 'tree',
+      kind: 'json',
+      label: 'Inspect',
+      payload,
+    }],
+  })
+  const before = JSON.stringify(json({ a: 1, b: 2 }))
+  expect(run(json({ b: 2, a: 1 }), { tree: { focus: '1' } }, { previous: before, reconcile: true }).discarded).toEqual(['tree'])
+})
+
+it('keeps literal JSON and cell sequences opaque in reusable patterns', () => {
+  const data = {
+    id: 'order123',
+    kind: 'order',
+    details: ['local', 'a'],
+    more: { param: 'price' },
+  }
+  const doc = {
+    version: 1,
+    id: 'test',
+    summary: 'Example',
+    templates: {
+      example: {
+        params: {},
+        nodes: [
+          {
+            id: 'viewer',
+            kind: 'json',
+            label: 'Order',
+            payload: data,
+            compare: { ...data, id: 'before' },
+          },
+          {
+            id: 'grid',
+            kind: 'table',
+            label: 'Keywords',
+            source: 'Example',
+            columns: [{ id: 'a', type: 'string', label: 'A' }, { id: 'b', type: 'string', label: 'B' }],
+            rows: [{ id: 'row', cells: ['local', 'a'] }],
+          },
+        ],
+      },
+    },
+    nodes: [{ id: 'report', kind: 'use', template: 'example' }],
+  }
+  const result = run(doc, { report_0_viewer: { focus: '1' } })
+  expect(result.valid).toBe(true)
+  expect(result.nodes[0].inspect.entries.find(row => row.label.startsWith('/id'))).toMatchObject({ copy: '"order123"', previous: '"before"' })
+  expect(result.nodes[1].rows[0].cells).toEqual(['local', 'a'])
+})
+
+it('validates the effective edited cell without propagating errors from replaced values', () => {
+  const doc = {
+    version: 1,
+    id: 'preview',
+    summary: 'Example',
+    nodes: [
+      {
+        kind: 'number',
+        id: 'qty',
+        label: 'Quantity',
+        min: 0,
+        max: 3,
+        value: 1,
+      },
+      {
+        kind: 'table',
+        id: 'grid',
+        label: 'Cost',
+        source: 'Example',
+        columns: [{
+          id: 'price',
+          type: 'number',
+          label: 'Price',
+          editable: true,
+        }],
+        rows: [{ id: 'item', cells: [['/', 1, ['get', 'qty']]] }],
+      },
+    ],
+  }
+  expect(run(doc, { qty: 0 }).valid).toBe(false)
+  const result = run(doc, { qty: 0, grid: { committed: [{ column: 'price', row: 'item', value: '2' }] } })
+  expect(result.valid).toBe(true)
+  expect(result.nodes[1].rows[0].cells).toEqual([2])
+})

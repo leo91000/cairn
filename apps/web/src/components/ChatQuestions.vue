@@ -215,7 +215,7 @@ async function withdraw() {
     </div>
     <template v-else>
       <button class="min-w-0 flex-1 text-left" aria-label="Answer pending questions" @click="open = true">
-        <span class="mb-0.5 block text-[10px] font-semibold text-accent">{{ pending.length > 1 ? `${pending.length} questions` : 'Your input' }} · {{ question.blocking && active ? 'Waiting for you' : 'Answer when ready' }}</span>
+        <span class="mb-0.5 block text-[10px] font-semibold text-accent">{{ pending.length > 1 ? `${pending.length} questions` : 'Your input' }} · {{ suspended ? exclusiveSuspensionLabel : question.blocking && active ? 'Waiting for you' : 'Answer when ready' }}</span>
         <span class="block truncate text-xs font-medium">{{ question.fields[0]?.title }}</span>
       </button>
       <UiButton size="small" @click="open = true">
@@ -229,7 +229,7 @@ async function withdraw() {
         Cairn · {{ review.destination }} · Review before sending
       </p>
       <div class="flex items-center justify-between gap-3">
-        <span class="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent"><span class="size-1.5 rounded-full bg-accent" />{{ question.blocking && active ? 'Agent is waiting' : active && suspended ? exclusiveSuspensionLabel : active ? 'Agent keeps working' : 'Continue the conversation' }}</span>
+        <span class="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent"><span class="size-1.5 rounded-full bg-accent" />{{ suspended ? exclusiveSuspensionLabel : question.blocking && active ? 'Agent is waiting' : active ? 'Agent keeps working' : 'Continue the conversation' }}</span>
         <div v-if="pending.length > 1" class="flex items-center gap-2 text-xs text-muted">
           <button
             type="button"
