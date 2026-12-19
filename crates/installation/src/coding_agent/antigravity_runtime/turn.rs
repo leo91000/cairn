@@ -1426,6 +1426,12 @@ async fn compact(
                 stop.awaiting_acp_cancellation = false;
                 return Err(crate::coding_agent::stopped(502, STOPPED));
             }
+            acp::Compaction::Refused(mut error) => {
+                if error["code"] == "usage_limit_reached" {
+                    error["refusalId"] = crate::config::id().into();
+                }
+                return failure::report(events, error).await;
+            }
             acp::Compaction::Completed => {}
         }
         atomic_write(Path::new(text(plan, "output")), b"").await?;
@@ -2176,6 +2182,35 @@ fn confirmed_provider_diagnostic(error: &Value) -> bool {
     failure::confirms_provider_failure(error) || expired_token(Some(error), "")
 }
 
+// A structured diagnostic must substantiate the refusal on its own
+// unless stderr also verified the ACP warning. This applies equally to
+// ordinary prompts and a provider-backed context summary.
+pub(super) async fn acp_diagnostic(
+    result: &mut Value,
+    diagnostic: Option<acp::NativeWarning>,
+    errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+) -> (Option<Value>, bool) {
+    let structured = apply_acp_stderr(result, errors).await;
+    let native_error = structured.verified_error();
+    let verified_structured = native_error.is_some_and(confirmed_provider_diagnostic);
+    let warning = match &diagnostic {
+        Some(acp::NativeWarning::Complete(warning)) => Some(json!({ "short_error": warning })),
+        _ => None,
+    }
+    .filter(failure::well_formed_acp_diagnostic);
+    let damaged_warning = diagnostic.is_some() && warning.is_none();
+    if damaged_warning {
+        result["error"] = Value::Null;
+    }
+    if structured.damaged || damaged_warning {
+        result["resumeHistory"] = false.into();
+    }
+
+    let complete =
+        !structured.damaged && !damaged_warning && (verified_structured || warning.is_some());
+    (native_error.cloned().or(warning), complete)
+}
+
 async fn drive_acp(
     turn: &mut Turn<'_>,
     errors: &mut mpsc::Receiver<ProviderDiagnostic>,
@@ -2266,36 +2301,11 @@ async fn drive_acp(
                             acknowledged,
                         } => {
                             let since = crate::run_output::disk_error_window(Instant::now());
-                            let structured = apply_acp_stderr(&mut result, errors).await;
-                            // A structured diagnostic must substantiate the refusal
-                            // on its own unless stderr also verified the ACP warning.
-                            let native_error = structured.verified_error();
-                            let verified_structured = native_error.is_some_and(confirmed_provider_diagnostic);
-                            let warning = match &diagnostic {
-                                Some(acp::NativeWarning::Complete(warning)) => {
-                                    Some(json!({ "short_error": warning }))
-                                }
-                                _ => None,
-                            };
-                            let warning = warning
-                                .as_ref()
-                                .filter(|error| failure::well_formed_acp_diagnostic(error));
-                            let damaged_warning = diagnostic.is_some() && warning.is_none();
-                            if damaged_warning {
-                                result["error"] = Value::Null;
-                            }
-                            if structured.damaged || damaged_warning {
-                                result["resumeHistory"] = false.into();
-                            }
-
-                            let complete = !structured.damaged
-                                && !damaged_warning
-                                && (verified_structured || warning.is_some());
-                            let error = native_error.or(warning);
+                            let (error, complete) = acp_diagnostic(&mut result, diagnostic, errors).await;
                             let finished = turn
                                 .on_result(
                                     &result,
-                                    error,
+                                    error.as_ref(),
                                     complete,
                                     acknowledged || complete,
                                     reported_disk_error(disk_failure, since),

@@ -804,8 +804,18 @@ async fn resumed_child_denial_and_background_completion_precede_the_final_receip
 
 #[tokio::test]
 async fn a_provider_without_enabled_models_keeps_other_auto_routes_available() {
+    use common::{AgentFixture, ChatRunFixture};
+
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
+    common::managed_codex_home(&root.path().join("home"));
+    let s = Service::new(Config {
+        opencode_bin: common::fixture("opencode.mjs"),
+        runner_url: "http://runner:4311".into(),
+        ..common::config(root.path())
+    })
+    .await
+    .unwrap();
+    common::relay_fixture::claimed(&s).await.unwrap();
     connect(&s).await;
     s.accounts
         .connect_api_key(
@@ -818,6 +828,50 @@ async fn a_provider_without_enabled_models_keeps_other_auto_routes_available() {
         )
         .await
         .unwrap();
+    let agent = s
+        .agent_fixture(
+            json!({
+                "name": "Recovery",
+                "provider": "codex",
+                "access": { "sandbox": "yolo" },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let (chat, _) = s
+        .chat_run_fixture(text(&agent, "id"), None, "Inspect only")
+        .await
+        .unwrap();
+    let chat_id = text(&chat, "id");
+    s.store
+        .change_run(
+            chat_id,
+            cairn_installation::runs::RunChanges {
+                account_wait_reason: Some(Some(
+                    "Waiting for a Codex account with available usage.".into(),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let options = common::owner_api_route(
+        &s,
+        "GET",
+        &format!("/api/chats/{chat_id}/coding-agent"),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    assert!(
+        options["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|choice| choice["provider"] == "opencode"),
+        "{options}"
+    );
     let models = s.opencode.models(&s).await.unwrap();
     assert!(models.to_string().contains(MODEL));
     assert!(!models.to_string().contains("openai/fixture-model"));
@@ -863,6 +917,66 @@ async fn structured_provider_caps_allow_replacement_without_exposing_provider_de
         input["execution"]["recovery"] = true.into();
         run(&s, input).await.0.unwrap();
     }
+}
+
+#[tokio::test]
+async fn provider_replacement_preserves_the_latest_delivered_steering() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    s.accounts
+        .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
+        .await
+        .unwrap();
+    let mut input = plan(&root, "fixture:opencode-hang Implement the change");
+    input["model"] = "opencode-go/ling-3.1-flash-free".into();
+    let inbox = root.path().join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let (result, events) = run_with(&s, input.clone(), move |event| {
+        if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+            std::fs::write(
+                inbox.join("messages.json"),
+                json!([{
+                    "id": "steer",
+                    "text": "fixture:opencode-limit Inspect only",
+                }])
+                .to_string(),
+            )
+            .unwrap();
+        }
+    })
+    .await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
+    );
+    input["sessionId"] = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    input["model"] = MODEL.into();
+    input["execution"]["recovery"] = true.into();
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "initial")
+    );
+    let path = Provider::Opencode
+        .driver()
+        .home(&s, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let history = std::fs::read_to_string(path).unwrap();
+    assert_eq!(history.matches("Implement the change").count(), 1);
+    assert_eq!(history.matches("Inspect only").count(), 1);
+    assert_eq!(history.matches("Continued.").count(), 1);
 }
 
 #[tokio::test]

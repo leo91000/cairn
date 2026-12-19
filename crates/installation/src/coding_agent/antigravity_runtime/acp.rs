@@ -63,6 +63,7 @@ pub(super) enum Event {
 pub(super) enum Compaction {
     Completed,
     Cancelled,
+    Refused(Value),
 }
 
 pub(super) enum NativeWarning {
@@ -481,8 +482,11 @@ impl Session {
             &self.id,
             vec![json!({ "type": "text", "text": "/compact" })],
         )?;
+        // Discard setup diagnostics before correlating the single prompt.
+        while errors.try_recv().is_ok() {}
         self.dispatch(request).await?;
         let mut cancelling = false;
+        let mut unexpected_activity = false;
         loop {
             // Keep reading the same request after cancellation. A successful
             // summary can race the notification, even if stdin already closed.
@@ -510,18 +514,35 @@ impl Session {
             if cancelled {
                 return Ok(Compaction::Cancelled);
             }
-            if events.is_empty() {
-                continue;
-            }
-            if summarized && let [Event::Result { result, .. }] = events.as_mut_slice() {
-                turn::apply_acp_stderr(result, errors).await;
-                if result["status"] == "SUCCESS" && text(result, "response").is_empty() {
+            // A warning may be streamed before the reply. Drain through
+            // the correlated result but never present activity as a summary.
+            unexpected_activity |= events.iter().any(|event| matches!(event, Event::Step(_)));
+            if let Some(Event::Result {
+                result, diagnostic, ..
+            }) = events.last_mut()
+            {
+                let (native, confirmed) =
+                    turn::acp_diagnostic(result, diagnostic.take(), errors).await;
+                if confirmed {
+                    let error = super::failure::normalize(
+                        native.as_ref(),
+                        text(result, "error"),
+                        true,
+                        super::failure::Recovery::Manual,
+                    );
+                    return Ok(Compaction::Refused(error));
+                }
+                if summarized
+                    && !unexpected_activity
+                    && result["status"] == "SUCCESS"
+                    && text(result, "response").is_empty()
+                {
                     return Ok(Compaction::Completed);
                 }
+                return Err(Error::bad_gateway(
+                    "Antigravity did not confirm context compaction.",
+                ));
             }
-            return Err(Error::bad_gateway(
-                "Antigravity did not confirm context compaction.",
-            ));
         }
     }
 

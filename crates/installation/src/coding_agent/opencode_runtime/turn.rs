@@ -361,6 +361,12 @@ pub(super) fn content_text(message: &Value) -> String {
         .join("\n")
 }
 
+enum Recovery {
+    Submit,
+    Resumed,
+    Complete,
+}
+
 struct Turn<'a> {
     server: Server,
     cancel: &'a CancellationToken,
@@ -463,8 +469,7 @@ impl Turn<'_> {
 
     // A native prompt can be durable but still waiting for delivery. Read
     // the inbox first so promotion between reads cannot hide the prompt.
-    // Return true when the inbox itself can restart execution.
-    async fn recover(&mut self) -> Result<bool> {
+    async fn recover(&mut self) -> Result<Recovery> {
         let path = format!("/api/session/{}/inbox", self.session);
         let inbox = self
             .server
@@ -532,7 +537,7 @@ impl Turn<'_> {
             queued.retain(|wire| !stale.contains(wire));
         }
         if self.receipt.submissions.is_empty() {
-            return Ok(false);
+            return Ok(Recovery::Submit);
         }
         // Each attempt starts a fresh, unmanaged server. It lists jobs
         // persisted by its predecessor but cannot reattach their workers.
@@ -558,6 +563,18 @@ impl Turn<'_> {
         for row in messages.iter().filter(|row| row["type"] == "user") {
             self.observe_user(row)?;
             received.insert(text(row, "id").to_owned());
+        }
+
+        for (id, wire) in &self.receipt.submissions {
+            if id != &self.receipt.message_id
+                && self.receipt.delivered.contains(id)
+                && !received.contains(wire)
+                && !queued.contains(wire)
+            {
+                return Err(Error::conflict(
+                    "OpenCode could not confirm a delivered follow-up in the saved history.",
+                ));
+            }
         }
 
         let mut wake = None;
@@ -592,24 +609,23 @@ impl Turn<'_> {
                 )
                 .await?;
         } else {
-            if self.receipt.submissions.is_empty()
-                || (notice.is_none() && !needs_continuation(&messages))
-            {
-                return Ok(false);
+            if self.receipt.submissions.is_empty() {
+                return Ok(Recovery::Submit);
             }
-            let mut input = json!({
-                "text": "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action.",
-                "delivery": "steer",
-            });
-            if let Some(id) = notice {
-                if !valid_id(&id, "msg_") {
-                    return Err(Error::bad_gateway("Invalid OpenCode notice ID."));
+            if notice.is_none() && !needs_continuation(&messages) {
+                if self.settle(true).await? {
+                    return Ok(Recovery::Complete);
                 }
-                input["id"] = id.into();
+                // Follow-ups can narrow or supersede the original request.
+                // Keep their precedence across a provider replacement.
+                let steered = self.receipt.submissions.iter().any(|(id, _)| {
+                    id != &self.receipt.message_id && !self.receipt.operational_notices.contains(id)
+                });
+                if !steered {
+                    return Ok(Recovery::Submit);
+                }
             }
-            self.server
-                .post(&format!("/api/session/{}/synthetic", self.session), &input)
-                .await?;
+            self.continue_history(notice).await?;
         }
 
         // Every replacement needs evidence of the original delivery to open
@@ -621,7 +637,24 @@ impl Turn<'_> {
                 self.deliver(&id, true).await?;
             }
         }
-        Ok(true)
+        Ok(Recovery::Resumed)
+    }
+
+    async fn continue_history(&self, notice: Option<String>) -> Result<()> {
+        let mut input = json!({
+            "text": "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action.",
+            "delivery": "steer",
+        });
+        if let Some(id) = notice {
+            if !valid_id(&id, "msg_") {
+                return Err(Error::bad_gateway("Invalid OpenCode notice ID."));
+            }
+            input["id"] = id.into();
+        }
+        self.server
+            .post(&format!("/api/session/{}/synthetic", self.session), &input)
+            .await?;
+        Ok(())
     }
 
     async fn poll_inbox(&mut self) -> Result<()> {
@@ -1382,18 +1415,18 @@ async fn execute(
         settling: false,
     };
     let mut stream = turn.server.subscribe().await?;
-    let woke_inbox = turn.recover().await?;
-    if !woke_inbox && !turn.receipt.submissions.is_empty() && turn.settle(true).await? {
-        return turn.complete().await;
-    }
-    if !woke_inbox {
-        let mut message = crate::chats::execution_text(&plan);
-        if plan["execution"]["recovery"] == true {
-            message = format!(
-                "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
-            );
+    match turn.recover().await? {
+        Recovery::Complete => return turn.complete().await,
+        Recovery::Resumed => {}
+        Recovery::Submit => {
+            let mut message = crate::chats::execution_text(&plan);
+            if plan["execution"]["recovery"] == true {
+                message = format!(
+                    "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
+                );
+            }
+            turn.submit(initial, &message, &plan["execution"]).await?;
         }
-        turn.submit(initial, &message, &plan["execution"]).await?;
     }
     active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));

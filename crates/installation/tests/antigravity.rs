@@ -2531,6 +2531,38 @@ async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
 }
 
 #[tokio::test]
+async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    std::fs::write(root.path().join("compact-test"), "").unwrap();
+    std::fs::write(root.path().join("compact-quota"), "").unwrap();
+    let mut input = plan(&root, "gemini-4-neon-high", "");
+    input["sessionId"] = uuid::Uuid::new_v4().to_string().into();
+    input["execution"]["operation"] = "compact".into();
+    let (result, events) = run(&s, input).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert!(cairn_installation::run_output::exhausted(failure));
+    assert!(failure["error"]["refusalId"].is_string());
+    assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_eq!(
+        failure["error"]["resetsAt"].as_i64(),
+        Some(
+            chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z")
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+    assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    assert!(completed(&events, "context_compaction").is_empty());
+}
+
+#[tokio::test]
 async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
     use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
     for outcome in ["completed", "cancelled", "closed"] {

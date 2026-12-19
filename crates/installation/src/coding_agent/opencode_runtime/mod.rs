@@ -435,23 +435,21 @@ impl Server {
             let rows = response["data"]
                 .as_array()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode catalog."))?;
-            let ready = !rows.is_empty()
-                && connected.iter().all(|provider| {
-                    rows.iter()
-                        .any(|row| row["providerID"] == provider.as_str())
-                });
-            if ready {
+            let offered = |provider: &String| {
+                rows.iter()
+                    .any(|row| row["enabled"] != false && row["providerID"] == provider.as_str())
+            };
+            // Switch options have a three-second end-to-end budget. Allow
+            // late plugins a few snapshots, but don't spend the whole budget
+            // waiting for an account which legitimately offers no models.
+            let elapsed = start.elapsed();
+            if !rows.is_empty()
+                && (connected.iter().all(offered)
+                    || (elapsed >= Duration::from_millis(300) && connected.iter().any(offered)))
+            {
                 return Ok(response);
             }
-            if start.elapsed() >= Duration::from_secs(5) {
-                // A connected provider can legitimately expose no chat models.
-                // Keep healthy routes after giving late plugins time to load.
-                if rows.iter().any(|row| {
-                    row["enabled"] != false
-                        && connected.iter().any(|id| row["providerID"] == id.as_str())
-                }) {
-                    return Ok(response);
-                }
+            if elapsed >= Duration::from_secs(5) {
                 return Err(Error::bad_gateway("OpenCode catalog unavailable."));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -676,7 +674,7 @@ pub struct Catalog {
 
 struct ModelCache {
     accounts: Vec<(String, Option<String>)>,
-    at: i64,
+    expires_at: i64,
     value: Value,
 }
 
@@ -762,7 +760,7 @@ impl Catalog {
         let mut cached = self.models.lock().await;
         if let Some(cache) = &*cached
             && cache.accounts == fingerprint
-            && now() - cache.at < 300_000
+            && now() < cache.expires_at
         {
             return Ok(cache.value.clone());
         }
@@ -805,9 +803,23 @@ impl Catalog {
             "stale": false,
             "error": "",
         });
+        // Avoid pinning a partial startup snapshot for five minutes.
+        let complete = connected.iter().all(|provider| {
+            value["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|model| {
+                    model["routes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|route| route["provider"] == provider.as_str())
+                })
+        });
         *cached = Some(ModelCache {
             accounts: fingerprint,
-            at: now(),
+            expires_at: now() + if complete { 300_000 } else { 5_000 },
             value: value.clone(),
         });
         *self

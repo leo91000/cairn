@@ -69,6 +69,17 @@ async function main() {
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
         const update = update => send({ method: 'session/update', params: { sessionId, update } })
+        if (text === '/compact' && existsSync('compact-quota')) {
+          const refusal = {
+            ...capacity,
+            reason: 'QUOTA_EXHAUSTED',
+            quotaResetTimeStamp: '2030-11-28T08:35:49Z',
+          }
+          process.stderr.write(`AGY_ERROR: ${JSON.stringify(refusal)}\n`)
+          respond({ stopReason: 'end_turn', usage: { outputTokens: 0 } })
+          continue
+        }
+
         if (text === '/compact') {
           interruptedPrompt = { id: request.id, compact: true }
           writeFileSync('compact-started', '')
