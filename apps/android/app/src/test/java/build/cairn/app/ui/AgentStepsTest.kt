@@ -118,15 +118,20 @@ class AgentStepsTest {
             CairnTheme { AgentActions("parallel", items, hideRunning = true) }
         }
         compose.onNodeWithTag("agent-actions").performClick()
+        fun top() = compose.onNodeWithText("echo task-5").fetchSemanticsNode().boundsInRoot.top
+        val initial = top()
         compose.runOnIdle { phase = 1 }
+        assertEquals(initial, top(), 1f)
         compose.onNodeWithText("Suivantes (1)").performClick()
+        val advanced = top()
         compose.runOnIdle { phase = 2 }
+        assertEquals(advanced, top(), 1f)
         compose.onNodeWithText("echo task-2").assertExists()
-        compose.onNodeWithText("Afficher les mises à jour (1)").performClick()
+        compose.onNodeWithText("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-2").assertDoesNotExist()
         compose.runOnIdle { phase = 3 }
         compose.onNodeWithText("echo task-3").assertExists()
-        compose.onNodeWithText("Afficher les mises à jour (1)").performClick()
+        compose.onNodeWithText("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-3").assertDoesNotExist()
         compose.onNodeWithText("echo task-32").assertExists()
     }

@@ -191,6 +191,7 @@ internal fun AgentActions(
 ) {
     val shown = if (hideRunning) presentations.filter { !it.isRunning() } else presentations
     if (shown.isEmpty()) return
+    var pageFirst by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val expanded = pageAnchor != null
     var opened by rememberSaveable(key) { mutableStateOf<Long?>(null) }
@@ -228,10 +229,14 @@ internal fun AgentActions(
             readStarts += first.eventId
         val last = steps[end - 1].items.last()
         if (last.kind == ActivityKind.READ && last.eventId !in readEnds) readEnds += last.eventId
+        pageFirst = first.folded?.first ?: first.eventId
         pageAnchor = last.eventId
         if (hideRunning) {
             val hidden =
-                presentations.takeWhile { it.eventId != last.eventId }.filter { it.isRunning() }
+                presentations
+                    .dropWhile { it.eventId != first.eventId }
+                    .takeWhile { it.eventId != last.eventId }
+                    .filter { it.isRunning() }
             pending = hidden.map { it.eventId }.toLongArray()
         } else pending = longArrayOf()
     }
@@ -360,41 +365,50 @@ internal fun AgentActions(
                     // Pin the last visible event while older pages or live calls arrive.
                     val anchor = pageAnchor?.let { steps.indexOfEvent(it) } ?: -1
                     val end = if (anchor < 0) steps.size else anchor + 1
-                    val start = (end - STEP_PAGE_SIZE).coerceAtLeast(0)
+                    val first = pageFirst?.let { steps.indexOfEvent(it) } ?: -1
+                    val start = maxOf(0, end - STEP_PAGE_SIZE, if (first < end) first else 0)
                     val newer = steps.size - end
-                    if (updates > 0)
-                        TextButton(onClick = { showThrough(end) }) {
-                            Text("Afficher les mises à jour ($updates)")
-                        }
-                    if (start > 0 || newer > 0) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            if (start > 0)
-                                TextButton(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        showThrough(start)
-                                    },
-                                ) {
-                                    Text("Précédentes")
-                                }
+
+                    // The range and its controls share one line. An arriving call
+                    // must not push the step being read down by a button height.
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        if (start > 0)
+                            TextButton(
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 2.dp),
+                                onClick = { showThrough(start) },
+                            ) {
+                                Text("Précédentes", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        if (updates > 0)
+                            TextButton(
+                                onClick = { showThrough(end) },
+                                contentPadding = PaddingValues(horizontal = 2.dp),
+                            ) {
+                                Text("Actualiser ($updates)", maxLines = 1)
+                            }
+                        else
                             Text(
-                                "${start + 1}–$end sur ${steps.size}",
+                                if (steps.size == 1) "1 étape"
+                                else "${start + 1}–$end sur ${steps.size}",
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            if (newer > 0)
-                                TextButton(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        showThrough(end + STEP_PAGE_SIZE)
-                                    },
-                                ) {
-                                    Text("Suivantes ($newer)")
-                                }
-                        }
+                        if (newer > 0)
+                            TextButton(
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 2.dp),
+                                onClick = { showThrough(end + STEP_PAGE_SIZE) },
+                            ) {
+                                Text(
+                                    "Suivantes ($newer)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                     }
                     steps.subList(start, end).forEachIndexed { index, item ->
                         val step = remember(item) { item }

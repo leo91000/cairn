@@ -44,6 +44,7 @@ import Modal from './Modal.vue'
 // opens: the calls it stands for are then read and take its place.
 const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, suspended?: boolean }>()
 const emit = defineEmits<{ anchor: [event: string | null] }>()
+const pageFirst = ref<string | null>(null)
 const pageAnchor = ref<string | null>(null)
 const expanded = computed(() => pageAnchor.value !== null)
 const opened = ref<string | null>(null)
@@ -89,7 +90,10 @@ const glyphs = {
   folded: Layers,
 }
 const end = computed(() => stepIndex(steps.value, pageAnchor.value) + 1 || steps.value.length)
-const start = computed(() => Math.max(0, end.value - STEP_PAGE_SIZE))
+const start = computed(() => {
+  const first = stepIndex(steps.value, pageFirst.value)
+  return Math.max(0, end.value - STEP_PAGE_SIZE, first < end.value ? first : 0)
+})
 const visible = computed(() => steps.value.slice(start.value, end.value))
 const newer = computed(() => steps.value.length - end.value)
 const openedIndex = computed(() => stepIndex(steps.value, opened.value))
@@ -110,8 +114,9 @@ function showThrough(limit: number) {
   const last = steps.value[end - 1]!.items.at(-1)!
   if (last.kind === 'read')
     readEnds.value.add(eventAnchor(last))
+  pageFirst.value = first.folded ? `${first.folded.chatId}:${first.folded.first}` : eventAnchor(first)
   pageAnchor.value = eventAnchor(last)
-  pending.value = new Set(props.artifacts.slice(0, props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
+  pending.value = new Set(props.artifacts.slice(props.artifacts.indexOf(first), props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
 }
 
 function toggle() {
@@ -207,15 +212,16 @@ function stepState(step: (typeof steps.value)[number]) {
         :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
     </button>
-    <button v-if="expanded && updates" class="min-h-11 px-3 text-xs text-accent" @click="showThrough(end)">
-      Show updates ({{ updates }})
-    </button>
-    <div v-if="expanded && (start || newer)" class="flex flex-wrap items-center justify-between gap-1 px-3 pb-2 text-xs">
-      <button v-if="start" class="min-h-11 text-accent" @click="showThrough(start)">
+    <!-- Keep one line for paging so incoming controls never shift the steps below. -->
+    <div v-if="expanded" class="flex min-h-11 items-center justify-between gap-1 px-3 text-xs">
+      <button v-if="start" class="min-h-11 truncate text-accent" @click="showThrough(start)">
         Previous steps
       </button>
-      <span class="text-muted">{{ start + 1 }}–{{ end }} of {{ steps.length }}</span>
-      <button v-if="newer" class="min-h-11 text-accent" @click="showThrough(end + STEP_PAGE_SIZE)">
+      <button v-if="updates" class="min-h-11 shrink-0 text-accent" @click="showThrough(end)">
+        Show updates ({{ updates }})
+      </button>
+      <span v-else class="shrink-0 text-muted">{{ steps.length === 1 ? '1 step' : `${start + 1}–${end} of ${steps.length}` }}</span>
+      <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(end + STEP_PAGE_SIZE)">
         Newer steps ({{ newer }})
       </button>
     </div>
