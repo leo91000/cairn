@@ -1,6 +1,5 @@
-//! Side questions for Antigravity. Its `/btw` exists only in the interactive TUI, so a
-//! second `agy` resumes a private copy of the saved conversation with every tool
-//! refused, then the copy is deleted. The running turn and its history are untouched.
+//! agy persists ACP forks. A second process forks (or reopens) a private
+//! snapshot with all tools refused. Neither database survives the question.
 use super::{
     hook::Mode,
     turn::{
@@ -54,7 +53,7 @@ impl Sides {
             return;
         }
         let question = text(side, "text").to_owned();
-        let task = Task {
+        let mut task = Task {
             config: self.config.clone(),
             home: self.home.clone(),
             plan: self.plan.clone(),
@@ -66,7 +65,6 @@ impl Sides {
             let answer = tokio::time::timeout(TIMEOUT, task.answer(&question))
                 .await
                 .unwrap_or_else(|_| Err(Error::gateway_timeout("The side question timed out.")));
-            task.clean().await;
             let _ = results.send((task.id, answer)).await;
         });
         self.running.insert(id, handle);
@@ -75,12 +73,6 @@ impl Sides {
     pub fn withdraw(&mut self, id: &str) {
         if let Some(handle) = self.running.remove(id) {
             handle.abort();
-            let directory = side_home(&self.home, id);
-            tokio::spawn(async move {
-                // Removed once the task stopped, so no credential file lands after it.
-                let _ = handle.await;
-                let _ = tokio::fs::remove_dir_all(directory).await;
-            });
         }
     }
 
@@ -157,14 +149,6 @@ impl Drop for Sides {
 
 pub(crate) const SIDE_QUESTIONS: &str = "side-questions";
 
-fn side_home(home: &Path, id: &str) -> PathBuf {
-    home.join(SIDE_QUESTIONS).join(
-        id.chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect::<String>(),
-    )
-}
-
 struct Task {
     config: Config,
     home: PathBuf,
@@ -187,7 +171,7 @@ pub(super) fn copy_conversation(from: &Path, to: &Path) -> Result<()> {
 }
 
 impl Task {
-    async fn answer(&self, question: &str) -> Result<String> {
+    async fn answer(&mut self, question: &str) -> Result<String> {
         if crate::validation::uuid(&self.conversation).is_err() {
             return Err(Error::conflict(
                 "The agent is still starting. Ask again in a moment.",
@@ -199,24 +183,39 @@ impl Task {
         // Current credentials: the launch's access token may have expired while the
         // running turn made no model call.
         let (_, credentials) = super::turn::credentials(&self.config).await?;
-        let home = side_home(&self.home, &self.id);
-        // Only a copy of the conversation: nothing an earlier turn left in the native
-        // state (plugins, configuration) applies, and the side question never writes
-        // the conversation itself.
-        super::turn::fresh_home(&home).await?;
-        let database = format!(
-            ".gemini/antigravity-cli/conversations/{}.db",
-            self.conversation
-        );
-        private_dir(home.join(&database).parent().unwrap()).await?;
-        let (from, to) = (self.home.join(&database), home.join(&database));
+        let parent = self.home.join(SIDE_QUESTIONS);
+        if super::turn::redirected(&self.home, &parent) {
+            return Err(Error::conflict(
+                "Antigravity's side question directory is unsafe.",
+            ));
+        }
+        let conversations = super::turn::checked_conversations(&self.home).await?;
+        // The guard also removes an interrupted question's credentials and fork.
+        private_dir(&parent).await?;
+        let temporary = tempfile::TempDir::new_in(parent)?;
+        let home = temporary.path();
+
+        // Do not load workspace customizations or the running agent's
+        // settings. The source history alone comes from the main HOME.
+        let cwd = home.join("workspace");
+        private_dir(&cwd).await?;
+        if let Some(path) = super::repository_commands(&cwd) {
+            return Err(super::repository_commands_refusal(&path));
+        }
+        self.plan["cwd"] = json!(cwd);
+        let database = format!("{}.db", self.conversation);
+        let from = conversations.join(&database);
+        let to = home
+            .join(".gemini/antigravity-cli/conversations")
+            .join(database);
+        private_dir(to.parent().unwrap()).await?;
         tokio::task::spawn_blocking(move || copy_conversation(&from, &to))
             .await
             .map_err(Error::internal)??;
-        super::prepare_native_home(&self.config, &home, Some(&credentials)).await?;
+        super::prepare_native_home(&self.config, home, Some(&credentials)).await?;
         let (mut child, use_acp) = launch(
             &self.config,
-            &home,
+            home,
             &self.plan,
             &credentials,
             Mode::Side,
@@ -262,6 +261,7 @@ impl Task {
         group.stop();
         let _ = child.wait().await;
         drain.abort();
+        temporary.close()?;
         outcome
     }
 
@@ -296,10 +296,6 @@ impl Task {
             }
         }
         side_answer(&Value::Null)
-    }
-
-    async fn clean(&self) {
-        let _ = tokio::fs::remove_dir_all(side_home(&self.home, &self.id)).await;
     }
 }
 

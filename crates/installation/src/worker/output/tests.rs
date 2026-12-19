@@ -2667,6 +2667,34 @@ async fn context_usage_survives_log_budget_and_keeps_the_latest_snapshot_on_the_
 }
 
 #[tokio::test]
+async fn antigravity_completion_replaces_the_observed_compaction_session() {
+    let mut f = Fixture::new().await;
+    let session = crate::config::id();
+    for advertised in [Some(&session), None] {
+        let mut event = json!({ "type": "turn.completed" });
+        if let Some(id) = advertised {
+            event["antigravityCompactSession"] = json!(id);
+        }
+        record(
+            &f.service,
+            &Output::new(false, event.to_string()),
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: true,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let run = f.service.store.run(&f.id).await.unwrap();
+        assert_eq!(run["antigravityCompactSession"], json!(advertised));
+    }
+}
+
+#[tokio::test]
 async fn antigravity_recovery_honors_the_provider_delay() {
     let mut f = Fixture::new().await;
     let service = &f.service;

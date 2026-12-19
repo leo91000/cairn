@@ -81,13 +81,79 @@ or the first model request checks authentication. A provider rejection asks you 
 limit enters the shared exhaustion flow and retries the account after five minutes
 when no readable quota is available.
 
-Install **OpenCode 1.19.0 or later** on the manager and runners, or set `OPENCODE_BIN`
+Install **OpenCode v2.6.4 or later in v2** (`@opencode/cli`) on the manager and runners, or set `OPENCODE_BIN`
 to its executable. Each image build installs the OpenCode release CI resolved,
 and CI qualifies it before the image is validated (see
 [tool versions](CLI-UPDATES.md)). Startup rejects older releases. Initial OpenCode agents require **YOLO** access because the native
 engine does not implement Cairn's read-only/workspace-write sandbox. Production
 runner isolation still applies. OAuth, custom endpoints and quota reporting are
 outside this first integration. See [ADR 0042](adr/0042-opencode-api-key-integration.md).
+
+Before reporting completion, Cairn checks OpenCode jobs, pending inputs and
+active sessions for the current turn, including subagents. A persistent shell
+does not keep a conversation open. The per-turn server shuts down at the end
+of the turn. If that server is lost, its replacement cannot reattach to a
+background process. Cairn reports the unconfirmed job and leaves the workspace
+intact for inspection. It can resume a queued or promoted completion notice
+and an interrupted output-limit continuation without resending the user input.
+Use a managed Cairn job for work that needs to survive a turn.
+A shell launcher removes inline model and MCP configuration and listener
+passwords before running the configured shell (Bash by default), including
+for newly created and resumed subagents. OpenCode still requires YOLO access.
+
+OpenCode v2 enables the native task list and media blob storage by default.
+Existing explicit preferences for `experimental.todo` and
+`experimental.media_blob` take precedence. During recovery Cairn streams the
+native inbox and reads only the item identifiers and types, even when older
+messages include inline images.
+
+OpenCode v2 managed instructions live under `config-v2/opencode`, separate
+from the older CLI's configuration directory. The adapter rejects instructions
+over 512 KiB before inference because the CLI silently skips larger files.
+A pause requires a durable interruption marker after native work becomes idle.
+An HTTP acknowledgement alone leaves the pause unconfirmed.
+To leave room for the final answer in the native journal, Cairn sends at
+most one cumulative text or reasoning preview per 100 ms and limits those
+previews to 8,000,000 serialized bytes per turn. Completed items and replay
+keep the full answer.
+
+Cairn limits the serialized receipt (answer, timeline items and delivery
+records together) to 8,000,000 bytes for compatibility with the v1 reader.
+An unreadable receipt blocks automatic resubmission. If a response exceeds
+the receipt limit, the turn fails explicitly before reporting completion.
+Older v1 releases could write larger receipts. On a distinct new turn,
+Cairn can recover delivery acknowledgements from a legacy receipt up to
+40,000,000 bytes. It never replays an oversized answer or resubmits that
+same request automatically.
+
+### Session upgrades and rollback
+
+Keep the entire private OpenCode run directory when moving a conversation,
+including any SQLite WAL files. On first resume of a v1 conversation Cairn
+takes a consistent copy of `data/opencode/opencode.db`, keeps the snapshot as
+`cairn-original-v1.db` and runs the [v2 importer](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/database/v1-migration.bun.ts)
+on a separate database. A failed import stops resumption. Cairn does not
+silently start a replacement conversation.
+
+The v2 server keeps the full native session in `cairn-v2*.db`. Cairn registers
+each new session in the v1 database before announcing its ID, so a rollback
+can resume it even after an interrupted first turn. Each completed turn adds
+user and final assistant text under that ID for OpenCode 1.19.6.
+Before acknowledging a follow-up, Cairn also saves the delivered request
+and follow-up text for rollback. The follow-up carries a reminder that its
+instructions still apply if v1 automatically repeats the initial request.
+The rollback copy omits v2 tool activity, reasoning, images and unfinished
+answers. If a rolled-back installation adds sessions or messages, the next
+upgrade imports them into another v2 database and keeps the previous database.
+Budget space for these copies. Only the migration qualification test needs
+both CLI releases.
+
+For the local-model upgrade, rollback and second upgrade check, set
+`OPENCODE_NATIVE_BIN` to an absolute path to the v2 executable and
+`OPENCODE_V1_BIN` to the 1.19.6 executable. Run
+`pnpm test:backend -p cairn-installation --test opencode native_cli_migrates_v1_and_rolls_back -- --ignored`.
+The [vendor migration guide](https://opencode.ai/docs/migrate-v1) describes the
+API and native configuration changes.
 
 Screenshots use synthetic accounts: [desktop](screenshots/agent-accounts/desktop-light.png) · [account detail](screenshots/agent-accounts/detail-light.png) · [mobile, dark theme](screenshots/agent-accounts/mobile-dark.png) · [Android](screenshots/agent-accounts/android-light.png).
 

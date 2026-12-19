@@ -383,8 +383,8 @@ When a new message replaces a retired wait, the conversation history records a
 Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
-`compact_chat` compacts the Codex or Claude Code context of an idle conversation as
-its own execution, without a user message or rewritten history; see
+`compact_chat` compacts the context of an idle Codex, Claude Code or Antigravity ACP
+conversation as its own execution. Visible history stays intact. See
 [context compaction](CONTEXT-COMPACTION.md). `rename_chat` sets a title,
 which is then the person's: neither the first message nor automatic title evaluation
 replaces it again.

@@ -35,7 +35,7 @@ fn launcher(root: &Path, binary: &str, base_url: Option<&str>) -> String {
     let script = format!(
         "#!/bin/sh\nhooks=\"$HOME/.gemini/config/hooks.json\"\n\
          if [ -f \"$hooks\" ]; then sed -i 's|{test}|{cairn}|g' \"$hooks\"; fi\n\
-         {base}if [ \"${{1-}}\" = '-p' ] && [ \"${{2-}}\" = '/usage' ]; then\n\
+         {base}if [ \"${{1-}}\" = 'usage' ] || [ \"${{2-}}\" = '/usage' ]; then\n\
            exec bash -c 'exec \"$@\"' cairn-quota '{binary}' \"$@\"\n\
          fi\n\
          exec '{binary}' \"$@\"\n",
@@ -1092,7 +1092,7 @@ async fn side_questions_answer_from_a_copy_without_touching_the_conversation() {
             .iter()
             .all(|(_, content)| !content.contains("What did I ask for?"))
     );
-    assert!(!home.join("side-questions/side-1").exists());
+    assert!(!home.join("side-questions").exists());
 }
 
 #[tokio::test]
@@ -2562,6 +2562,85 @@ async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
 }
 
 #[tokio::test]
+async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    std::fs::write(root.path().join("compact-test"), "").unwrap();
+    std::fs::write(root.path().join("compact-quota"), "").unwrap();
+    let mut input = plan(&root, "gemini-4-neon-high", "");
+    input["sessionId"] = uuid::Uuid::new_v4().to_string().into();
+    input["execution"]["operation"] = "compact".into();
+    let (result, events) = run(&s, input).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached")
+    );
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    assert!(cairn_installation::run_output::exhausted(failure));
+    assert!(failure["error"]["refusalId"].is_string());
+    assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
+    assert_eq!(failure["error"]["automaticRecovery"], false);
+    assert_eq!(
+        failure["error"]["resetsAt"].as_i64(),
+        Some(
+            chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z")
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+    assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    assert!(completed(&events, "context_compaction").is_empty());
+}
+
+#[tokio::test]
+async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
+    use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
+    for outcome in ["completed", "cancelled", "closed"] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        std::fs::write(root.path().join("compact-test"), "").unwrap();
+        std::fs::write(root.path().join(format!("compact-{outcome}")), "").unwrap();
+        let mut input = plan(&root, "gemini-4-neon-high", "");
+        input["sessionId"] = uuid::Uuid::new_v4().to_string().into();
+        input["execution"]["operation"] = "compact".into();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            common::eventually(
+                Duration::from_secs(10),
+                Duration::from_millis(10),
+                async || root.path().join("compact-started").exists().then_some(()),
+            )
+            .await;
+            cancel.cancel();
+        };
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+            stop
+        );
+        let notice = events
+            .iter()
+            .find(|e| e["type"] == "antigravity.stop_disposition")
+            .unwrap();
+        assert_eq!(notice["inputNeverStarted"], false);
+        assert_eq!(
+            result.is_ok(),
+            outcome == "completed",
+            "{outcome}: {result:?}"
+        );
+        assert_eq!(
+            result.err().and_then(|e| e.code).as_deref(),
+            (outcome == "cancelled").then_some(ADAPTER_STOPPED)
+        );
+        assert_eq!(
+            !completed(&events, "context_compaction").is_empty(),
+            outcome == "completed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
     for (marker, with_tool) in [
         ("fixture:acp-close-input-on-stop", false),
@@ -3999,6 +4078,14 @@ async fn google_cloud_runs_receive_a_private_credential_file_and_project() {
     assert!(!home.join("cairn-adc.json").exists());
 }
 
+fn conversation_databases(home: &Path) -> Vec<String> {
+    std::fs::read_dir(home.join(".gemini/antigravity-cli/conversations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|file| file.ends_with(".db"))
+        .collect()
+}
+
 /// A local Gemini API: `streamGenerateContent?alt=sse` replies, recorded in order.
 /// A request whose user text names `PLAN-TOOLS` first receives a `run_command` call,
 /// then a `write_file` call, then text.
@@ -4028,6 +4115,11 @@ async fn gemini_server(
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 let contents = request["contents"].to_string();
                 recorded.lock().unwrap().push(request);
+                if marker.with_file_name("refuse-summary").exists() {
+                    return (StatusCode::BAD_REQUEST, Json(json!({
+                        "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Synthetic summary refusal" },
+                    }))).into_response();
+                }
                 let responses = contents.matches("functionResponse").count();
                 let quota = contents.contains("NATIVE-QUOTA")
                     && !contents.contains("Continue the interrupted request.")
@@ -4059,7 +4151,20 @@ async fn gemini_server(
                 let main_pending = !side && contents.contains("ACP-MAIN-PENDING");
                 let stopping = contents.contains("ACP-STOP-RESUME-ORIGINAL")
                     && !contents.contains("Continue from the saved Antigravity conversation.");
-                if main_pending || (stopping && responses > 0) {
+                if side && responses == 0 {
+                    let home = marker.parent().unwrap().join(format!("data/runs/{RUN}/home/.antigravity/side-questions"));
+                    let copy = std::fs::read_dir(home).unwrap().next().unwrap().unwrap().path();
+                    let databases = conversation_databases(&copy);
+                    std::fs::write(marker.with_file_name("side-databases"), databases.join("\n")).unwrap();
+                }
+                if main_pending && !contents.contains("ACP-MAIN-FOLLOWUP") {
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while !marker.with_file_name("side-settled").exists() {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }).await.unwrap();
+                }
+                if stopping && responses > 0 {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
                 let workspace_tools: &[&str] = if contents.contains("ACP-WORKSPACE-TOOLS") {
@@ -4132,6 +4237,124 @@ async fn native_service(root: &TempDir, base_url: Option<&str>) -> Arc<Service> 
     })
     .await
     .unwrap()
+}
+
+/// agy usage has no endpoint flag. A loopback-only HTTPS fixture answers the
+/// synthetic account's requests locally. It never forwards any connection.
+#[tokio::test]
+#[ignore = "requires a native Antigravity binary with usage --json"]
+async fn native_cli_reads_google_quota_without_starting_a_turn() {
+    use axum::response::IntoResponse;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let id = sign_in_google(&s).await;
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "daily-cloudcode-pa.googleapis.com".into(),
+        "www.googleapis.com".into(),
+    ])
+    .unwrap();
+    let pem = root.path().join("test.pem");
+    let der = cert.cert.der().clone();
+    std::fs::write(
+        &pem,
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(&der)
+        ),
+    )
+    .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![der],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let quota_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = quota_requested.clone();
+    let proxy = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let tls = tls.clone();
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let Ok(connection) = tls.accept(stream).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(
+                    async |request: hyper::Request<hyper::body::Incoming>| {
+                        let body = match request.uri().path() {
+                            "/v1internal:loadCodeAssist" => json!({
+                                "currentTier": { "id": "free-tier", "name": "Test" },
+                                "cloudaicompanionProject": "synthetic",
+                            }),
+                            "/v1internal:retrieveUserQuotaSummary" => {
+                                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                json!({
+                                    "groups": [{
+                                        "displayName": "Gemini Models",
+                                        "buckets": [{
+                                            "bucketId": "weekly",
+                                            "displayName": "Weekly",
+                                            "window": "weekly",
+                                            "remainingFraction": 0.75,
+                                        }],
+                                    }],
+                                })
+                            }
+                            _ => json!({ "email": "test@example.invalid", "id": "synthetic" }),
+                        };
+                        Ok::<_, std::convert::Infallible>(axum::Json(body).into_response())
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(connection), service)
+                    .await;
+            });
+        }
+    });
+    let binary = std::env::var("ANTIGRAVITY_NATIVE_BIN").unwrap();
+    let fixture = common::fixture("antigravity.mjs");
+    std::fs::write(
+        &s.config.antigravity_bin,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ] || [ \"$1\" = usage ]; then\n\
+         export HTTPS_PROXY=http://{address} SSL_CERT_FILE='{}'\n\
+         unset NO_PROXY no_proxy\n\
+         exec '{binary}' \"$@\"\nfi\n[ \"$1\" = models ] || exit 2\nexec '{fixture}' \"$@\"\n",
+            pem.display(),
+        ),
+    )
+    .unwrap();
+    common::owner_api_route(&s, "POST", "/api/accounts/refresh", json!({}))
+        .await
+        .unwrap();
+    let quota = common::eventually(
+        Duration::from_secs(15),
+        Duration::from_millis(30),
+        async || quota_usage(&s, &id).await,
+    )
+    .await;
+    proxy.abort();
+    assert!(quota_requested.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(quota.error.is_none(), "{quota:?}");
+    assert_eq!(quota.windows[0].remaining_percent, 75.0);
+    assert_eq!(quota.windows[0].label, "Weekly · Gemini Models");
 }
 
 /// Optional native qualification: the real release passes the version check and lists
@@ -4239,8 +4462,179 @@ async fn native_cli_runs_and_resumes_a_conversation() {
 }
 
 #[tokio::test]
+#[ignore = "requires a native Antigravity binary with ACP media"]
+async fn native_acp_sends_verified_media_alongside_local_paths() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "Inspect these files.");
+    input["model"] = model.into();
+    let mut uploads = Vec::new();
+    let mut expected = Vec::new();
+    for (name, mime) in [
+        ("thumbnail.png", "image/png"),
+        ("notes.wav", "audio/wav"),
+        ("walkthrough.mp4", "video/mp4"),
+        ("review.pdf", "application/pdf"),
+    ] {
+        let bytes = std::fs::read(common::fixture_path(&format!("artifacts/{name}"))).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = root.path().join("inbox/attachments").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), &bytes).unwrap();
+        let image = mime.starts_with("image/");
+        uploads.push(json!({
+            "id": id,
+            "kind": if image { "image" } else { "file" },
+            "mediaType": if image { mime } else { "application/octet-stream" },
+            "name": name,
+            "digest": hex::encode(Sha256::digest(&bytes)),
+        }));
+        expected.push(json!({ "mimeType": mime, "data": STANDARD.encode(bytes) }));
+    }
+    for (name, bytes) in [
+        (
+            "photo.heic",
+            b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".as_slice(),
+        ),
+        (
+            "clip.mov",
+            b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ".as_slice(),
+        ),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = root.path().join("inbox/attachments").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+        uploads.push(json!({
+            "id": id,
+            "kind": "file",
+            "mediaType": "application/octet-stream",
+            "name": name,
+            "digest": hex::encode(Sha256::digest(bytes)),
+        }));
+    }
+    input["execution"]["attachments"] = uploads.into();
+    let (result, _) = run(&s, input).await;
+    server.abort();
+    result.unwrap();
+    let requests = requests.lock().unwrap();
+    // The title generator receives a subset. Verify the actual model prompt.
+    let contents = requests
+        .iter()
+        .map(|r| &r["contents"])
+        .find(|c| c.to_string().contains("<USER_REQUEST>"))
+        .unwrap();
+    let parts = contents[0]["parts"].as_array().unwrap();
+    let media: Vec<_> = parts.iter().filter_map(|p| p.get("inlineData")).collect();
+    assert_eq!(media.len(), expected.len());
+    for block in &expected {
+        assert!(media.contains(&block), "missing {}", block["mimeType"]);
+    }
+    assert!(contents.to_string().contains("Local path:"));
+    assert!(contents.to_string().contains("review.pdf"));
+    assert!(contents.to_string().contains("photo.heic"));
+    assert!(contents.to_string().contains("clip.mov"));
+}
+
+#[tokio::test]
+#[ignore = "requires a native Antigravity binary with ACP /compact"]
+async fn native_acp_compacts_context_without_delivering_a_message() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut first = plan(&root, &slug, "ORIGINAL-CONTEXT");
+    first["model"] = model.into();
+    let (result, events) = run(&s, first.clone()).await;
+    result.unwrap();
+    let id = thread(&events);
+    let completed_turn = events
+        .iter()
+        .find(|e| e["type"] == "turn.completed")
+        .unwrap();
+    assert_eq!(completed_turn["antigravityCompactSession"], id);
+    first["sessionId"] = id.clone().into();
+
+    // Disk compaction skips fresh sessions even with an explicit ID and exit 0.
+    let output = tokio::process::Command::new(std::env::var("ANTIGRAVITY_NATIVE_BIN").unwrap())
+        .env_clear()
+        .env("HOME", native_home(&s))
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(root.path())
+        .args(["conversations", "compact", "--dry-run", &id])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No conversations to compact"));
+
+    let mut compact = next_message(&root, &first, "compact", "");
+    compact["execution"]["operation"] = "compact".into();
+    write_inbox(
+        &root,
+        &json!([{ "id": "queued", "text": "QUEUED-FOLLOWUP" }]),
+    );
+    let (result, events) = run(&s, compact.clone()).await;
+    result.unwrap();
+    assert_eq!(thread(&events), id);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "chat.delivered" || e["type"] == "chat.side.available")
+    );
+    assert!(completed(&events, "agent_message").is_empty());
+    assert_eq!(
+        completed(&events, "context_compaction")[0]["status"],
+        "completed"
+    );
+    assert_eq!(std::fs::read(root.path().join("compact.md")).unwrap(), b"");
+    assert!(
+        !root
+            .path()
+            .join("compact.antigravity-receipt.json")
+            .exists()
+    );
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["contents"].to_string().contains("QUEUED-FOLLOWUP"))
+    );
+
+    write_inbox(&root, &json!([]));
+    let next = next_message(&root, &first, "after", "AFTER-SUMMARY");
+    run(&s, next).await.0.unwrap();
+    assert!(requests.lock().unwrap().iter().any(|request| {
+        let history = request["contents"].to_string();
+        // agy includes recent user requests in the summary.
+        history.contains("AFTER-SUMMARY")
+            && text(&request["contents"][0]["parts"][0], "text").starts_with("<CONTEXT_SUMMARY>")
+            && !request["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "model")
+    }));
+
+    // A provider error can still return stopReason=end_turn.
+    std::fs::write(root.path().join("refuse-summary"), "").unwrap();
+    let (result, events) = run(&s, compact).await;
+    server.abort();
+    assert!(result.is_err());
+    assert!(completed(&events, "context_compaction").is_empty());
+}
+
+#[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
-async fn native_acp_side_question_uses_a_copy_and_refuses_writes() {
+async fn native_acp_side_question_forks_only_the_copy_and_refuses_writes() {
     let root = TempDir::new().unwrap();
     let (url, requests, server) = gemini_server(root.path()).await;
     let s = native_service(&root, Some(&url)).await;
@@ -4270,7 +4664,15 @@ async fn native_acp_side_question_uses_a_copy_and_refuses_writes() {
             }]),
         );
     };
-    let ((result, events), ()) = tokio::join!(run(&s, input.clone()), side);
+    let main = run_with(&s, input.clone(), |event| {
+        if matches!(
+            text(event, "type"),
+            "chat.side.answered" | "chat.side.failed"
+        ) {
+            std::fs::write(root.path().join("side-settled"), "").unwrap();
+        }
+    });
+    let ((result, events), ()) = tokio::join!(main, side);
     result.unwrap();
     assert!(
         events.iter().any(|event| {
@@ -4279,7 +4681,12 @@ async fn native_acp_side_question_uses_a_copy_and_refuses_writes() {
         "{events:?}"
     );
     assert!(!root.path().join("native-marker.txt").exists());
-    assert!(!native_home(&s).join("side-questions/side-1").exists());
+    assert!(!native_home(&s).join("side-questions").exists());
+    let saved = conversation_databases(&native_home(&s));
+    assert_eq!(saved, [format!("{}.db", thread(&events))]);
+    let temporary = std::fs::read_to_string(root.path().join("side-databases")).unwrap();
+    assert_eq!(temporary.lines().count(), 2);
+    assert!(temporary.lines().any(|db| db == saved[0]));
 
     write_inbox(&root, &json!([]));
     let mut next = next_message(&root, &input, "next", "ACP-MAIN-FOLLOWUP");
@@ -4289,6 +4696,7 @@ async fn native_acp_side_question_uses_a_copy_and_refuses_writes() {
     assert!(requests.lock().unwrap().iter().any(|request| {
         let contents = request["contents"].to_string();
         contents.contains("ACP-SIDE-PROBE")
+            && contents.contains("ACP-MAIN-PENDING")
             && contents.contains("Tools are unavailable while answering")
     }));
     assert!(requests.lock().unwrap().iter().any(|request| {

@@ -268,6 +268,7 @@ describe('parallel CI coverage', () => {
       'Qualify the resolved Antigravity release against its native adapter',
       'Qualify plan turns of the resolved Claude Code and Codex releases',
       'Qualify side questions of the resolved Claude Code and Codex releases',
+      'Qualify the resolved Codex release against its native adapter',
     ])
     for (const step of qualifications) {
       expect(step.if).toBe('inputs.backend-only != true')
@@ -290,7 +291,11 @@ describe('parallel CI coverage', () => {
       ANTIGRAVITY_URL: '${{ needs.resolve.outputs.antigravity-url }}',
       ANTIGRAVITY_SHA512: '${{ needs.resolve.outputs.antigravity-sha512 }}',
     })
-    for (const step of qualifications.slice(3)) {
+    expect(qualifications[5].env).toEqual({
+      CODEX_VERSION: '${{ needs.resolve.outputs.codex }}',
+      SERVED_CODEX: '${{ needs.resolve.outputs.served-codex }}',
+    })
+    for (const step of qualifications.slice(3, 5)) {
       expect(step.env).toEqual({
         CLAUDE_VERSION: '${{ needs.resolve.outputs.claude }}',
         CODEX_VERSION: '${{ needs.resolve.outputs.codex }}',

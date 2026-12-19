@@ -97,7 +97,7 @@ async function main() {
     const claudeVersion = (await docker('exec', name, 'claude', '--version')).stdout.trim()
     assert.equal(claudeVersion, `${version.tools.claude} (Claude Code)`, 'official Claude Code CLI is installed')
     const opencodeVersion = (await docker('exec', name, 'opencode', '--version')).stdout.trim()
-    assert.equal(opencodeVersion, version.tools.opencode, 'official OpenCode CLI is installed')
+    assert.equal(opencodeVersion, `opencode v${version.tools.opencode}`, 'official OpenCode CLI is installed')
     // Antigravity writes state under HOME even for --version; keep it out of the persistent home.
     const antigravityVersion = (await docker('exec', name, 'sh', '-c', 'home=$(mktemp -d) && HOME="$home" agy --version && rm -rf "$home"')).stdout.trim()
     assert.equal(antigravityVersion, version.tools.antigravity, 'official Antigravity CLI is installed')

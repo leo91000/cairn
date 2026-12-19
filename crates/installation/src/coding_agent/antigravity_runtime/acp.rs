@@ -43,7 +43,7 @@ pub(super) fn args(mode: Mode) -> Vec<String> {
     ]
     .map(str::to_owned)
     .into();
-    if mode != Mode::Side {
+    if !mode.tool_less() {
         // The native hook enforces the Plan allowlist even when agy skips its
         // own consent prompts. Cairn's MCP endpoint also enforces turn scope.
         args.push("--dangerously-skip-permissions".into());
@@ -58,6 +58,12 @@ pub(super) enum Event {
         diagnostic: Option<NativeWarning>,
         acknowledged: bool,
     },
+}
+
+pub(super) enum Compaction {
+    Completed,
+    Cancelled,
+    Refused(Value),
 }
 
 pub(super) enum NativeWarning {
@@ -157,6 +163,7 @@ fn compact_stop_tool(step: &mut Value) {
 pub(super) struct Session {
     client: Client<ChildStdin>,
     pub id: String,
+    pub compact_available: bool,
     pending: Option<Prompt>,
     next_step: i64,
     stderr: Arc<WorkerStderr>,
@@ -295,6 +302,24 @@ enum DeferredText {
     Warning(String),
 }
 
+fn offers_compaction(message: &Message, id: &str) -> Option<bool> {
+    let Message::Update {
+        session_id, update, ..
+    } = message
+    else {
+        return None;
+    };
+    if session_id != id || update["sessionUpdate"] != "available_commands_update" {
+        return None;
+    }
+    Some(
+        update["availableCommands"]
+            .as_array()?
+            .iter()
+            .any(|command| command["name"] == "compact"),
+    )
+}
+
 impl Session {
     pub async fn open(
         child: &mut Child,
@@ -329,20 +354,42 @@ impl Session {
                 .await?;
         }
         let cwd = Path::new(text(plan, "cwd"));
-        let session = client
-            // The private native MCP configuration preserves enabledTools as well
-            // as headers. ACP's MCP server descriptors carry connection details.
-            // Cairn already has the conversation history.
-            .open(cwd, (!previous.is_empty()).then_some(previous), json!([]), |_| {})
-            .await
-            .map_err(|error| match error.code.as_deref() {
-                Some("acp_-32000") => Error::conflict(
-                    "Antigravity could not use this account. Reconnect it or update its credentials in Connections.",
-                ),
-                Some("acp_-32002" | SESSION_ID_MISMATCH) if !previous.is_empty() => turn::unavailable_session(),
-                _ => error,
-            })?;
+        // The private native MCP configuration preserves enabledTools as well
+        // as headers. No MCP servers are sent over ACP.
+        // session/new can advertise its commands before returning the new ID.
+        let mut advertised = None;
+        let opened = if mode == Mode::Side {
+            client.fork_or_resume_copy(cwd, previous).await
+        } else {
+            let saved = (!previous.is_empty()).then_some(previous);
+            client
+                .open(cwd, saved, json!([]), |event| {
+                    if let Message::Update { session_id, .. } = &event
+                        && let Some(supported) = offers_compaction(&event, session_id)
+                    {
+                        advertised = Some((session_id.clone(), supported));
+                    }
+                })
+                .await
+        };
+        let session = opened.map_err(|error| match error.code.as_deref() {
+            Some("acp_-32000") => Error::conflict(
+                "Antigravity could not use this account. Reconnect it or update its credentials in Connections.",
+            ),
+            Some("acp_-32002" | SESSION_ID_MISMATCH) if !previous.is_empty() => {
+                turn::unavailable_session()
+            }
+            _ => error,
+        })?;
         let id = turn::conversation_id(text(&session, "sessionId"))?.to_owned();
+        let mut compact_available = advertised
+            .filter(|(owner, _)| owner == &id)
+            .map(|(_, supported)| supported);
+        let mut observe_commands = |event| {
+            if let Some(supported) = offers_compaction(&event, &id) {
+                compact_available = Some(supported);
+            }
+        };
         let model = text(plan, "antigravityModel");
         if !super::valid_slug(model) {
             return Err(Error::bad("Choose an Antigravity model."));
@@ -360,9 +407,10 @@ impl Session {
         }
         if model != text(&session["models"], "currentModelId") {
             client
-                .call(
+                .call_observing(
                     "session/set_model",
                     json!({ "sessionId": id, "modelId": model }),
+                    &mut observe_commands,
                 )
                 .await
                 .map_err(|error| {
@@ -373,6 +421,7 @@ impl Session {
                     }
                 })?;
         }
+        let compacting = mode == Mode::Compact;
         let mode = if mode == Mode::Plan {
             "plan"
         } else {
@@ -380,20 +429,121 @@ impl Session {
         };
         if mode != text(&session["modes"], "currentModeId") {
             client
-                .call(
+                .call_observing(
                     "session/set_mode",
                     json!({ "sessionId": id, "modeId": mode }),
+                    &mut observe_commands,
                 )
                 .await?;
+        }
+        if compacting {
+            // agy can advertise commands immediately before or after resume.
+            // Never send a slash command as ordinary model input on old nodes.
+            let supported = tokio::time::timeout(Duration::from_secs(5), async {
+                while compact_available.is_none() {
+                    let Some(event) = client.receive().await? else {
+                        break;
+                    };
+                    compact_available = offers_compaction(&event, &id);
+                    if let Message::Request { id, method, params } = event {
+                        client.respond(id, method, params).await?;
+                    }
+                }
+                Ok::<_, Error>(compact_available == Some(true))
+            })
+            .await
+            .unwrap_or(Ok(false))?;
+            if !supported {
+                return Err(Error::conflict(
+                    "This Antigravity session does not offer context compaction.",
+                ));
+            }
         }
         Ok(Self {
             client,
             id,
+            compact_available: compact_available == Some(true),
             pending: None,
             next_step: 0,
             stderr,
             native_disk_diagnostics: plan["backend"] == "native",
         })
+    }
+
+    /// Only the explicit operation may issue /compact. A successful summary
+    /// produces billed output but no assistant text. A bare end_turn can also
+    /// accompany provider failures, so neither signal alone is sufficient.
+    pub async fn compact(
+        &mut self,
+        errors: &mut tokio::sync::mpsc::Receiver<turn::ProviderDiagnostic>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Compaction> {
+        let request = self.client.prepare_prompt(
+            &self.id,
+            vec![json!({ "type": "text", "text": "/compact" })],
+        )?;
+        // Discard setup diagnostics before correlating the single prompt.
+        while errors.try_recv().is_ok() {}
+        self.dispatch(request).await?;
+        let mut cancelling = false;
+        let mut unexpected_activity = false;
+        loop {
+            // Keep reading the same request after cancellation. A successful
+            // summary can race the notification, even if stdin already closed.
+            let message = tokio::select! {
+                biased;
+                () = cancel.cancelled(), if !cancelling => {
+                    cancelling = true;
+                    let _ = self.client.cancel(&self.id).await;
+                    continue;
+                }
+                received = self.receive() => received?,
+            };
+            let Some(message) = message else {
+                return Err(Error::bad_gateway(
+                    "Antigravity closed during context compaction.",
+                ));
+            };
+            let cancelled = cancelling
+                && matches!(&message, Message::Reply { result: Ok(reply), .. }
+                if reply["stopReason"] == "cancelled");
+            let summarized = matches!(&message, Message::Reply { result: Ok(reply), .. }
+                if reply["usage"]["outputTokens"].as_u64().is_some_and(|tokens| tokens > 0));
+            let mut events = self.events(message).await?;
+            // events validates the reply ID against the pending request.
+            if cancelled {
+                return Ok(Compaction::Cancelled);
+            }
+            // A warning may be streamed before the reply. Drain through
+            // the correlated result but never present activity as a summary.
+            unexpected_activity |= events.iter().any(|event| matches!(event, Event::Step(_)));
+            if let Some(Event::Result {
+                result, diagnostic, ..
+            }) = events.last_mut()
+            {
+                let (native, confirmed) =
+                    turn::acp_diagnostic(result, diagnostic.take(), errors).await;
+                if confirmed {
+                    let error = super::failure::normalize(
+                        native.as_ref(),
+                        text(result, "error"),
+                        true,
+                        super::failure::Recovery::Manual,
+                    );
+                    return Ok(Compaction::Refused(error));
+                }
+                if summarized
+                    && !unexpected_activity
+                    && result["status"] == "SUCCESS"
+                    && text(result, "response").is_empty()
+                {
+                    return Ok(Compaction::Completed);
+                }
+                return Err(Error::bad_gateway(
+                    "Antigravity did not confirm context compaction.",
+                ));
+            }
+        }
     }
 
     pub async fn prepare_prompt(
@@ -422,13 +572,14 @@ impl Session {
                 }
             }
         }
-        if self.client.accepts_images() {
-            let mut remaining = attachments::MAX_FILE;
-            for attachment in attachments.as_array().into_iter().flatten() {
-                if let Some((image, size)) = image_block(attachment, inbox, remaining).await {
-                    remaining -= size;
-                    prompt.push(image);
-                }
+        let capabilities = self.client.prompt_capabilities();
+        let mut remaining = attachments::MAX_FILE;
+        for attachment in attachments.as_array().into_iter().flatten() {
+            if let Some((block, size)) =
+                attachment_block(attachment, inbox, remaining, capabilities).await
+            {
+                remaining -= size;
+                prompt.push(block);
             }
         }
         if prompt.is_empty() {
@@ -568,6 +719,9 @@ impl Session {
     }
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
+        if let Some(supported) = offers_compaction(&message, &self.id) {
+            self.compact_available = supported;
+        }
         match message {
             Message::Request { id, method, params } => {
                 self.client.respond(id, method, params).await?;
@@ -927,14 +1081,122 @@ fn take_worker_warning(errors: &mut WorkerErrors, warning: &str) -> Option<Nativ
     None
 }
 
-/// Keep the existing file reference for images that cannot fit inline. Only
-/// verified staged uploads can be read by the runner for inline submission.
-async fn image_block(attachment: &Value, inbox: &Path, remaining: usize) -> Option<(Value, usize)> {
-    let id = text(attachment, "id");
-    let mime = text(attachment, "mediaType");
-    if attachment["kind"] != "image" || !mime.starts_with("image/") || remaining == 0 {
+fn classify_iso_bmff(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() < 16 || bytes.get(4..8) != Some(b"ftyp") {
         return None;
     }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 16 || box_size > bytes.len() || !(box_size - 16).is_multiple_of(4) {
+        return None;
+    }
+    let major = &bytes[8..12];
+    let compatible = &bytes[16..box_size];
+    let is_image_brand = |brand: &[u8]| {
+        matches!(
+            brand,
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"hevm"
+                | b"hevs"
+                | b"mif1"
+                | b"msf1"
+                | b"avif"
+                | b"avis"
+        )
+    };
+    if is_image_brand(major) || compatible.chunks_exact(4).any(is_image_brand) {
+        return None;
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_brand = |brands: &[&[u8; 4]]| {
+        compatible
+            .chunks_exact(4)
+            .any(|brand| brands.iter().any(|candidate| brand == candidate.as_slice()))
+    };
+    if major == b"M4A " {
+        return Some(("audio", "audio/mp4"));
+    }
+    if matches!(major, b"mp41" | b"mp42" | b"M4V ") {
+        if major != b"M4V " && (extension == "m4a" || has_brand(&[b"M4A "])) {
+            return Some(("audio", "audio/mp4"));
+        }
+        return Some(("video", "video/mp4"));
+    }
+    if matches!(major, b"isom" | b"iso2" | b"avc1") {
+        if has_brand(&[b"M4A "]) || (extension == "m4a" && has_brand(&[b"mp41", b"mp42"])) {
+            return Some(("audio", "audio/mp4"));
+        }
+        if major == b"avc1" || has_brand(&[b"mp41", b"mp42", b"M4V ", b"avc1"]) {
+            return Some(("video", "video/mp4"));
+        }
+    }
+    None
+}
+
+fn classify_inline_media(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some(("pdf", "application/pdf"));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        return Some(("audio", "audio/wav"));
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some(("audio", "audio/ogg"));
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some(("audio", "audio/flac"));
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 4
+            && bytes[0] == 0xff
+            && bytes[1] & 0xe0 == 0xe0
+            && (bytes[1] >> 3) & 0x03 != 1
+            && (bytes[1] >> 1) & 0x03 == 1
+            && (bytes[2] >> 4) != 0x0f
+            && (bytes[2] >> 2) & 0x03 != 0x03)
+    {
+        return Some(("audio", "audio/mpeg"));
+    }
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        let header = &bytes[..bytes.len().min(64)];
+        if header
+            .windows(7)
+            .any(|window| window == b"\x42\x82\x84webm")
+        {
+            return Some(("video", "video/webm"));
+        }
+        return None;
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return classify_iso_bmff(name, bytes);
+    }
+    None
+}
+
+/// Keep the local path for every upload. Only verified staged bytes may
+/// also travel inline, sharing one budget across all media in this prompt.
+async fn attachment_block(
+    attachment: &Value,
+    inbox: &Path,
+    remaining: usize,
+    capabilities: &Value,
+) -> Option<(Value, usize)> {
+    let image = capabilities["image"] == true && attachment["kind"] == "image";
+    // agy advertised embeddedContext for text before 1.5.27. Audio is
+    // the capability introduced alongside binary resource support.
+    let multimedia = capabilities["audio"] == true && attachment["kind"] == "file";
+    if remaining == 0 || !(image || multimedia) {
+        return None;
+    }
+    let id = text(attachment, "id");
     crate::validation::uuid(id).ok()?;
     let path = inbox
         .join("attachments")
@@ -953,14 +1215,35 @@ async fn image_block(attachment: &Value, inbox: &Path, remaining: usize) -> Opti
     if hex::encode(Sha256::digest(&bytes)) != text(attachment, "digest") {
         return None;
     }
-    Some((
-        json!({
+    // Cairn uploads non-images as application/octet-stream. Detect the
+    // format conservatively from verified bytes without trusting a filename alone.
+    let (kind, mime) = if image {
+        crate::artifacts::file::classify(text(attachment, "name"), &bytes)
+    } else {
+        classify_inline_media(text(attachment, "name"), &bytes)?
+    };
+    let block = match kind {
+        "image" if image && attachment["mediaType"] == mime => json!({
             "type": "image",
             "mimeType": mime,
             "data": STANDARD.encode(&bytes),
         }),
-        bytes.len(),
-    ))
+        "audio" if multimedia => json!({
+            "type": "audio",
+            "mimeType": mime,
+            "data": STANDARD.encode(&bytes),
+        }),
+        "video" | "pdf" if multimedia && capabilities["embeddedContext"] == true => json!({
+            "type": "resource",
+            "resource": {
+                "uri": format!("urn:uuid:{id}"),
+                "mimeType": mime,
+                "blob": STANDARD.encode(&bytes),
+            },
+        }),
+        _ => return None,
+    };
+    Some((block, bytes.len()))
 }
 
 fn answer_step(index: i64, state: &str, delta: &str) -> Value {
@@ -1245,6 +1528,129 @@ fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn media_requires_capabilities_verified_regular_files_and_shared_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let id = crate::config::id();
+        let dir = root.path().join("attachments").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("upload.bin");
+        let bytes = b"%PDF-1.6\n%%EOF";
+        std::fs::write(&path, bytes).unwrap();
+        let upload = json!({
+            "id": id,
+            "name": "upload.bin",
+            "mediaType": "application/octet-stream",
+            "kind": "file",
+            "digest": hex::encode(Sha256::digest(bytes)),
+        });
+        let caps = json!({ "embeddedContext": true, "audio": true });
+        let read = async |budget, capabilities: &Value| {
+            attachment_block(&upload, root.path(), budget, capabilities).await
+        };
+        let size = bytes.len();
+        let (block, used) = read(size, &caps).await.unwrap();
+        assert_eq!(used, size);
+        assert_eq!(block["resource"]["mimeType"], "application/pdf");
+        assert!(read(size - 1, &caps).await.is_none());
+        assert!(read(size, &json!({ "audio": true })).await.is_none());
+        assert!(
+            read(size, &json!({ "embeddedContext": true }))
+                .await
+                .is_none()
+        );
+        std::fs::write(&path, b"%PDF-1.5\n%%EOF").unwrap();
+        assert!(read(size, &caps).await.is_none());
+
+        std::fs::remove_file(&path).unwrap();
+        let target = root.path().join("elsewhere");
+        std::fs::write(&target, bytes).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+        assert!(read(size, &caps).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn heic_and_unrelated_iso_or_ebml_containers_remain_reference_only() {
+        let root = tempfile::tempdir().unwrap();
+        let caps = json!({ "embeddedContext": true, "audio": true, "image": true });
+        let ftyp = |major: &[u8; 4], compatible: &[&[u8; 4]]| {
+            let size = (16 + compatible.len() * 4) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(b"ftyp");
+            out.extend_from_slice(major);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            for brand in compatible {
+                out.extend_from_slice(*brand);
+            }
+            out
+        };
+        let stage = |name: &str, bytes: &[u8]| {
+            let id = crate::config::id();
+            let dir = root.path().join("attachments").join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), bytes).unwrap();
+            json!({
+                "id": id,
+                "name": name,
+                "mediaType": "application/octet-stream",
+                "kind": "file",
+                "digest": hex::encode(Sha256::digest(bytes)),
+            })
+        };
+
+        let rejected = [
+            ("photo.heic", ftyp(b"heic", &[b"mif1", b"heic"])),
+            ("photo.m4a", ftyp(b"heic", &[b"mif1", b"heic"])),
+            ("image.heif", ftyp(b"mif1", &[b"mif1", b"heic", b"isom"])),
+            ("clip.mov", ftyp(b"qt  ", &[b"qt  "])),
+            ("raw.cr3", ftyp(b"crx ", &[b"crx ", b"isom"])),
+            ("generic.bin", ftyp(b"isom", &[b"isom", b"iso2"])),
+            (
+                "movie.mkv",
+                b"\x1a\x45\xdf\xa3\x9f\x42\x82\x88matroska".to_vec(),
+            ),
+        ];
+        for (name, bytes) in rejected {
+            let upload = stage(name, &bytes);
+            assert!(
+                attachment_block(&upload, root.path(), bytes.len(), &caps)
+                    .await
+                    .is_none(),
+                "{name} must stay reference-only"
+            );
+            let references = attachments::input("Check attachment", &json!([upload]), root.path());
+            assert!(
+                references.to_string().contains(name),
+                "{name} must keep its local path reference"
+            );
+        }
+
+        let mp4 = stage(
+            "clip.mp4",
+            &ftyp(b"isom", &[b"isom", b"iso2", b"avc1", b"mp41"]),
+        );
+        let (mp4_block, _) = attachment_block(&mp4, root.path(), 64, &caps)
+            .await
+            .unwrap();
+        assert_eq!(mp4_block["type"], "resource");
+        assert_eq!(mp4_block["resource"]["mimeType"], "video/mp4");
+
+        let m4a = stage("voice.m4a", &ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]));
+        let (m4a_block, _) = attachment_block(&m4a, root.path(), 64, &caps)
+            .await
+            .unwrap();
+        assert_eq!(m4a_block["type"], "audio");
+        assert_eq!(m4a_block["mimeType"], "audio/mp4");
+
+        let webm = stage("clip.webm", b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm");
+        let (webm_block, _) = attachment_block(&webm, root.path(), 64, &caps)
+            .await
+            .unwrap();
+        assert_eq!(webm_block["type"], "resource");
+        assert_eq!(webm_block["resource"]["mimeType"], "video/webm");
+    }
 
     #[test]
     fn failed_shell_output_is_not_an_acp_error_message() {

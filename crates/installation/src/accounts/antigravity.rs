@@ -277,21 +277,21 @@ async fn read_quota(s: &Service, credential: &Value) -> Result<AntigravityQuota>
     env.remove("BASH_ENV");
     env.remove("CAIRN_PREVIOUS_BASH_ENV");
 
-    crate::antigravity::check_version(&s.config, &env).await?;
+    let version = crate::antigravity::check_version(&s.config, &env).await?;
+    let args = if version >= [1, 5, 22] {
+        vec!["usage".into(), "--json".into()]
+    } else {
+        vec![
+            "-p".into(),
+            "/usage".into(),
+            "--output-format".into(),
+            "json".into(),
+            "--log-file".into(),
+            "/dev/null".into(),
+        ]
+    };
     let output = crate::process::bounded_output(
-        crate::process::command(
-            &s.config.antigravity_bin,
-            &[
-                "-p".into(),
-                "/usage".into(),
-                "--output-format".into(),
-                "json".into(),
-                "--log-file".into(),
-                "/dev/null".into(),
-            ],
-            &env,
-            Some(home.path()),
-        ),
+        crate::process::command(&s.config.antigravity_bin, &args, &env, Some(home.path())),
         Duration::from_secs(10),
         65_536,
     )

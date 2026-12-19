@@ -23,7 +23,7 @@ const config = {
     antigravity: '1.5.14',
   },
   // The engine releases production serves, which rollbacks were qualified against.
-  served: { claude: '2.1.280', opencode: '1.19.0' },
+  served: { codex: '0.158.0', claude: '2.1.280', opencode: '1.19.0' },
 }
 const beaconDigest = `sha256:${'c'.repeat(64)}`
 const digest = `sha256:${'b'.repeat(64)}`
@@ -204,10 +204,12 @@ describe('release validation reuse', () => {
       wait: false,
     })
     // Validation could not find the served release, so it skipped rollback checks.
-    for (const recorded of [null, undefined])
+    for (const recorded of [null, undefined, { claude: config.served.claude, opencode: config.served.opencode }])
       expect(await reuse(config.served, recorded)).toBeNull()
     // Production deployed another release since validation.
     expect(await reuse({ ...config.served, claude: '2.1.308' }, config.served)).toBeNull()
+    expect(await reuse({ ...config.served, codex: '0.157.0' }, config.served)).toBeNull()
+    expect(await reuse({ ...config.served, codex: undefined }, { ...config.served, codex: undefined })).toBeNull()
     // The served release is unknown now.
     expect(await reuse(null, config.served)).toBeNull()
     expect(await reuse(config.served, config.served)).toMatchObject({ runId: mainRun.id })

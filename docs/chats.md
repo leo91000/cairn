@@ -191,7 +191,7 @@ withdrawn; cancellation is best effort and cannot undo effects already performed
 | --- | --- |
 | Claude Code | The streaming CLI's `side_question` control request (the same one as `/btw`), with best-effort withdrawal using `control_cancel_request`. Claude Code denies every tool before it could run, answers in one response from the live conversation (an unfinished tool call is marked as still in progress) and skips its transcript. It still runs `PreToolUse` hooks before that denial; Cairn configures none and ignores user and project settings, so only an operator's managed-policy hooks could run. |
 | Codex | The app-server's `thread/sample` (Codex 0.172.0 or later): one response sampled from a copy of the running turn once Codex has recorded its request, withdrawn with `thread/sample/cancel`. A tool call the model attempts there never runs: the question fails instead. A web search enabled for the agent can still run, read-only, on OpenAI's servers within that response. The sample is not written to the thread. Its `/side` conversations (`thread/fork`) keep their tools and stay unused ([ADR-0093](adr/0093-engine-side-questions.md)). |
-| Antigravity | A private copy of the saved conversation resumed with every tool refused, then deleted. It answers from the conversation recorded up to the last finished step. |
+| Antigravity | ACP forks a temporary copy of the saved conversation when supported. Older agents resume the copy. All tools are refused and the copy and fork are deleted. It answers from the conversation recorded up to the last finished step. |
 | OpenCode | Unavailable: it has no side mechanism. |
 
 OpenCode conversations never offer the action, nor does a reply that is starting,
