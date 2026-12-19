@@ -208,19 +208,20 @@ internal class TimelineKeys {
         val used =
             entries.filter { !it.key.startsWith("activity:") }.mapTo(mutableSetOf()) { it.key }
         val keys = arrayOfNulls<String>(entries.size)
-        // Match any persisted event folded into the activity, including older starts.
+        // A prepend can move one call across a message. Keep the old row with
+        // the most matching calls, counting each call once regardless of updates.
+        val matches = mutableListOf<Triple<Int, String, Int>>()
         entries.forEachIndexed { index, entry ->
-            if (entry.key.startsWith("activity:"))
-                entry.events
-                    .firstNotNullOfOrNull { event ->
-                        entry.sources(event).firstNotNullOfOrNull {
-                            owners[it]?.takeIf { key -> key !in used }
-                        }
-                    }
-                    ?.let {
-                        keys[index] = it
-                        used.add(it)
-                    }
+            if (!entry.key.startsWith("activity:")) return@forEachIndexed
+            val counts = mutableMapOf<String, Int>()
+            for (event in entry.events) {
+                val owner = entry.sources(event).firstNotNullOfOrNull(owners::get) ?: continue
+                counts[owner] = counts.getOrDefault(owner, 0) + 1
+            }
+            counts.forEach { (owner, count) -> matches.add(Triple(index, owner, count)) }
+        }
+        for ((index, owner) in matches.sortedByDescending { it.third }) {
+            if (keys[index] == null && used.add(owner)) keys[index] = owner
         }
         val result = entries.mapIndexed { index, entry ->
             val key =

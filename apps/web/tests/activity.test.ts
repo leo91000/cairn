@@ -954,6 +954,14 @@ it('lets groups grow while preserving message boundaries', () => {
   }
   const entries = activityEntries([...tools, message, next], true, groups, undefined, [card])
   expect(entries.map(entry => entry.kind)).toEqual(['group', 'message', 'group'])
+
+  const window = tools.map(item => ({ ...item, id: item.id + 1200 }))
+  const initial = activityEntries([message, ...window], true, groups, undefined, [card])
+  const start = { ...window[0]!, id: 1, type: 'item.started' }
+  const split = activityEntries([start, message, ...window], true, groups, undefined, [card])
+  expect(split.map(entry => entry.kind)).toEqual(['group', 'message', 'group'])
+  expect(split.at(-1)!.id).toBe(initial.at(-1)!.id)
+  expect(split[0]!.id).not.toBe(split.at(-1)!.id)
 })
 
 it('keeps side question identity from timeline cards even without raw reply events', () => {

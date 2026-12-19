@@ -54,7 +54,8 @@ const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
-const steps = computed(() => agentSteps(listed.value, opened.value))
+const readStarts = ref(new Set<string>())
+const steps = computed(() => agentSteps(listed.value, opened.value, readStarts.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
@@ -91,18 +92,29 @@ const openedIndex = computed(() => stepIndex(steps.value, opened.value))
 const openedStep = computed(() => opened.value === null ? undefined : steps.value[openedIndex.value])
 
 function showThrough(limit: number) {
-  pageAnchor.value = eventAnchor(steps.value[Math.min(limit, steps.value.length) - 1]!.items.at(-1)!)
+  const end = Math.min(limit, steps.value.length)
+  if (!end) {
+    pending.value.clear()
+    pageAnchor.value = null
+    return
+  }
+  const first = steps.value[Math.max(0, end - STEP_PAGE_SIZE)]!.items[0]!
+  if (first.kind === 'read')
+    readStarts.value.add(eventAnchor(first))
+
+  const last = steps.value[end - 1]!.items.at(-1)!
+  pageAnchor.value = eventAnchor(last)
+  pending.value = new Set(props.artifacts.slice(0, props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
 }
 
 function toggle() {
   if (expanded.value) {
     pageAnchor.value = null
     pending.value.clear()
+    readStarts.value.clear()
   }
   else {
     showThrough(steps.value.length)
-    const last = props.artifacts.lastIndexOf(shown.value.at(-1)!)
-    pending.value = new Set(props.artifacts.slice(0, last).filter(running).map(eventAnchor))
   }
 }
 
@@ -187,7 +199,7 @@ function stepState(step: (typeof steps.value)[number]) {
         :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
     </button>
-    <button v-if="expanded && updates" class="min-h-11 px-3 text-xs text-accent" @click="pending.clear()">
+    <button v-if="expanded && updates" class="min-h-11 px-3 text-xs text-accent" @click="showThrough(end)">
       Show updates ({{ updates }})
     </button>
     <div v-if="expanded && (start || newer)" class="flex flex-wrap items-center justify-between gap-1 px-3 pb-2 text-xs">

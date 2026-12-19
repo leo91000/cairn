@@ -980,6 +980,10 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     const startedAt = typeof item.started_at === 'number' ? item.started_at : undefined
     const artifact = groups.describe(event, type, artifacts.get(id)?.subagent)
     artifact.id = id
+    // A subagent poll supplies only the latest snapshot. Its parent and item
+    // identify the same step across polls, while detail reads use the event.
+    if (steps && itemId)
+      artifact.sourceIds = [JSON.stringify([event.chatId, text(item.parent_id), itemId])]
     artifact.time = startedAt ?? event.createdAt
     if (startedAt !== undefined && !running && artifact.kind !== 'subagent')
       artifact.durationMs = Math.max(0, event.createdAt - startedAt)
@@ -1132,23 +1136,31 @@ export class ActivityGroups {
 
   entries(entries: ActivityEntry[]): ActivityEntry[] {
     const result: ActivityEntry[] = []
-    const nextOwners = new Map<string, string>()
-    const used = new Set<string>()
+
+    type Group = Extract<ActivityEntry, { kind: 'group' }>
+
+    const matches: { group: Group, owner: string, count: number }[] = []
     const appendTools = (artifacts: ActivityArtifact[]) => {
       if (!artifacts.length)
         return
+      const group: Group = { kind: 'group', id: '', artifacts }
+      result.push(group)
 
-      // Older starts can change both the first event and the turn-local item ID.
-      const sources = artifacts.flatMap(item => item.sourceIds ?? [item.id])
-      const prior = sources.map(source => this.owners.get(source)).find(key => key && !used.has(key))
-      let id = prior ?? `group:${sources[0]}`
-      if (used.has(id))
-        id = `${id}:${result.length}`
-      used.add(id)
-      for (const source of sources)
-        nextOwners.set(source, id)
+      // An older start can move one call across a message. Count each call
+      // once so the larger part of a split group keeps the open page.
+      const counts = new Map<string, number>()
+      for (const item of artifacts) {
+        for (const source of item.sourceIds ?? [item.id]) {
+          const owner = this.owners.get(source)
+          if (owner) {
+            counts.set(owner, (counts.get(owner) ?? 0) + 1)
+            break
+          }
+        }
+      }
 
-      result.push({ kind: 'group', id, artifacts })
+      for (const [owner, count] of counts)
+        matches.push({ group, owner, count })
     }
 
     for (const entry of entries) {
@@ -1179,12 +1191,33 @@ export class ActivityGroups {
       appendTools(tools)
     }
 
+    const used = new Set<string>()
+    for (const { group, owner } of matches.sort((a, b) => b.count - a.count)) {
+      if (!group.id && !used.has(owner)) {
+        group.id = owner
+        used.add(owner)
+      }
+    }
+
+    const nextOwners = new Map<string, string>()
     // Bound the cache to the currently loaded timeline.
     // Unchanged folded groups need no new Vue props or step summaries.
     const nextGroups = new Map<string, ActivityArtifact[]>()
     for (const entry of result) {
       if (entry.kind !== 'group')
         continue
+      if (!entry.id) {
+        const first = entry.artifacts[0]!
+        const key = `group:${first.sourceIds?.[0] ?? first.id}`
+        entry.id = used.has(key) ? `${key}:${nextGroups.size}` : key
+        used.add(entry.id)
+      }
+
+      for (const item of entry.artifacts) {
+        for (const source of item.sourceIds ?? [item.id])
+          nextOwners.set(source, entry.id)
+      }
+
       const previous = this.previousGroups.get(entry.id)
       if (previous?.length === entry.artifacts.length && previous.every((item, index) => item === entry.artifacts[index]))
         entry.artifacts = previous

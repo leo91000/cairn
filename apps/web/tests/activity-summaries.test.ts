@@ -4,6 +4,7 @@ import {
   activityEntries,
   foldedKinds,
   stepArtifacts,
+  teamEntries,
   withDetails,
 } from '../src/activity'
 import { actionSentence, agentSteps } from '../src/agent-steps'
@@ -381,4 +382,15 @@ describe('folded runs', () => {
     // The shown history splices the same way while the stream completes its copy.
     expect(unfoldEvents([event(1, {}), folded(6, 2, { command_execution: 2 }), step], 6, calls).map(item => item.id)).toEqual([1, 2, 4, 6, 7])
   })
+})
+
+it('preserves the inline group key when a subagent poll replaces its first call', () => {
+  const item = {
+    id: 'tool',
+    parent_id: 'agent',
+    type: 'command_execution',
+    command: 'echo hello',
+  }
+  const group = (call: ChatEvent) => teamEntries([{ kind: 'group', id: 'agent', artifacts: stepArtifacts([call]) }])[0]!
+  expect(group(event(1, item, 'item.started')).id).toBe(group(event(32, { ...item, exit_code: 0 })).id)
 })

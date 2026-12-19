@@ -138,5 +138,7 @@ it('splits a thousand consecutive reads into steps of at most thirty calls witho
 
 it('preserves every card in an open read step after a prepend', () => {
   const reads = artifacts(Array.from({ length: 31 }, (_, i) => command(`cat file${i}.ts`, 0)))
-  expect(agentSteps(reads, eventAnchor(reads[1]!)).at(-1)!.items).toEqual(reads.slice(1))
+  const first = eventAnchor(reads[1]!)
+  expect(agentSteps(reads, first).at(-1)!.items).toEqual(reads.slice(1))
+  expect(agentSteps(reads, null, new Set([first])).at(-1)!.items).toEqual(reads.slice(1))
 })

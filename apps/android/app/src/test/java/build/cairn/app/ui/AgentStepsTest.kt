@@ -104,20 +104,31 @@ class AgentStepsTest {
 
     @Test
     fun `a parallel completion does not push a visible call off the open page`() {
-        val calls = (1L..31L).map { presentActivity(command(it, "echo task-$it")) }
-        var finished by mutableStateOf(false)
+        val calls = (1L..33L).map { presentActivity(command(it, "echo task-$it")) }
+        var phase by mutableStateOf(0)
         compose.setContent {
             val items =
-                if (finished) calls
-                else calls.map { if (it.eventId == 11L) it.copy(state = "En cours") else it }
+                if (phase == 0) calls.take(30)
+                else
+                    calls.map {
+                        if ((it.eventId == 31L && phase < 2) || (it.eventId == 32L && phase < 3))
+                            it.copy(state = "En cours")
+                        else it
+                    }
             CairnTheme { AgentActions("parallel", items, hideRunning = true) }
         }
         compose.onNodeWithTag("agent-actions").performClick()
-        compose.runOnIdle { finished = true }
-        compose.onNodeWithText("echo task-1").assertExists()
+        compose.runOnIdle { phase = 1 }
+        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.runOnIdle { phase = 2 }
+        compose.onNodeWithText("echo task-2").assertExists()
         compose.onNodeWithText("Afficher les mises à jour (1)").performClick()
-        compose.onNodeWithText("echo task-1").assertDoesNotExist()
-        compose.onNodeWithText("echo task-11").assertExists()
+        compose.onNodeWithText("echo task-2").assertDoesNotExist()
+        compose.runOnIdle { phase = 3 }
+        compose.onNodeWithText("echo task-3").assertExists()
+        compose.onNodeWithText("Afficher les mises à jour (1)").performClick()
+        compose.onNodeWithText("echo task-3").assertDoesNotExist()
+        compose.onNodeWithText("echo task-32").assertExists()
     }
 
     @Test
@@ -125,6 +136,7 @@ class AgentStepsTest {
         val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(reads, opened = 2L)
         assertEquals(reads.drop(1), steps.last().items)
+        assertEquals(steps, agentSteps(reads, readStarts = setOf(2L)))
     }
 
     @Test

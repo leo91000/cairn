@@ -161,6 +161,19 @@ class TimelineTest {
     }
 
     @Test
+    fun `the largest part keeps its row when a call moves across a message`() {
+        val keys = TimelineKeys()
+        val window =
+            listOf(event(2, "chat.user")) + (3L..67L).map { event(it, "item.completed", "tool$it") }
+        val original = keys.stabilize("h", fixtureEntries(window, chat = true))
+        val earlier = listOf(event(1, "item.started", "tool3")) + window
+        val extended = keys.stabilize("h", fixtureEntries(earlier, chat = true))
+        assertEquals(64, extended.last().events.size)
+        assertEquals(original.last().key, extended.last().key)
+        assertNotEquals(extended.first().key, extended.last().key)
+    }
+
+    @Test
     fun `a thousand tools share one summary after folding updates`() {
         val events = (1L..1001L).map { event(it, "item.completed", "tool$it") }
         for (chat in listOf(false, true)) {

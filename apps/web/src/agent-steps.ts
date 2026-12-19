@@ -8,12 +8,13 @@ function settledRead(item: ActivityArtifact) {
   return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
 }
 
-function endOfStep(artifacts: ActivityArtifact[], start: number, opened: string | null = null) {
+function endOfStep(artifacts: ActivityArtifact[], start: number, opened: string | null = null, readStarts?: ReadonlySet<string>) {
   let end = start + 1
   if (settledRead(artifacts[start]!)) {
     while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!)) {
-      // A prepend must not absorb the beginning of an open sheet.
-      if (opened !== null && matchesEvent(artifacts[end]!, opened))
+      // Keep the first visible read and the open sheet intact on prepend.
+      const item = artifacts[end]!
+      if ((opened !== null && matchesEvent(item, opened)) || (readStarts?.size && (item.sourceIds ?? [item.id]).some(id => readStarts.has(id))))
         break
       end++
     }
@@ -63,7 +64,7 @@ export function stepIndex(steps: AgentStep[], anchor: string | null) {
 const fileName = (path: string) => path.split('/').at(-1) ?? path
 const isRunning = (artifact: ActivityArtifact) => artifact.status === 'running'
 
-export function agentSteps(artifacts: ActivityArtifact[], opened: string | null = null): AgentStep[] {
+export function agentSteps(artifacts: ActivityArtifact[], opened: string | null = null, readStarts?: ReadonlySet<string>): AgentStep[] {
   const steps: AgentStep[] = []
   const step = (items: ActivityArtifact[], title: string, detail: string): AgentStep => ({
     id: items[0]!.id,
@@ -77,7 +78,7 @@ export function agentSteps(artifacts: ActivityArtifact[], opened: string | null 
   while (index < artifacts.length) {
     const artifact = artifacts[index]!
     if (settledRead(artifact)) {
-      const end = endOfStep(artifacts, index, opened)
+      const end = endOfStep(artifacts, index, opened, readStarts)
       const group = artifacts.slice(index, end)
       const files = [...new Set(group.flatMap(item => item.files.map(file => fileName(file.path))))]
       steps.push(step(group, group.length > 1 ? `Read ${files.length} files` : artifact.title, files.join(' · ')))
