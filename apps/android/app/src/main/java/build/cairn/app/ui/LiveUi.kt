@@ -442,7 +442,7 @@ fun MessageRow(
                     Surface(
                         color =
                             if (user) MaterialTheme.colorScheme.surfaceContainerHigh
-                            else MaterialTheme.colorScheme.background,
+                            else androidx.compose.ui.graphics.Color.Transparent,
                         shape =
                             RoundedCornerShape(
                                 topStart = 16.dp,
@@ -553,7 +553,7 @@ fun MessageRow(
                                             vm.replyDrafts,
                                             appendResults,
                                         )
-                                    else Markdown(content)
+                                    else Markdown(content, streaming, reply = true)
                                 }
                             if (user)
                                 Text(

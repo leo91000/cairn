@@ -47,17 +47,23 @@ internal fun AgentReply(
     val parsed = resolved
     if (parsed == null) {
         val before = text.substringBefore("```cairn-ui")
-        if (before.isNotBlank()) Markdown(before)
+        if (before.isNotBlank()) Markdown(before, reply = true)
         ReplyLoading()
         return
     }
     if (parsed.second.isEmpty()) {
-        Markdown(parsed.first)
+        Markdown(parsed.first, streaming, reply = true)
         return
     }
 
-    parsed.second.forEach { part ->
-        if ("text" in part) Markdown(part.string("text"))
+    // Only the tail of the reply is still streaming.
+    parsed.second.forEachIndexed { index, part ->
+        if ("text" in part)
+            Markdown(
+                part.string("text"),
+                streaming && index == parsed.second.lastIndex,
+                reply = true,
+            )
         else {
             val position = ReplyDrafts.Key(identity.first, identity.second, part.string("id"))
             key(position) {

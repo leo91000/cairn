@@ -636,6 +636,23 @@ const foregroundSubagent = computed(() => currentSubagents.value.some(agent =>
   && subagentState(agent, runActive.value, delegatedChats.value) === 'running',
 ))
 const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value, foregroundSubagent.value))
+
+// The conversation scrolls beneath the composer, so its blur has the reply behind it.
+const dock = ref<HTMLElement>()
+const dockHeight = ref(0)
+const feedShown = computed(() => !(route.params.id && !detail.value) && !inactive.value
+  && !!(detail.value?.execution || timeline.value.length || delivery.value.sending.length))
+const dockOverlap = computed(() => feedShown.value ? dockHeight.value : 0)
+const dockResize = new ResizeObserver(() => {
+  dockHeight.value = dock.value?.offsetHeight ?? 0
+})
+watch(dock, (element, previous) => {
+  if (previous)
+    dockResize.unobserve(previous)
+  if (element)
+    dockResize.observe(element)
+})
+onBeforeUnmount(() => dockResize.disconnect())
 const unconfirmed = computed(() => detail.value?.messages.filter(message => message.status === 'cancelled' && !message.returnedTo) ?? [])
 const pending = computed(() => delivery.value.queued)
 const responding = computed(() => active.value || delivery.value.sending.length > 0)
@@ -2053,6 +2070,7 @@ function key(event: KeyboardEvent) {
       <div class="flex min-h-0 flex-1 flex-col">
         <section
           class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          :style="{ '--dock-overlap': `${dockOverlap}px` }"
           :aria-busy="!!route.params.id && !detail"
           aria-label="Chat workspace"
         >
@@ -2248,7 +2266,12 @@ function key(event: KeyboardEvent) {
               />
             </template>
           </ActivityFeed>
-          <div v-if="!inactive" class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2">
+          <div
+            v-if="!inactive"
+            ref="dock"
+            :class="{ 'chat-dock': feedShown }"
+            class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2"
+          >
             <UiNotice
               v-if="detail?.environmentExpired"
               role="status"

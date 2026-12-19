@@ -8,18 +8,27 @@ import {
   onBeforeUnmount,
   ref,
 } from 'vue'
-import { api, apiResourceUrl } from '../api'
+import { api, apiResourceUrl, notify } from '../api'
 import { clientPerformance } from '../client-performance'
 import { artifactLink } from '../deliverables'
 import { isDiagramLanguage } from '../diagram'
 import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
-import { Check, Copy } from '../icons'
+import { Check, Copy, ExternalLink } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
+import { prepareReplyTables } from '../reply-tables'
+import { streamingText } from '../stream-text'
+import { iconBase } from '../ui'
 
-const props = defineProps<{ content: string, compactLinks?: boolean, resolveArtifact?: ArtifactResolver }>()
+const props = defineProps<{
+  content: string
+  streaming?: boolean
+  reply?: boolean
+  compactLinks?: boolean
+  resolveArtifact?: ArtifactResolver
+}>()
 const opening = ref<{ items: Deliverable[], id: string }>()
 const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
@@ -145,18 +154,29 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
   const renderMedia = markdownMedia(codeRenderer, failedPreviews)
+  const tableAttribute = `data-table-${crypto.randomUUID()}`
+  const renderTable = codeRenderer.table.bind(codeRenderer)
+  if (props.reply)
+    codeRenderer.table = token => renderTable(token).replace('<table>', `<table ${tableAttribute}>`)
+  const snippetAttribute = `data-snippet-${crypto.randomUUID()}`
   const closedFenceAttribute = `data-diagram-${crypto.randomUUID()}`
   let hasDiagrams = false
   const renderCode = codeRenderer.code.bind(codeRenderer)
   codeRenderer.code = (token) => {
     const rendered = renderCode(token)
-    if (!isDiagramLanguage(token.lang?.split(/\s/)[0]) || !closedFence(token.raw, token.text))
+    if (!isDiagramLanguage(token.lang?.split(/\s/)[0])) {
+      return props.reply && /^ {0,3}(?:`{3,}|~{3,})/.test(token.raw)
+        ? rendered.replace('<pre>', `<pre ${snippetAttribute}>`)
+        : rendered
+    }
+
+    if (!closedFence(token.raw, token.text))
       return rendered
     hasDiagrams = true
     return rendered.replace('<pre>', `<pre ${closedFenceAttribute}>`)
   }
 
-  const parsed = marked.parse(props.content, {
+  const parsed = marked.parse(props.streaming ? streamingText(props.content) : props.content, {
     async: false,
     renderer: codeRenderer,
     walkTokens(token) {
@@ -210,6 +230,8 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   for (const table of container.querySelectorAll('table')) {
     const scroll = document.createElement('div')
     scroll.className = 'markdown-table'
+    if (table.tHead)
+      scroll.style.setProperty('--columns', String(table.tHead.rows[0]?.cells.length ?? 1))
     table.replaceWith(scroll)
     scroll.append(table)
   }
@@ -280,13 +302,73 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     container.innerHTML = transformed
   }
 
-  renderMedia(container, props.resolveArtifact)
+  if (props.reply) {
+    for (const link of container.querySelectorAll<HTMLAnchorElement>(':scope > p > a[href]')) {
+      const href = link.getAttribute('href')!
+      const label = link.textContent ?? ''
+      // The streaming tail stays an inline link: its next words would turn a pill back.
+      const tail = props.streaming && link.parentElement === container.lastElementChild
+      if (tail || link.parentElement!.childNodes.length !== 1 || link.childElementCount || !label || label.length > 36
+        || label === href || !/^https?:\/\//.test(href) || href.includes('/artifacts/')) {
+        continue
+      }
+
+      link.classList.add('reply-source')
+      const icon = document.createElement('i')
+      icon.className = `${iconBase} ${ExternalLink}`
+      icon.setAttribute('aria-hidden', 'true')
+      link.prepend(icon)
+    }
+
+    // Only fences emitted by the Markdown renderer get a clipboard action.
+    // Install it after normalization so it survives a document containing raw HTML.
+    for (const pre of container.querySelectorAll(`pre[${snippetAttribute}]`)) {
+      pre.removeAttribute(snippetAttribute)
+      const code = pre.querySelector('code')
+      if (pre.parentElement !== container || !code)
+        continue
+      const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9, 41)
+      pre.setAttribute('data-language', language || 'Code')
+      pre.classList.add('reply-code')
+      const copy = document.createElement('button')
+      copy.type = 'button'
+      copy.title = 'Copy code'
+      copy.setAttribute('aria-label', copy.title)
+      copy.className = 'reply-code-copy'
+      const icon = document.createElement('i')
+      icon.className = `${iconBase} ${Copy}`
+      icon.setAttribute('aria-hidden', 'true')
+      copy.append(icon)
+      copy.addEventListener('click', async () => {
+        // The button may outlive several streamed revisions of its sibling.
+        const current = copy.nextElementSibling?.textContent ?? ''
+        try {
+          await navigator.clipboard.writeText(current.replace(/\n$/, ''))
+          notify('Code copied')
+        }
+        catch {
+          notify('Clipboard unavailable. Select the text to copy it.')
+        }
+      })
+      pre.prepend(copy)
+    }
+  }
+
+  renderMedia(container, props.resolveArtifact, () => {
+    if (props.reply)
+      prepareReplyTables(container, tableAttribute)
+  })
   return container
 }))
 </script>
 
 <template>
-  <div v-markdown-html="html" class="markdown text-sm leading-[1.8] wrap-anywhere" @click="onClick" />
+  <div
+    v-markdown-html="html"
+    :data-streaming="streaming || undefined"
+    class="markdown text-sm leading-[1.8] wrap-anywhere"
+    @click="onClick"
+  />
   <p v-if="loading" role="status" class="text-sm text-muted">
     Opening file…
   </p>

@@ -25,7 +25,14 @@ const parts = computed(() => replyParts(props.content))
 
 <template>
   <template v-for="(part, index) in parts" :key="'text' in part ? index : part.id">
-    <ActivityContent v-if="'text' in part" :content="part.text" :resolve-artifact="resolveArtifact" />
+    <!-- Only the tail of the reply is still streaming. -->
+    <ActivityContent
+      v-if="'text' in part"
+      :content="part.text"
+      reply
+      :streaming="streaming && index === parts.length - 1"
+      :resolve-artifact="resolveArtifact"
+    />
     <InteractiveReply
       v-else
       :block="part"

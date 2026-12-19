@@ -102,7 +102,7 @@ const hiddenTasks = computed(() => Math.max(0, (props.step.waiting?.length ?? 0)
            the detail line opens under it without changing the row's height. -->
       <span class="flex min-h-10.5 min-w-0 flex-1 flex-col justify-center" aria-hidden="true">
         <span class="flex min-w-0 items-baseline gap-1.5 leading-6">
-          <span class="souffle-sweep min-w-0 truncate font-heading text-[14.5px] font-semibold">{{ step.title }}…</span>
+          <span :key="step.title" class="working-title souffle-sweep min-w-0 truncate font-heading text-[14.5px] font-semibold">{{ step.title }}…</span>
           <span v-if="step.since && $slots.action" class="shrink-0 text-xs font-medium tabular-nums text-muted">· {{ liveElapsed(step.since, now) }}</span>
         </span>
         <span class="souffle-detail grid" :class="{ open: detail }">

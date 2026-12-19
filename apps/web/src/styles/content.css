@@ -55,9 +55,153 @@
 /* Replies read at Android's body size in conversations and runs alike. */
 .activity-message .markdown {
   font-size: 16px;
-  line-height: 1.5;
-  color: light-dark(#373548, var(--dark-text));
+  line-height: 1.55;
+  color: var(--color-ink);
   overflow-wrap: anywhere;
+}
+
+.activity-message .markdown p {
+  line-height: inherit;
+  margin-bottom: 1em;
+}
+
+.activity-message .markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 750;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  margin: 1.45em 0 0.6em;
+}
+
+.activity-message .markdown h1 { font-size: 1.4em; }
+.activity-message .markdown h2 { font-size: 1.2em; }
+.activity-message .markdown h3 { font-size: 1.075em; }
+
+.activity-message .markdown :not(pre) > code {
+  font-size: 0.875em;
+  background: var(--color-variant);
+  padding: 0.12em 0.32em;
+  border-radius: 0.35em;
+}
+
+.activity-message .markdown li + li {
+  margin-top: 0.45em;
+}
+
+.activity-message .markdown .markdown-table {
+  margin: 1.25em 0;
+  scrollbar-width: thin;
+}
+
+/* A longer value arriving later must not move earlier columns. */
+.activity-message .markdown table {
+  table-layout: fixed;
+  min-width: calc(var(--columns, 1) * 6em);
+  line-height: 1.45;
+}
+
+.activity-message .markdown :is(th, td) {
+  padding: 0.72em 0.55em;
+  border-color: color-mix(in srgb, currentColor 13%, transparent);
+}
+
+.activity-message .markdown th {
+  background: transparent;
+  font-weight: 700;
+  letter-spacing: normal;
+}
+
+.activity-message .markdown :is(th, td):first-child {
+  padding-left: 0;
+  font-weight: 650;
+}
+
+.activity-message .markdown :is(th, td):last-child {
+  padding-right: 0;
+}
+
+.activity-message .markdown th:first-child:nth-last-child(2) {
+  width: 35%;
+}
+
+.activity-message .markdown a:not(.reply-source) {
+  color: var(--color-accent);
+  text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
+  text-underline-offset: 3px;
+}
+
+.activity-message .markdown .reply-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--color-variant);
+  color: var(--color-muted);
+  font-size: 0.875em;
+  font-weight: 550;
+  text-decoration: none;
+}
+
+.activity-message .markdown .reply-source:hover {
+  color: var(--color-ink);
+}
+
+.reply-source i {
+  width: 14px;
+  height: 14px;
+}
+
+.markdown pre.reply-code {
+  position: relative;
+  padding: 0;
+  margin-block: 1.25em;
+  background: var(--color-inset);
+  border: 1px solid var(--color-line);
+  border-radius: 16px;
+}
+
+.reply-code::before {
+  content: attr(data-language);
+  display: block;
+  padding: 0 52px 0 16px;
+  line-height: 44px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-muted);
+  background: var(--color-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-code > code {
+  display: block;
+  padding: 16px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.reply-code-copy {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  color: var(--color-muted);
+  border-radius: 12px;
+}
+
+.reply-code-copy i {
+  width: 17px;
+  height: 17px;
+}
+
+.reply-code-copy:hover {
+  color: var(--color-ink);
 }
 
 .activity-message .markdown > :first-child {
@@ -66,15 +210,6 @@
 
 .activity-message .markdown > :last-child {
   margin-bottom: 0;
-}
-
-.activity-message .markdown h1, .activity-message .markdown h2 {
-  font-size: 21px;
-  line-height: 1.5;
-}
-
-.activity-message .markdown h3 {
-  font-size: 17px;
 }
 
 .read-preview-content .markdown h1 {
@@ -299,3 +434,81 @@
 @keyframes diagram-in {
   from { opacity: 0; transform: translateY(3px); }
 }
+
+.reply-grid {
+  --grid-bg: var(--color-canvas);
+  --grid-pick: color-mix(in srgb, var(--color-accent) 15%, var(--grid-bg));
+  position: relative;
+  isolation: isolate;
+  margin-block: 1.15em;
+}
+
+.activity-message .reply-grid .markdown-table { margin: 0; }
+.activity-message .reply-grid table { border-collapse: separate; border-spacing: 0; }
+.activity-message .reply-grid th { background: var(--grid-bg); }
+.reply-grid thead { position: relative; z-index: 2; }
+.reply-grid :is(th,td):first-child { background: var(--grid-bg); }
+.reply-grid.pin-first :is(th,td):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+}
+.reply-grid.pin-first.more-left :is(th,td):first-child {
+  box-shadow: 9px 0 12px -10px rgb(0 0 0 / 40%);
+}
+/* A wide first column scrolls away; the left edge then fades like the right one. */
+.reply-grid.more-left:not(.pin-first)::before {
+  content: "";
+  position: absolute;
+  inset: 44px auto 0 0;
+  width: 22px;
+  pointer-events: none;
+  background: linear-gradient(to left, transparent, var(--grid-bg));
+  z-index: 3;
+}
+.reply-grid.more-right::after {
+  content: "";
+  position: absolute;
+  inset: 44px 0 0 auto;
+  width: 22px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--grid-bg));
+  z-index: 3;
+}
+.reply-grid tbody tr { cursor: pointer; }
+@media (hover: hover) {
+  .activity-message .reply-grid tbody tr:not(.row-picked):hover td {
+    background: color-mix(in srgb, var(--color-ink) 4%, var(--grid-bg));
+  }
+}
+.activity-message .reply-grid .row-picked td { background: var(--grid-pick); }
+.grid-actions {
+  display: flex;
+  justify-content: flex-end;
+  height: 44px;
+  gap: 2px;
+  color: var(--color-muted);
+}
+.grid-actions button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  border-radius: 50%;
+}
+.grid-actions button:hover { color: var(--color-ink); background: var(--color-variant); }
+.grid-actions i { width: 17px; height: 17px; }
+.reply-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  border: none;
+  background: var(--color-canvas);
+  padding: max(12px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+}
+.reply-overlay .markdown, .reply-overlay .reply-grid { height: 100%; margin: 0; }
+.reply-overlay .markdown-table { height: calc(100% - 44px); overflow: auto; overscroll-behavior: contain; }
+.reply-overlay thead { position: sticky; top: 0; }
+.activity-fullscreen .reply-grid { --grid-bg: var(--color-raised); }

@@ -1322,6 +1322,7 @@ pub async fn event_content(s: &Service, id: &str, input: &Input) -> Result<Value
         .event_id
         .is_none_or(|id| !(1..=9_007_199_254_740_991).contains(&id))
         || args.entry_id.is_some()
+        || args.table_index.is_some()
         || args.timeline_snapshot.is_some()
         || !(0..=9_007_199_254_740_991).contains(&args.offset)
         || args.sha256.as_ref().is_some_and(|sha| {

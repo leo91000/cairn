@@ -5,6 +5,7 @@ package build.cairn.app.ui
 import android.content.Context
 import android.content.Intent
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -446,7 +447,7 @@ private fun openMarkdownLink(context: Context, link: String, openArtifact: (Stri
 }
 
 @Composable
-fun Markdown(content: String) {
+fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false) {
     val openArtifact by rememberUpdatedState(LocalArtifactLinks.current)
     val context = LocalContext.current
     val color = MaterialTheme.colorScheme.onSurface.toArgb()
@@ -455,11 +456,22 @@ fun Markdown(content: String) {
     val markwon =
         remember(context, api) {
             Markwon.builder(context)
-                .usePlugin(TablePlugin.create(context))
+                .usePlugin(TablePlugin.create(markdownTableTheme(context)))
                 .usePlugin(StrikethroughPlugin.create())
                 .usePlugin(MarkdownImages(api?.origin, api?.installationId))
                 .usePlugin(
                     object : io.noties.markwon.AbstractMarkwonPlugin() {
+                        override fun configureTheme(
+                            builder: io.noties.markwon.core.MarkwonTheme.Builder
+                        ) {
+                            builder
+                                .bulletWidth((4 * context.resources.displayMetrics.density).toInt())
+                                .headingBreakHeight(0)
+                                .headingTextSizeMultipliers(
+                                    floatArrayOf(1.4f, 1.2f, 1.075f, 1f, 1f, 1f)
+                                )
+                        }
+
                         override fun configureConfiguration(
                             builder: io.noties.markwon.MarkwonConfiguration.Builder
                         ) {
@@ -478,23 +490,34 @@ fun Markdown(content: String) {
         onDispose { initial.finish() }
     }
     val currentContent by rememberUpdatedState(content)
-    val renderer = remember(markwon) { MarkdownBlocks(markwon, DiagramFonts.get(context)) }
+    val visible =
+        remember(content, streaming) { if (streaming) streamingText(content) else content }
+    val currentVisible by rememberUpdatedState(visible)
+    val currentStreaming by rememberUpdatedState(streaming)
+    val syntax = rememberRuleSyntax()
+    val renderer =
+        remember(markwon, reply) { MarkdownBlocks(markwon, DiagramFonts.get(context), reply) }
     // Diagrams showing their code; re-renders while streaming keep the reader's choice.
     val sourceViews = remember { mutableStateMapOf<String, Boolean>() }
     // A row scrolled into view must be measured at its real height at once: an estimated
     // placeholder resizes after rendering and moves the text the reader is looking at.
     var rendered by
-        remember(markwon) { mutableStateOf(content.takeIf { it.length <= MARKDOWN_SYNC_RENDER }) }
-    var blocks by remember(markwon) { mutableStateOf(rendered?.let(renderer::render).orEmpty()) }
-    LaunchedEffect(markwon, rendering) {
+        remember(renderer) { mutableStateOf(visible.takeIf { it.length <= MARKDOWN_SYNC_RENDER }) }
+    var renderedLive by remember(renderer) { mutableStateOf(streaming) }
+    var blocks by
+        remember(renderer) {
+            mutableStateOf(rendered?.let { renderer.render(it, streaming) }.orEmpty())
+        }
+    LaunchedEffect(renderer, rendering) {
         // Keep displaying the last complete render while working. Conflation applies
         // to whole texts, after the stream accumulator has accepted every delta.
-        snapshotFlow { currentContent }
+        snapshotFlow { currentVisible to currentStreaming }
             .conflate()
-            .collect { text ->
-                if (text != rendered) {
-                    blocks = withContext(Dispatchers.Default) { renderer.render(text) }
+            .collect { (text, live) ->
+                if (text != rendered || live != renderedLive) {
+                    blocks = withContext(Dispatchers.Default) { renderer.render(text, live) }
                     rendered = text
+                    renderedLive = live
                 }
                 withFrameNanos {}
                 withFrameNanos {}
@@ -504,7 +527,14 @@ fun Markdown(content: String) {
             }
     }
     val copyText = remember { { currentContent } }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    val growth =
+        if (streaming && reply)
+            Modifier.animateContentSize(androidx.compose.animation.core.tween(150))
+        else Modifier
+    Column(
+        Modifier.fillMaxWidth().then(growth),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
         if (blocks.isEmpty() && content.isNotBlank()) {
             // A zero-height lazy row can be skipped and disposed before its async
             // renderer finishes, making older messages impossible to scroll into.
@@ -527,6 +557,67 @@ fun Markdown(content: String) {
                         onShowSource = { sourceViews[diagram.source] = it },
                         openLink = { openMarkdownLink(context, it, openArtifact) },
                     )
+                } else if (block.sourceLink != null) {
+                    Surface(
+                        onClick = { openMarkdownLink(context, block.sourceLink, openArtifact) },
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(CairnIcons.External, null, Modifier.size(14.dp))
+                            MarkdownBlockView(
+                                markwon,
+                                block,
+                                color,
+                                MaterialTheme.colorScheme.onSurfaceVariant.toArgb(),
+                                copyText,
+                                Modifier.weight(1f, fill = false),
+                            )
+                        }
+                    }
+                } else if (block.codeLanguage != null) {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    block.codeLanguage,
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                                CopyButton("Copier", block.text.toString())
+                            }
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                            )
+                            MarkdownBlockView(
+                                markwon,
+                                remember(block, syntax) { highlightSnippet(block, syntax) },
+                                color,
+                                linkColor,
+                                copyText,
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                streaming,
+                            )
+                        }
+                    }
+                } else if (block.grid != null) {
+                    ReplyTable(block.grid, streaming) {
+                        openMarkdownLink(context, it, openArtifact)
+                    }
                 } else if (block.tableColumns > 0) {
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         val minimum =
@@ -546,11 +637,22 @@ fun Markdown(content: String) {
                                 linkColor,
                                 copyText,
                                 Modifier.width(width),
+                                tableWidth =
+                                    with(androidx.compose.ui.platform.LocalDensity.current) {
+                                        width.roundToPx()
+                                    },
                             )
                         }
                     }
                 } else {
-                    MarkdownBlockView(markwon, block, color, linkColor, copyText)
+                    MarkdownBlockView(
+                        markwon,
+                        block,
+                        color,
+                        linkColor,
+                        copyText,
+                        streaming = streaming,
+                    )
                 }
             }
         }
@@ -565,20 +667,30 @@ private fun MarkdownBlockView(
     linkColor: Int,
     copyText: () -> String,
     modifier: Modifier = Modifier.fillMaxWidth(),
+    streaming: Boolean = false,
+    tableWidth: Int = 0,
 ) {
+    val style =
+        when {
+            block.sourceLink != null -> MaterialTheme.typography.labelLarge
+            block.codeLanguage != null -> MaterialTheme.typography.bodyMedium
+            else -> MaterialTheme.typography.bodyLarge
+        }
     val textSizePx =
         with(androidx.compose.ui.platform.LocalDensity.current) {
-            MaterialTheme.typography.bodyLarge.fontSize.toPx()
+            style.fontSize.toPx()
         }
     val lineHeightPx =
         with(androidx.compose.ui.platform.LocalDensity.current) {
-            MaterialTheme.typography.bodyLarge.lineHeight.toPx()
+            style.lineHeight.toPx()
         }
     val askAbout = LocalSideQuestionAsk.current
     AndroidView(
         factory = { context ->
             MarkdownTextView(context, copyText).apply {
-                typeface = ResourcesCompat.getFont(context, R.font.cairn_body)
+                typeface =
+                    if (block.codeLanguage != null) android.graphics.Typeface.MONOSPACE
+                    else ResourcesCompat.getFont(context, R.font.cairn_body)
             }
         },
         modifier = modifier,
@@ -592,7 +704,7 @@ private fun MarkdownBlockView(
                 it.setLineSpacing(extra, 1f)
             it.setTextColor(color)
             it.setLinkTextColor(linkColor)
-            it.bind(markwon, block)
+            it.bind(markwon, block, streaming, tableWidth)
         },
     )
 }
@@ -638,7 +750,7 @@ fun ExternalButton(label: String, url: String) {
 }
 
 @Composable
-fun CopyButton(label: String, value: String, sensitive: Boolean = false) {
+fun CopyButton(label: String, value: String, sensitive: Boolean = false, html: String? = null) {
     val context = LocalContext.current
     var text by remember(value, label) { mutableStateOf(label) }
     TextButton(
@@ -647,7 +759,9 @@ fun CopyButton(label: String, value: String, sensitive: Boolean = false) {
                 try {
                     val clipboard =
                         context.getSystemService(android.content.ClipboardManager::class.java)
-                    val clip = android.content.ClipData.newPlainText(label, value)
+                    val clip =
+                        if (html == null) android.content.ClipData.newPlainText(label, value)
+                        else android.content.ClipData.newHtmlText(label, value, html)
                     if (sensitive)
                         clip.description.extras =
                             android.os.PersistableBundle().apply {

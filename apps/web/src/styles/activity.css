@@ -617,3 +617,29 @@
 .activity-message.side-question-target {
   background: color-mix(in oklab, var(--color-accent) 10%, transparent);
 }
+
+.chat-composer {
+  background: color-mix(in srgb, var(--color-surface) 86%, transparent);
+  backdrop-filter: blur(16px) saturate(1.2);
+  box-shadow: 0 5px 24px -8px rgb(0 0 0 / 18%), 0 1px 3px rgb(0 0 0 / 5%);
+}
+/* The conversation continues beneath the composer and fades out behind it. */
+.chat-dock {
+  position: relative;
+  z-index: 10;
+  margin-top: calc(-1 * var(--dock-overlap, 0px));
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--color-canvas) 62%);
+}
+.chat-dock > * {
+  pointer-events: auto;
+}
+.chat-message .message-actions {
+  width: fit-content;
+  padding: 1px 3px;
+  border-radius: 18px;
+  color: var(--color-muted);
+}
+.chat-message .message-actions:focus-within, .chat-message .message-actions:hover {
+  background: var(--color-variant);
+}

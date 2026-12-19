@@ -279,25 +279,31 @@ internal fun WorkingIndicator(
                 verticalArrangement = Arrangement.Center,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${step.title}…",
+                    androidx.compose.animation.Crossfade(
+                        step.title,
                         Modifier.weight(1f, fill = false),
-                        style =
-                            MaterialTheme.typography.titleSmall.copy(
-                                brush =
-                                    Brush.linearGradient(
-                                        listOf(
-                                            base.copy(alpha = 0.55f),
-                                            base,
-                                            base.copy(alpha = 0.55f),
-                                        ),
-                                        start = Offset(sweep - 170f, 0f),
-                                        end = Offset(sweep + 170f, 0f),
-                                    )
-                            ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                        animationSpec = tween(160),
+                        label = "working phase",
+                    ) { title ->
+                        Text(
+                            "$title…",
+                            style =
+                                MaterialTheme.typography.titleSmall.copy(
+                                    brush =
+                                        Brush.linearGradient(
+                                            listOf(
+                                                base.copy(alpha = 0.55f),
+                                                base,
+                                                base.copy(alpha = 0.55f),
+                                            ),
+                                            start = Offset(sweep - 170f, 0f),
+                                            end = Offset(sweep + 170f, 0f),
+                                        )
+                                ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (action != null && elapsed.isNotBlank()) {
                         Spacer(Modifier.width(6.dp))
                         Text(

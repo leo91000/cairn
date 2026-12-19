@@ -41,6 +41,25 @@ class MarkdownStreamingTest {
     }
 
     @Test
+    fun `a selection in the growing paragraph stays on the same words`() {
+        var source by mutableStateOf("Une réponse")
+        compose.setContent {
+            CairnTheme("dark") { Markdown(source, streaming = true) }
+        }
+        compose.waitUntil(20000) { views().size == 1 }
+        val view = views().single()
+        compose.runOnIdle {
+            android.text.Selection.setSelection(view.text as android.text.Spannable, 4, 11)
+            source += " en **direct**."
+        }
+        compose.waitUntil(20000) { view.text.toString() == "Une réponse en direct." }
+        compose.runOnIdle {
+            assertEquals(4, view.selectionStart)
+            assertEquals(11, view.selectionEnd)
+        }
+    }
+
+    @Test
     fun `saved offset is restored after asynchronous initial measurement`() {
         var restored by mutableStateOf(false)
         var savedList: androidx.compose.foundation.lazy.LazyListState? = null

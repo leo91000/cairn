@@ -3,6 +3,10 @@ import type { ConversationId } from './ConversationId'
 import type { TimelineEntry } from './TimelineEntry'
 
 export interface ReadChatContentInput {
+/**
+ * Export the zero-based Markdown table in an assistant timeline card as CSV.
+ */
+  tableIndex?: number
   chatId: ConversationId
   eventId?: number | null
   /**
@@ -15,4 +19,5 @@ export interface ReadChatContentInput {
   timelineSnapshot?: TimelineEntry | null
   offset: number
   sha256: string | null
+
 }

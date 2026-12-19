@@ -1,5 +1,92 @@
 # Android 0.6.0 / web parity
 
+## Réponses en direct
+
+Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
+gardent leur largeur quand une ligne arrive. Le texte ajouté à un paragraphe
+apparaît en fondu, sans rejouer l’animation du texte déjà lu, y compris quand un
+lien ou une emphase se ferme autour de mots déjà affichés. Le web respecte
+la préférence de réduction des animations et Android le réglage des animations
+système. L’historique chargé s’affiche directement.
+
+Les tableaux des réponses gardent leurs en-têtes et leur première colonne
+pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
+Une première colonne qui occuperait 60 % ou plus de la largeur visible défile
+avec les autres, sur les deux plateformes. Quand elle reste fixe, le web la
+détache d’une ombre et Android d’un dégradé qui commence après elle.
+Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
+complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
+Les lignes suivantes apparaissent une fois terminées, jamais à moitié remplies.
+Cette retenue concerne les tableaux de premier niveau qui commencent par `|`, la
+forme produite par les agents ; un tableau cité ou sans barre initiale s’affiche
+tel qu’il arrive, comme avant. Un marqueur de bloc seul en fin de flux (`-`, `#`,
+`=`, `>`, ou un numéro avant son point) attend la suite de sa ligne, et un texte
+entre crochets n’apparaît qu’une fois qu’on sait s’il s’agit d’un lien, y compris
+dans du gras ou une liste imbriquée. Les emphases ouvertes (`*`, `_`, `**`, `__`,
+`***`, `~~`) sont fermées provisoirement, dans l’ordre inverse de leur ouverture,
+y compris autour de code inline ; un caractère échappé laisse la ligne telle
+quelle. Un mot qui commence par `_` ou `*` en fin de flux (`_config.yml`) passe
+donc en italique jusqu’à la fin de sa ligne. Une image attend son adresse
+complète, une case à cocher vide son texte, et une clôture de bloc de code
+coupée entre deux fragments n’ajoute pas de ligne au code. Comme en Markdown, une emphase
+ou un lien s’ouvre aussi après une ponctuation Unicode, un emoji ou du texte
+chinois, japonais ou coréen, et une adresse nue reste un lien automatique. Après
+une autre ponctuation ASCII, seule une paire (`**GET**/**POST**`) devant une lettre
+ou un chiffre s’ouvre, jamais après une parenthèse ou un crochet fermant : un
+calcul, un chemin ou une expression régulière (`(a+b)**2`, `src/*.ts`, `a.*b`)
+reste littéral pendant l’écriture.
+Un filet espacé (`* * *`) et une définition de lien (`[1]:`) attendent leur suite,
+et une image attend sa fin même si son texte contient un lien. Seule la dernière
+ligne est provisoire : une emphase ou un lien qui continue après un simple retour
+à la ligne, un libellé de lien qui contient lui-même des crochets et un `~` seul,
+souvent lu « environ », s’affichent tels qu’ils arrivent jusqu’à leur fermeture.
+Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
+ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
+La largeur de départ tient compte des titres et de la première ligne, comme après
+rechargement. Sur un écran étroit, une limite de colonne tombe sur le bord droit.
+On peut surligner une ligne (au survol aussi sur le web), sélectionner le texte
+des cellules et demander à côté, agrandir le tableau en portrait ou en paysage et
+copier les données courantes. La copie fournit du CSV en texte et un tableau HTML,
+que les tableurs collent en cellules. Dans le tableau agrandi, les liens suivent
+le même traitement que dans la réponse. Le MCP public et `cairn_installation`
+acceptent le même index de tableau dans `read_chat_content` avec le droit de lecture.
+La copie protège les champs qui pourraient être lus comme des formules ; les
+nombres signés et le tiret seul restent des valeurs.
+
+Le bouton de navigation ouvre les questions déjà chargées, de la plus récente
+à la plus ancienne, et permet de charger la suite. Les agents accèdent aux
+mêmes messages avec les cartes `userMessage` de `read_chat_timeline`.
+Après une remontée dans le fil, la flèche indique le nombre de nouvelles
+lignes non vides des réponses, indépendamment des retours visuels à la ligne.
+Le flux de révisions du même outil donne le texte et la position des ajouts.
+
+Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
+inachevés en fin de réponse. À la fin du flux il relit le texte original.
+Sur le web, la conversation défile sous la zone de saisie translucide, floutée
+et estompée vers le bas. Android garde la zone de saisie sous la liste, avec une
+ombre d’élévation : le contenu ne passe pas dessous et il n’y a pas de flou. Les actions de message restent
+accessibles au toucher. Le changement d’étape se fait en fondu.
+
+Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
+apparaît en pastille, une fois le paragraphe suivi d’autre contenu ou la réponse
+terminée : pendant l’écriture, le dernier paragraphe reste un lien simple. Les liens intégrés aux phrases et les fichiers Cairn
+gardent leur présentation. En remontant dans le fil, un point sur la flèche de
+retour signale que la réponse continue.
+
+Les blocs de code délimités au premier niveau portent le nom du langage et
+permettent de copier le code affiché sans les délimiteurs. Le web utilise
+highlight.js et Android applique une coloration légère au texte monospace
+sélectionnable avec le lexeur natif de l’éditeur de règles, adapté aux
+commentaires et chaînes du langage indiqué (`#` en Python ou shell, `--` en SQL).
+Le fondu d’arrivée part de la couleur propre du texte (lien, citation, code).
+Les diagrammes et les aperçus de données structurées conservent leurs
+commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
+Le texte placé autour des blocs `cairn-ui` utilise ce même lecteur ; seule sa
+dernière partie est traitée comme en cours d’écriture.
+Les agents autorisés retrouvent le Markdown de la réponse avec
+`read_chat_timeline` et, en cas de troncature, `read_chat_content` dans
+le MCP public et dans `cairn_installation`. Les droits restent inchangés.
+
 ## Attente compacte
 
 Sur le web et Android, les attentes groupées indiquent le nombre de résultats reçus,

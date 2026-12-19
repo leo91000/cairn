@@ -10,6 +10,10 @@ import org.junit.runner.RunWith
 class MarkdownTablesDeviceTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test
+    fun growingTableKeepsItsMeasuredRows() =
+        MarkdownTableCases(compose).growingTableKeepsItsMeasuredRows()
+
     @Test fun quotedColumns() = MarkdownTableCases(compose).readableColumns("quote")
 
     @Test fun listedColumns() = MarkdownTableCases(compose).readableColumns("list")

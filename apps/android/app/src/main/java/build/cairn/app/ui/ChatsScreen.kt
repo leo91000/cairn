@@ -494,6 +494,33 @@ internal fun ChatPage(
             ?.let {
                 (it.content as? build.cairn.contracts.TimelineContent.B)?.state == "running"
             } == true
+    // Count only additions at the live end. Older history can arrive during a pause.
+    val baseline =
+        remember(id, follow, live.epoch) { if (follow) null else live.entries.lastOrNull() }
+    val unseenLines =
+        remember(live.entries, baseline) {
+            if (baseline == null) 0
+            else
+                live.entries
+                    .asReversed()
+                    .takeWhile { it.position >= baseline.position }
+                    .sumOf { card ->
+                        val text =
+                            (card.content as? build.cairn.contracts.TimelineContent.B)
+                                ?.takeUnless { it.echo == true }
+                                ?.text
+                                .orEmpty()
+                        val before =
+                            if (card.id == baseline.id)
+                                (baseline.content as? build.cairn.contracts.TimelineContent.B)
+                                    ?.text
+                                    .orEmpty()
+                            else ""
+                        (text.lineSequence().count { it.isNotBlank() } -
+                                before.lineSequence().count { it.isNotBlank() })
+                            .coerceAtLeast(0)
+                    }
+        }
     val wantsWorkingIndicator =
         chat?.exclusiveSuspended != true &&
             working != null &&
@@ -2066,7 +2093,30 @@ internal fun ChatPage(
                                             it != "En direct" && !(handedOff && live.catchingUp)
                                         },
                                 )
-                                HistoryBottomButton(listState, follow, "Derniers messages") {
+                                PromptNavigator(
+                                    timeline,
+                                    live.hasOlder,
+                                    live.loadingOlder,
+                                    loadOlder,
+                                ) { key ->
+                                    followGesture.syncFollow(false)
+                                    follow = false
+                                    sideScope.launch {
+                                        withFrameNanos {}
+                                        val index = timeline.indexOfFirst { it.key == key }
+                                        if (index >= 0)
+                                            listState.animateScrollToItem(
+                                                index + if (id == null) 1 else 0
+                                            )
+                                    }
+                                }
+                                HistoryBottomButton(
+                                    listState,
+                                    follow,
+                                    "Derniers messages",
+                                    streaming,
+                                    unseenLines,
+                                ) {
                                     follow = true
                                 }
                             }
@@ -2144,12 +2194,13 @@ internal fun ChatPage(
                                         detectHorizontalDragGestures { _, _ -> }
                                     },
                                 shape = RoundedCornerShape(26.dp),
+                                shadowElevation = 6.dp,
                                 border =
                                     androidx.compose.foundation.BorderStroke(
                                         1.dp,
                                         MaterialTheme.colorScheme.outlineVariant,
                                     ),
-                                color = MaterialTheme.colorScheme.surface,
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                             ) {
                                 Column(Modifier.padding(4.dp)) {
                                     // Queued follow-ups open the composer itself, sharing its
@@ -2911,7 +2962,7 @@ internal fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -
         LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
     ) {
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().padding(top = 3.dp),
             horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
         ) {
             if (text.isNotEmpty()) {

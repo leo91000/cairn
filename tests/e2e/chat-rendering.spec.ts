@@ -85,6 +85,166 @@ test('a failed external image becomes a safe link on browsers without URL.parse'
   expect(requests).toBe(1)
 })
 
+test('a fragment fades in using the actual ink colour in dark mode', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' })
+  const colour = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('Début')
+    await window.chatRendering.streamReply('Début de réponse')
+    const paragraph = document.querySelector('.activity-message .markdown p')!
+    // Chromium can resolve currentColor in ::highlight() to black even on a dark canvas.
+    const paint = document.createElement('canvas').getContext('2d')!
+    paint.fillStyle = getComputedStyle(paragraph, '::highlight(cairn-arrival-0-2)').color
+    paint.fillRect(0, 0, 1, 1)
+    return Array.from(paint.getImageData(0, 0, 1, 1).data)
+  })
+  expect(Math.min(...colour.slice(0, 3))).toBeGreaterThan(200)
+  expect(colour[3]).toBeGreaterThan(100)
+  expect(colour[3]).toBeLessThan(200)
+})
+
+test('a quoted fragment fades from its own colour rather than the body ink', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const [quote, fading, ink] = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('Intro\n\n> Début')
+    await window.chatRendering.streamReply('Intro\n\n> Début de citation')
+    const quoted = document.querySelector('.activity-message .markdown blockquote p')!
+    const body = document.querySelector('.activity-message .markdown > p')!
+    const paint = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
+    const rgb = (color: string) => {
+      paint.clearRect(0, 0, 1, 1)
+      paint.fillStyle = color
+      paint.fillRect(0, 0, 1, 1)
+      return Array.from(paint.getImageData(0, 0, 1, 1).data.slice(0, 3))
+    }
+
+    return [
+      rgb(getComputedStyle(quoted).color),
+      rgb(getComputedStyle(quoted, '::highlight(cairn-arrival-0-5)').color),
+      rgb(getComputedStyle(body).color),
+    ]
+  })
+  expect(quote).not.toEqual(ink)
+  fading.forEach((channel, index) => expect(Math.abs(channel - quote[index]!)).toBeLessThanOrEqual(3))
+})
+
+test('a selection in the last line survives streaming a plain code fence', async ({ page }) => {
+  const selected = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Code')
+    await window.chatRendering.streamReply('```text\nfirst line\nlast')
+    const text = document.querySelector('.markdown pre code')!.firstChild!
+    const range = new Range()
+    range.setStart(text, 11)
+    range.setEnd(text, 15)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+    await window.chatRendering.streamReply('```text\nfirst line\nlast line\n```', true)
+    return getSelection()!.toString()
+  })
+  expect(selected).toBe('last')
+})
+
+test('reply sources and code actions keep their targets through a streamed edit', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 })
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.clip = value } },
+    })
+    window.chatRendering.startConversation('Montre-moi le code.')
+  })
+  // The streaming tail stays an inline link: its next words would turn a pill back.
+  await page.evaluate(() => window.chatRendering.streamReply('[Documentation](https://example.test/docs)'))
+  await expect(page.locator('.activity-message .markdown a')).toHaveCount(1)
+  await expect(page.locator('.activity-message .markdown a.reply-source')).toHaveCount(0)
+  const prefix = '[Documentation](https://example.test/docs)\n\nVoir [le guide](https://example.test/guide).\n\n```javascript\nconst a = "<test>"'
+  await page.evaluate(text => window.chatRendering.streamReply(text), prefix)
+  const reply = page.locator('.activity-message .markdown')
+  await expect(reply.locator('a.reply-source')).toHaveCount(1)
+  await expect(reply.getByRole('link', { name: 'Documentation' })).toHaveAttribute('href', 'https://example.test/docs')
+  await expect(reply.getByRole('link', { name: 'le guide' })).toHaveAttribute('href', 'https://example.test/guide')
+  await expect(reply.locator('pre')).toHaveAttribute('data-language', 'javascript')
+  const copy = reply.getByRole('button', { name: 'Copy code' })
+  await copy.click()
+  await expect(page.locator('body')).toHaveAttribute('data-clip', 'const a = "<test>"')
+  await copy.focus()
+  await page.evaluate(text => window.chatRendering.streamReply(text, true), `${prefix}\n  + "!"\n\`\`\`\n\nFin`)
+  await expect(copy).toBeFocused()
+  await copy.click()
+  await expect(page.locator('body')).toHaveAttribute('data-clip', 'const a = "<test>"\n  + "!"')
+  expect(await reply.evaluate(root => root.scrollWidth - root.clientWidth)).toBeLessThanOrEqual(1)
+  await page.evaluate(() => window.chatRendering.streamReply('<pre><code>Raw HTML</code></pre>', true))
+  await expect(copy).toHaveCount(0)
+})
+
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`live reply keeps existing lines and columns stable with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply } = window.chatRendering
+      startConversation('Compare les trajets.')
+      let text = 'Le train'
+      await streamReply(text)
+      await document.fonts.ready
+      const root = document.querySelector('.activity-message .markdown')!
+      const paragraph = root.querySelector('p')!
+      const first = paragraph.firstChild!
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+      await frame()
+      const top = paragraph.getBoundingClientRect().top
+      let stable = true
+      for (const fragment of [' reste', ' le', ' plus', ' rapide.']) {
+        text += fragment
+        await streamReply(text)
+        await frame()
+        stable &&= first.isConnected && paragraph.getBoundingClientRect().top === top && paragraph.textContent === text
+      }
+
+      text += '\n\n| Trajet | Durée |\n| --- | --- |\n| Train | 2 h |\n'
+      await streamReply(text)
+      const table = root.querySelector('table')!
+      const animated = root.getAnimations({ subtree: true }).length > 0
+      const header = table.querySelector('th')!
+      const width = header.getBoundingClientRect().width
+      for (const part of ['| Bus | 3 h', ' avec une correspondance à la gare routière |\n', '\n## Bilan']) {
+        text += part
+        await streamReply(text)
+        await frame()
+        stable &&= header.isConnected && header.getBoundingClientRect().width === width && first.isConnected
+      }
+
+      await streamReply(text, true)
+      return { stable, animated, completed: header.isConnected && !root.hasAttribute('data-streaming') }
+    })
+    expect(result).toEqual({ stable: true, animated: reducedMotion === 'no-preference', completed: true })
+  })
+}
+
+test('streaming keeps selection within a growing paragraph and the scroll offset within a growing table', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 })
+  const result = await page.evaluate(async () => {
+    const { markdown } = window.chatRendering
+    await markdown('Une réponse')
+    const paragraph = document.querySelector('.markdown p')!
+    const range = document.createRange()
+    range.selectNodeContents(paragraph.firstChild!)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+    await markdown('Une réponse en **dir')
+    await markdown('Une réponse en **direct**.')
+    const selected = getSelection()!.toString()
+
+    const table = '| A | B | C | D |\n| --- | --- | --- | --- |\n| a | b | c | d |'
+    await markdown(table)
+    const scroller = document.querySelector('.markdown-table')!
+    scroller.scrollLeft = 32
+    await markdown(`${table}\n| e | f | g | h |`)
+    return { selected, offset: document.querySelector('.markdown-table')!.scrollLeft }
+  })
+  expect(result).toEqual({ selected: 'Une réponse', offset: 32 })
+})
+
 test('streaming retains unchanged paragraphs, code, table position and text selection', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 })
   const prefix = '# Heading\n\nA **stable paragraph** with a [link](https://example.test/docs).\n\n```typescript\nconst value = 1\n```\n\n| A | B | C | D |\n| --- | --- | --- | --- |\n| one | two | three | four |\n\n'
@@ -1153,6 +1313,159 @@ test('graph links and loops meet every supported shape outline in all directions
       }
     }
   }
+})
+test('a live wide table pins both axes, retains a selection and exports the latest rows', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 740 })
+  const source = `| Train | Departure | Arrival | Via | Seats | Price |\n|---|---|---|---|---|---|\n${Array.from({ length: 28 }, (_, i) => `| T${i} | 10:00 | 12:00 | Paris | 36 | 21 € |`).join('\n')}`
+  await page.evaluate(async (source) => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        write: async ([item]: ClipboardItem[]) => {
+          document.body.dataset.clip = await (await item!.getType('text/plain')).text()
+          document.body.dataset.html = await (await item!.getType('text/html')).text()
+        },
+      },
+    })
+    window.chatRendering.startConversation('Trains')
+    await window.chatRendering.streamReply(source)
+  }, source)
+  const grid = page.locator('.reply-grid').first()
+  const pane = grid.locator('.markdown-table')
+  // The first view ends on a column boundary, never on a sliver of the next column.
+  const edges = await pane.evaluate((el) => {
+    const right = el.getBoundingClientRect().right
+    return [...el.querySelectorAll('thead th')].map(cell => Math.abs(cell.getBoundingClientRect().right - right))
+  })
+  expect(Math.min(...edges)).toBeLessThan(1.5)
+  await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 320)
+  await pane.evaluate(el => el.scrollLeft = el.scrollWidth)
+  await expect(grid).toHaveClass(/more-left/)
+  await expect(grid).toHaveClass(/pin-first/)
+  const corner = grid.locator('th').first()
+  await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().top))).toBeLessThan(3)
+  await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().left))).toBeLessThan(25)
+  await grid.getByText('T10', { exact: true }).click()
+  await expect(grid.locator('tr.row-picked')).toContainText('T10')
+  await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 0)
+  await grid.getByRole('button', { name: 'Expand table' }).click()
+  const modal = page.getByRole('dialog', { name: 'Expanded table' })
+  await expect(modal).toBeVisible()
+  await modal.locator('.markdown-table').evaluate(el => el.scrollLeft = 120)
+  await modal.locator('tbody td').first().evaluate((el) => {
+    const range = new Range()
+    range.selectNodeContents(el)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+  })
+  await page.evaluate(text => window.chatRendering.streamReply(text), `${source}\n| T28 | 12:00 | 13:30 | Lyon | 12 | =1 |\n`)
+  await expect(modal.locator('tbody tr')).toHaveCount(29)
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe('T0')
+  expect(await modal.locator('.markdown-table').evaluate(el => el.scrollLeft)).toBe(120)
+  await modal.getByRole('button', { name: 'Copy CSV' }).click()
+  await expect.poll(() => page.locator('body').getAttribute('data-clip')).toContain('"T28","12:00","13:30","Lyon","12","\'=1"')
+  expect(await page.locator('body').getAttribute('data-html')).toContain('<td>T28</td><td>12:00</td><td>13:30</td><td>Lyon</td><td>12</td><td>\'=1</td>')
+  await modal.getByRole('button', { name: 'Close table' }).click()
+  await expect(modal).toHaveCount(0)
+  await expect(grid.locator('.row-picked')).toContainText('T10')
+  expect(await pane.evaluate(el => el.scrollLeft)).toBeGreaterThan(0)
+})
+
+test('incomplete markup is provisional, without changing code or the final source', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Question'))
+  const reply = page.locator('.activity-message .markdown')
+  await page.evaluate(() => window.chatRendering.streamReply('See **bold'))
+  await expect(reply.locator('strong')).toHaveText('bold')
+  await page.evaluate(() => window.chatRendering.streamReply('See [the docs](https://exam'))
+  await expect(reply).toHaveText('See the docs')
+  await page.evaluate(() => window.chatRendering.streamReply('```js\nconst ids = [42'))
+  await expect(reply.locator('code')).toHaveText('const ids = [42')
+  for (const prefix of ['> ```js\n> ', '1. ```js\n   ']) {
+    await page.evaluate(text => window.chatRendering.streamReply(text), `${prefix}let a = [123`)
+    await expect(reply.locator('code')).toHaveText('let a = [123')
+  }
+
+  await page.evaluate(() => window.chatRendering.streamReply('See `docs` and [link](https://exam'))
+  await expect(reply).toHaveText('See docs and link')
+  for (const partial of ['Intro\n\n| Trajet | Du', 'Intro\n\n| Trajet | Durée |\n', 'Intro\n\n| Trajet | Durée |\n| --- | -', 'Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1']) {
+    await page.evaluate(text => window.chatRendering.streamReply(text), partial)
+    await expect(reply).toHaveText('Intro')
+  }
+
+  await page.evaluate(() => window.chatRendering.streamReply('Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n| B'))
+  await expect(reply.locator('tbody tr')).toHaveCount(1)
+  await page.evaluate(() => window.chatRendering.streamReply('Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n| B | 2 h |\n'))
+  await expect(reply.locator('tbody tr')).toHaveCount(2)
+
+  await page.evaluate(() => window.chatRendering.streamReply('See **bold', true))
+  await expect(reply).toHaveText('See **bold')
+})
+
+test('a completed link keeps the label the reader already saw at full opacity', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const reply = page.locator('.activity-message .markdown')
+  await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    const animate = Element.prototype.animate
+    Element.prototype.animate = function (this: Element, ...args: Parameters<Element['animate']>) {
+      if (this.matches('a'))
+        document.body.dataset.faded = this.textContent ?? ''
+      return animate.apply(this, args)
+    }
+
+    await window.chatRendering.streamReply('See **[the docs](https://exam')
+  })
+  await expect(reply.locator('strong')).toHaveText('the docs')
+  await page.evaluate(() => window.chatRendering.streamReply('See **[the docs](https://example.com)** and more'))
+  await expect(reply.locator('strong a')).toHaveText('the docs')
+  expect(await page.locator('body').getAttribute('data-faded')).toBeNull()
+})
+
+test('closing emphasis fades only the words that were not on screen yet', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const fading = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('Say the')
+    await window.chatRendering.streamReply('Say *the docs*')
+    const em = document.querySelector('.activity-message .markdown em')!
+    const starts = [...CSS.highlights.values()].flatMap(highlight => [...highlight]).filter(range => range.startContainer.parentElement === em).map(range => range.startOffset)
+    return { starts, animated: em.getAnimations().length }
+  })
+  expect(fading).toEqual({ starts: [3], animated: 0 })
+})
+
+test('a wide first column scrolls away instead of covering the table', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  const label = 'A very long first column label'
+  await page.evaluate(async (label) => {
+    window.chatRendering.startConversation('Wide')
+    await window.chatRendering.streamReply(`| ${label} | B | C | D |\n|---|---|---|---|\n| ${label} | 1 | 2 | 3 |\n`, true)
+  }, label)
+  const grid = page.locator('.reply-grid').first()
+  const pane = grid.locator('.markdown-table')
+  await expect(grid).not.toHaveClass(/pin-first/)
+  await pane.evaluate(el => el.scrollLeft = el.scrollWidth)
+  await expect(grid).toHaveClass(/more-left/)
+  const [cell, edge] = await pane.evaluate(el => [el.querySelector('th')!.getBoundingClientRect().left, el.getBoundingClientRect().left])
+  expect(cell).toBeLessThan(edge! - 40)
+})
+
+test('a link in the expanded table goes through the reply link handler', async ({ page }) => {
+  await page.evaluate(async () => {
+    window.chatRendering.startConversation('Links')
+    await window.chatRendering.streamReply('| Doc | Note |\n|---|---|\n| [Guide](https://example.com/guide) | ok |', true)
+  })
+  const grid = page.locator('.reply-grid').first()
+  await grid.getByRole('link', { name: 'Guide' }).evaluate((link) => {
+    link.addEventListener('click', (event) => {
+      event.preventDefault()
+      document.body.dataset.followed = link.getAttribute('href')!
+    })
+  })
+  await grid.getByRole('button', { name: 'Expand table' }).click()
+  const modal = page.getByRole('dialog', { name: 'Expanded table' })
+  await modal.getByRole('link', { name: 'Guide' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-followed', 'https://example.com/guide')
+  await expect(modal).toBeVisible()
 })
 
 test('interactive replies preserve focused edits while streaming, with local draft and text fallback', async ({ page }) => {

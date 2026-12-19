@@ -8453,6 +8453,15 @@
             "null"
           ]
         },
+        "tableIndex": {
+          "description": "Export the zero-based Markdown table in an assistant timeline card as CSV.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "timelineSnapshot": {
           "anyOf": [
             {

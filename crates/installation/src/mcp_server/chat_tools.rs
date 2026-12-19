@@ -366,6 +366,9 @@ pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
 fn content(db: &Db<'_>, args: &Value) -> Result<Value> {
     let input: cairn_contracts::ReadChatContentInput =
         serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    if input.table_index.is_some() && input.entry_id.is_none() {
+        return Err(Error::bad("Table export requires a reply entryId."));
+    }
     if input.event_id.is_some() || input.entry_id.is_some() || input.timeline_snapshot.is_some() {
         let chat_id = input.chat_id.to_string();
         let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;

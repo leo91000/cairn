@@ -76,9 +76,9 @@ crate::capabilities::operations! {
     "preview_interactive_reply", "read", PreviewInteractiveReplyInput => PreviewInteractiveReplyOutput,
         "Call with {} for the cairn-ui format and limits. Supply a JSON document as source (optional bind references resolve to authorized snapshots) plus optional sample values by component ID to validate, calculate and get Markdown to include in a reply. This preview cannot send messages or perform actions. Never include secrets.";
     "read_chat_timeline", "read", ReadChatTimelineInput => ChatTimelineOutput,
-        "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
+        "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use userMessage cards as question bookmarks and compare updated agentMessage text for new lines. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
     "read_chat_content", "read", ReadChatContentInput => ChatContentOutput,
-        "Read complete sanitized chat metadata/messages/questions, or a single raw event (eventId) or timeline card (entryId or timelineSnapshot), as bounded UTF-8 JSON text chunks. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
+        "Read complete sanitized chat metadata/messages/questions, or a single raw event (eventId) or timeline card (entryId or timelineSnapshot), as bounded UTF-8 JSON text chunks. With entryId of an assistant reply, supply tableIndex (zero-based) for spreadsheet-safe CSV instead. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
 }
 
 impl ChatOperation {
@@ -336,6 +336,7 @@ impl ChatOperation {
             "read_chat_content" => {
                 let input: ReadChatContentInput = decode(input)?;
                 if input.offset < 0
+                    || (input.table_index.is_some() && input.entry_id.is_none())
                     || input.event_id.is_some_and(|id| id < 1)
                     || input
                         .entry_id

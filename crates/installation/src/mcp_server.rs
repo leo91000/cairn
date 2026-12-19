@@ -3,6 +3,7 @@ pub(crate) mod chat_tools;
 pub mod code_mode;
 pub(crate) mod gateway_catalog;
 mod model_result;
+mod table_csv;
 
 use crate::{
     error::{Error, Result, required},
@@ -905,16 +906,18 @@ pub(crate) fn read_chat_event_content(
         {
             return Err(Error::bad("Invalid timeline content reference."));
         }
-        serde_json::to_string(&crate::timeline::snapshot_from_source(
-            db,
-            id,
-            (**snapshot).clone(),
-        )?)?
+        table_csv::card(
+            crate::timeline::snapshot_from_source(db, id, (**snapshot).clone())?,
+            args.table_index,
+        )?
     } else if let Some(entry_id) = &args.entry_id {
-        serde_json::to_string(&required(
-            crate::timeline::entry(db, id, entry_id)?,
-            "Timeline entry not found in this conversation",
-        )?)?
+        table_csv::card(
+            required(
+                crate::timeline::entry(db, id, entry_id)?,
+                "Timeline entry not found in this conversation",
+            )?,
+            args.table_index,
+        )?
     } else if let Some(event_id) = args.event_id {
         let event = db
             .event_batch(id, event_id - 1, 1, RUN_PAGE_BYTES)?
@@ -964,7 +967,12 @@ pub(crate) fn chunk_chat_content(
         event_id: args.event_id,
         entry_id: args.entry_id.clone(),
         encoding: "utf-8".into(),
-        format: "json".into(),
+        format: if args.table_index.is_some() {
+            "csv"
+        } else {
+            "json"
+        }
+        .into(),
         offset: offset as i64,
         total_bytes: data.len() as i64,
         sha256: digest,
