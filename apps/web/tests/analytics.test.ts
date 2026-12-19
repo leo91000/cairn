@@ -139,6 +139,17 @@ describe('analytics', () => {
         email: 'dev@example.test',
       },
     })
+
+    expect(sanitizePostHogEvent({
+      event: '$$client_ingestion_warning',
+      properties: {
+        $$client_ingestion_warning_message: 'posthog-js client rate limited on https://acme-secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000',
+      },
+    })).toBeNull()
+    expect(sanitizePostHogProperties({
+      $$client_ingestion_warning_message: 'https://acme-secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000',
+      coding_agent: 'claude',
+    })).toEqual({ coding_agent: 'claude' })
   })
 
   it('writes a host-only cairn_analytics cookie on single-origin deployments', () => {

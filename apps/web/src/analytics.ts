@@ -289,6 +289,8 @@ const droppedBasePropertyKeys = new Set([
 ])
 
 function shouldDropPostHogProperty(key: string): boolean {
+  if (key.startsWith('$$'))
+    return true
   const normalized = key
     .replace(/^\$session_entry_/, '')
     .replace(/^\$initial_/, '')
@@ -319,10 +321,15 @@ export function sanitizePostHogProperties(properties: Record<string, any>) {
   return sanitized
 }
 
-export function sanitizePostHogEvent<T extends { properties?: Record<string, any>, $set?: Record<string, any>, $set_once?: Record<string, any> }>(
+export function sanitizePostHogEvent<T extends {
+  event?: string
+  properties?: Record<string, any>
+  $set?: Record<string, any>
+  $set_once?: Record<string, any>
+}>(
   event: T | null,
 ): T | null {
-  if (!event)
+  if (!event || event.event?.startsWith('$$'))
     return null
   const sanitized = { ...event }
   if (sanitized.properties && typeof sanitized.properties === 'object')
