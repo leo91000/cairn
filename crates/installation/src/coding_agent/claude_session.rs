@@ -429,27 +429,27 @@ struct CachedCatalog {
 }
 
 impl CachedState {
-    fn default_effort(&self, model_id: &str) -> Option<&str> {
-        self.thinking_by_model
+    fn candidate_efforts<'a>(&'a self, model_id: &str) -> impl Iterator<Item = &'a str> {
+        let by_model = self
+            .thinking_by_model
             .iter()
             .find(|entry| entry.id == model_id && !entry.thinking.effort.is_empty())
-            .map(|entry| entry.thinking.effort.as_str())
-            .or_else(|| {
-                (self.model == model_id && !self.thinking.effort.is_empty())
-                    .then_some(self.thinking.effort.as_str())
-            })
+            .map(|entry| entry.thinking.effort.as_str());
+        let global = (self.model == model_id && !self.thinking.effort.is_empty())
+            .then_some(self.thinking.effort.as_str());
+        by_model.into_iter().chain(global)
     }
 }
 
 impl CachedModel {
-    fn default_effort(&self) -> Option<&str> {
-        if !self.runtime.default_effort.is_empty() {
-            return Some(self.runtime.default_effort.as_str());
-        }
-        self.thinking
+    fn candidate_efforts(&self) -> impl Iterator<Item = &str> {
+        let runtime = (!self.runtime.default_effort.is_empty())
+            .then_some(self.runtime.default_effort.as_str());
+        let badged = self
+            .thinking
             .effort_options
             .iter()
-            .find(|option| {
+            .filter(|option| {
                 matches!(option.badge.message.as_str(), "Default" | "Recommended")
                     || matches!(
                         option.badge.message_key.as_str(),
@@ -457,6 +457,8 @@ impl CachedModel {
                     )
             })
             .map(|option| option.id.as_str())
+            .filter(|effort| !effort.is_empty());
+        runtime.into_iter().chain(badged)
     }
 }
 
@@ -513,7 +515,12 @@ async fn cached_catalog(directory: &Path) -> CachedCatalog {
 fn present(catalog: &mut Catalog, cached: &CachedCatalog) {
     for row in &mut catalog.models {
         let resolved = row.resolved_model.clone().unwrap_or_default();
-        let resolved_id = resolved.strip_suffix("[1m]").unwrap_or(&resolved);
+        let lookup_id = if resolved.is_empty() {
+            row.model.as_str()
+        } else {
+            resolved.as_str()
+        };
+        let resolved_id = lookup_id.strip_suffix("[1m]").unwrap_or(lookup_id);
         let entry = cached
             .models
             .iter()
@@ -523,14 +530,18 @@ fn present(catalog: &mut Catalog, cached: &CachedCatalog) {
                 .iter()
                 .any(|e| e.reasoning_effort == effort)
         };
-        if row.default_reasoning_effort.is_empty()
-            && let Some(effort) = (!resolved_id.is_empty())
-                .then(|| cached.state.default_effort(resolved_id))
-                .flatten()
-                .or_else(|| entry.and_then(CachedModel::default_effort))
-                .filter(|effort| supported(effort))
-        {
-            row.default_reasoning_effort = effort.into();
+        if row.default_reasoning_effort.is_empty() {
+            let state_candidates = (!resolved_id.is_empty())
+                .then(|| cached.state.candidate_efforts(resolved_id))
+                .into_iter()
+                .flatten();
+            let model_candidates = entry.into_iter().flat_map(CachedModel::candidate_efforts);
+            if let Some(effort) = state_candidates
+                .chain(model_candidates)
+                .find(|effort| supported(effort))
+            {
+                row.default_reasoning_effort = effort.into();
+            }
         }
         let named_default = row.model == "default"
             && row
@@ -824,5 +835,71 @@ mod tests {
         };
         present(&mut catalog, &cached);
         assert_eq!(catalog.models[0].default_reasoning_effort, "medium");
+    }
+
+    #[test]
+    fn present_falls_through_unsupported_higher_priority_default_efforts() {
+        let file: CachedFile = serde_json::from_value(json!({
+            "fetchedAt": 100,
+            "catalog": {
+                "state": {
+                    "model": "claude-opus-5-5",
+                    "thinking": { "effort": "auto" },
+                    "thinking_by_model": [
+                        { "id": "claude-opus-5-5", "thinking": { "effort": "max" } },
+                        { "id": "claude-sonnet-5-5", "thinking": { "effort": "max" } }
+                    ]
+                },
+                "config": {
+                    "models": [
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "runtime": { "default_effort": "medium" },
+                            "thinking": {
+                                "effort_options": [
+                                    { "id": "high", "badge": { "message": "Recommended" } }
+                                ]
+                            }
+                        },
+                        {
+                            "id": "claude-sonnet-5-5",
+                            "name": "Sonnet 5.5",
+                            "runtime": { "default_effort": "xhigh" },
+                            "thinking": {
+                                "effort_options": [
+                                    { "id": "high", "badge": { "message": "Recommended" } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let cached = file.into_catalog().unwrap();
+        let mut catalog = Catalog {
+            models: vec![
+                // "max" and "auto" are unsupported here, so runtime.default_effort ("medium") wins.
+                model_row("default", "claude-opus-5-5[1m]", &["low", "medium", "high"]),
+                // Both state ("max") and runtime ("xhigh") are unsupported, so the badged option ("high") wins.
+                CatalogModel {
+                    model: "claude-sonnet-5-5".into(),
+                    resolved_model: None,
+                    supported_reasoning_efforts: ["low", "medium", "high"]
+                        .into_iter()
+                        .map(|effort| Effort {
+                            reasoning_effort: effort.into(),
+                            description: String::new(),
+                        })
+                        .collect(),
+                    ..CatalogModel::default()
+                },
+            ],
+            ..Catalog::default()
+        };
+        present(&mut catalog, &cached);
+        assert_eq!(catalog.models[0].default_reasoning_effort, "medium");
+        assert_eq!(catalog.models[1].default_reasoning_effort, "high");
     }
 }

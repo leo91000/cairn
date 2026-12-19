@@ -78,7 +78,8 @@ test('selects live models and supported reasoning for agents and queued chat tur
   await effort('Medium').click()
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect.poll(() => workspace.service.chats.detail(chatId).messages.find(m => m.status === 'queued')).toMatchObject({ model: 'fixture-deep', reasoning: 'medium' })
+  // Choosing the selected model's default effort stores "" and executes at that model's default ("medium").
+  await expect.poll(() => workspace.service.chats.detail(chatId).messages.find(m => m.status === 'queued')).toMatchObject({ model: 'fixture-deep', reasoning: '' })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect(page.getByText('Agent saved', { exact: true })).not.toBeVisible()

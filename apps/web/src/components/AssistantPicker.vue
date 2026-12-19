@@ -145,7 +145,9 @@ const appliedTier = computed(() => speedTier(selected.value, appliedSpeed.value)
 const speedTag = computed(() => appliedSpeed.value === STANDARD_SPEED
   ? ''
   : `${speedLabel(appliedSpeed.value, knownTiers.value)}${appliedTier.value?.limited || !selected.value?.serviceTiers ? ' requested' : ''}`)
-const speedDefault = computed(() => inheritedSpeed.value ? props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default' : 'Default')
+const speedDefault = computed(() => inheritedSpeed.value
+  ? props.variant === 'field' ? 'Installation default' : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default'
+  : 'Default')
 const defaultSpeedValue = computed(() => effectiveSpeed('', inheritedSpeed.value))
 const activeSpeedValue = computed(() => speed.value || defaultSpeedValue.value)
 const unsupportedSpeed = computed(() => activeSpeedValue.value !== STANDARD_SPEED && !tiers.value.some(tier => tier.id === activeSpeedValue.value))
@@ -210,15 +212,34 @@ const models = computed(() => {
   return words ? visible.value.filter(item => `${item.displayName} ${item.model}`.toLowerCase().includes(words)) : visible.value
 })
 const missing = computed(() => !!model.value && !catalog.value.models.some(item => matches(item, model.value)))
-const inheritedLabel = computed(() => !props.inherit && catalog.value.nativeDefaults ? 'Installation default' : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default')
-const inheritedDescription = computed(() => !props.inherit && catalog.value.nativeDefaults ? 'the installation’s setting' : props.defaultSource === 'conversation' ? 'keep this conversation’s setting' : 'the agent’s setting')
-const followDefaultLabel = computed(() => (!props.inherit && catalog.value.nativeDefaults) || (props.inherit && !!inheritedModel.value)
+const inheritedLabel = computed(() => props.variant === 'field'
+  ? 'Installation default'
+  : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default')
+const inheritedDescription = computed(() => props.variant === 'field'
+  ? 'the installation’s setting'
+  : props.defaultSource === 'conversation' ? 'keep this conversation’s setting' : 'the agent’s setting')
+const followDefaultLabel = computed(() => inheritedModel.value
   ? 'Follow installation default'
   : `Follow ${current.value.label} default`)
-const defaultOwner = computed(() => followsReasoningDefault.value ? !props.inherit && catalog.value.nativeDefaults ? 'Installation' : props.defaultSource === 'conversation' ? 'Conversation' : 'Agent' : 'Model')
+const hasInheritedModelBadge = computed(() => {
+  if (!inheriting.value)
+    return false
+  if (props.variant === 'field')
+    return !!inheritedModel.value
+  return props.defaultSource === 'conversation' || !!inheritedModel.value
+})
+const defaultOwner = computed(() => {
+  if (followsReasoningDefault.value && inheritedReasoning.value) {
+    return props.variant === 'field'
+      ? 'Installation'
+      : props.defaultSource === 'conversation' ? 'Conversation' : 'Agent'
+  }
+
+  return 'Model'
+})
 
 function cardBadge(item: CodingAgentModel, isDefaultChoice: boolean) {
-  if (isDefaultChoice && inheriting.value)
+  if (isDefaultChoice && hasInheritedModelBadge.value)
     return inheritedLabel.value
   if (item.isDefault || (provider.value === 'claude' && !!redundantClaudeDefault.value?.resolvedModel && item.resolvedModel === redundantClaudeDefault.value.resolvedModel))
     return provider.value === 'opencode' || provider.value === 'antigravity' ? 'Provider default' : 'Recommended'
@@ -247,11 +268,11 @@ const choices = computed(() => [
           value: '',
           pinValue: '',
           isDefaultChoice: true,
-          label: inheriting.value ? inheritedLabel.value : `${current.value.label} default`,
+          label: hasInheritedModelBadge.value ? inheritedLabel.value : `${current.value.label} default`,
           description: fallback.value
-            ? `${fallback.value} · ${inheriting.value ? inheritedDescription.value : `chosen by ${current.value.label}`}`
-            : inheriting.value ? 'Follow the agent’s model' : 'Follow provider settings',
-          badge: !inheriting.value ? 'Recommended' : '',
+            ? `${fallback.value} · ${hasInheritedModelBadge.value ? inheritedDescription.value : `chosen by ${current.value.label}`}`
+            : hasInheritedModelBadge.value ? `Follow ${inheritedDescription.value}` : 'Follow provider settings',
+          badge: !hasInheritedModelBadge.value ? 'Recommended' : '',
           chosen: !model.value,
           routes: [],
         },

@@ -337,13 +337,69 @@ abstract class ModelPickerCases {
         compose.onNodeWithTag("follow-default-toggle").assertIsOff().performClick()
         compose.runOnIdle { assertEquals("", model) }
         // Switching away and returning to the default model re-enables the toggle by default.
-        compose.onNodeWithText("Rechercher un modèle").performTextInput("rapide")
+        compose.onNode(hasSetTextAction()).performTextInput("rapide")
         compose.onNode(hasText("Modèle rapide") and isSelectable()).performScrollTo().performClick()
         compose.runOnIdle { assertEquals("fast", model) }
-        compose.onNodeWithText("Rechercher un modèle").performTextClearance()
+        compose.onNode(hasSetTextAction()).performTextClearance()
         compose.onNode(hasText("Grand modèle") and isSelectable()).performScrollTo().performClick()
         compose.runOnIdle { assertEquals("", model) }
         compose.onNodeWithTag("follow-default-toggle").assertIsOn()
+    }
+
+    @Test
+    fun agentSettingsLabelsFollowInstallationDefaultsOnlyWhenThatFieldIsInherited() {
+        var model by mutableStateOf("")
+        var reasoning by mutableStateOf("")
+        var nativeDefaults by
+            mutableStateOf(build.cairn.contracts.CodingAgentPreferences("", "low", ""))
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        catalog.copy(nativeDefaults = nativeDefaults),
+                        model,
+                        reasoning,
+                        defaultModel = "",
+                        defaultReasoning = "",
+                        inherit = false,
+                        field = true,
+                    ) { m, r ->
+                        model = m
+                        reasoning = r
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        // Only reasoning is inherited from installation defaults; model still follows Codex
+        // default.
+        compose.onNodeWithText("Recommandé").assertExists()
+        compose.onNodeWithText("Défaut installation").assertDoesNotExist()
+        compose.onNodeWithText("Suivre le défaut de Codex").assertExists()
+        compose.onNodeWithText("· défaut installation").assertExists()
+        compose.runOnIdle { nativeDefaults = nativeDefaults.copy(model = "large") }
+        compose.onNodeWithText("Défaut installation").assertExists()
+        compose.onNodeWithText("Suivre le défaut de l’installation").assertExists()
+    }
+
+    @Test
+    fun unsupportedSavedEffortOnModelWithoutEffortsRemainsRecoverable() {
+        var effort by mutableStateOf("high")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(catalog, "extra-1", effort) { _, r -> effort = r }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose
+            .onNodeWithText(
+                "Ce niveau n’est pas proposé par le modèle. Choisissez un niveau disponible ou le réglage par défaut."
+            )
+            .assertExists()
+        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("", effort) }
     }
 
     @Test

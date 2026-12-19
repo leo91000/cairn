@@ -973,7 +973,15 @@ fn billing(provider: &str) -> &'static str {
 
 /// Reasoning levels from least to most; other variant names follow alphabetically.
 const EFFORTS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 fn efforts(model: &Value) -> Vec<Value> {

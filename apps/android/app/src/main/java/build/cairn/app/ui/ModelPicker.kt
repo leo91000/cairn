@@ -15,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -427,18 +428,18 @@ internal fun ModelPicker(
                 it.displayName.contains(query, true) || it.model.contains(query, true)
             }
             val inheritedBadge =
-                if (!inherit && catalog.nativeDefaults != null) "Défaut installation"
+                if (field) "Défaut installation"
                 else if (conversationDefault) "Défaut conversation" else "Défaut agent"
+            val hasInheritedModelBadge =
+                inheriting &&
+                    if (field) inheritedModel.isNotBlank()
+                    else conversationDefault || inheritedModel.isNotBlank()
             val followDefaultLabel =
-                if (
-                    (!inherit && catalog.nativeDefaults != null) ||
-                        (inherit && inheritedModel.isNotBlank())
-                )
-                    "Suivre le défaut de l’installation"
+                if (inheritedModel.isNotBlank()) "Suivre le défaut de l’installation"
                 else "Suivre le défaut de ${providerLabel(provider)}"
             val reasoningDefaultNote =
-                if (followsReasoningDefault) {
-                    if (!inherit && catalog.nativeDefaults != null) "défaut installation"
+                if (followsReasoningDefault && inheritedReasoning.isNotBlank()) {
+                    if (field) "défaut installation"
                     else if (conversationDefault) "défaut conversation" else "défaut agent"
                 } else "défaut"
             val reasoningFor: @Composable () -> Unit = {
@@ -461,7 +462,9 @@ internal fun ModelPicker(
                             speed,
                             inheritedSpeed,
                             if (inheritedSpeed.isNotBlank()) {
-                                if (conversationDefault) "défaut conversation" else "défaut agent"
+                                if (field) "défaut installation"
+                                else if (conversationDefault) "défaut conversation"
+                                else "défaut agent"
                             } else "défaut",
                             enabled,
                             changeSpeed,
@@ -666,26 +669,26 @@ internal fun ModelPicker(
                     } ?: inheritedModel
                 if (allowsDefaultModel && defaultEntry == null && query.isBlank())
                     ModelCard(
-                        if (inheriting) {
-                            if (!inherit && catalog.nativeDefaults != null)
-                                "Modèle de l’installation"
+                        if (hasInheritedModelBadge) {
+                            if (field) "Modèle de l’installation"
                             else if (conversationDefault) "Modèle de la conversation"
                             else "Modèle de l’agent"
                         } else "Modèle par défaut",
-                        if (inheriting)
-                            fallback
-                                .ifBlank { null }
-                                ?.let {
-                                    "$it · ${if (conversationDefault) "réglage de la conversation" else "réglage de l’agent"}"
-                                } ?: "Suivre le réglage de l’agent"
-                        else
+                        if (hasInheritedModelBadge) {
+                            val source =
+                                if (field) "réglage de l’installation"
+                                else if (conversationDefault) "réglage de la conversation"
+                                else "réglage de l’agent"
+                            fallback.ifBlank { null }?.let { "$it · $source" }
+                                ?: "Suivre le $source"
+                        } else
                             fallback
                                 .ifBlank { null }
                                 ?.let { "$it · choisi par ${providerLabel(provider)}" }
                                 ?: "Suivre le réglage par défaut de ${providerLabel(provider)}",
                         model.isBlank(),
                         enabled,
-                        badge = if (!inheriting) "Recommandé" else "",
+                        badge = if (!hasInheritedModelBadge) "Recommandé" else "",
                         reasoning = reasoningFor,
                     ) {
                         onReasoningIntent(ResumeReasoningIntent.Untouched)
@@ -713,7 +716,7 @@ internal fun ModelPicker(
                         else item.displayName.ifBlank { item.model }
                     val cardBadge =
                         when {
-                            isDefaultChoice && inheriting -> inheritedBadge
+                            isDefaultChoice && hasInheritedModelBadge -> inheritedBadge
                             item.isDefault ||
                                 (provider == "claude" &&
                                     !redundantClaudeDefault?.resolvedModel.isNullOrBlank() &&
@@ -740,7 +743,17 @@ internal fun ModelPicker(
                                     allowsDefaultModel
                             ) {
                                 Row(
-                                    Modifier.fillMaxWidth(),
+                                    Modifier.fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = model.isBlank(),
+                                            enabled = enabled,
+                                            role = Role.Switch,
+                                        ) { follow ->
+                                            onReasoningIntent(ResumeReasoningIntent.Untouched)
+                                            change(if (follow) "" else defaultPinModel, reasoning)
+                                        }
+                                        .testTag("follow-default-toggle"),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
@@ -752,12 +765,8 @@ internal fun ModelPicker(
                                     )
                                     Switch(
                                         checked = model.isBlank(),
-                                        onCheckedChange = { follow ->
-                                            onReasoningIntent(ResumeReasoningIntent.Untouched)
-                                            change(if (follow) "" else defaultPinModel, reasoning)
-                                        },
+                                        onCheckedChange = null,
                                         enabled = enabled,
-                                        modifier = Modifier.testTag("follow-default-toggle"),
                                     )
                                 }
                                 HorizontalDivider(Modifier.padding(vertical = 2.dp))
@@ -1429,11 +1438,6 @@ internal fun ReasoningControl(
             "Catalogue indisponible pour ce modèle. Le réglage enregistré est conservé.",
             style = MaterialTheme.typography.bodySmall,
         )
-    else if (efforts.isEmpty())
-        Text(
-            "Ce modèle ne propose pas de réglage du raisonnement.",
-            style = MaterialTheme.typography.bodySmall,
-        )
     else if (unsupported) {
         Text(
             "Ce niveau n’est pas proposé par le modèle. Choisissez un niveau disponible ou le réglage par défaut.",
@@ -1452,7 +1456,11 @@ internal fun ReasoningControl(
             )
             change("")
         }
-    }
+    } else if (efforts.isEmpty())
+        Text(
+            "Ce modèle ne propose pas de réglage du raisonnement.",
+            style = MaterialTheme.typography.bodySmall,
+        )
 }
 
 // Lucide "gauge" (ISC), the web app's speed icon.
