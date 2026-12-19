@@ -1880,7 +1880,7 @@ mod tests {
                 ));
             }
             let mut denied = Recovery::default();
-            denied.record(Some(("denied", &failed_receipt())));
+            denied.record(Some(("denied", &failed_receipt())), full.quota_bytes);
             let at_limit = Allowance {
                 bytes: 4_194_304,
                 max: 4_194_304,
@@ -1900,7 +1900,7 @@ mod tests {
                 .unwrap();
             drop(file);
             let mut recovery = Recovery::default();
-            recovery.record(Some(("build", &failed_receipt())));
+            recovery.record(Some(("build", &failed_receipt())), full.quota_bytes);
             let granted = Allowance {
                 bytes: 8_388_608,
                 max: 8_388_608,

@@ -506,63 +506,216 @@ impl Controller {
             }
             return Err(Error::unavailable(message));
         }
+        self.environment_events(id, text(plan, "runId"), control, (channel, events), stop)
+            .await
+    }
+
+    async fn environment_events(
+        &self,
+        id: &str,
+        run: &str,
+        control: crate::background_jobs::controller::Control,
+        (channel, mut events): (
+            crate::background_jobs::channel::Channel,
+            tokio::sync::mpsc::Receiver<EnvironmentEvent>,
+        ),
+        stop: CancellationToken,
+    ) -> Result<()> {
         let mut command_output = super::disk_recovery::CommandOutput::default();
-        loop {
-            let event = tokio::select! { () = stop.cancelled() => return Ok(()), event = events.recv() => event };
-            match event {
-                Some(EnvironmentEvent::TurnStarted { turn_id }) => {
-                    command_output = super::disk_recovery::CommandOutput::default();
-                    self.turn_started(id, &control, &turn_id).await?;
+        let mut commands = tokio::task::JoinSet::new();
+        let mut jobs = tokio::task::JoinSet::new();
+        let schedule = |checks: &mut tokio::task::JoinSet<bool>| {
+            let (controller, run) = (self.clone(), run.to_owned());
+            self.spawn_command_check(id, checks, async move {
+                controller.check_command_capacity(&run).await
+            });
+        };
+        let mut confirmed = false;
+        let result = async {
+            loop {
+                // Keep the ordered reader responsive. A burst of failed jobs must
+                // not consume the supervisor's two-second terminal drain budget.
+                if commands.is_empty() && std::mem::take(&mut command_output.check_capacity) {
+                    schedule(&mut commands);
                 }
-                Some(EnvironmentEvent::Output { stderr, data, .. }) => {
-                    let bytes = STANDARD.decode(data).map_err(Error::internal)?;
-                    self.workload_output(id, stderr, &bytes, &mut command_output)
-                        .await?;
-                }
-                Some(EnvironmentEvent::TurnFinished {
-                    turn_id,
-                    code,
-                    provider_never_started,
-                }) => {
-                    if provider_never_started {
-                        self.record_native_no_start(id, &turn_id).await?;
+                let event = tokio::select! {
+                    () = stop.cancelled() => return Ok(()),
+                    Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                        result.map_err(Error::internal)?;
+                        continue;
                     }
-                    self.turn_finished(id, &control, &turn_id, code).await?;
-                }
-                Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
-                    return Err(self.process_failure(id, &control, uid).await);
-                }
-                Some(EnvironmentEvent::TurnFailed { message, .. }) => {
-                    return Err(Error::coded(
-                        502,
-                        crate::background_jobs::protocol::CONTROL_INTERRUPTED,
-                        message,
-                    ));
-                }
-                Some(EnvironmentEvent::JobChanged {
-                    outcome: crate::background_jobs::Outcome::Unknown { message },
-                    ..
-                }) => {
-                    return Err(Error::coded(
-                        502,
-                        crate::background_jobs::protocol::CONTROL_INTERRUPTED,
-                        message,
-                    ));
-                }
-                Some(EnvironmentEvent::JobChanged { job_id, outcome }) => {
-                    if let Some(receipt) = super::disk_recovery::failed_job(&outcome) {
-                        tracing::info!(attempt = id, job_id, exit_code = ?receipt.exit_code,
-                            "Native managed job ended with a disk-space or disk-quota error");
-                        self.observe_disk_failure(id, Some((&job_id, receipt)))
-                            .await;
+                    Some(result) = commands.join_next(), if !commands.is_empty() => {
+                        confirmed |= result.map_err(Error::internal)?;
+                        continue;
                     }
+                    event = events.recv() => event,
+                };
+                match event {
+                    Some(EnvironmentEvent::TurnStarted { turn_id }) => {
+                        command_output = super::disk_recovery::CommandOutput::default();
+                        self.turn_started(id, &control, &turn_id).await?;
+                    }
+                    Some(EnvironmentEvent::Output { stderr, data, .. }) => {
+                        let bytes = STANDARD.decode(data).map_err(Error::internal)?;
+                        self.workload_output(id, stderr, &bytes, &mut command_output)
+                            .await?;
+                    }
+                    Some(EnvironmentEvent::TurnFinished {
+                        turn_id,
+                        code,
+                        provider_never_started,
+                    }) => {
+                        if provider_never_started {
+                            self.record_native_no_start(id, &turn_id).await?;
+                        }
+                        // Finish the foreground readback before sealing the log.
+                        // The worker needs the attempt-scoped hint to keep growth
+                        // eligible even when the provider immediately ends its turn.
+                        if std::mem::take(&mut command_output.check_capacity) {
+                            schedule(&mut commands);
+                        }
+                        control
+                            .before_native_stop(self.finish_command_checks(
+                                id,
+                                &mut commands,
+                                confirmed,
+                            ))
+                            .await?;
+                        confirmed = false;
+                        self.turn_finished(id, &control, &turn_id, code).await?;
+                    }
+                    Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
+                        return Err(self.process_failure(id, &control, uid).await);
+                    }
+                    Some(EnvironmentEvent::TurnFailed { message, .. }) => {
+                        return Err(Error::coded(
+                            502,
+                            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+                            message,
+                        ));
+                    }
+                    Some(EnvironmentEvent::JobChanged {
+                        outcome: crate::background_jobs::Outcome::Unknown { message },
+                        ..
+                    }) => {
+                        return Err(Error::coded(
+                            502,
+                            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+                            message,
+                        ));
+                    }
+                    Some(EnvironmentEvent::JobChanged { job_id, outcome }) => {
+                        if super::disk_recovery::failed_job(&outcome).is_some() {
+                            let (controller, attempt) = (self.clone(), id.to_owned());
+                            jobs.spawn(async move {
+                                controller
+                                    .check_failed_job_capacity(&attempt, &job_id, &outcome)
+                                    .await;
+                            });
+                        }
+                    }
+                    Some(_) => {}
+                    // After Close the helper can drop its socket before systemd-run
+                    // exits. Let the supervisor observe the process and disk result.
+                    None => return channel.finish_native(),
                 }
-                Some(_) => {}
-                // After Close the helper can drop its socket before systemd-run
-                // exits. Let the supervisor observe the process and disk result.
-                None => return channel.finish_native(),
             }
         }
+        .await;
+
+        // A disconnected guest can no longer return these receipts. Give
+        // accepted probes their retry window, preserving the original error.
+        if command_output.check_capacity {
+            schedule(&mut commands);
+        }
+        Self::drain_capacity_checks(id, &mut jobs, &mut commands).await;
+        result
+    }
+
+    fn spawn_command_check(
+        &self,
+        id: &str,
+        commands: &mut tokio::task::JoinSet<bool>,
+        check: impl Future<Output = Option<super::disk_recovery::Observation>> + Send + 'static,
+    ) {
+        let (capacity, attempt) = (self.capacity.clone(), id.to_owned());
+        commands.spawn(async move {
+            // Stop can cancel the reader's wait between two samples. Commit
+            // each observation in its own task before publishing the result.
+            let Some(sample) = check.await else {
+                return false;
+            };
+            capacity
+                .lock()
+                .await
+                .record_disk_failure(&attempt, None, sample.quota_bytes);
+            true
+        });
+    }
+
+    async fn drain_capacity_checks(
+        id: &str,
+        jobs: &mut tokio::task::JoinSet<()>,
+        commands: &mut tokio::task::JoinSet<bool>,
+    ) {
+        let drain = async {
+            // Even without TurnFinished, retain a measured failure for the
+            // supervisor's final diagnosis after the process has exited.
+            while let Some(result) = commands.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(attempt = id, %error, "Native foreground capacity probe failed");
+                }
+            }
+            while let Some(result) = jobs.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(attempt = id, %error, "Native job capacity probe failed");
+                }
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(1750), drain)
+            .await
+            .is_err()
+        {
+            tracing::debug!(
+                attempt = id,
+                "Native capacity probes exceeded drain deadline"
+            );
+        }
+    }
+
+    async fn finish_command_checks(
+        &self,
+        id: &str,
+        commands: &mut tokio::task::JoinSet<bool>,
+        mut confirmed: bool,
+    ) -> Result<()> {
+        while let Some(result) = commands.join_next().await {
+            confirmed |= result.map_err(Error::internal)?;
+        }
+        let pending = confirmed
+            && self
+                .capacity
+                .lock()
+                .await
+                .disk_activity(id)
+                .is_some_and(|disk| disk.pending);
+        if pending
+            && let Err(error) = self
+                .append(
+                    id,
+                    false,
+                    crate::run_output::NATIVE_CAPACITY_EXHAUSTED,
+                    LogPurpose::CapacityNotice,
+                )
+                .await
+        {
+            tracing::debug!(
+                attempt = id,
+                status = error.status,
+                "Native capacity observation could not be recorded"
+            );
+        }
+        Ok(())
     }
 
     /// Records a turn start under the log lock. Its offset also starts the
@@ -1596,7 +1749,10 @@ impl Controller {
                 attempt = id,
                 "Native execution reported a disk-space or disk-quota error"
             );
-            self.observe_disk_failure(id, None).await;
+            self.capacity
+                .lock()
+                .await
+                .record_disk_failure(id, None, None);
         }
         self.append(id, stderr, bytes, LogPurpose::Execution).await
     }

@@ -1020,7 +1020,8 @@ mod tests {
         });
         let item = chat_item(&part, true).unwrap();
         assert_eq!(item["exit_code"], 101);
-        assert!(crate::run_output::native_disk_failure_hint(&json!({
+        assert_eq!(item["aggregated_output"], "No space left on device");
+        assert!(!crate::run_output::native_disk_failure_hint(&json!({
             "type": "item.completed",
             "item": item,
         })));

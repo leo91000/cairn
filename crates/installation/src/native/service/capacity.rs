@@ -3,12 +3,31 @@ use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
 use crate::background_jobs::{
-    Outcome, Receipt, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
+    Outcome, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
 };
 use std::os::unix::fs::MetadataExt;
 
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static RECOVERY_NOTICES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn quota_probe<T: Send + 'static>(
+    permits: &'static tokio::sync::Semaphore,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    // Queue briefly behind other attempts. The same deadline covers waiting
+    // for a permit and the kernel read. A stuck read keeps its permit.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let permit = permits.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read()
+        })
+        .await
+        .ok()
+    })
+    .await
+    .ok()?
+}
 
 struct DiskRecoverySample {
     observation: Observation,
@@ -34,14 +53,84 @@ impl Controller {
             .map(|handle| handle.volume.clone())
     }
 
-    pub(super) async fn observe_disk_failure(
+    async fn command_pressure(&self, run: String) -> Option<Observation> {
+        self.disk_recovery_sample(&run, 0, 1)
+            .await
+            .map(|sample| sample.observation)
+    }
+
+    async fn exhausted_with<F: Future<Output = Option<Observation>> + Send>(
+        run: &str,
+        mut measure: impl FnMut(String) -> F + Send,
+    ) -> Option<Observation> {
+        for delay in [0, 50, 150] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let Some(sample) = measure(run.to_owned()).await else {
+                continue;
+            };
+            match sample.pressure {
+                Pressure::ProbeUnavailable | Pressure::Unconfirmed => continue,
+                Pressure::Available {
+                    quota_reached: false,
+                } => return None,
+                Pressure::PoolFull
+                | Pressure::Available {
+                    quota_reached: true,
+                } => return Some(sample),
+            }
+        }
+        tracing::debug!(run, "Native command capacity could not be verified");
+        None
+    }
+
+    pub(super) async fn check_failed_job_capacity(
         &self,
         id: &str,
-        job: Option<(&str, &Receipt)>,
+        job: &str,
+        outcome: &Outcome,
     ) -> Option<Outcome> {
-        let mut capacity = self.capacity.lock().await;
-        capacity.record_disk_failure(id, job);
-        job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
+        self.check_job_with(id, job, outcome, |run| self.command_pressure(run))
+            .await
+    }
+
+    pub(super) async fn check_job_with<F: Future<Output = Option<Observation>> + Send>(
+        &self,
+        id: &str,
+        job: &str,
+        outcome: &Outcome,
+        measure: impl FnMut(String) -> F + Send,
+    ) -> Option<Outcome> {
+        let receipt = super::super::disk_recovery::failed_job(outcome)?;
+        let (run, probe) = {
+            let mut capacity = self.capacity.lock().await;
+            let Some(probe) = capacity.job_probe(id, job) else {
+                return capacity.disk_failure_job(id, job);
+            };
+            probe
+        };
+        // Coalesce JobChanged and JobStatus. The job registry bounds this cache.
+        // Keep the first decision even when it rules out recovery, so later disk
+        // use cannot reclassify an old failure. Never hold the capacity lock over I/O.
+        probe
+            .get_or_init(|| async {
+                if let Some(sample) = Self::exhausted_with(&run, measure).await {
+                    tracing::info!(attempt = id, job_id = job, exit_code = ?receipt.exit_code,
+                    "Native job failed while workspace or pool capacity was exhausted");
+                    self.capacity.lock().await.record_disk_failure(
+                        id,
+                        Some((job, receipt)),
+                        sample.quota_bytes,
+                    );
+                }
+            })
+            .await;
+        self.capacity.lock().await.disk_failure_job(id, job)
+    }
+
+    pub(super) async fn check_command_capacity(&self, run: &str) -> Option<Observation> {
+        Self::exhausted_with(run, |run| self.command_pressure(run)).await
     }
 
     pub(super) async fn verify_resume_quota(
@@ -170,13 +259,9 @@ impl Controller {
         minimum_free_bytes: u64,
         minimum_free_inodes: u64,
     ) -> Option<DiskRecoverySample> {
-        let permit = QUOTA_PROBES.try_acquire().ok()?;
         let (state, run) = (self.state.clone(), run.to_owned());
         let sampled_at = std::time::Instant::now();
-        let sample = tokio::task::spawn_blocking(move || {
-            // Hold the permit in the blocking task. A stuck kernel read must
-            // not enqueue another read each time supervision gets a tick.
-            let _permit = permit;
+        let sample = quota_probe(&QUOTA_PROBES, move || {
             let (free, reserve) = super::super::directory::work_pool_headroom(&state)?;
             let available = free.saturating_sub(reserve);
             if available == 0 || available < minimum_free_bytes {
@@ -198,11 +283,8 @@ impl Controller {
             // Stamp the result on the probing thread, before the async task
             // or HTTP relay has a chance to defer its observation.
             Ok::<_, Error>((pressure, quota, reserve, crate::nodes::boot_ms()))
-        });
-        let sample = tokio::time::timeout(Duration::from_millis(500), sample)
-            .await
-            .ok()?
-            .ok()?;
+        })
+        .await?;
         let (pressure, quota, pool_reserve, observed_boot_ms) =
             sample.unwrap_or((Pressure::Unconfirmed, None, 0, 0));
         Some(DiskRecoverySample {
@@ -1337,4 +1419,16 @@ fn resumable_backing(state: &Path, run: &str, partitioned: bool) -> Result<u64> 
         return super::super::quota::usage(&workload);
     }
     workspace::reclaimable_bytes(&workload)
+}
+
+#[tokio::test]
+async fn a_command_can_wait_for_a_busy_quota_probe_within_the_read_deadline() {
+    static BUSY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = BUSY.acquire().await.unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(permit);
+    };
+    let (observed, ()) = tokio::join!(quota_probe(&BUSY, || Pressure::PoolFull), release);
+    assert!(matches!(observed, Some(Pressure::PoolFull)));
 }
