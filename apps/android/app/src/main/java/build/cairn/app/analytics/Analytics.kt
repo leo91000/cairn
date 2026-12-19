@@ -184,7 +184,16 @@ class PostHogClient(
 
     fun identify(accountId: String, email: String) {
         if (accountId.isBlank()) return
-        synchronized(lock) { pendingIdentity = accountId to email }
+        synchronized(lock) {
+            val previousAccount = identifiedAccountId ?: pendingIdentity?.first
+            if (previousAccount != null && previousAccount != accountId) {
+                identifiedAccountId = null
+                anonymousId = UUID.randomUUID().toString()
+                lastScreen = null
+                queue.clear()
+            }
+            pendingIdentity = accountId to email
+        }
         enqueuePendingIdentityIfReady()
     }
 

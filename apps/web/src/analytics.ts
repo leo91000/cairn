@@ -138,11 +138,13 @@ export function writeStoredAnalyticsPreference(value: boolean) {
   catch { /* Cookie still updates independently. */ }
 
   try {
+    const secure = typeof window !== 'undefined' && window.location?.protocol === 'https:' ? '; Secure' : ''
     if (installationSubdomains) {
+      if (typeof document !== 'undefined')
+        document.cookie = `${encodeURIComponent(preferenceKey)}=; Path=/; SameSite=Lax; Max-Age=0${secure}`
       rememberPreference(preferenceKey, serialized)
     }
     else if (typeof document !== 'undefined') {
-      const secure = typeof window !== 'undefined' && window.location?.protocol === 'https:' ? '; Secure' : ''
       document.cookie = `${encodeURIComponent(preferenceKey)}=${serialized}; Path=/; SameSite=Lax; Max-Age=31536000${secure}`
     }
   }

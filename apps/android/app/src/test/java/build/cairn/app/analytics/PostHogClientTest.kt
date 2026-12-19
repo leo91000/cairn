@@ -225,4 +225,58 @@ class PostHogClientTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun rotatesAnonymousIdWhenIdentifyingDifferentAccountWithoutPriorReset() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
+        server.start()
+        val http = OkHttpClient()
+        val client =
+            PostHogClient(
+                deviceProperties = { emptyMap() },
+                nowIso = { "2026-12-19T19:05:00Z" },
+            )
+        try {
+            client.configure(
+                server.url("/"),
+                PostHogOptions(apiKey = "phc_switch", host = "/api/account/analytics/posthog"),
+                http,
+            )
+            client.identify("acc-1", "one@example.test")
+            client.flushNow()
+            val firstIdentify =
+                Json.parseToJsonElement(server.takeRequest().body.readUtf8())
+                    .jsonObject["batch"]!!
+                    .jsonArray[0]
+                    .jsonObject
+            val firstAnon =
+                firstIdentify["properties"]!!
+                    .jsonObject["\$anon_distinct_id"]!!
+                    .jsonPrimitive
+                    .content
+
+            client.identify("acc-2", "two@example.test")
+            client.flushNow()
+            val secondIdentify =
+                Json.parseToJsonElement(server.takeRequest().body.readUtf8())
+                    .jsonObject["batch"]!!
+                    .jsonArray[0]
+                    .jsonObject
+            val secondAnon =
+                secondIdentify["properties"]!!
+                    .jsonObject["\$anon_distinct_id"]!!
+                    .jsonPrimitive
+                    .content
+
+            assertEquals("acc-2", secondIdentify["distinct_id"]!!.jsonPrimitive.content)
+            assertFalse(firstAnon == secondAnon)
+        } finally {
+            client.close()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
 }

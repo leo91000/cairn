@@ -541,7 +541,10 @@ internal fun ColumnScope.SideQuestionPanel(
                         )
                         Analytics.track(
                             "conversation_side_question_asked",
-                            mapOf("has_selection" to draft.quote.isNotEmpty()),
+                            mapOf(
+                                "coding_agent" to chat.provider,
+                                "has_selection" to draft.quote.isNotEmpty(),
+                            ),
                         )
                         side.submitted(draft, id)
                     }

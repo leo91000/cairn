@@ -218,7 +218,10 @@ internal constructor(
         options: PostHogOptions?,
         http: okhttp3.OkHttpClient,
     ) {
-        if (options?.apiKey?.isNotBlank() != true) return
+        if (options?.apiKey?.isNotBlank() != true) {
+            Analytics.client.close()
+            return
+        }
         Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
         Analytics.configure(origin, options, http)
     }
@@ -456,6 +459,8 @@ internal constructor(
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
+            Analytics.setContext(installationRole = "none", transportRoute = "none")
+            Analytics.reset()
             connection?.clearSession()
             accountConnection?.clearSession()
             withContext(Dispatchers.IO) { ruleDrafts.clear() }

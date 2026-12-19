@@ -280,6 +280,30 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
         .await;
     assert_eq!(captured.proxied.lock().unwrap().len(), before_proxy_count);
 
+    // Claiming an installation initiated with opt-out cookie suppresses both claim_code and installation_claimed.
+    let before_claim_batches = captured.batches.lock().unwrap().len();
+    let opted_out_claim: Value = client
+        .post(format!("{origin}/api/installations/claim-code"))
+        .header("origin", &origin)
+        .header("cookie", format!("{cookie}; cairn_analytics=false"))
+        .header("x-csrf-token", &csrf)
+        .expect_status(StatusCode::CREATED)
+        .await
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!("{origin}/api/relay/claim"))
+        .json(&json!({
+            "code": opted_out_claim["code"],
+            "name": "Opted Out Box",
+            "protocol": cairn_protocol::PROTOCOL_VERSION,
+        }))
+        .expect_status(StatusCode::CREATED)
+        .await;
+    posthog.flush().await;
+    assert_eq!(captured.batches.lock().unwrap().len(), before_claim_batches);
+
     // Logout with opt-out header does not emit account_signed_out.
     let before_batches = captured.batches.lock().unwrap().len();
     client
