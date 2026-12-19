@@ -41,6 +41,21 @@ const westRunnerMirrors = [
   '',
 ].join('\n')
 
+function liveFixturePids(calls, readStat = pid => readFileSync(`/proc/${pid}/stat`, 'utf8')) {
+  return calls.filter(({ pid }) => {
+    try {
+      const stat = readStat(pid)
+      const state = stat[stat.lastIndexOf(') ') + 2]
+
+      // Linux can expose X (dead) while reaping a Z (zombie) between snapshots.
+      return state !== 'Z' && state !== 'X'
+    }
+    catch {
+      return false
+    }
+  }).map(call => call.pid)
+}
+
 async function executeSetup(fault = '', {
   profile = 'native',
   closeOutput = false,
@@ -223,16 +238,9 @@ exec ${realSetsid} "$@"
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let output = ''
-  const liveFixturePids = () => readFileSync(history, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter((call) => {
-    try {
-      return readFileSync(`/proc/${call.pid}/stat`, 'utf8').split(') ')[1][0] !== 'Z'
-    }
-    catch {
-      return false
-    }
-  }).map(call => call.pid)
+  const readCalls = () => readFileSync(history, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
   let liveAtPublicExit
-  child.on('exit', () => liveAtPublicExit = liveFixturePids())
+  child.on('exit', () => liveAtPublicExit = liveFixturePids(readCalls()))
   let signalSent = false
   const interruptAtAdmission = interruptSignal && interruptPhase === 'apt-start'
   const signalTimer = interruptSignal && !interruptAtAdmission
@@ -280,7 +288,7 @@ exec ${realSetsid} "$@"
 
   try {
     const result = await new Promise(resolve => child.on('close', (status, signal) => resolve({ status, signal })))
-    const calls = readFileSync(history, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const calls = readCalls()
     if (realSudo) {
       for (const call of calls.filter(call => ['update', 'install', 'mirror-edit'].includes(call.phase)))
         expect(call.uid).toBe(0)
@@ -292,20 +300,12 @@ exec ${realSetsid} "$@"
       .map(candidate => path.dirname(candidate))
       .filter(candidate => existsSync(candidate))
     expect(controlDirectoriesRemaining).toEqual([])
-    const survivingFixturePids = calls.filter((call) => {
-      try {
-        return readFileSync(`/proc/${call.pid}/stat`, 'utf8').split(') ')[1][0] !== 'Z'
-      }
-      catch {
-        return false
-      }
-    }).map(call => call.pid)
     return {
       ...result,
       output,
       calls,
       harnessKilled,
-      survivingFixturePids,
+      survivingFixturePids: liveFixturePids(calls),
       elapsedMs: Date.now() - started,
       signalSent,
       liveAtPublicExit,
@@ -331,6 +331,14 @@ exec ${realSetsid} "$@"
 }
 
 describe('native CI dependency setup', () => {
+  it('keeps a zombie out of both snapshots as it is reaped', () => {
+    const calls = [{ pid: 1 }, { pid: 2 }]
+    const snapshot = state => liveFixturePids(calls, pid => `${pid} (node) ${pid === 1 ? state : 'S'} 1`)
+
+    expect(snapshot('Z')).toEqual([2])
+    expect(snapshot('X')).toEqual([2])
+  })
+
   const azureRunnerMirrors = westRunnerMirrors.replace(
     'http://us-west-2.ec2.archive.ubuntu.com',
     'https://azure.archive.ubuntu.com',
