@@ -234,6 +234,35 @@ async function main() {
             rawInput: { CommandLine: 'echo done' },
             rawOutput: { output: 'done' },
           })
+          if (text.includes('fixture:acp-trailing-whitespace')) {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '  \n' } })
+          }
+
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:acp-oversized-tool-after-text')) {
+          const payload = 'x'.repeat(12 * 1024 * 1024)
+          for (const toolCallId of ['big-1', 'big-2']) {
+            update({
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              name: 'run_command',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: payload },
+            })
+          }
+
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial before' } })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' oversized tool.' } })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'big-3',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: payload },
+          })
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-interleaved-cancel')) {

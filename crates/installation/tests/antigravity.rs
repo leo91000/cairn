@@ -5427,3 +5427,70 @@ async fn acp_cancel_drain_completes_answer_segments_split_by_a_late_tool() {
     assert_eq!(answers[1]["text"], "Second part");
     assert_ne!(answers[0]["id"], answers[1]["id"]);
 }
+
+#[tokio::test]
+async fn acp_ignores_whitespace_only_trailing_text_after_final_tool_for_receipt() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:acp-text-before-final-tool fixture:acp-trailing-whitespace",
+    );
+
+    let (result, events) = run(&s, input.clone()).await;
+
+    result.unwrap();
+    let answers = completed(&events, "agent_message");
+    assert_eq!(answers[0]["text"], "Waiting for the background job.");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Waiting for the background job."
+    );
+
+    let (result, replayed) = run(&s, input).await;
+    result.unwrap();
+    let replayed_answers = completed(&replayed, "agent_message");
+    assert_eq!(replayed_answers.len(), 1, "{replayed:?}");
+    assert_eq!(replayed_answers[0]["id"], answers[0]["id"]);
+    assert_eq!(
+        replayed_answers[0]["text"],
+        "Waiting for the background job."
+    );
+}
+
+#[tokio::test]
+async fn acp_preserves_buffered_partial_answer_when_new_tool_exceeds_state_budget() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:acp-oversized-tool-after-text",
+    );
+
+    let (result, events) = run(&s, input).await;
+
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_acp_unconfirmed")
+    );
+    let failure = events
+        .iter()
+        .position(|event| event["type"] == "turn.failed")
+        .unwrap();
+    assert_eq!(
+        events[..failure]
+            .iter()
+            .filter(|e| e["type"] == "item.started" && e["item"]["type"] == "command_execution")
+            .count(),
+        2,
+        "{events:?}"
+    );
+    let answers = completed(&events[..failure], "agent_message");
+    assert_eq!(answers.len(), 1, "{events:?}");
+    assert_eq!(answers[0]["text"], "Partial before oversized tool.");
+    assert!(!events.iter().any(|event| event["type"] == "turn.completed"));
+}

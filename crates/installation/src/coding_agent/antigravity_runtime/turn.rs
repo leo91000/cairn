@@ -697,7 +697,7 @@ struct Turn<'a> {
     acp_snapshot_at: Option<Instant>,
     acp_snapshot_bytes: usize,
     acp_completed_bytes: usize,
-    acp_completed_len: usize,
+    acp_prompt_completed_len: usize,
     items: HashMap<i64, (String, String)>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
@@ -899,6 +899,7 @@ impl Turn<'_> {
                     .dispatch(acp_prompt.expect("prepared ACP prompt"))
                     .await?;
                 self.last_answer = None;
+                self.acp_prompt_completed_len = 0;
             }
         }
         self.submitted.insert(id.into());
@@ -1058,7 +1059,8 @@ impl Turn<'_> {
             // terminal publication without forwarding every intermediate copy.
             let bytes = serde_json::to_vec(&item)?.len() + 64;
             let previews = self.acp_snapshot_bytes + bytes;
-            let remaining = ANSWER_LIMIT.saturating_sub(self.acp_completed_len + content_len);
+            let remaining =
+                ANSWER_LIMIT.saturating_sub(self.acp_prompt_completed_len + content_len);
             let final_bound = self.acp_completed_bytes + bytes + 6 * remaining;
             if previews > ACP_SNAPSHOT_BUDGET || previews + final_bound > ACP_ANSWER_LOG_BUDGET {
                 return Ok(());
@@ -1089,7 +1091,7 @@ impl Turn<'_> {
             self.items.remove(&index);
             if acp_answer {
                 self.acp_completed_bytes += serde_json::to_vec(&item)?.len() + 64;
-                self.acp_completed_len += content_len;
+                self.acp_prompt_completed_len += content_len;
                 self.acp_snapshot_at = None;
             }
             emit(
@@ -1805,7 +1807,7 @@ async fn execute(
             acp_snapshot_at: None,
             acp_snapshot_bytes: 0,
             acp_completed_bytes: 0,
-            acp_completed_len: 0,
+            acp_prompt_completed_len: 0,
             receipt: std::mem::take(&mut receipt),
             receipt_path: receipt_path.clone(),
             unconfirmed: VecDeque::new(),

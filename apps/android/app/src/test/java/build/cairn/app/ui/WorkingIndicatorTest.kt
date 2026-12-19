@@ -15,7 +15,9 @@ import build.cairn.app.data.ChatEvent
 import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -203,18 +205,12 @@ class WorkingIndicatorTest {
                     ),
             )
 
-        org.junit.Assert.assertTrue(isStreamingReply(listOf(runningReply), active = true))
-        org.junit.Assert.assertTrue(
-            isStreamingReply(listOf(runningReply, artifacts), active = true)
-        )
-        org.junit.Assert.assertFalse(
-            isStreamingReply(listOf(runningReply, activityGroup), active = true)
-        )
-        org.junit.Assert.assertFalse(
-            isStreamingReply(listOf(runningReply), active = true, hasSending = true)
-        )
-        org.junit.Assert.assertFalse(isStreamingReply(listOf(runningReply), active = false))
-        org.junit.Assert.assertFalse(isStreamingReply(listOf(doneReply), active = true))
+        assertTrue(isStreamingReply(listOf(runningReply), active = true))
+        assertTrue(isStreamingReply(listOf(runningReply, artifacts), active = true))
+        assertFalse(isStreamingReply(listOf(runningReply, activityGroup), active = true))
+        assertFalse(isStreamingReply(listOf(runningReply), active = true, hasSending = true))
+        assertFalse(isStreamingReply(listOf(runningReply), active = false))
+        assertFalse(isStreamingReply(listOf(doneReply), active = true))
     }
 
     @Test

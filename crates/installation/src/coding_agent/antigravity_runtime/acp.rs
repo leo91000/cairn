@@ -302,8 +302,9 @@ impl Prompt {
     }
 
     fn final_response(&self) -> &str {
-        if !self.answer.is_empty() {
-            &self.answer
+        let trimmed = self.answer.trim_end();
+        if !trimmed.is_empty() {
+            trimmed
         } else {
             &self.last_answer
         }
@@ -867,16 +868,12 @@ impl Session {
                                 "Antigravity returned an invalid tool call ID.",
                             ));
                         }
-                        if prompt.tools.len() >= 16_384 && !prompt.tools.contains_key(id) {
+                        let new_tool = !prompt.tools.contains_key(id);
+                        if prompt.tools.len() >= 16_384 && new_tool {
                             return Err(Error::bad_gateway(
                                 "Antigravity returned too many tool calls.",
                             ));
                         }
-                        let closed_answer = if !prompt.tools.contains_key(id) {
-                            prompt.close_answer()
-                        } else {
-                            None
-                        };
                         let tool = prompt.tools.entry(id.into()).or_insert_with(|| {
                             self.next_step += 1;
                             ToolCall {
@@ -953,6 +950,7 @@ impl Session {
                                 tool.bytes = 0;
                             }
                         }
+                        let closed_answer = new_tool.then(|| prompt.close_answer()).flatten();
                         return Ok(closed_answer
                             .into_iter()
                             .chain(std::iter::once(step))
