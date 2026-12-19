@@ -1318,7 +1318,8 @@ fn tool_step(index: i64, call: &Value, native: bool) -> Value {
             };
         }
         json!({ "message": message })
-    } else if state != "ERROR" {
+    } else if state != "ERROR" || name == "run_command" {
+        // ACP only supplied the shell transcript. Do not copy it into a diagnostic.
         Value::Null
     } else if file_tool {
         // The native failure string explains rejected parameters and I/O errors.
@@ -1442,6 +1443,17 @@ mod tests {
         std::fs::write(&target, bytes).unwrap();
         std::os::unix::fs::symlink(target, path).unwrap();
         assert!(read(size, &caps).await.is_none());
+    }
+
+    #[test]
+    fn failed_shell_output_is_not_an_acp_error_message() {
+        let call = json!({
+            "kind": "execute", "status": "failed", "title": "cat docs; false",
+            "rawOutput": { "output": "Example: EDQUOT" },
+        });
+        let step = tool_step(1, &call, true);
+        assert_eq!(step["tool_info"]["output"], "Example: EDQUOT");
+        assert!(step["tool_info"]["error"].is_null());
     }
 
     #[test]

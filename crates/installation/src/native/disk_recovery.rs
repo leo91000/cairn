@@ -3,7 +3,7 @@
 use crate::{
     background_jobs::protocol::{DISK_RECOVERY_WINDOW_MS, DiskActivity, DiskActivityResult},
     background_jobs::{DiskRecovery, Outcome, Receipt},
-    run_output::NATIVE_DISK_FAILURE_HINT,
+    run_output::{NATIVE_COMMAND_FAILED, NATIVE_DISK_FAILURE_HINT},
 };
 use serde_json::Value;
 use std::{
@@ -15,19 +15,10 @@ use std::{
 const RECOVERY_WAIT: Duration = Duration::from_millis(DISK_RECOVERY_WINDOW_MS as u64);
 
 pub(super) fn failed_job(outcome: &Outcome) -> Option<&Receipt> {
-    let Outcome::Finished {
-        receipt,
-        disk_error,
-        ..
-    } = outcome
-    else {
+    let Outcome::Finished { receipt, .. } = outcome else {
         return None;
     };
-    (receipt.failed()
-        && disk_error.unwrap_or_else(|| {
-            crate::run_output::reports_disk_error(&receipt.log_tail, true, true)
-        }))
-    .then_some(receipt)
+    receipt.failed().then_some(receipt)
 }
 
 pub(crate) fn reports_error(value: &Value) -> bool {
@@ -55,9 +46,9 @@ pub(crate) fn reported_failure(event: &Value) -> bool {
     }
     let item = &event["item"];
     if item["type"] == "command_execution" {
-        return (item["status"] == "failed"
-            || item["exit_code"].as_i64().is_some_and(|code| code != 0))
-            && (reports_error(&item["aggregated_output"]) || reports_error(&item["error"]));
+        // A failed shell pipeline can print arbitrary source files or documentation.
+        // Only a separate error from the adapter can report a disk failure.
+        return crate::run_output::failed_command(event) && reports_error(&item["error"]);
     }
     // Remote tools can report their own storage failures. Restrict results
     // to the providers' local file operations and to terminal failures.
@@ -78,31 +69,27 @@ pub(crate) fn reported_failure(event: &Value) -> bool {
         && (reports_error(&item["error"]) || reports_error(&item["result"]))
 }
 
-/// Match only the small marker at a line boundary. Never buffer the command's
+/// Match only small markers at a line boundary. Never buffer the command's
 /// transcript, which can span many chunks.
 #[derive(Default)]
 pub(super) struct CommandOutput {
-    offset: Option<usize>,
-    started: bool,
+    prefix: Vec<u8>,
+    pub check_capacity: bool,
 }
 
 impl CommandOutput {
     pub fn observe(&mut self, bytes: &[u8]) -> bool {
-        if !self.started {
-            self.offset = Some(0);
-            self.started = true;
-        }
         let mut failed = false;
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-            self.offset = self.offset.and_then(|offset| {
-                NATIVE_DISK_FAILURE_HINT
-                    .get(offset..offset + segment.len())
-                    .filter(|expected| *expected == segment)
-                    .map(|_| offset + segment.len())
-            });
+            let limit = NATIVE_DISK_FAILURE_HINT
+                .len()
+                .max(NATIVE_COMMAND_FAILED.len());
+            self.prefix
+                .extend_from_slice(&segment[..segment.len().min(limit - self.prefix.len())]);
             if segment.ends_with(b"\n") {
-                failed |= self.offset == Some(NATIVE_DISK_FAILURE_HINT.len());
-                self.offset = Some(0);
+                failed |= self.prefix == NATIVE_DISK_FAILURE_HINT;
+                self.check_capacity |= self.prefix == NATIVE_COMMAND_FAILED;
+                self.prefix.clear();
             }
         }
         failed
@@ -277,9 +264,9 @@ impl Recovery {
         });
     }
 
-    pub fn record(&mut self, job: Option<(&str, &Receipt)>) {
+    pub fn record(&mut self, job: Option<(&str, &Receipt)>, from_bytes: Option<u64>) {
         let episode = Episode {
-            from_bytes: None,
+            from_bytes,
             started_at: Instant::now(),
             timeout: DiskRecovery::ObservationTimedOut,
         };
@@ -413,14 +400,30 @@ mod tests {
     };
 
     #[test]
-    fn large_command_output_and_native_errors_are_detected_before_encoding() {
+    fn failed_commands_cannot_report_disk_pressure_through_their_output() {
+        let mut event = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution", "status": "failed", "exit_code": 1,
+                "command": "cat docs/agents/pr-validation.md; cat /sys/fs/cgroup/cpu.max",
+                "aggregated_output": "instead of losing logs to ENOSPC.\ncat: No such file or directory",
+            },
+        });
+        assert!(!reported_failure(&event));
+        assert!(crate::run_output::failed_command(&event));
+        event["type"] = "item.updated".into();
+        event["item"]["aggregated_output"] = "EDQUOT: disk quota exceeded".into();
+        assert!(!reported_failure(&event));
+    }
+
+    #[test]
+    fn explicit_command_errors_are_detected_before_encoding() {
         let mut event = serde_json::json!({
             "type": "item.completed",
             "item": { "type": "command_execution", "status": "failed",
                 "aggregated_output": format!("{}[Errno 28]", "x".repeat(300_000)) },
         });
-        assert!(reported_failure(&event));
-        event["item"]["aggregated_output"] = Value::Null;
+        assert!(!reported_failure(&event));
         event["item"]["error"] = "code: 'ENOSPC'".into();
         assert!(reported_failure(&event));
         event["type"] = "item.updated".into();
@@ -472,17 +475,20 @@ mod tests {
         assert!(!output.observe(marker));
         assert!(!output.observe(&marker[..marker.len() - 3]));
         assert!(output.observe(&marker[marker.len() - 3..]));
+        assert!(!output.observe(&NATIVE_COMMAND_FAILED[..5]));
+        assert!(!output.observe(&NATIVE_COMMAND_FAILED[5..]));
+        assert!(output.check_capacity);
     }
 
     #[test]
-    fn a_background_job_must_actually_fail_to_trigger_recovery() {
+    fn only_a_failed_job_needs_a_capacity_check_regardless_of_its_logs() {
         let mut receipt = Receipt {
             exit_code: Some(1),
             signal: None,
             elapsed_ms: 10,
             stopped: false,
             timed_out: false,
-            log_tail: "write: disk quota exceeded".into(),
+            log_tail: String::new(),
             log_truncated: true,
         };
         let outcome = |receipt| Outcome::Finished {
@@ -497,9 +503,10 @@ mod tests {
                 disk_error: Some(false),
                 disk_recovery: None,
             })
-            .is_none(),
-            "a per-stream check found no disk error"
+            .is_some(),
+            "legacy log scanning cannot decide whether to check capacity"
         );
+        receipt.log_tail = "write: disk quota exceeded".into();
         receipt.timed_out = true;
         assert!(failed_job(&outcome(receipt.clone())).is_none());
         receipt.timed_out = false;
@@ -527,9 +534,9 @@ mod tests {
     #[test]
     fn an_older_sample_cannot_settle_a_newer_foreground_failure() {
         let mut recovery = Recovery::default();
-        recovery.record(None);
+        recovery.record(None, None);
         let earlier = sample(ROOM, 32);
-        recovery.record(None);
+        recovery.record(None, None);
         let later = recovery.foreground.back_mut().unwrap();
         later.started_at = earlier.sampled_at + std::time::Duration::from_nanos(1);
 
@@ -543,9 +550,31 @@ mod tests {
     }
 
     #[test]
+    fn growth_between_failure_and_first_monitor_tick_settles_both_paths() {
+        let mut recovery = Recovery::default();
+        recovery.record(None, Some(32));
+        recovery.record(Some(("job", &failed_receipt())), Some(32));
+        let committed = Allowance {
+            bytes: 40,
+            ordinary_request: true,
+            ..STANDARD
+        };
+        assert!(!recovery.observe(sample(ROOM, 40), committed).0);
+        assert!(!recovery.pending());
+        let applied = DiskRecovery::QuotaApplied { quota_bytes: 40 };
+        assert_eq!(
+            recovery.disk_activity().unwrap().results[0].recovery,
+            applied
+        );
+        assert!(
+            matches!(recovery.job_status("job"), Some(JobStatus::Finished(result)) if result == applied)
+        );
+    }
+
+    #[test]
     fn job_wait_includes_the_outcome_only_after_quota_is_usable() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         assert!(recovery.observe(sample(FULL_QUOTA, 32), STANDARD).0);
         let committed = Allowance {
             bytes: 40,
@@ -569,14 +598,14 @@ mod tests {
                 quota_bytes: 40
             }))
         ));
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         assert!(!recovery.pending(), "a reread must not ask for more quota");
     }
 
     #[test]
     fn overlapping_jobs_keep_separate_baselines_and_deadlines() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("first", &failed_receipt())));
+        recovery.record(Some(("first", &failed_receipt())), None);
         assert!(recovery.observe(sample(FULL_QUOTA, 32), STANDARD).0);
         let Some(JobStatus::Pending(first)) =
             recovery.jobs.get_mut("first").map(|job| &mut job.status)
@@ -584,7 +613,7 @@ mod tests {
             panic!()
         };
         first.started_at -= Duration::from_secs(29);
-        recovery.record(Some(("second", &failed_receipt())));
+        recovery.record(Some(("second", &failed_receipt())), None);
         let mut observed = sample(ROOM, 40);
         observed.sampled_at += Duration::from_secs(2);
         let ordinary = Allowance {
@@ -632,7 +661,7 @@ mod tests {
             (Pressure::Unconfirmed, DiskRecovery::Unconfirmed),
         ] {
             let mut recovery = Recovery::default();
-            recovery.record(Some(("job", &failed_receipt())));
+            recovery.record(Some(("job", &failed_receipt())), None);
             assert!(!recovery.observe(sample(pressure, 32), STANDARD).0);
             assert!(
                 matches!(recovery.job_status("job"), Some(JobStatus::Finished(outcome)) if outcome == expected)
@@ -643,7 +672,7 @@ mod tests {
     #[test]
     fn deferred_confirmed_grant_has_a_distinct_timeout() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         let mut observed = sample(FULL_QUOTA, 32);
         let deferred = Allowance {
             deferred_grant: true,
@@ -661,7 +690,7 @@ mod tests {
     #[test]
     fn a_missing_monitor_cannot_release_an_unannotated_result() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         let Some(JobStatus::Pending(episode)) =
             recovery.jobs.get_mut("job").map(|job| &mut job.status)
         else {
@@ -683,7 +712,7 @@ mod tests {
     #[test]
     fn a_stalled_probe_cannot_keep_a_foreground_failure_pending() {
         let mut recovery = Recovery::default();
-        recovery.record(None);
+        recovery.record(None, None);
         let observed = Observation {
             pressure: Pressure::ProbeUnavailable,
             quota_bytes: None,

@@ -667,6 +667,7 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
             // adapter's own error after the provider reported why, repeats it.
             let mut failed = false;
             let mut reported_disk_failures = std::collections::HashSet::new();
+            let mut failed_commands = std::collections::HashSet::new();
             loop {
                 let mut value = tokio::select! {
                     value = rx.recv() => match value {
@@ -679,8 +680,9 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
                     }
                 };
                 let terminal = value["type"] == "turn.failed";
-                let new_disk_failure = native
-                    && cairn_installation::run_output::native_disk_failure_hint(&value)
+                let disk_failure =
+                    native && cairn_installation::run_output::native_disk_failure_hint(&value);
+                let new_disk_failure = disk_failure
                     && reported_disk_failures
                         .insert((terminal, text(&value["item"], "id").to_owned()));
                 if new_disk_failure {
@@ -690,11 +692,21 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
                     if terminal {
                         value["runtimeDiskFailure"] = true.into();
                     }
+                } else if native
+                    && !disk_failure
+                    && cairn_installation::run_output::failed_command(&value)
+                    && (text(&value["item"], "id").is_empty()
+                        || failed_commands.insert(text(&value["item"], "id").to_owned()))
+                {
+                    stdout
+                        .write_all(cairn_installation::run_output::NATIVE_COMMAND_FAILED)
+                        .await?;
                 }
                 match value["type"].as_str() {
                     Some("turn.started") => {
                         failed = false;
                         reported_disk_failures.clear();
+                        failed_commands.clear();
                     }
                     Some("turn.failed") if failed && !new_disk_failure => continue,
                     Some("turn.failed") => failed = true,

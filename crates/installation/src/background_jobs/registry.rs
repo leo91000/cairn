@@ -84,9 +84,7 @@ impl DiskRecovery {
             Self::GrantNotApplied => "Additional quota was reserved but the node has not confirmed that it is usable. Check the workspace's current capacity before retrying.".into(),
             Self::ObservationTimedOut => "Cairn did not verify recovery in time. Check available space before retrying.".into(),
         };
-        format!(
-            "Cairn runtime disk notice (operational information): An execution process reported a disk-space or disk-quota error. {detail}"
-        )
+        format!("Cairn runtime disk notice (operational information). {detail}")
     }
 }
 
