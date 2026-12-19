@@ -608,12 +608,12 @@ test('blocked outcomes stay with the reply and expose evidence without crowding 
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: test.info().outputPath('outcome-collapsed-desktop-dark.png'), animations: 'disabled' })
-  // The next turn must never inherit the previous reply's completion report.
+  // The next turn must never inherit the previous reply's outcome report.
   // The run is reused and already succeeded, so wait for this turn to be delivered and finish;
   // otherwise its completion can overwrite the outcomes written below.
   const previousFinish = workspace.service.chats.detail(chat.id).execution?.finishedAt ?? 0
   const nextId = randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: nextId, text: 'Another reply without a completion report' })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: nextId, text: 'Another reply without an outcome report' })
   await expect.poll(() => {
     const detail = workspace.service.chats.detail(chat.id)
     return !detail.messages.some(message => message.id === nextId && message.status !== 'delivered')

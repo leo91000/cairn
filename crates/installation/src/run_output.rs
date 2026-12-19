@@ -661,7 +661,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         },
         requested = if run["requestedBy"].is_object() && run["isolated"] == true {
             " Another agent's work started this run. When the steps left belong to that work, \
-                for example because it asked you to stop before them, report the outcome with \
+                for example because it asked you to stop before them, report blocked with \
                 waitingOn requester so it goes back to that work rather than to the user."
         } else {
             ""

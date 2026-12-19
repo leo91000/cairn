@@ -7,6 +7,15 @@ import org.junit.Test
 
 class ConversationPresentationTest {
     @Test
+    fun `completion is implicit so only an outcome needing attention is shown`() {
+        assertNull(visibleOutcome(null))
+        assertNull(visibleOutcome(TaskOutcome(status = "completed", reason = "Terminé")))
+        val blocked = TaskOutcome(status = "blocked", reason = "Vérifier la CI")
+        assertSame(blocked, visibleOutcome(blocked))
+        assertEquals("Tâche bloquée", outcomeLabel(blocked))
+    }
+
+    @Test
     fun `later admission waits do not borrow a recovered quota message or reset`() {
         val old = "You've hit your individual spend limit · resets Monday 3pm (UTC)"
         // The server marks a usage-limit failure current until its turn or execution moves on.

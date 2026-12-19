@@ -47,8 +47,10 @@ Les opérations correspondantes conservent la parité avec le MCP public et
   sont désactivés lorsque le moteur le permet. Un appel natif résiduel est refusé
   avec une indication d’utiliser l’outil Cairn, sans maintien d’un second contrat.
 - Une simple fin de tour conserve les questionnaires en attente, tout comme un
-  résultat `blocked`. Lorsque l’agent déclare la tâche terminée (`completed`),
-  les questionnaires encore en attente sont retirés automatiquement. Un retrait
+  résultat `blocked`. La fin d’un tour vaut achèvement sans déclaration
+  ([ADR-0099](adr/0099-implicit-completion.md)) : l’agent retire lui-même une
+  question devenue inutile. Un résultat `completed` explicite, déclaré pour lever
+  un blocage du même tour, retire encore les questionnaires en attente. Un retrait
   manuel reste possible et ne constitue jamais une réponse ni une autorisation.
 
 Exemple : sélectionner « Android » et « Web », puis ajouter « Android en
@@ -75,7 +77,7 @@ Les arbitrages fonctionnels et la synthèse d’ensemble sont confirmés.
 | Une option recommandée | Indication visible, aucune sélection automatique |
 | Création d’un questionnaire | Identifiant retourné immédiatement ; réponse possible plus tard |
 | Fin de tour ou changement d’agent de code pendant l’attente | Questionnaire Cairn toujours disponible |
-| Résultat `completed` avec des questionnaires en attente | Retrait des questionnaires sans réponse ni accord implicite |
+| Résultat `completed` explicite avec des questionnaires en attente | Retrait des questionnaires sans réponse ni accord implicite |
 | Répétition de la même requête de création ou d’envoi | Pas de questionnaire ni de réponse en double |
 | Correction après envoi | Nouveau message ; la réponse déjà envoyée reste figée |
 

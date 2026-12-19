@@ -108,6 +108,9 @@ async fn empty_start_does_not_touch_unselected_repositories_and_selected_start_l
     let prompt = run_output::prompt(&empty, true);
     assert!(prompt.contains("open_project"));
     assert!(prompt.contains("cairn_workspace.preview_interactive_reply"));
+    // Completion is implicit (ADR-0099): agents report only blocked work.
+    assert!(prompt.contains("Do not report completed work"));
+    assert!(prompt.contains("call cairn_workspace.report_outcome with blocked"));
     assert!(
         !prompt.contains(text(&projects[0], "path")),
         "host paths must not be advertised as guest workspaces"

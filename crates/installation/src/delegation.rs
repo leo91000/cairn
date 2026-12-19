@@ -48,7 +48,7 @@ pub const INSTRUCTIONS: &str = "This agent may delegate: cairn_workspace.delegat
 pub const DELEGATED_INSTRUCTIONS: &str = "Another conversation's agent delegated this task and \
     will read your final message as its report. Work only within the task, make the final \
     message a self-contained report of what you did and found, and push work it must read. \
-    When the steps left belong to that conversation, report the outcome with waitingOn \
+    When the steps left belong to that conversation, report blocked with waitingOn \
     requester. \
     You may use your coding agent's native subagents whenever useful.";
 
