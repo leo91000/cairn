@@ -1,5 +1,8 @@
 import type { ActivityArtifact } from './activity'
-import { MAX_ACTIVITY_GROUP_SIZE } from './activity'
+
+export const STEP_PAGE_SIZE = 30
+// Opening one read step mounts the detail cards for all of its calls.
+const MAX_READS_PER_STEP = 30
 
 function settledRead(item: ActivityArtifact) {
   return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
@@ -8,7 +11,7 @@ function settledRead(item: ActivityArtifact) {
 function endOfStep(artifacts: ActivityArtifact[], start: number) {
   let end = start + 1
   if (settledRead(artifacts[start]!)) {
-    while (end < artifacts.length && end - start < MAX_ACTIVITY_GROUP_SIZE && settledRead(artifacts[end]!))
+    while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!))
       end++
   }
 
@@ -36,6 +39,18 @@ export interface AgentStep {
   detail: string
   failed: boolean
   running: boolean
+}
+
+/** Anchor pages and sheets to persisted events, even across a prepend or a folded run opening. */
+export function stepAnchor(step: AgentStep) {
+  const item = step.items.at(-1)!
+  return item.sourceIds?.at(-1) ?? item.id
+}
+
+export function stepIndex(steps: AgentStep[], anchor: string | null) {
+  if (anchor === null)
+    return -1
+  return steps.findLastIndex(step => step.items.some(item => item.sourceIds?.includes(anchor) ?? item.id === anchor))
 }
 
 const fileName = (path: string) => path.split('/').at(-1) ?? path

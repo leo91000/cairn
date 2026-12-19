@@ -7,7 +7,14 @@ import {
   useId,
 } from 'vue'
 import { expandFoldedKey } from '../activity-details'
-import { actionSentence, agentSteps, stepCounts } from '../agent-steps'
+import {
+  actionSentence,
+  agentSteps,
+  STEP_PAGE_SIZE,
+  stepAnchor,
+  stepCounts,
+  stepIndex,
+} from '../agent-steps'
 import {
   Check,
   ChevronDown,
@@ -35,8 +42,9 @@ import Modal from './Modal.vue'
 // is left to the working indicator below. A folded run of finished calls is one step until it
 // opens: the calls it stands for are then read and take its place.
 const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, suspended?: boolean }>()
-const expanded = ref(false)
-const opened = ref<number | null>(null)
+const pageAnchor = ref<string | null>(null)
+const expanded = computed(() => pageAnchor.value !== null)
+const opened = ref<string | null>(null)
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
@@ -69,7 +77,24 @@ const glyphs = {
   subagent: GitFork,
   folded: Layers,
 }
-const openedStep = computed(() => opened.value === null ? undefined : steps.value[opened.value])
+const end = computed(() => stepIndex(steps.value, pageAnchor.value) + 1 || steps.value.length)
+const start = computed(() => Math.max(0, end.value - STEP_PAGE_SIZE))
+const visible = computed(() => steps.value.slice(start.value, end.value))
+const newer = computed(() => steps.value.length - end.value)
+const openedIndex = computed(() => stepIndex(steps.value, opened.value))
+const openedStep = computed(() => opened.value === null ? undefined : steps.value[openedIndex.value])
+
+function showThrough(limit: number) {
+  pageAnchor.value = stepAnchor(steps.value[Math.min(limit, steps.value.length) - 1]!)
+}
+
+function toggle() {
+  if (expanded.value)
+    pageAnchor.value = null
+  else
+    showThrough(steps.value.length)
+}
+
 const expandFolded = inject(expandFoldedKey, null)
 // Folded runs being read, or the error that stopped them, by step.
 const unfolding = ref(new Map<string, string>())
@@ -78,7 +103,7 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
-    opened.value = index
+    opened.value = stepAnchor(step)
     return
   }
 
@@ -130,7 +155,7 @@ function stepState(step: (typeof steps.value)[number]) {
       class="flex min-h-12 w-full items-center gap-2.5 px-3 py-2.5 text-left"
       :aria-expanded="expanded"
       :aria-controls="timelineId"
-      @click="expanded = !expanded"
+      @click="toggle"
     >
       <span v-if="!expanded" class="flex shrink-0 -space-x-2" aria-hidden="true">
         <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
@@ -151,21 +176,30 @@ function stepState(step: (typeof steps.value)[number]) {
         :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
     </button>
+    <div v-if="expanded && (start || newer)" class="flex flex-wrap items-center justify-between gap-1 px-3 pb-2 text-xs">
+      <button v-if="start" class="min-h-11 text-accent" @click="showThrough(start)">
+        Previous steps
+      </button>
+      <span class="text-muted">{{ start + 1 }}–{{ end }} of {{ steps.length }}</span>
+      <button v-if="newer" class="min-h-11 text-accent" @click="showThrough(end + STEP_PAGE_SIZE)">
+        Newer steps ({{ newer }})
+      </button>
+    </div>
     <ol v-if="expanded" :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
-      <li v-for="(step, index) in steps" :key="step.id">
+      <li v-for="(step, index) in visible" :key="step.id">
         <button
           class="flex w-full rounded-xl text-left hover:bg-hover/60"
           data-testid="agent-step"
           :aria-label="[step.title, status(step), step.detail].filter(Boolean).join(', ')"
           :aria-expanded="step.items[0]!.folded ? false : undefined"
           :aria-busy="unfolding.get(step.id) === '' ? true : undefined"
-          @click="openStep(index)"
+          @click="openStep(start + index)"
         >
           <span class="flex shrink-0 flex-col items-center self-stretch">
             <span class="grid size-6.5 shrink-0 place-items-center rounded-full" :class="step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-variant text-muted'"><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
-            <span v-if="index < steps.length - 1" class="w-0.5 flex-1 bg-line" />
+            <span v-if="index < visible.length - 1" class="w-0.5 flex-1 bg-line" />
           </span>
-          <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < steps.length - 1 ? 'pb-3' : 'pb-0.5'">
+          <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < visible.length - 1 ? 'pb-3' : 'pb-0.5'">
             <span class="flex items-center gap-2">
               <span class="min-w-0 flex-1 truncate text-base font-semibold text-ink">{{ step.title }}</span>
               <Icon
@@ -206,7 +240,7 @@ function stepState(step: (typeof steps.value)[number]) {
       <div class="flex items-center gap-3">
         <span class="grid size-10 shrink-0 place-items-center rounded-xl" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
         <p class="m-0! text-xs" :class="openedStep.failed ? 'text-coral' : openedStep.running ? 'text-accent' : 'text-muted'">
-          {{ [stepState(openedStep), openedStep.failed ? status(openedStep).replace('Failed', '') : '', `step ${opened! + 1} of ${steps.length}`].filter(Boolean).join(' · ') }}
+          {{ [stepState(openedStep), openedStep.failed ? status(openedStep).replace('Failed', '') : '', `step ${openedIndex + 1} of ${steps.length}`].filter(Boolean).join(' · ') }}
         </p>
       </div>
       <section

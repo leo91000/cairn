@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,7 +41,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-internal const val MAX_ACTIVITY_GROUP_SIZE = 30
+private const val STEP_PAGE_SIZE = 30
+private const val MAX_READS_PER_STEP = 30
 
 /** One line of the agent's timeline; consecutive reads fold into a single step. */
 internal data class AgentStep(
@@ -124,7 +126,7 @@ internal fun agentSteps(items: List<ActivityPresentation>): List<AgentStep> {
         if (p.kind == ActivityKind.READ && !p.failed && !p.isRunning()) {
             var end = index
             while (
-                end - index + 1 < MAX_ACTIVITY_GROUP_SIZE &&
+                end - index + 1 < MAX_READS_PER_STEP &&
                     end + 1 < items.size &&
                     items[end + 1].let {
                         it.kind == ActivityKind.READ && !it.failed && !it.isRunning()
@@ -156,6 +158,10 @@ internal fun agentSteps(items: List<ActivityPresentation>): List<AgentStep> {
     return steps
 }
 
+private fun List<AgentStep>.indexOfEvent(id: Long): Int = indexOfLast { step ->
+    step.items.any { it.eventId == id || id in it.sourceIds }
+}
+
 /**
  * The agent's actions between two messages: a one-sentence summary that expands into a timeline.
  * While the agent works, the step in progress is left to the working indicator below.
@@ -168,8 +174,9 @@ internal fun AgentActions(
 ) {
     val shown = if (hideRunning) presentations.filter { !it.isRunning() } else presentations
     if (shown.isEmpty()) return
-    var expanded by rememberSaveable(key) { mutableStateOf(false) }
-    var opened by rememberSaveable(key) { mutableStateOf<Int?>(null) }
+    var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
+    val expanded = pageAnchor != null
+    var opened by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val steps = remember(shown) { agentSteps(shown) }
     val sentence = remember(shown) { actionSentence(shown.filter { !it.isRunning() }) }
     val failures = steps.count { it.failed }
@@ -185,7 +192,7 @@ internal fun AgentActions(
     ) {
         Column {
             Surface(
-                onClick = { expanded = !expanded },
+                onClick = { pageAnchor = if (expanded) null else shown.last().eventId },
                 color = Color.Transparent,
                 modifier =
                     Modifier.testTag("agent-actions").semantics {
@@ -285,23 +292,65 @@ internal fun AgentActions(
             if (expanded)
                 Column(Modifier.padding(start = 14.dp, end = 10.dp, bottom = 12.dp)) {
                     val reader = LocalActivityReader.current
-                    steps.forEachIndexed { index, step ->
+                    // Pin the last visible event while older pages or live calls arrive.
+                    val anchor = pageAnchor?.let { steps.indexOfEvent(it) } ?: -1
+                    val end = if (anchor < 0) steps.size else anchor + 1
+                    val start = (end - STEP_PAGE_SIZE).coerceAtLeast(0)
+                    val newer = steps.size - end
+                    if (start > 0 || newer > 0) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            if (start > 0)
+                                TextButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        pageAnchor = steps[start - 1].items.last().eventId
+                                    },
+                                ) {
+                                    Text("Précédentes")
+                                }
+                            Text(
+                                "${start+1}–$end sur ${steps.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            if (newer > 0)
+                                TextButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        pageAnchor =
+                                            steps[minOf(end + STEP_PAGE_SIZE, steps.size) - 1]
+                                                .items
+                                                .last()
+                                                .eventId
+                                    },
+                                ) {
+                                    Text("Suivantes ($newer)")
+                                }
+                        }
+                    }
+                    steps.subList(start, end).forEachIndexed { index, item ->
+                        val step = remember(item) { item }
                         // A folded run of calls opens in place, as the calls it stood for.
                         val folded = step.lead.takeIf { it.folded != null }
                         StepRow(
                             step,
-                            last = index == steps.lastIndex,
+                            last = index == end - start - 1,
                             fold = folded?.let { reader?.fold(it) },
                         ) {
-                            if (folded != null) reader?.expand(folded) else opened = index
+                            if (folded != null) reader?.expand(folded)
+                            else opened = step.lead.eventId
                         }
                     }
                 }
         }
     }
-    opened?.let { index ->
+    opened?.let { id ->
+        val index = steps.indexOfEvent(id)
         val step = steps.getOrNull(index)
-        if (step == null) LaunchedEffect(index) { opened = null }
+        if (step == null) LaunchedEffect(id) { opened = null }
         else StepSheet(step, index, steps.size) { opened = null }
     }
 }

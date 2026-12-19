@@ -49,6 +49,8 @@ internal data class ActivityPresentation(
     /** The event presented: its details load from it when they arrived summarized. */
     val chatId: String = "",
     val eventId: Long = 0,
+    /** Earlier snapshots still identify an open sheet or page after history loads. */
+    val sourceIds: List<Long> = emptyList(),
     /** The call arrived as a summary: its output, diff, arguments or result load when opened. */
     val omitted: Boolean = false,
     /** A summarized command's last line of output. */

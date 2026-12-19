@@ -15,7 +15,6 @@ import { compactionEnd } from './context-usage'
 import { noticeArtifact } from './notices'
 import { questionAnswerText } from './question-answer'
 
-export const MAX_ACTIVITY_GROUP_SIZE = 30
 /** The event standing for a run of finished calls in an opening window or an older page. */
 export const FOLDED_ACTIVITY = 'activity.folded'
 
@@ -1092,9 +1091,9 @@ function foldedArtifact(event: ChatEvent): ActivityArtifact {
   }
 }
 
-/** Preserve full visible groups across pagination, without counting hidden events or global IDs. */
+/** Keep the same component and its open page when earlier calls join a group. */
 export class ActivityGroups {
-  private fullPositions = new Map<string, { position: number, group: string }>()
+  private owners = new Map<string, string>()
 
   // LiveTimeline publishes immutable events. Cache only the event-local part:
   // a prepend can change turn IDs, start times, parents and group boundaries.
@@ -1133,34 +1132,23 @@ export class ActivityGroups {
 
   entries(entries: ActivityEntry[]): ActivityEntry[] {
     const result: ActivityEntry[] = []
-    const nextPositions = new Map<string, { position: number, group: string }>()
-    const identities = (artifact: ActivityArtifact) => artifact.sourceIds ?? [artifact.id]
-    const previous = (artifact: ActivityArtifact) => identities(artifact).map(id => this.fullPositions.get(id)).find(Boolean)
+    const nextOwners = new Map<string, string>()
+    const used = new Set<string>()
     const appendTools = (artifacts: ActivityArtifact[]) => {
-      // Folding an older start can reorder the oldest activity around a notice.
-      // Anchor from the newest full group so that boundary cannot shift newer groups.
-      const anchor = artifacts.findLastIndex(item => previous(item))
-      const offset = anchor < 0 ? 0 : previous(artifacts[anchor]!)!.position - anchor
-      let group: Extract<ActivityEntry, { kind: 'group' }> | undefined
-      let previousWindow: number | undefined
-      for (const [index, artifact] of artifacts.entries()) {
-        const window = Math.floor((offset + index) / MAX_ACTIVITY_GROUP_SIZE)
-        if (!group || window !== previousWindow) {
-          const saved = previous(artifact)
-          const id = saved?.position === 0 ? saved.group : `group:${identities(artifact)[0]}`
-          group = { kind: 'group', id, artifacts: [] }
-          result.push(group)
-          previousWindow = window
-        }
+      if (!artifacts.length)
+        return
 
-        group.artifacts.push(artifact)
-        if (group.artifacts.length === MAX_ACTIVITY_GROUP_SIZE) {
-          for (const [position, item] of group.artifacts.entries()) {
-            for (const id of identities(item))
-              nextPositions.set(id, { position, group: group.id })
-          }
-        }
-      }
+      // Older starts can change both the first event and the turn-local item ID.
+      const sources = artifacts.flatMap(item => item.sourceIds ?? [item.id])
+      const prior = sources.map(source => this.owners.get(source)).find(key => key && !used.has(key))
+      let id = prior ?? `group:${sources[0]}`
+      if (used.has(id))
+        id = `${id}:${result.length}`
+      used.add(id)
+      for (const source of sources)
+        nextOwners.set(source, id)
+
+      result.push({ kind: 'group', id, artifacts })
     }
 
     for (const entry of entries) {
@@ -1191,7 +1179,7 @@ export class ActivityGroups {
       appendTools(tools)
     }
 
-    // Bound the cache to the currently loaded timeline. Partial edge groups may still grow.
+    // Bound the cache to the currently loaded timeline.
     // Unchanged folded groups need no new Vue props or step summaries.
     const nextGroups = new Map<string, ActivityArtifact[]>()
     for (const entry of result) {
@@ -1204,7 +1192,7 @@ export class ActivityGroups {
     }
 
     this.previousGroups = nextGroups
-    this.fullPositions = nextPositions
+    this.owners = nextOwners
     return result
   }
 }

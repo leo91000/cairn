@@ -1,7 +1,6 @@
 package build.cairn.app.ui
 
 import android.app.Application
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
@@ -39,7 +38,7 @@ class HistoryScrollDeviceTest {
                 val item = buildJsonObject {
                     put("id", "tool-$index")
                     put("type", "command_execution")
-                    put("command", "echo ok")
+                    put("command", "echo grouping-$index")
                     put("status", "completed")
                     put("exit_code", 0)
                 }
@@ -66,23 +65,31 @@ class HistoryScrollDeviceTest {
                     ),
                 )
             }
-        val entries = TimelineKeys().stabilize("grouping", timelineEntries(events, chat = true))
+        var count by mutableIntStateOf(64)
+        val keys = TimelineKeys()
+        val cache = ActivityPresentationCache()
         compose.setContent {
             CairnTheme("dark") {
-                Column {
-                    for (entry in entries) {
-                        AgentActions(
-                            entry.key,
-                            entry.events.map(::presentActivity),
-                            hideRunning = false,
-                        )
-                    }
-                }
+                val entries =
+                    keys.stabilize("grouping", timelineEntries(events.take(count * 3), chat = true))
+                val entry = entries.single()
+                AgentActions(entry.key, cache.present(entry), hideRunning = false)
             }
         }
-        compose.onAllNodesWithTag("agent-actions").assertCountEquals(3)
-        compose.onAllNodesWithText("A lancé 30 commandes").assertCountEquals(2)
-        compose.onNodeWithText("A lancé 5 commandes").assertIsDisplayed()
+        compose.onNodeWithText("A lancé 64 commandes").assertIsDisplayed()
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onAllNodesWithTag("agent-step").assertCountEquals(30)
+        compose.onNodeWithText("35–64 sur 64").assertExists()
+        compose.runOnIdle { count = 65 }
+        compose.onNodeWithText("35–64 sur 65").assertExists()
+        compose.onNodeWithText("Précédentes").performClick()
+        compose.onNodeWithText("5–34 sur 65").assertExists()
+        compose.onNodeWithText("Précédentes").performClick()
+        compose.onAllNodesWithTag("agent-step").assertCountEquals(4)
+        compose.onNodeWithText("Suivantes (61)").performClick()
+        compose.onNodeWithText("Suivantes (31)").performClick()
+        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithText("36–65 sur 65").assertExists()
     }
 
     private val turns = 60

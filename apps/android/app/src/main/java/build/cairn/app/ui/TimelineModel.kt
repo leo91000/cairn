@@ -446,7 +446,6 @@ internal fun timelineEntries(
             if (event.timeline == true) {
                 placeCards(event.id + 1)
                 if (event.id in runLog) {
-                    if (activity.size == MAX_ACTIVITY_GROUP_SIZE) flushActivity()
                     team = null
                     activity.add(event)
                 }
@@ -591,9 +590,6 @@ internal fun timelineEntries(
             // An engine marker Cairn does not know yet stays in the run log.
             if (chat && presentActivity(event).let { it.kind == ActivityKind.NOTICE && !it.failed })
                 continue
-            if (activity.size == MAX_ACTIVITY_GROUP_SIZE) {
-                flushActivity()
-            }
             team = null
             activity.add(event)
         }

@@ -256,11 +256,13 @@ later one is gone; only against a list another web tab saved, a conversation cre
 10 seconds of the newest one the server lists (server clock) is spared; the web also compares the server's
 first list with the list it saved last.
 
-Activity groups contain at most 30 visible folded calls. Global event-ID gaps and
-hidden events do not count toward that limit. Existing full groups keep their
-membership when older pages arrive or new calls append. Updates to one call still
-replace its previous state. Consecutive successful reads remain grouped within that limit;
-failures, running calls, messages and subagent teams retain their presentation.
+Consecutive calls share a summary until a message, team or other timeline card
+separates them. Opening it shows the latest 30 steps. Earlier and newer steps
+are available a page at a time. The page ends at a saved event so live appends
+can update the count without moving the steps being read. An open sheet also
+tracks its event across history loads. Each successful read step holds at most
+30 calls to bound the number of detail cards. Failed and running reads remain
+separate. Android reuses unchanged presentations within the loaded row.
 
 ### Android persistence
 

@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import {
   activityEntries,
   foldedKinds,
-  MAX_ACTIVITY_GROUP_SIZE,
   stepArtifacts,
   withDetails,
 } from '../src/activity'
@@ -330,8 +329,8 @@ describe('folded runs', () => {
     expect(foldedKinds({ web_search: 1, reasoning: 2, other_kind: 1 })).toBe('2 thoughts · 1 web search · 1 other kind')
   })
 
-  it('counts a folded run as one row toward the group limit', () => {
-    const calls = Array.from({ length: MAX_ACTIVITY_GROUP_SIZE - 1 }, (_, index) => event(index + 1, {
+  it('keeps a folded run with the preceding calls across a page boundary', () => {
+    const calls = Array.from({ length: 60 }, (_, index) => event(index + 1, {
       id: `c${index}`,
       type: 'command_execution',
       command: 'ls',
@@ -339,7 +338,7 @@ describe('folded runs', () => {
       exit_code: 0,
     }))
     const entries = activityEntries([...calls, folded(200, 100, { command_execution: 40 })])
-    expect(entries.filter(entry => entry.kind === 'group').map(entry => entry.kind === 'group' && entry.artifacts.length)).toEqual([MAX_ACTIVITY_GROUP_SIZE])
+    expect(entries.filter(entry => entry.kind === 'group').map(entry => entry.kind === 'group' && entry.artifacts.length)).toEqual([61])
   })
 
   it('keeps a folded run delivered after the steps beside it, then replaces it by its calls', () => {
