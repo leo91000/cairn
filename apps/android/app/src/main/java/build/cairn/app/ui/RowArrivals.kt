@@ -91,7 +91,8 @@ internal fun Modifier.arrival(key: Any, arrivals: RowArrivals): Modifier {
                 Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
             (ARRIVAL_MS * scale).toLong()
         }
-    val start = remember(key, duration) { arrivals.startedAt(key, duration) } ?: return this
+    val start =
+        remember(key, duration, arrivals) { arrivals.startedAt(key, duration) } ?: return this
 
     var progress by remember(key) { mutableFloatStateOf(arrivals.progress(start, duration)) }
     val resting by remember(key) { derivedStateOf { progress >= 1f } }

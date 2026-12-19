@@ -232,8 +232,9 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
         .filter((effect): effect is KeyframeEffect => effect instanceof KeyframeEffect && effect.getTiming().duration === 420)
       startConversation('Compare les trajets.')
       await new Promise(resolve => requestAnimationFrame(resolve))
+      // The rows the conversation opens with stay still.
       const opening = arrivals().length
-      // Rows that join while the conversation opens stay still.
+      // Past the opening window, a reply joining the end arrives.
       await new Promise(resolve => setTimeout(resolve, 800))
       await streamReply('Le train reste le plus rapide.')
       await new Promise(resolve => requestAnimationFrame(resolve))
