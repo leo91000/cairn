@@ -92,14 +92,15 @@ export function defuseStyleMarkup(css: string) {
       continue
     }
 
-    if (quote) {
-      if (char === '\\') {
-        // `\<` is `<` too: escape it the same way when it would read as markup.
-        out += next === '<' && /[/\w!]/.test(css[i + 2] ?? '') ? '\\3c ' : char + next
-        i++
-        continue
-      }
+    if (char === '\\') {
+      // An escape is one unit outside comments; `\<` is `<` too, so it becomes
+      // the same escape when it would read as markup.
+      out += next === '<' && /[/\w!]/.test(css[i + 2] ?? '') ? '\\3c ' : char + next
+      i++
+      continue
+    }
 
+    if (quote) {
       if (char === quote || char === '\n')
         quote = ''
       out += markup ? '\\3c ' : char

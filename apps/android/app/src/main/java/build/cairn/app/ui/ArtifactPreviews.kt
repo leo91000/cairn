@@ -268,7 +268,7 @@ internal fun InertWebPage(
     interactive: Boolean = false,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
-    key(html) {
+    key(html, interactive) {
         val notifyInterruption by rememberUpdatedState(onInterrupted)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {

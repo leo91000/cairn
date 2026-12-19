@@ -137,6 +137,8 @@ describe('defuseStyleMarkup', () => {
     expect(defuseStyleMarkup('/* reset */*{margin:0} @media (width<48rem){h1{color:red}}')).toBe('/* reset */*{margin:0} @media (width< 48rem){h1{color:red}}')
     expect(defuseStyleMarkup(`/*/ it's */ @media (width<1px){}`)).toBe(`/*/ it's */ @media (width< 1px){}`)
     expect(defuseStyleMarkup('a{content:"\\<b>"}')).toBe('a{content:"\\3c b>"}')
+    expect(defuseStyleMarkup('.a\\<b{x:y} .q\\"{x:y} @media (width<48rem){}')).toBe('.a\\3c b{x:y} .q\\"{x:y} @media (width< 48rem){}')
+    expect(defuseStyleMarkup('a{background:url(x\\)<b)}')).toBe('a{background:url(x\\)%3Cb)}')
     expect(defuseStyleMarkup('<!-- h1{color:red} -->')).toBe('     h1{color:red} -->')
     expect(defuseStyleMarkup('a{background:url(data:image/svg+xml;utf8,<svg/>)} b{c:d<e}')).toBe('a{background:url(data:image/svg+xml;utf8,%3Csvg/>)} b{c:d< e}')
   })
