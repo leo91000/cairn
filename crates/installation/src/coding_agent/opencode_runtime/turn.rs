@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -427,6 +427,40 @@ enum Recovery {
     Complete,
 }
 
+// The native journal holds 64 MiB after base64 and framing. Share a
+// smaller JSON budget across all cumulative text and reasoning previews.
+// Terminal items and receipt replay always bypass preview throttling.
+const TEXT_LIMIT: usize = 8_000_000;
+const PREVIEW_BUDGET: usize = 8_000_000;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct Previews {
+    bytes: usize,
+    last: Option<Instant>,
+}
+
+impl Previews {
+    fn update(&mut self, item: &Value) -> Result<Option<Value>> {
+        if self.bytes >= PREVIEW_BUDGET
+            || self
+                .last
+                .is_some_and(|last| last.elapsed() < PREVIEW_INTERVAL)
+        {
+            return Ok(None);
+        }
+        let event = json!({ "type": "item.updated", "item": item });
+        let bytes = serde_json::to_vec(&event)?.len() + 1;
+        if bytes > PREVIEW_BUDGET - self.bytes {
+            self.bytes = PREVIEW_BUDGET;
+            return Ok(None);
+        }
+        self.bytes += bytes;
+        self.last = Some(Instant::now());
+        Ok(Some(event))
+    }
+}
+
 struct Turn<'a> {
     server: Server,
     cancel: &'a CancellationToken,
@@ -442,6 +476,7 @@ struct Turn<'a> {
     pending: HashSet<String>,
     tools: HashMap<String, Value>,
     items: HashMap<String, Value>,
+    previews: Previews,
     finished_items: HashSet<String>,
     wire_counter: u64,
     resumed_prompt: Option<String>,
@@ -796,6 +831,26 @@ impl Turn<'_> {
         Ok(())
     }
 
+    async fn append_text(&mut self, id: &str, delta: &str) -> Result<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| Error::bad_gateway("Missing OpenCode text item."))?;
+        let Value::String(content) = &mut item["text"] else {
+            return Err(Error::bad_gateway("Invalid OpenCode text item."));
+        };
+        if content.len() + delta.len() > TEXT_LIMIT {
+            return Err(Error::bad_gateway(
+                "OpenCode response exceeded the supported limit.",
+            ));
+        }
+        content.push_str(delta);
+        if let Some(event) = self.previews.update(item)? {
+            emit(&self.events, event).await?;
+        }
+        Ok(())
+    }
+
     async fn publish_part(&mut self, part: &Value) -> Result<()> {
         let Some(item) = chat_item(part, self.plan["backend"] == "native") else {
             return Ok(());
@@ -825,7 +880,7 @@ impl Turn<'_> {
                 }),
             )
             .await?;
-        } else if previous.as_ref() != Some(&item) && !completed {
+        } else if previous.as_ref() != Some(&item) && !completed && part["type"] == "tool" {
             emit(
                 &self.events,
                 json!({
@@ -1030,28 +1085,43 @@ impl Turn<'_> {
                     "reasoning"
                 };
                 let id = format!("{assistant}-{category}-{}", data["ordinal"]);
-                let mut content = text(data, "text").to_owned();
-                if kind.ends_with(".delta") {
-                    content = self
-                        .items
-                        .get(&id)
-                        .map(|item| text(item, "text"))
-                        .unwrap_or_default()
-                        .to_owned();
-                    content.push_str(text(data, "delta"));
+                if self.finished_items.contains(&id) {
+                    return Ok(false);
                 }
-                if content.len() > 8_000_000 {
-                    return Err(Error::bad_gateway(
-                        "OpenCode response exceeded the supported limit.",
-                    ));
+                // A subscription can begin mid-stream. Establish the stable
+                // item ID even if the first observed event is a delta or end.
+                if !self.items.contains_key(&id) {
+                    self.publish_part(&json!({
+                        "id": id,
+                        "type": category,
+                        "text": "",
+                    }))
+                    .await?;
                 }
-                self.publish_part(&json!({
-                    "id": id,
-                    "type": category,
-                    "text": content,
-                    "time": { "end": kind.ends_with(".ended").then_some(true) },
-                }))
-                .await?;
+                if kind.ends_with(".ended") {
+                    let content = text(data, "text");
+                    if content.len() > TEXT_LIMIT {
+                        return Err(Error::bad_gateway(
+                            "OpenCode response exceeded the supported limit.",
+                        ));
+                    }
+                    self.publish_part(&json!({
+                        "id": id,
+                        "type": category,
+                        "text": content,
+                        "time": { "end": true },
+                    }))
+                    .await?;
+                } else {
+                    let delta = if kind.ends_with(".delta") {
+                        text(data, "delta")
+                    } else {
+                        text(data, "text")
+                    };
+                    if !delta.is_empty() {
+                        self.append_text(&id, delta).await?;
+                    }
+                }
             }
             "session.tool.input.started"
             | "session.tool.called"
@@ -1568,6 +1638,7 @@ async fn execute(
         pending: HashSet::new(),
         tools: HashMap::new(),
         items: HashMap::new(),
+        previews: Previews::default(),
         finished_items: HashSet::new(),
         wire_counter: 0,
         resumed_prompt: None,
@@ -1638,6 +1709,18 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_previews_share_one_turn_budget_across_items() {
+        let mut previews = Previews {
+            bytes: PREVIEW_BUDGET - 256,
+            last: None,
+        };
+        let item = json!({ "id": "first", "type": "agent_message", "text": "\0".repeat(64) });
+        assert!(previews.update(&item).unwrap().is_none());
+        let next = json!({ "id": "second", "type": "reasoning", "text": "next" });
+        assert!(previews.update(&next).unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn replay_after_handoff_requires_the_receipts_native_session() {

@@ -131,7 +131,14 @@ async function main() {
     if (config.fixtureMixedContent)
       message.content.unshift({ type: 'reasoning', text: 'analysis' })
     emit('session.text.started', data)
-    emit('session.text.delta', { ...data, delta: text })
+    if (config.fixtureManyDeltas) {
+      for (let offset = 0; offset < text.length; offset += 32)
+        emit('session.text.delta', { ...data, delta: text.slice(offset, offset + 32) })
+    }
+    else {
+      emit('session.text.delta', { ...data, delta: text })
+    }
+
     emit('session.text.ended', { ...data, text })
     if (finish === 'length' && config.fixtureContinue) {
       session.messages.push(message, { type: 'synthetic', text: 'Continue the response' })
@@ -278,6 +285,11 @@ async function main() {
 
     tool(session, 'shell', { command: 'printf "Workspace ready\\n"' }, 'Workspace ready\n')
     hanging.delete(session.id)
+    if (config.fixtureManyDeltas) {
+      await finishAnswer(session, '0123456789abcdef'.repeat(4096))
+      return
+    }
+
     const answer = config.fixtureReversePromptCompletion
       ? body
       : 'I checked the workspace and prepared a compact status panel. The model and API key were selected through OpenCode.'

@@ -370,6 +370,57 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
 }
 
 #[tokio::test]
+async fn many_text_deltas_fit_the_native_journal_and_replay_the_complete_answer() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use cairn_installation::{microvm::protocol::Event, run_output};
+
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "Stream the entire answer");
+    input["backend"] = "native".into();
+    input["opencodeConfig"] = json!({ "fixtureManyDeltas": true });
+    let (result, events) = run(&s, input.clone()).await;
+    result.unwrap();
+
+    let mut encoded_log = 0;
+    for event in &events {
+        for bytes in run_output::event_line(event).chunks(8192) {
+            let frame = Event::Output {
+                stderr: false,
+                data: STANDARD.encode(bytes),
+            };
+            encoded_log += serde_json::to_vec(&frame).unwrap().len() + 1;
+        }
+    }
+    assert!(
+        encoded_log < 64 * 1024 * 1024,
+        "{encoded_log} encoded bytes"
+    );
+
+    let answer = "0123456789abcdef".repeat(4096);
+    let id = &events
+        .iter()
+        .find(|e| e["type"] == "item.started" && e["item"]["type"] == "agent_message")
+        .unwrap()["item"]["id"];
+    assert!(events.iter().any(|e| e["type"] == "item.updated"
+        && e["item"]["id"] == *id
+        && !text(&e["item"], "text").is_empty()));
+    let (result, replay) = run(&s, input).await;
+    result.unwrap();
+    for stream in [&events, &replay] {
+        assert!(stream.iter().any(|e| e["type"] == "item.completed"
+            && e["item"]["id"] == *id
+            && e["item"]["text"] == answer));
+        assert!(stream.iter().any(|e| e["type"] == "turn.completed"));
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        answer
+    );
+}
+
+#[tokio::test]
 async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
