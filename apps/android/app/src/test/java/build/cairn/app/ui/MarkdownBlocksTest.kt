@@ -67,12 +67,14 @@ class MarkdownBlocksTest {
                 "1. First\n2" to "1. First\n",
                 "1. First\n\n2" to "1. First\n\n",
                 "1. First\n2. Sec" to "1. First\n2. Sec",
-                "See [https://a.com](https://a.com) for more" to "See [https://a.com](https://a.com) for more",
+                "See [https://a.com](https://a.com) for more" to
+                    "See [https://a.com](https://a.com) for more",
                 "[www.a.com](https://a.com) docs" to "[www.a.com](https://a.com) docs",
                 "See [https://a.com](https://a.co" to "See https://a.com",
                 "**see https://example.com** and more" to "**see https://example.com** and more",
                 "_see https://a.com_ then" to "_see https://a.com_ then",
-                "Voir https://ex.com/a_(b)_c et **gras" to "Voir https://ex.com/a_(b)_c et **gras**",
+                "Voir https://ex.com/a_(b)_c et **gras" to
+                    "Voir https://ex.com/a_(b)_c et **gras**",
                 "(a+b)*c + d" to "(a+b)*c + d",
                 "glob src/*.ts files" to "glob src/*.ts files",
                 "the regex a.*b matches" to "the regex a.*b matches",
