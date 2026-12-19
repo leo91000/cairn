@@ -312,12 +312,13 @@ private fun wordChar(char: Char) = char.isLetterOrDigit() && !cjk(char)
 // symbols beyond ASCII, or an emoji (two code units). Bold also opens inside
 // unspaced CJK text; `x**2` stays literal.
 // After other ASCII punctuation only a double run before a letter or digit opens
-// (`**GET**/**POST**`), so math, paths and regexes (`)*c`, `.*`, `/*`) stay literal.
+// (`**GET**/**POST**`), never after a closing bracket, so math, paths and regexes
+// (`)*c`, `(a+b)**2`, `.*`, `/*`) stay literal.
 private fun opens(before: Char, char: Char, size: Int, next: Char) =
     if (before.code < 0x80)
         before.isWhitespace() ||
             before in "([{\"'*_~:;," ||
-            (size > 1 && asciiPunctuation(before) && next.isLetterOrDigit())
+            (size > 1 && asciiPunctuation(before) && before !in ")]}" && next.isLetterOrDigit())
     else
         before.isWhitespace() ||
             Character.getType(before).toByte() in punctuationTypes ||

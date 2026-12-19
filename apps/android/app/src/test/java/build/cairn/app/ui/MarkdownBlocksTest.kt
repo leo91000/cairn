@@ -76,6 +76,9 @@ class MarkdownBlocksTest {
                 "Voir https://ex.com/a_(b)_c et **gras" to
                     "Voir https://ex.com/a_(b)_c et **gras**",
                 "(a+b)*c + d" to "(a+b)*c + d",
+                "(a+b)**2 is the square" to "(a+b)**2 is the square",
+                "arr[i]**2 times" to "arr[i]**2 times",
+                "Price.**½ off" to "Price.**½ off",
                 "**Input**/**Outp" to "**Input**/**Outp**",
                 "~~old~~/~~ne" to "~~old~~/~~ne~~",
                 "x=**5" to "x=**5**",

@@ -147,17 +147,18 @@ function maskLine(line: string) {
 
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
 // A letter or digit of a script that separates its words with spaces.
-const wordChar = (char: string) => /[\p{L}\p{N}]/u.test(char) && !cjk.test(char)
+const wordChar = (char: string) => /[\p{L}\p{Nd}]/u.test(char) && !cjk.test(char)
 
 // Emphasis opens after a space, an opening bracket or quote, other punctuation or
 // symbols beyond ASCII, or an emoji (two code units). Bold also opens inside
 // unspaced CJK text; `x**2` stays literal.
 // After other ASCII punctuation only a double run before a letter or digit opens
-// (`**GET**/**POST**`), so math, paths and regexes (`)*c`, `.*`, `/*`) stay literal.
+// (`**GET**/**POST**`), never after a closing bracket, so math, paths and regexes
+// (`)*c`, `(a+b)**2`, `.*`, `/*`) stay literal.
 function opens(before: string, char: string, size: number, next: string) {
   const code = before.charCodeAt(0)
   if (code < 0x80)
-    return /[\s([{"'*_~:;,]/.test(before) || (size > 1 && /[\p{P}\p{S}]/u.test(before) && /[\p{L}\p{N}]/u.test(next))
+    return /[\s([{"'*_~:;,]/.test(before) || (size > 1 && /[\p{P}\p{S}]/u.test(before) && !')]}'.includes(before) && /[\p{L}\p{Nd}]/u.test(next))
   return /[\s\p{P}\p{S}\uFE0F]/u.test(before) || (code >= 0xD800 && code <= 0xDFFF) || (char === '*' && cjk.test(before))
 }
 
