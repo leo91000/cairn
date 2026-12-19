@@ -430,12 +430,13 @@ struct CachedCatalog {
 
 impl CachedState {
     fn candidate_efforts<'a>(&'a self, model_id: &str) -> impl Iterator<Item = &'a str> {
+        let matches = |id: &str| id.strip_suffix("[1m]").unwrap_or(id) == model_id;
         let by_model = self
             .thinking_by_model
             .iter()
-            .find(|entry| entry.id == model_id && !entry.thinking.effort.is_empty())
+            .find(|entry| matches(&entry.id) && !entry.thinking.effort.is_empty())
             .map(|entry| entry.thinking.effort.as_str());
-        let global = (self.model == model_id && !self.thinking.effort.is_empty())
+        let global = (matches(&self.model) && !self.thinking.effort.is_empty())
             .then_some(self.thinking.effort.as_str());
         by_model.into_iter().chain(global)
     }

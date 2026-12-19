@@ -403,6 +403,166 @@ abstract class ModelPickerCases {
     }
 
     @Test
+    fun distinctNonDefaultClaudeAliasesSharingResolvedModelStaySeparate() {
+        val claudeCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opusplan",
+                            displayName = "Opus Plan",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        claudeCatalog,
+                        model,
+                        "",
+                        defaultModel = "opus",
+                        inherit = true,
+                        provider = "claude",
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNode(hasText("Opus 5.5") and isSelectable()).assertIsSelected()
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertExists().performClick()
+        compose.runOnIdle { assertEquals("opusplan", model) }
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertIsSelected()
+    }
+
+    @Test
+    fun claudeUnaliased1mDefaultCanBePinnedAndUnpinnedInAgentSettings() {
+        val claude1m =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M context)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        claude1m,
+                        model,
+                        "",
+                        provider = "claude",
+                        field = true,
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn().performClick()
+        compose.runOnIdle { assertEquals("claude-opus-5-5[1m]", model) }
+        compose.onNodeWithText("Modèle enregistré · absent du catalogue").assertDoesNotExist()
+        compose.onNodeWithTag("follow-default-toggle").assertIsOff().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+    }
+
+    @Test
+    fun inheritedNonStandardSpeedStaysRecoverableAfterChoosingStandardOnModelWithoutTier() {
+        val speedCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "fast-model",
+                            displayName = "Fast Model",
+                            isDefault = true,
+                            serviceTiers = listOf(ServiceTier(id = "priority", name = "Fast")),
+                        ),
+                        CodingAgentModel(
+                            model = "deep-model",
+                            displayName = "Deep Model",
+                            serviceTiers = emptyList(),
+                        ),
+                    ),
+            )
+        var speed by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        speedCatalog,
+                        "deep-model",
+                        "",
+                        defaultModel = "fast-model",
+                        inherit = true,
+                        speed = speed,
+                        defaultSpeed = "priority",
+                        changeSpeed = { speed = it },
+                    ) { _, _ ->
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithTag("speed-default").assertIsSelected()
+        compose
+            .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
+            .performClick()
+        compose.runOnIdle { assertEquals(STANDARD_SPEED, speed) }
+        compose.onNodeWithTag("speed-default").performClick()
+        compose.runOnIdle { assertEquals("", speed) }
+    }
+
+    @Test
     fun unknownDefaultReasoningStartsSliderAtDefaultStopInsteadOfLowestEffort() {
         val unknownDefaultCatalog =
             ModelCatalog(

@@ -120,7 +120,36 @@ const effectiveModel = computed(() => model.value || inheritedModel.value || cat
 // route; a route's id pins that provider.
 const routeOf = (item: CodingAgentModel, value: string) => item.routes?.find(route => route.model === value)
 const matches = (item: CodingAgentModel, value: string) => item.model === value || !!routeOf(item, value)
-const selected = computed(() => catalog.value.models.find(item => matches(item, effectiveModel.value)))
+const allowsDefaultModel = computed(() => !current.value.requiresModel || (inheriting.value && !!inheritedModel.value))
+const defaultEntry = computed(() => {
+  if (!allowsDefaultModel.value)
+    return undefined
+  if (inheritedModel.value)
+    return catalog.value.models.find(item => matches(item, inheritedModel.value))
+  return catalog.value.models.find(item => item.isDefault)
+})
+// Claude lists both its "default" alias and the concrete family alias (e.g. "opus") for the same
+// resolved model. Merge only the "default" alias with its matching family alias so distinct
+// non-default aliases sharing a resolved model (such as opus and opusplan) stay separate.
+const mergedDefaultAlias = computed(() => {
+  const entry = defaultEntry.value
+  if (provider.value !== 'claude' || !entry?.resolvedModel)
+    return undefined
+  if (entry.model === 'default')
+    return catalog.value.models.find(item => item !== entry && !item.hidden && item.resolvedModel === entry.resolvedModel)
+  return catalog.value.models.find(item => item.model === 'default' && !item.hidden && item.resolvedModel === entry.resolvedModel)
+})
+const hasUnaliasedClaudeDefaultPin = computed(() =>
+  provider.value === 'claude'
+  && defaultEntry.value?.model === 'default'
+  && !mergedDefaultAlias.value
+  && !!defaultEntry.value.resolvedModel
+  && !catalog.value.models.some(item => item.model === defaultEntry.value?.resolvedModel),
+)
+const selected = computed(() =>
+  catalog.value.models.find(item => matches(item, effectiveModel.value))
+  ?? (hasUnaliasedClaudeDefaultPin.value && effectiveModel.value === defaultEntry.value?.resolvedModel ? defaultEntry.value : undefined),
+)
 const route = computed(() => selected.value && routeOf(selected.value, effectiveModel.value))
 const fallback = computed(() => {
   const value = inheritedModel.value || catalog.value.models.find(model => model.isDefault)?.model || ''
@@ -149,25 +178,9 @@ const speedDefault = computed(() => inheritedSpeed.value
   ? props.variant === 'field' ? 'Installation default' : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default'
   : 'Default')
 const defaultSpeedValue = computed(() => effectiveSpeed('', inheritedSpeed.value))
-const activeSpeedValue = computed(() => speed.value || defaultSpeedValue.value)
-const unsupportedSpeed = computed(() => activeSpeedValue.value !== STANDARD_SPEED && !tiers.value.some(tier => tier.id === activeSpeedValue.value))
+const hasKnownDefaultSpeed = computed(() => defaultSpeedValue.value === STANDARD_SPEED || tiers.value.some(tier => tier.id === defaultSpeedValue.value))
+const unsupportedSpeed = computed(() => !!speed.value && speed.value !== STANDARD_SPEED && !tiers.value.some(tier => tier.id === speed.value))
 const summary = computed(() => [current.value.label, modelLabel.value, effectiveEffort.value && `${effortLabel(effectiveEffort.value)} reasoning`, speedTag.value && `${speedTag.value.replace(/( requested)?$/, ' speed$1')}`].filter(Boolean).join(' · '))
-const allowsDefaultModel = computed(() => !current.value.requiresModel || (inheriting.value && !!inheritedModel.value))
-const defaultEntry = computed(() => {
-  if (!allowsDefaultModel.value)
-    return undefined
-  if (inheritedModel.value)
-    return catalog.value.models.find(item => matches(item, inheritedModel.value))
-  return catalog.value.models.find(item => item.isDefault)
-})
-// Claude lists both its "default" alias and the concrete family alias (e.g. "opus") for the same
-// resolved model. Merge them into one card so the default model never appears twice.
-const mergedDefaultAlias = computed(() => {
-  const entry = defaultEntry.value
-  if (provider.value !== 'claude' || !entry?.resolvedModel)
-    return undefined
-  return catalog.value.models.find(item => item !== entry && !item.hidden && item.resolvedModel === entry.resolvedModel)
-})
 const redundantClaudeDefault = computed(() => {
   if (provider.value !== 'claude')
     return undefined
@@ -184,7 +197,7 @@ const defaultPinModel = computed(() => {
     return ''
   if (entry.model !== 'default')
     return inheritedModel.value && routeOf(entry, inheritedModel.value) ? inheritedModel.value : entry.model
-  return mergedDefaultAlias.value?.model || ''
+  return mergedDefaultAlias.value?.model || entry.resolvedModel || ''
 })
 const visible = computed(() => {
   const def = defaultEntry.value
@@ -211,7 +224,11 @@ const models = computed(() => {
   const words = query.value.trim().toLowerCase()
   return words ? visible.value.filter(item => `${item.displayName} ${item.model}`.toLowerCase().includes(words)) : visible.value
 })
-const missing = computed(() => !!model.value && !catalog.value.models.some(item => matches(item, model.value)))
+const missing = computed(() =>
+  !!model.value
+  && !catalog.value.models.some(item => matches(item, model.value))
+  && !(hasUnaliasedClaudeDefaultPin.value && model.value === defaultEntry.value?.resolvedModel),
+)
 const inheritedLabel = computed(() => props.variant === 'field'
   ? 'Installation default'
   : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default')
@@ -258,7 +275,9 @@ function isDefaultCardSelected() {
   const entry = defaultEntry.value
   if (!entry)
     return false
-  return matches(entry, model.value) || (!!mergedDefaultAlias.value && matches(mergedDefaultAlias.value, model.value))
+  return matches(entry, model.value)
+    || (!!mergedDefaultAlias.value && matches(mergedDefaultAlias.value, model.value))
+    || (hasUnaliasedClaudeDefaultPin.value && model.value === entry.resolvedModel)
 }
 
 const choices = computed(() => [
@@ -798,16 +817,27 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                     </div>
                     <div class="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Speed">
                       <button
+                        v-if="!hasKnownDefaultSpeed"
                         type="button"
                         role="radio"
-                        :aria-checked="speed === STANDARD_SPEED || (!speed && defaultSpeedValue === STANDARD_SPEED)"
-                        :title="defaultSpeedValue === STANDARD_SPEED ? speedDefault : undefined"
+                        :aria-checked="!speed"
+                        class="effort-chip"
+                        :disabled="disabled"
+                        @click="speed = ''"
+                      >
+                        <Icon v-if="!speed" :name="Check" :size="12" />{{ speedDefault }} · {{ speedLabel(defaultSpeedValue, knownTiers) }}
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        :aria-checked="speed === STANDARD_SPEED || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED)"
+                        :title="hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED ? speedDefault : undefined"
                         class="effort-chip"
                         :disabled="disabled"
                         @click="chooseSpeed(STANDARD_SPEED)"
                       >
-                        <Icon v-if="speed === STANDARD_SPEED || (!speed && defaultSpeedValue === STANDARD_SPEED)" :name="Check" :size="12" />Standard<span
-                          v-if="defaultSpeedValue === STANDARD_SPEED && speed"
+                        <Icon v-if="speed === STANDARD_SPEED || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED)" :name="Check" :size="12" />Standard<span
+                          v-if="hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED && speed"
                           class="size-1.5 rounded-full bg-accent/70"
                           aria-hidden="true"
                         />
@@ -817,14 +847,14 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                         :key="tier.id"
                         type="button"
                         role="radio"
-                        :aria-checked="speed === tier.id || (!speed && defaultSpeedValue === tier.id)"
-                        :title="defaultSpeedValue === tier.id ? speedDefault : undefined"
+                        :aria-checked="speed === tier.id || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === tier.id)"
+                        :title="hasKnownDefaultSpeed && defaultSpeedValue === tier.id ? speedDefault : undefined"
                         class="effort-chip"
                         :disabled="disabled"
                         @click="chooseSpeed(tier.id)"
                       >
-                        <Icon v-if="speed === tier.id || (!speed && defaultSpeedValue === tier.id)" :name="Check" :size="12" /><Icon :name="Gauge" :size="12" />{{ tier.name }}<span
-                          v-if="defaultSpeedValue === tier.id && speed"
+                        <Icon v-if="speed === tier.id || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === tier.id)" :name="Check" :size="12" /><Icon :name="Gauge" :size="12" />{{ tier.name }}<span
+                          v-if="hasKnownDefaultSpeed && defaultSpeedValue === tier.id && speed"
                           class="size-1.5 rounded-full bg-accent/70"
                           aria-hidden="true"
                         />
@@ -837,7 +867,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                         class="effort-chip"
                         disabled
                       >
-                        {{ speedLabel(activeSpeedValue, knownTiers) }}
+                        {{ speedLabel(speed, knownTiers) }}
                       </button>
                     </div>
                     <p v-if="!speedOffered" class="text-2xs text-warning" role="status">

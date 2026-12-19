@@ -258,7 +258,42 @@ internal fun ModelPicker(
             refreshingProviders.remove(provider)
         }
     }
-    val chosen = selectedModel(catalog, model, inheritedModel)
+    val allowsDefaultModel =
+        !codingAgent(provider).requiresModel || (inheriting && inheritedModel.isNotBlank())
+    val defaultEntry =
+        if (!allowsDefaultModel) null
+        else if (inheritedModel.isNotBlank()) catalog.models.find { it.matches(inheritedModel) }
+        else catalog.models.find { it.isDefault }
+    // Claude lists both its "default" alias and the concrete family alias (e.g. "opus") for the
+    // same resolved model. Merge only the "default" alias with its matching family alias so
+    // distinct non-default aliases sharing a resolved model (such as opus and opusplan) stay
+    // separate.
+    val mergedDefaultAlias =
+        if (provider == "claude" && !defaultEntry?.resolvedModel.isNullOrBlank()) {
+            if (defaultEntry?.model == "default")
+                catalog.models.find {
+                    it != defaultEntry &&
+                        !it.hidden &&
+                        it.resolvedModel == defaultEntry.resolvedModel
+                }
+            else
+                catalog.models.find {
+                    it.model == "default" &&
+                        !it.hidden &&
+                        it.resolvedModel == defaultEntry?.resolvedModel
+                }
+        } else null
+    val hasUnaliasedClaudeDefaultPin =
+        provider == "claude" &&
+            defaultEntry?.model == "default" &&
+            mergedDefaultAlias == null &&
+            !defaultEntry.resolvedModel.isNullOrBlank() &&
+            catalog.models.none { it.model == defaultEntry.resolvedModel }
+    val chosen =
+        selectedModel(catalog, model, inheritedModel)
+            ?: defaultEntry?.takeIf {
+                hasUnaliasedClaudeDefaultPin && model.ifBlank { inheritedModel } == it.resolvedModel
+            }
     // A pinned route offers its own reasoning levels; Auto offers those all routes share.
     val route = chosen?.route(model.ifBlank { inheritedModel })
     val selected =
@@ -366,23 +401,6 @@ internal fun ModelPicker(
                     it()
                 }
             }
-            val allowsDefaultModel =
-                !codingAgent(provider).requiresModel || (inheriting && inheritedModel.isNotBlank())
-            val defaultEntry =
-                if (!allowsDefaultModel) null
-                else if (inheritedModel.isNotBlank())
-                    catalog.models.find { it.matches(inheritedModel) }
-                else catalog.models.find { it.isDefault }
-            // Claude lists both its "default" alias and the concrete family alias (e.g. "opus")
-            // for the same resolved model. Merge them into one card so it never appears twice.
-            val mergedDefaultAlias =
-                if (provider == "claude" && !defaultEntry?.resolvedModel.isNullOrBlank())
-                    catalog.models.find {
-                        it != defaultEntry &&
-                            !it.hidden &&
-                            it.resolvedModel == defaultEntry?.resolvedModel
-                    }
-                else null
             val redundantClaudeDefault =
                 if (provider == "claude")
                     catalog.models
@@ -407,7 +425,7 @@ internal fun ModelPicker(
                         )
                             inheritedModel
                         else defaultEntry.model
-                    else -> mergedDefaultAlias?.model.orEmpty()
+                    else -> mergedDefaultAlias?.model ?: defaultEntry.resolvedModel.orEmpty()
                 }
             val visible = buildList {
                 val filtered =
@@ -700,7 +718,8 @@ internal fun ModelPicker(
                         if (isDefaultChoice)
                             model.isBlank() ||
                                 item.matches(model) ||
-                                (mergedDefaultAlias != null && mergedDefaultAlias.matches(model))
+                                (mergedDefaultAlias != null && mergedDefaultAlias.matches(model)) ||
+                                (hasUnaliasedClaudeDefaultPin && model == item.resolvedModel)
                         else model.isNotBlank() && item.matches(model)
                     val routes =
                         item.routes.filter {
@@ -800,7 +819,11 @@ internal fun ModelPicker(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                if (model.isNotBlank() && catalog.models.none { it.matches(model) })
+                if (
+                    model.isNotBlank() &&
+                        catalog.models.none { it.matches(model) } &&
+                        !(hasUnaliasedClaudeDefaultPin && model == defaultEntry?.resolvedModel)
+                )
                     ModelCard(
                         model,
                         "Modèle enregistré · absent du catalogue",
@@ -1497,9 +1520,10 @@ private fun SpeedControl(
     val applied = if (offered) current else STANDARD_SPEED
     val tier = tiers.find { it.id == applied }
     val defaultSpeedValue = effectiveSpeed("", inherited)
-    val activeSpeedValue = value.ifBlank { defaultSpeedValue }
+    val hasKnownDefaultSpeed =
+        defaultSpeedValue == STANDARD_SPEED || tiers.any { it.id == defaultSpeedValue }
     val unsupportedSpeed =
-        activeSpeedValue != STANDARD_SPEED && tiers.none { it.id == activeSpeedValue }
+        value.isNotBlank() && value != STANDARD_SPEED && tiers.none { it.id == value }
     fun chooseSpeed(target: String) {
         change(if (target == defaultSpeedValue) "" else target)
     }
@@ -1532,11 +1556,22 @@ private fun SpeedControl(
         Modifier.testTag("speed-options").semantics { contentDescription = "Vitesse" },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (!hasKnownDefaultSpeed)
+            EffortChip(
+                "${defaultLabel.replaceFirstChar { it.uppercase() }} · ${speedLabel(defaultSpeedValue, knownTiers)}",
+                value.isBlank(),
+                enabled,
+                Modifier.testTag("speed-default"),
+            ) {
+                change("")
+            }
         EffortChip(
             "Standard",
-            value == STANDARD_SPEED || (value.isBlank() && defaultSpeedValue == STANDARD_SPEED),
+            value == STANDARD_SPEED ||
+                (value.isBlank() && hasKnownDefaultSpeed && defaultSpeedValue == STANDARD_SPEED),
             enabled,
-            if (defaultSpeedValue == STANDARD_SPEED) Modifier.testTag("speed-default")
+            if (hasKnownDefaultSpeed && defaultSpeedValue == STANDARD_SPEED)
+                Modifier.testTag("speed-default")
             else Modifier,
         ) {
             chooseSpeed(STANDARD_SPEED)
@@ -1544,14 +1579,17 @@ private fun SpeedControl(
         tiers.forEach { option ->
             EffortChip(
                 option.name.ifBlank { option.id },
-                value == option.id || (value.isBlank() && defaultSpeedValue == option.id),
+                value == option.id ||
+                    (value.isBlank() && hasKnownDefaultSpeed && defaultSpeedValue == option.id),
                 enabled,
-                if (defaultSpeedValue == option.id) Modifier.testTag("speed-default") else Modifier,
+                if (hasKnownDefaultSpeed && defaultSpeedValue == option.id)
+                    Modifier.testTag("speed-default")
+                else Modifier,
             ) {
                 chooseSpeed(option.id)
             }
         }
-        if (unsupportedSpeed) EffortChip(speedLabel(activeSpeedValue, knownTiers), true, false) {}
+        if (unsupportedSpeed) EffortChip(speedLabel(value, knownTiers), true, false) {}
     }
     if (!offered)
         Text(
