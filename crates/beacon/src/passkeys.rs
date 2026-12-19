@@ -202,7 +202,7 @@ pub(super) async fn register_finish(
     }
 
     let result = query("INSERT INTO sign_in_methods (id, account_id, kind, subject, label, credential) VALUES ($1, $2, 'passkey', $3, $4, $5) ON CONFLICT (kind, subject) DO UPDATE SET removed = false, credential = EXCLUDED.credential, label = EXCLUDED.label WHERE sign_in_methods.removed AND sign_in_methods.account_id = EXCLUDED.account_id")
-        .bind(uuid::Uuid::new_v4().to_string()).bind(account_id).bind(subject).bind(label)
+        .bind(uuid::Uuid::new_v4().to_string()).bind(&account_id).bind(subject).bind(label)
         .bind(serde_json::to_string(&passkey).map_err(|_| rejected())?).execute(&mut *transaction).await?;
     if result.rows_affected() != 1 {
         return Err(ApiError::Http(
@@ -212,6 +212,13 @@ pub(super) async fn register_finish(
     }
 
     transaction.commit().await?;
+
+    service.posthog.capture(
+        &headers,
+        &account_id,
+        "account_passkey_registered",
+        json!({}),
+    );
 
     Ok(StatusCode::CREATED)
 }
@@ -430,6 +437,28 @@ async fn complete_login(
     };
 
     transaction.commit().await?;
+
+    match purpose {
+        ProofPurpose::ConfirmSession => {
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_reauthenticated",
+                json!({ "method": "passkey" }),
+            );
+        }
+        ProofPurpose::SignIn => {
+            service
+                .posthog
+                .identify(headers, &account_id, &email, json!({}));
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_signed_in",
+                json!({ "method": "passkey", "native": false }),
+            );
+        }
+    }
 
     Ok(response)
 }

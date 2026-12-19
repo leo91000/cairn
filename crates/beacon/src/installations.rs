@@ -76,7 +76,14 @@ pub(super) async fn claim_code(
 
     let code = random_token();
     query("INSERT INTO installation_claim_codes (digest, account_id, expires_at) VALUES ($1, $2, now() + interval '10 minutes')")
-        .bind(digest(&code)).bind(account).execute(&service.pool).await?;
+        .bind(digest(&code)).bind(&account).execute(&service.pool).await?;
+
+    service.posthog.capture(
+        &headers,
+        &account,
+        "installation_claim_code_created",
+        json!({}),
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -122,7 +129,7 @@ pub(super) async fn rename(
     )
     .bind(name)
     .bind(installation)
-    .bind(owner)
+    .bind(&owner)
     .fetch_optional(&service.pool)
     .await?;
     let Some((id, name)) = updated else {
@@ -131,6 +138,10 @@ pub(super) async fn rename(
             "Installation not found",
         ));
     };
+
+    service
+        .posthog
+        .capture(&headers, &owner, "installation_renamed", json!({}));
 
     Ok(Json(json!({
         "id": id,
@@ -169,7 +180,7 @@ pub(super) async fn set_subdomain(
     let result = query("UPDATE installations SET slug = $1 WHERE id = $2 AND owner_id = $3")
         .bind(&input.slug)
         .bind(&installation)
-        .bind(owner)
+        .bind(&owner)
         .execute(&service.pool)
         .await;
     match result {
@@ -188,7 +199,15 @@ pub(super) async fn set_subdomain(
             StatusCode::NOT_FOUND,
             "Installation not found",
         )),
-        Ok(_) => Ok(Json(json!({ "slug": input.slug }))),
+        Ok(_) => {
+            service.posthog.capture(
+                &headers,
+                &owner,
+                "installation_subdomain_updated",
+                json!({}),
+            );
+            Ok(Json(json!({ "slug": input.slug })))
+        }
     }
 }
 
@@ -229,6 +248,11 @@ pub(super) async fn claim(
     )
     .await?;
     transaction.commit().await?;
+    service.posthog.capture_system(
+        &owner,
+        "installation_claimed",
+        json!({ "flow": "claim_code" }),
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -294,6 +318,9 @@ pub(super) async fn forget(
     .await?;
     transaction.commit().await?;
     service.relay.revoke_access(&installation, None);
+    service
+        .posthog
+        .capture(&headers, &owner, "installation_forgotten", json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -310,6 +337,9 @@ pub(super) async fn detach(
     transaction.commit().await?;
 
     service.relay.revoke_access(&installation, None);
+    service
+        .posthog
+        .capture(&headers, &owner, "installation_detached", json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -721,6 +751,11 @@ pub(super) async fn poll_device(
     )
     .await?;
     transaction.commit().await?;
+    service.posthog.capture_system(
+        &owner,
+        "installation_claimed",
+        json!({ "flow": "device", "recovering": recovering }),
+    );
     Ok((
         StatusCode::OK,
         Json(json!({

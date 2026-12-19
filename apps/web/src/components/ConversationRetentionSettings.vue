@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { getConversationRetention } from '../../../../packages/contracts/generated/getConversationRetention'
 import { setConversationRetention } from '../../../../packages/contracts/generated/setConversationRetention'
+import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import Modal from './Modal.vue'
 import UiAlert from './UiAlert.vue'
@@ -46,6 +47,7 @@ async function save() {
     reserve.value = policy.nativeStartReserve ?? 0
     reserveSupported.value = policy.nativeStartReserve != null
     confirming.value = false
+    analytics.track('installation_settings_saved', { section: 'retention' })
     notify('Conversation retention saved')
   }
   catch (cause) {

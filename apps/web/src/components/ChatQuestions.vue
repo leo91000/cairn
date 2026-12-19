@@ -10,6 +10,7 @@ import { validQuestionAnswer } from '../../../../packages/contracts/chats'
 import { answerChatQuestion } from '../../../../packages/contracts/generated/answerChatQuestion'
 import { cancelChatQuestion } from '../../../../packages/contracts/generated/cancelChatQuestion'
 import { getChat } from '../../../../packages/contracts/generated/getChat'
+import { analytics } from '../analytics'
 import { api, ApiError, state } from '../api'
 import { ChevronDown, MessageCircleQuestion, Send } from '../icons'
 import { countReplyEvent } from '../interactive-reply'
@@ -171,6 +172,10 @@ async function send() {
     }
 
     const response = await answerChatQuestion(api, { chatId: current.chatId, questionId: current.id, answer: { id: submission.id, answers: values } })
+    analytics.track('conversation_question_answered', {
+      question_count: fields.value.length,
+      has_comment: Object.values(values).some(value => Boolean(value.comment)),
+    })
     if (props.review && !reportReceipt(response, requestId)) {
       open.value = false
       return

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { analytics } from '../analytics'
 import { accountApi, redirect, state } from '../api'
 import { accountSettingsUrl, installationHost } from '../beacon-location'
 import { BellRing } from '../icons'
@@ -55,6 +56,7 @@ async function toggle() {
       await subscription?.unsubscribe()
       localStorage.removeItem(deviceKey)
       enabled.value = false
+      analytics.track('notifications_toggled', { enabled: false })
       return
     }
 
@@ -84,6 +86,7 @@ async function toggle() {
 
     localStorage.setItem(deviceKey, id)
     enabled.value = true
+    analytics.track('notifications_toggled', { enabled: true })
   }
   catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }

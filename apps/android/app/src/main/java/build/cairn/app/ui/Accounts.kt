@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AccountCodeInput
 import build.cairn.contracts.AccountInput
@@ -873,6 +874,10 @@ internal fun AccountSheet(
         ) {
             vm.perform {
                 api.deleteCodingAgentAccount(AccountInput(account.id)).requireCompleted()
+                Analytics.track(
+                    "coding_agent_account_deleted",
+                    mapOf("provider" to account.provider),
+                )
                 removing = false
                 changed()
                 close()
@@ -1211,6 +1216,13 @@ internal fun AccountSignInSheet(
                                     )
                                 )
                                 .requireConnection()
+                            Analytics.track(
+                                "coding_agent_account_added",
+                                mapOf(
+                                    "provider" to provider,
+                                    "auth_kind" to if (usesKey) "api_key" else "oauth",
+                                ),
+                            )
                         }
                         changed()
                         if (usesKey)

@@ -1746,3 +1746,18 @@ Both move dialogs
 explain that a pending wait from an unfinished turn stays in the conversation.
 Public MCP and `cairn_installation` expose
 the same `resume_chat_wait` operation. No platform difference.
+
+## Product analytics (PostHog)
+
+Web and Android send explicit PostHog usage events through Beacon's first-party proxy
+(`/api/account/analytics/posthog/...`) when `CAIRN_BEACON_POSTHOG_KEY` is configured on
+Beacon; self-hosted installations never contact PostHog directly. Both apps identify
+signed-in users by Cairn account ID and email, emit matching `snake_case` event names and
+closed screen names without conversation content, prompts, titles, raw URLs or secrets, and
+reset identity on sign-out. Both apps provide a device-level opt-out toggle next to
+performance diagnostics (`cairn_analytics` cookie/localStorage on web, DataStore preference
+and `X-Cairn-Analytics-Opt-Out` header on Android), which Beacon also honors on server-side
+events. This preference is UI-only and excluded from public MCP and `cairn_installation`.
+Web uses the bundled `posthog-js/no-external` SDK (no external scripts, no autocapture, no
+session replay, `localStorage` persistence); Android batches events directly over OkHttp
+using PostHog's `/batch/` wire protocol.

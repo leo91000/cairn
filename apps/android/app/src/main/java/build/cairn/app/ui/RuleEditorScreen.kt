@@ -21,6 +21,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
 import build.cairn.contracts.HookRuleProblem
@@ -366,25 +367,48 @@ fun RuleEditorScreen(
             try {
                 suspend fun persist(): JsonObject =
                     if (targetRuleId.isBlank())
-                        vm.api.send(
-                            "POST",
-                            "/hook-rules",
-                            ruleObject(
-                                "creationId" to JsonPrimitive(creationId),
-                                "definition" to submittedDefinition,
-                                "enabled" to JsonPrimitive(true),
-                            ),
-                        )
+                        vm.api
+                            .send<JsonObject>(
+                                "POST",
+                                "/hook-rules",
+                                ruleObject(
+                                    "creationId" to JsonPrimitive(creationId),
+                                    "definition" to submittedDefinition,
+                                    "enabled" to JsonPrimitive(true),
+                                ),
+                            )
+                            .also {
+                                Analytics.track(
+                                    "rule_created",
+                                    mapOf(
+                                        "is_schedule" to
+                                            (submittedDefinition.obj("trigger").text("type") ==
+                                                "clock"),
+                                        "from_template" to false,
+                                    ),
+                                )
+                            }
                     else
-                        vm.api.send(
-                            "PUT",
-                            "/hook-rules/${segment(targetRuleId)}",
-                            ruleObject(
-                                "ruleId" to JsonPrimitive(targetRuleId),
-                                "revision" to JsonPrimitive(revision),
-                                "definition" to submittedDefinition,
-                            ),
-                        )
+                        vm.api
+                            .send<JsonObject>(
+                                "PUT",
+                                "/hook-rules/${segment(targetRuleId)}",
+                                ruleObject(
+                                    "ruleId" to JsonPrimitive(targetRuleId),
+                                    "revision" to JsonPrimitive(revision),
+                                    "definition" to submittedDefinition,
+                                ),
+                            )
+                            .also {
+                                Analytics.track(
+                                    "rule_updated",
+                                    mapOf(
+                                        "is_schedule" to
+                                            (submittedDefinition.obj("trigger").text("type") ==
+                                                "clock")
+                                    ),
+                                )
+                            }
                 val result =
                     try {
                         persist()

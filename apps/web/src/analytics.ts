@@ -1,0 +1,495 @@
+import type { PostHog } from 'posthog-js/no-external'
+import type { Router } from 'vue-router'
+import { ref } from 'vue'
+import { rememberPreference, sharedPreference } from './beacon-location'
+import { performancePreference } from './client-performance-preference'
+
+declare const __CAIRN_WEB_BUILD_ID__: string
+
+export type AnalyticsProperties = Record<string, string | number | boolean | null | undefined>
+
+export interface AnalyticsConfig {
+  apiKey: string
+  host?: string
+}
+
+export interface AnalyticsContext {
+  installationRole?: 'owner' | 'member' | 'none'
+  transportRoute?: 'direct' | 'relay' | 'offline' | 'none'
+}
+
+export type AnalyticsScreen
+  = | 'fil'
+    | 'chats'
+    | 'chat'
+    | 'agents'
+    | 'agent_detail'
+    | 'coding_agent_config'
+    | 'projects'
+    | 'skills'
+    | 'connections'
+    | 'nodes'
+    | 'plugins'
+    | 'plugin_detail'
+    | 'plugin_oauth_callback'
+    | 'mcps'
+    | 'mcp_detail'
+    | 'mcp_callback'
+    | 'rules'
+    | 'rule_editor'
+    | 'settings'
+    | 'settings_account'
+    | 'settings_installation'
+    | 'settings_sensitive'
+    | 'claim'
+    | 'authorize'
+    | 'privacy'
+    | 'sign_in'
+    | 'other'
+
+export type AnalyticsEventName
+  = | 'sign_in_started'
+    | 'installation_switched'
+    | 'transport_route_changed'
+    | 'theme_changed'
+    | 'analytics_preference_changed'
+    | 'performance_diagnostics_toggled'
+    | 'command_palette_opened'
+    | 'search_opened'
+    | 'conversation_created'
+    | 'conversation_message_sent'
+    | 'conversation_forked'
+    | 'conversation_deleted'
+    | 'conversation_run_stopped'
+    | 'conversation_run_retried'
+    | 'conversation_queue_toggled'
+    | 'conversation_question_answered'
+    | 'conversation_side_question_asked'
+    | 'conversation_snoozed'
+    | 'conversation_unsnoozed'
+    | 'conversation_read_toggled'
+    | 'conversation_node_changed'
+    | 'conversation_share_link_created'
+    | 'conversation_share_link_revoked'
+    | 'conversation_wait_resumed'
+    | 'artifact_opened'
+    | 'artifact_visibility_changed'
+    | 'attachment_added'
+    | 'agent_created'
+    | 'agent_updated'
+    | 'agent_deleted'
+    | 'agent_member_access_updated'
+    | 'coding_agent_config_saved'
+    | 'coding_agent_account_added'
+    | 'coding_agent_account_toggled'
+    | 'coding_agent_account_deleted'
+    | 'project_created'
+    | 'project_updated'
+    | 'project_deleted'
+    | 'skill_created'
+    | 'skill_updated'
+    | 'skill_imported'
+    | 'skill_deleted'
+    | 'plugin_instance_created'
+    | 'plugin_instance_updated'
+    | 'plugin_instance_deleted'
+    | 'plugin_instance_tested'
+    | 'mcp_server_created'
+    | 'mcp_server_updated'
+    | 'mcp_server_deleted'
+    | 'rule_created'
+    | 'rule_updated'
+    | 'rule_toggled'
+    | 'rule_deleted'
+    | 'node_token_created'
+    | 'node_updated'
+    | 'node_deleted'
+    | 'installation_settings_saved'
+    | 'notifications_toggled'
+
+const preferenceKey = 'cairn_analytics'
+const defaultProxyHost = '/api/account/analytics/posthog'
+const maxPendingOperations = 64
+
+function readStoredPreference(): boolean | undefined {
+  let value: string | null | undefined
+  try {
+    value = sharedPreference(preferenceKey)
+  }
+  catch { /* Cookie access may be unavailable. */ }
+
+  if (value !== 'true' && value !== 'false') {
+    try {
+      value = localStorage.getItem(preferenceKey)
+    }
+    catch { /* Keep in-memory choice if storage is unavailable. */ }
+  }
+
+  return value === 'true' ? true : value === 'false' ? false : undefined
+}
+
+function writeStoredPreference(value: boolean) {
+  const serialized = value ? 'true' : 'false'
+  try {
+    localStorage.setItem(preferenceKey, serialized)
+  }
+  catch { /* Shared cookie still updates independently. */ }
+
+  try {
+    rememberPreference(preferenceKey, serialized)
+  }
+  catch { /* Local storage already recorded the choice. */ }
+}
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Strip slugs, UUIDs, queries and fragments from URLs before they reach PostHog. */
+export function sanitizeAnalyticsUrl(input: string): string {
+  try {
+    const parsed = new URL(input, 'https://cairn.invalid')
+    const segments = parsed.pathname.split('/').filter(Boolean)
+    const normalized: string[] = []
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index]!
+      const previous = segments[index - 1]
+      if (uuidPattern.test(segment)) {
+        normalized.push(':id')
+      }
+      else if (previous && ['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules'].includes(previous)
+        && !['new', 'callback', 'oauth'].includes(segment)) {
+        normalized.push(':id')
+      }
+      else {
+        normalized.push(segment)
+      }
+    }
+
+    return `/${normalized.join('/')}`
+  }
+  catch {
+    return '/'
+  }
+}
+
+export function normalizeAnalyticsScreen(
+  records: readonly { path: string }[],
+  params?: Record<string, unknown>,
+): AnalyticsScreen {
+  const template = records.at(-1)?.path || ''
+  if (template === '/' || template === '/fil')
+    return 'fil'
+  if (template.startsWith('/chats'))
+    return params?.id ? 'chat' : 'chats'
+  if (template === '/agents')
+    return 'agents'
+  if (template === '/agents/:id')
+    return 'agent_detail'
+  if (template.includes('/configuration/') || template.startsWith('/settings/coding-agents/'))
+    return 'coding_agent_config'
+  if (template === '/projects')
+    return 'projects'
+  if (template === '/skills')
+    return 'skills'
+  if (template === '/connections')
+    return 'connections'
+  if (template === '/nodes')
+    return 'nodes'
+  if (template === '/plugins')
+    return 'plugins'
+  if (template === '/plugins/oauth/callback')
+    return 'plugin_oauth_callback'
+  if (template.startsWith('/plugins/'))
+    return 'plugin_detail'
+  if (template === '/mcps')
+    return 'mcps'
+  if (template === '/mcps/callback')
+    return 'mcp_callback'
+  if (template.startsWith('/mcps/'))
+    return 'mcp_detail'
+  if (template === '/rules')
+    return 'rules'
+  if (template.startsWith('/rules/'))
+    return 'rule_editor'
+  if (template.startsWith('/settings')) {
+    const section = typeof params?.section === 'string' ? params.section : ''
+    if (section === 'account')
+      return 'settings_account'
+    if (section === 'installation')
+      return 'settings_installation'
+    if (section === 'sensitive')
+      return 'settings_sensitive'
+    return 'settings'
+  }
+
+  if (template === '/claim')
+    return 'claim'
+  if (template === '/authorize')
+    return 'authorize'
+  if (template === '/privacy')
+    return 'privacy'
+  return 'other'
+}
+
+export function sanitizePostHogProperties(properties: Record<string, any>) {
+  const sanitized: Record<string, any> = { ...properties }
+  for (const key of ['$current_url', '$pathname', '$referrer', '$initial_current_url', '$initial_referrer']) {
+    if (typeof sanitized[key] === 'string' && sanitized[key])
+      sanitized[key] = sanitizeAnalyticsUrl(sanitized[key])
+  }
+
+  delete sanitized.$referring_domain
+  delete sanitized.$initial_referring_domain
+  delete sanitized.$host
+  return sanitized
+}
+
+function cleanProperties(properties?: AnalyticsProperties): Record<string, string | number | boolean> {
+  const result: Record<string, string | number | boolean> = {}
+  if (!properties)
+    return result
+  for (const [key, value] of Object.entries(properties)) {
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+      result[key] = value
+  }
+
+  return result
+}
+
+function readDomPostHogConfig(): AnalyticsConfig | null {
+  if (typeof document === 'undefined')
+    return null
+  const apiKey = document.getElementById('app')?.getAttribute('data-posthog-key')?.trim()
+  if (!apiKey)
+    return null
+  return { apiKey, host: defaultProxyHost }
+}
+
+type PendingOperation = (client: PostHog) => void
+
+export interface AnalyticsRuntimeOptions {
+  loadSdk?: () => Promise<PostHog>
+  readPreference?: () => boolean | undefined
+  writePreference?: (value: boolean) => void
+  initialConfig?: AnalyticsConfig | null
+  buildId?: string
+}
+
+export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
+  const preference = performancePreference({
+    read: options.readPreference ?? readStoredPreference,
+    write: options.writePreference ?? writeStoredPreference,
+  })
+  const enabled = ref(preference.refresh())
+  const configured = ref(false)
+  const buildId = options.buildId ?? (typeof __CAIRN_WEB_BUILD_ID__ === 'string' ? __CAIRN_WEB_BUILD_ID__ : 'development')
+
+  let config: AnalyticsConfig | null = options.initialConfig !== undefined ? options.initialConfig : readDomPostHogConfig()
+  configured.value = Boolean(config?.apiKey)
+
+  let client: PostHog | null = null
+  let loading: Promise<void> | null = null
+  let initializedKey = ''
+  let identifiedAccountId = ''
+  let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
+  const pending: PendingOperation[] = []
+
+  function baseProperties() {
+    return {
+      platform: 'web',
+      build_id: buildId,
+      installation_role: currentContext.installationRole ?? 'none',
+      transport_route: currentContext.transportRoute ?? 'none',
+    }
+  }
+
+  function enqueue(operation: PendingOperation) {
+    if (!config?.apiKey)
+      return
+    if (client) {
+      operation(client)
+      return
+    }
+
+    if (pending.length >= maxPendingOperations)
+      pending.shift()
+    pending.push(operation)
+    void ensureLoaded()
+  }
+
+  async function ensureLoaded() {
+    if (!config?.apiKey || !enabled.value)
+      return
+    if (client && initializedKey === config.apiKey)
+      return
+    if (loading)
+      return loading
+
+    const target = config
+    loading = (async () => {
+      try {
+        const sdk = options.loadSdk
+          ? await options.loadSdk()
+          : (await import('posthog-js/no-external')).default
+        if (!config || config.apiKey !== target.apiKey)
+          return
+        sdk.init(target.apiKey, {
+          api_host: target.host || defaultProxyHost,
+          autocapture: false,
+          capture_pageview: false,
+          capture_pageleave: true,
+          disable_session_recording: true,
+          disable_surveys: true,
+          disable_external_dependency_loading: true,
+          advanced_disable_feature_flags: true,
+          advanced_disable_feature_flags_on_first_load: true,
+          persistence: 'localStorage',
+          person_profiles: 'identified_only',
+          sanitize_properties: sanitizePostHogProperties,
+          opt_out_capturing_by_default: !enabled.value,
+        })
+        initializedKey = target.apiKey
+        client = sdk
+        if (enabled.value) {
+          sdk.opt_in_capturing()
+          const operations = pending.splice(0, pending.length)
+          for (const operation of operations)
+            operation(sdk)
+        }
+        else {
+          sdk.opt_out_capturing()
+          pending.length = 0
+        }
+      }
+      catch {
+        // Analytics must never interrupt product behavior.
+      }
+      finally {
+        loading = null
+      }
+    })()
+
+    return loading
+  }
+
+  function configure(next: AnalyticsConfig | null | undefined) {
+    const apiKey = next?.apiKey?.trim() || ''
+    if (!apiKey)
+      return
+    if (config?.apiKey === apiKey && (config.host || defaultProxyHost) === (next?.host || defaultProxyHost))
+      return
+    config = { apiKey, host: next?.host || defaultProxyHost }
+    configured.value = true
+    if (enabled.value)
+      void ensureLoaded()
+  }
+
+  function setEnabled(next: boolean) {
+    const previous = enabled.value
+    if (previous === next)
+      return
+    if (!next) {
+      if (config?.apiKey) {
+        if (client) {
+          client.capture('analytics_preference_changed', { ...baseProperties(), enabled: false })
+          client.opt_out_capturing()
+        }
+      }
+
+      pending.length = 0
+      enabled.value = preference.set(false)
+      return
+    }
+
+    enabled.value = preference.set(true)
+    if (config?.apiKey) {
+      enqueue((sdk) => {
+        sdk.opt_in_capturing()
+        sdk.capture('analytics_preference_changed', { ...baseProperties(), enabled: true })
+      })
+    }
+  }
+
+  function identify(accountId: string, email: string) {
+    if (!accountId || !enabled.value || !config?.apiKey)
+      return
+    if (identifiedAccountId === accountId)
+      return
+    identifiedAccountId = accountId
+    enqueue((sdk) => {
+      sdk.identify(accountId, email ? { email } : undefined)
+    })
+  }
+
+  function reset() {
+    if (!identifiedAccountId && !client)
+      return
+    identifiedAccountId = ''
+    pending.length = 0
+    if (client)
+      client.reset()
+  }
+
+  function setContext(next: AnalyticsContext) {
+    currentContext = {
+      ...currentContext,
+      ...next,
+    }
+  }
+
+  function track(event: AnalyticsEventName, properties?: AnalyticsProperties) {
+    if (!enabled.value || !config?.apiKey)
+      return
+    const payload = {
+      ...baseProperties(),
+      ...cleanProperties(properties),
+    }
+    enqueue((sdk) => {
+      sdk.capture(event, payload)
+    })
+  }
+
+  function trackScreen(screen: AnalyticsScreen, properties?: AnalyticsProperties) {
+    if (!enabled.value || !config?.apiKey)
+      return
+    const payload = {
+      ...baseProperties(),
+      ...cleanProperties(properties),
+      screen,
+      $current_url: `/${screen}`,
+    }
+    enqueue((sdk) => {
+      sdk.capture('$pageview', payload)
+    })
+  }
+
+  function attachRouter(router: Router) {
+    let lastScreen = ''
+    return router.afterEach((to, _from, failure) => {
+      if (failure)
+        return
+      const screen = normalizeAnalyticsScreen(to.matched, to.params)
+      if (screen === lastScreen)
+        return
+      lastScreen = screen
+      trackScreen(screen)
+    })
+  }
+
+  if (config?.apiKey && enabled.value)
+    void ensureLoaded()
+
+  return {
+    enabled,
+    configured,
+    configure,
+    setEnabled,
+    identify,
+    reset,
+    setContext,
+    track,
+    trackScreen,
+    attachRouter,
+  }
+}
+
+export const analytics = createAnalyticsRuntime()

@@ -3,6 +3,7 @@ import type { ChatPlanSettings } from '../../../../packages/contracts/generated/
 import { onMounted, ref } from 'vue'
 import { getChatPlanSettings } from '../../../../packages/contracts/generated/getChatPlanSettings'
 import { saveChatPlanSettings } from '../../../../packages/contracts/generated/saveChatPlanSettings'
+import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
@@ -28,6 +29,7 @@ async function toggle() {
   error.value = ''
   try {
     settings.value = await saveChatPlanSettings(api, { ...settings.value, enabled: !settings.value.enabled })
+    analytics.track('installation_settings_saved', { section: 'plan', enabled: settings.value.enabled })
     notify('Chat plan settings saved')
   }
   catch (cause) {

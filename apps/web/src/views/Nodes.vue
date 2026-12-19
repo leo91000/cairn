@@ -29,6 +29,7 @@ import {
   observeUnready,
 } from '../../../../packages/contracts/nodes'
 import { nodeBackend } from '../agent-access'
+import { analytics } from '../analytics'
 import {
   api,
   notify,
@@ -248,6 +249,7 @@ function enroll() {
       managerUrl: managerUrl.value.trim() || null,
       backend: enrollmentBackend.value,
     })
+    analytics.track('node_token_created', { backend: enrollmentBackend.value })
   })
 }
 
@@ -301,6 +303,7 @@ function retire() {
     return
   return action(async () => {
     const result = await revokeNode(api, { nodeId: pair.previous.id, releasePlacements: true, discardWorkingFiles: true })
+    analytics.track('node_deleted')
     retiring.value = null
     const released = result.releasedPlacements ?? 0
     notify(released ? `${pair.previous.name} revoked; ${released} ${released === 1 ? 'conversation returns' : 'conversations return'} to automatic placement` : `${pair.previous.name} revoked`)
@@ -446,6 +449,7 @@ function saveRecovery() {
     return
   return action(async () => {
     await saveNodeRuntimeSettings(api, settings)
+    analytics.track('node_updated')
     recovery.value = null
   })
 }
@@ -456,6 +460,7 @@ function revoke() {
     return
   return action(async () => {
     await revokeNode(api, { nodeId: node.id, releasePlacements: false, discardWorkingFiles: true })
+    analytics.track('node_deleted')
     // The revoked row leaves the list: once the panel is gone, the dialog returns focus to the list.
     if (openedId.value === node.id) {
       openedId.value = null

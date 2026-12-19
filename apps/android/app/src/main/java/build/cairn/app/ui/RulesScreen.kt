@@ -21,6 +21,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
 import build.cairn.contracts.HookRuleInput
@@ -168,15 +169,17 @@ fun RulesScreen(
         toggling = true
         scope.launch {
             try {
+                val enabled = rule.list("blocks").isNotEmpty()
                 val saved: JsonObject =
                     vm.api.send(
                         "POST",
                         "/hook-rules/${segment(id)}/enabled",
                         ruleObject(
                             "ruleId" to JsonPrimitive(id),
-                            "enabled" to JsonPrimitive(rule.list("blocks").isNotEmpty()),
+                            "enabled" to JsonPrimitive(enabled),
                         ),
                     )
+                Analytics.track("rule_toggled", mapOf("enabled" to enabled))
                 if (account == vm.api.cacheScope) applyChange(saved, false)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -655,6 +658,7 @@ internal fun RuleDetailPanel(
                         scope.launch {
                             try {
                                 vm.api.request("DELETE", "/hook-rules/${segment(id)}")
+                                Analytics.track("rule_deleted")
                                 changed(null)
                             } catch (e: Exception) {
                                 if (e is CancellationException) throw e

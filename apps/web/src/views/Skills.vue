@@ -3,6 +3,7 @@ import type { Skill, SkillBundle } from '../../../../packages/contracts/contract
 import { twMerge } from 'tailwind-merge'
 import { computed, ref } from 'vue'
 import { deleteSkill } from '../../../../packages/contracts/generated/deleteSkill'
+import { analytics } from '../analytics'
 import {
   api,
   listStatus,
@@ -83,6 +84,7 @@ function open(skill?: Skill) {
 
 async function imported(bundle: SkillBundle) {
   importing.value = false
+  analytics.track('skill_imported', { scope: bundle.scope === 'global' ? 'global' : 'project' })
   notify(`Imported ${bundle.name}`)
   editing.value = { scope: bundle.scope, name: bundle.name }
   await refresh()
@@ -90,7 +92,9 @@ async function imported(bundle: SkillBundle) {
 
 async function remove() {
   try {
+    const scope = deleting.value!.scope === 'global' ? 'global' : 'project'
     await deleteSkill(api, { scope: deleting.value!.scope, name: deleting.value!.name })
+    analytics.track('skill_deleted', { scope })
     deleting.value = undefined
     await refresh()
     notify('Skill removed')

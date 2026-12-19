@@ -19,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.CreateHookRuleInput
 import build.cairn.contracts.HookRuleCatalog
@@ -354,6 +355,10 @@ internal fun ScheduleAgentDialog(
                                         )
                                     )
                             }
+                            Analytics.track(
+                                "rule_created",
+                                mapOf("is_schedule" to true, "from_template" to false),
+                            )
                             created(wireJson.encodeToJsonElement(saved).jsonObject)
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e

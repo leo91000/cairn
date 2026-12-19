@@ -17,13 +17,21 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun PerformanceSettings(vm: CairnViewModel) {
     val enabled by vm.telemetryEnabled.collectAsStateWithLifecycle(initialValue = false)
-    PerformanceSettings(enabled, vm::setTelemetryEnabled)
+    val analyticsEnabled by vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = false)
+    PerformanceSettings(
+        telemetryEnabled = enabled,
+        setTelemetryEnabled = vm::setTelemetryEnabled,
+        analyticsEnabled = analyticsEnabled,
+        setAnalyticsEnabled = vm::setAnalyticsEnabled,
+    )
 }
 
 @Composable
 internal fun PerformanceSettings(
     telemetryEnabled: Boolean,
     setTelemetryEnabled: (Boolean) -> Unit,
+    analyticsEnabled: Boolean = true,
+    setAnalyticsEnabled: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -92,5 +100,16 @@ internal fun PerformanceSettings(
                 Text("Partager le rapport")
             }
         }
+    }
+    Panel {
+        Text("Statistiques produit", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "Aidez à améliorer Cairn en partageant les événements d’utilisation via PostHog à travers Beacon. Les événements sont liés à votre compte et à votre adresse e-mail, sans jamais inclure de messages, prompts, titres, noms de dépôts ou secrets."
+        )
+        Toggle("Partager les statistiques produit", analyticsEnabled, setAnalyticsEnabled)
+        Text(
+            if (analyticsEnabled) "Partage des statistiques produit activé."
+            else "Partage des statistiques produit désactivé sur cet appareil."
+        )
     }
 }

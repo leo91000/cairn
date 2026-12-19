@@ -11,6 +11,19 @@
   `apps/web` ships in `apps/android` in the same change, and vice versa. Use native
   presentation, and record the feature and any platform difference in
   [web parity](apps/android/docs/WEB-PARITY.md).
+- Instrument meaningful user-facing features and Beacon lifecycle flows with PostHog
+  product analytics events whenever it makes sense for understanding adoption, journeys
+  or failures:
+  - Emit matching `snake_case` (`object_verb`) event names across `apps/web/src/analytics.ts`,
+    `apps/android/app/src/main/java/build/cairn/app/analytics/Analytics.kt`, and
+    `crates/beacon/src/posthog.rs`, registering new web event names in `AnalyticsEventName`.
+  - Keep properties structured and privacy-safe (fixed enums, booleans, counts, provider or
+    plugin IDs). Never send conversation content, prompts, titles, messages, repository names,
+    raw resource IDs or installation slugs in URLs, or secrets.
+  - Always respect the user's analytics opt-out (`cairn_analytics` / `product_analytics` /
+    `analytics_allowed`), keep ingestion routed through Beacon's first-party proxy when
+    `CAIRN_BEACON_POSTHOG_KEY` is configured, and never have self-hosted `crates/installation`
+    phone home directly to PostHog.
 - Every capability available through the web or Android UI must also be available
   through the public Cairn MCP and the built-in `cairn_installation` tool for agents
   granted installation access. When adding or changing a UI capability, update

@@ -84,17 +84,18 @@ pub(super) async fn remove(
         .await?;
     account::confirmed_session_on(&mut transaction, &headers).await?;
 
-    let rows: Vec<(String,)> =
-        query_as("SELECT id FROM sign_in_methods WHERE account_id = $1 AND NOT removed")
+    let rows: Vec<(String, String)> =
+        query_as("SELECT id, kind FROM sign_in_methods WHERE account_id = $1 AND NOT removed")
             .bind(&account_id)
             .fetch_all(&mut *transaction)
             .await?;
-    if !rows.iter().any(|(id,)| id == &input.id) {
+    let Some((_, kind)) = rows.iter().find(|(id, _)| id == &input.id) else {
         return Err(ApiError::Http(
             StatusCode::NOT_FOUND,
             "Sign-in method not found",
         ));
-    }
+    };
+    let kind = kind.clone();
     if rows.len() == 1 {
         return Err(ApiError::Http(
             StatusCode::CONFLICT,
@@ -103,12 +104,19 @@ pub(super) async fn remove(
     }
 
     query("UPDATE sign_in_methods SET removed = true, credential = NULL WHERE account_id = $1 AND id = $2")
-        .bind(account_id)
+        .bind(&account_id)
         .bind(input.id)
         .execute(&mut *transaction)
         .await?;
 
     transaction.commit().await?;
+
+    service.posthog.capture(
+        &headers,
+        &account_id,
+        "account_sign_in_method_removed",
+        json!({ "method": kind }),
+    );
 
     Ok(StatusCode::NO_CONTENT)
 }

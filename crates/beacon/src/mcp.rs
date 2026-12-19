@@ -127,6 +127,16 @@ pub(super) async fn personal(
         .bind(digest(&token)).bind(&id).bind(&input.scopes).execute(&mut *transaction).await?;
     transaction.commit().await?;
 
+    service.posthog.capture(
+        &headers,
+        &account,
+        "mcp_grant_created",
+        json!({
+            "kind": "personal_token",
+            "scope_count": input.scopes.len(),
+        }),
+    );
+
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -169,12 +179,18 @@ pub(super) async fn revoke(
 ) -> Result<Json<Value>, ApiError> {
     let account = installations::account(&service, &headers, &Method::DELETE).await?;
     owner(&service, &installation, &account).await?;
-    query("DELETE FROM mcp_grants WHERE id = $1 AND account_id = $2 AND installation_id = $3")
-        .bind(grant)
-        .bind(account)
-        .bind(installation)
-        .execute(&service.pool)
-        .await?;
+    let deleted =
+        query("DELETE FROM mcp_grants WHERE id = $1 AND account_id = $2 AND installation_id = $3")
+            .bind(grant)
+            .bind(&account)
+            .bind(installation)
+            .execute(&service.pool)
+            .await?;
+    if deleted.rows_affected() > 0 {
+        service
+            .posthog
+            .capture(&headers, &account, "mcp_grant_revoked", json!({}));
+    }
     Ok(Json(json!({ "revoked": true })))
 }
 
@@ -666,10 +682,20 @@ pub(super) async fn consent(
         query("DELETE FROM mcp_codes WHERE grant_id IS NULL AND expires_at <= now()")
             .execute(&mut *transaction)
             .await?;
+        let scope_count = details.scopes.len();
         query("INSERT INTO mcp_codes (digest, account_id, installation_id, client_id, redirect_uri, challenge, scopes, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now() + interval '5 minutes')")
             .bind(digest(&code)).bind(&account).bind(input.installation_id).bind(details.client_id)
             .bind(details.redirect_uri).bind(details.challenge).bind(details.scopes).execute(&mut *transaction).await?;
         transaction.commit().await?;
+        service.posthog.capture(
+            &headers,
+            &account,
+            "mcp_grant_created",
+            json!({
+                "kind": "oauth",
+                "scope_count": scope_count,
+            }),
+        );
         redirect.query_pairs_mut().append_pair("code", &code);
     }
     redirect

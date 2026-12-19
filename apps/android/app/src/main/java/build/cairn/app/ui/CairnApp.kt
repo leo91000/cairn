@@ -30,6 +30,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.app.diagnostics.PerfConnection
 import build.cairn.app.diagnostics.PerfScreen
@@ -106,6 +107,11 @@ private fun CairnAppContent(
     targetAccount: String,
 ) {
     PerformanceUpload(vm, state)
+    val analyticsEnabled by
+        vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = Analytics.enabled)
+    LaunchedEffect(analyticsEnabled) {
+        Analytics.setEnabled(analyticsEnabled, recordChange = false)
+    }
     SideEffect {
         Performance.connection =
             when {
@@ -376,6 +382,15 @@ private fun WorkspaceApp(
     var detailScreen by remember(route) { mutableStateOf<PerfScreen?>(null) }
     val performanceScreen = detailScreen ?: PerfScreen.fromRoute(route)
     SideEffect { Performance.screen = performanceScreen }
+    LaunchedEffect(route) {
+        Analytics.trackScreen(route)
+        if (route == "search") {
+            Analytics.track("search_opened")
+        }
+    }
+    LifecycleStartEffect(Unit) {
+        onStopOrDispose { Analytics.flushAsync() }
+    }
     LaunchedEffect(targetChat, vm.api.cacheScope) {
         if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
             nav.navigate(notificationRoute(targetChat)) {

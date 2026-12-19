@@ -148,11 +148,17 @@ impl OAuthProviders {
 }
 
 pub(super) async fn options(State(service): State<Service>) -> Json<Value> {
-    Json(json!({
+    let mut response = json!({
         "passkeys": passkeys::available(&service),
         "google": service.oauth.google.is_some(),
         "github": service.oauth.github.is_some(),
-    }))
+    });
+    if let Some(posthog) = service.posthog.client_config()
+        && let Some(object) = response.as_object_mut()
+    {
+        object.insert("posthog".into(), posthog);
+    }
+    Json(response)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -714,6 +720,14 @@ async fn complete_identity(
             return Err(rejected());
         }
         transaction.commit().await?;
+        if new_account {
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_created",
+                json!({ "method": name }),
+            );
+        }
         let html = signal_oauth_html(
             "fr",
             "Cairn",
@@ -741,6 +755,24 @@ async fn complete_identity(
     )
     .await?;
     transaction.commit().await?;
+
+    service
+        .posthog
+        .identify(headers, &account_id, &email, json!({}));
+    if new_account {
+        service.posthog.capture(
+            headers,
+            &account_id,
+            "account_created",
+            json!({ "method": name }),
+        );
+    }
+    service.posthog.capture(
+        headers,
+        &account_id,
+        "account_signed_in",
+        json!({ "method": name, "native": false }),
+    );
 
     Ok(session_response)
 }
@@ -1021,7 +1053,7 @@ pub(super) async fn native_finish(
         return Err(rejected());
     }
     let method: Option<(String,)> = query_as("SELECT id FROM sign_in_methods WHERE account_id = $1 AND kind = $2 AND subject = $3 AND NOT removed AND EXISTS(SELECT 1 FROM native_oauth_handovers h WHERE h.id = $4 AND h.expires_at > clock_timestamp())")
-        .bind(&account).bind(name).bind(subject).bind(&input.challenge).fetch_optional(&mut *transaction).await?;
+        .bind(&account).bind(&name).bind(subject).bind(&input.challenge).fetch_optional(&mut *transaction).await?;
     if method.is_none() {
         return Err(rejected());
     }
@@ -1039,6 +1071,16 @@ pub(super) async fn native_finish(
     )
     .await?;
     transaction.commit().await?;
+
+    service
+        .posthog
+        .identify(&headers, &account, &email, json!({}));
+    service.posthog.capture(
+        &headers,
+        &account,
+        "account_signed_in",
+        json!({ "method": name, "native": true }),
+    );
     Ok(response)
 }
 

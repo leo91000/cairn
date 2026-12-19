@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatShare
@@ -38,8 +39,19 @@ internal fun ConversationSharingDialog(vm: CairnViewModel, chatId: String, close
         try {
             current =
                 when (action) {
-                    "set" -> vm.api.setChatShare(SetChatShareInput(chatId, hours.toInt()))
-                    "revoke" -> vm.api.revokeChatShare(ChatInput(chatId))
+                    "set" -> {
+                        val expires = hours.toInt()
+                        vm.api.setChatShare(SetChatShareInput(chatId, expires)).also {
+                            Analytics.track(
+                                "conversation_share_link_created",
+                                mapOf("expires_hours" to expires),
+                            )
+                        }
+                    }
+                    "revoke" ->
+                        vm.api.revokeChatShare(ChatInput(chatId)).also {
+                            Analytics.track("conversation_share_link_revoked")
+                        }
                     else -> vm.api.getChatShare(ChatInput(chatId))
                 }
         } catch (cause: CancellationException) {

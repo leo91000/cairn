@@ -278,6 +278,10 @@ pub(super) async fn invite(
         ));
     }
 
+    service
+        .posthog
+        .capture(&headers, &account, "installation_member_invited", json!({}));
+
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": id, "email": email })),
@@ -368,6 +372,12 @@ pub(super) async fn accept(
     // A new membership never inherits account access to agents from an earlier one,
     // even when the installation missed the removal's reconciliation.
     super::relay::refresh_task_authors(&service, &installation).await;
+    service.posthog.capture(
+        &headers,
+        &account,
+        "installation_invitation_accepted",
+        json!({}),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -413,7 +423,11 @@ pub(super) async fn remove(
         },
     )
     .await?;
-    remove_membership(&service, transaction, &installation, &member).await
+    let status = remove_membership(&service, transaction, &installation, &member).await?;
+    service
+        .posthog
+        .capture(&headers, &account, "installation_member_removed", json!({}));
+    Ok(status)
 }
 
 pub(super) async fn leave(
@@ -446,7 +460,11 @@ pub(super) async fn leave(
         },
     )
     .await?;
-    remove_membership(&service, transaction, &installation, &account).await
+    let status = remove_membership(&service, transaction, &installation, &account).await?;
+    service
+        .posthog
+        .capture(&headers, &account, "installation_left", json!({}));
+    Ok(status)
 }
 
 pub(super) async fn cancel(
@@ -481,6 +499,12 @@ pub(super) async fn cancel(
     )
     .await?;
     transaction.commit().await?;
+    service.posthog.capture(
+        &headers,
+        &account,
+        "installation_invitation_cancelled",
+        json!({}),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

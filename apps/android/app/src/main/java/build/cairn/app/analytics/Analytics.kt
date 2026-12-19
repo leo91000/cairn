@@ -1,0 +1,373 @@
+package build.cairn.app.analytics
+
+import android.os.Build
+import build.cairn.app.BuildConfig
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+@Serializable
+data class PostHogOptions(
+    val apiKey: String = "",
+    val host: String = "/api/account/analytics/posthog",
+)
+
+data class AnalyticsContext(
+    val installationRole: String = "none",
+    val transportRoute: String = "none",
+)
+
+private const val MAX_QUEUE_SIZE = 256
+private const val BATCH_SIZE = 20
+private const val FLUSH_INTERVAL_MS = 15_000L
+
+/** Normalizes Compose navigation routes to closed screen names without IDs, slugs or queries. */
+fun normalizeAndroidScreen(route: String?): String {
+    val clean = route?.substringBefore('?')?.trim('/') ?: return "other"
+    return when {
+        clean.isEmpty() || clean == "fil" -> "fil"
+        clean == "chats" || clean == "new-chat" -> "chats"
+        clean.startsWith("chats/") || clean.startsWith("chat/") -> "chat"
+        clean == "agents" -> "agents"
+        clean.startsWith("agents/") && clean.contains("/configuration/") -> "coding_agent_config"
+        clean.startsWith("agents/") -> "agent_detail"
+        clean.startsWith("coding-agents/") || clean.startsWith("settings/coding-agents/") ->
+            "coding_agent_config"
+        clean == "projects" -> "projects"
+        clean == "skills" || clean.startsWith("skills/") -> "skills"
+        clean == "connections" -> "connections"
+        clean == "nodes" -> "nodes"
+        clean == "plugins" -> "plugins"
+        clean.startsWith("plugins/") -> "plugin_detail"
+        clean == "mcps" -> "mcps"
+        clean.startsWith("mcps/") -> "mcp_detail"
+        clean == "rules" -> "rules"
+        clean.startsWith("rules/") -> "rule_editor"
+        clean == "account" || clean == "settings/account" -> "settings_account"
+        clean == "installation" || clean == "settings/installation" -> "settings_installation"
+        clean == "diagnostics" || clean == "settings" || clean == "atelier" -> "settings"
+        clean == "search" -> "other"
+        clean == "authorize" -> "authorize"
+        clean == "sign_in" -> "sign_in"
+        else -> "other"
+    }
+}
+
+class PostHogClient(
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val deviceProperties: () -> Map<String, Any> = ::defaultDeviceProperties,
+    private val nowIso: () -> String = { Instant.now().toString() },
+) {
+    private val lock = Any()
+    private var endpoint: HttpUrl? = null
+    private var originHeader: String = ""
+    private var apiKey: String = ""
+    private var httpClient: OkHttpClient? = null
+    private var anonymousId: String = UUID.randomUUID().toString()
+    private var identifiedAccountId: String? = null
+    private var context = AnalyticsContext()
+    private var lastScreen: String? = null
+    private val queue = ArrayDeque<JsonObject>()
+    private var flushLoop: Job? = null
+
+    private val enabledFlag = AtomicBoolean(true)
+
+    val enabled: Boolean
+        get() = enabledFlag.get()
+
+    val isConfigured: Boolean
+        get() = synchronized(lock) { apiKey.isNotEmpty() && endpoint != null }
+
+    fun configure(origin: HttpUrl, options: PostHogOptions?, client: OkHttpClient) {
+        val key = options?.apiKey?.trim().orEmpty()
+        if (key.isEmpty()) return
+        val path =
+            options?.host?.trim()?.ifEmpty { "/api/account/analytics/posthog" }
+                ?: "/api/account/analytics/posthog"
+        val target =
+            if (path.startsWith("/")) {
+                origin
+                    .newBuilder()
+                    .encodedPath(path.trimEnd('/') + "/batch/")
+                    .encodedQuery(null)
+                    .fragment(null)
+                    .build()
+            } else {
+                return
+            }
+
+        synchronized(lock) {
+            val changed = apiKey != key || endpoint != target
+            apiKey = key
+            endpoint = target
+            originHeader = origin.toString().removeSuffix("/")
+            httpClient = client
+            if (changed && flushLoop == null) {
+                flushLoop = scope.launch {
+                    while (isActive) {
+                        delay(FLUSH_INTERVAL_MS)
+                        flushNow()
+                    }
+                }
+            }
+        }
+    }
+
+    fun setEnabled(next: Boolean, recordChange: Boolean = true) {
+        val previous = enabledFlag.getAndSet(next)
+        if (previous == next) return
+        if (!next) {
+            if (recordChange && isConfigured) {
+                enqueueEvent(
+                    "analytics_preference_changed",
+                    mapOf("enabled" to false),
+                    bypassEnabled = true,
+                )
+                scope.launch { flushNow() }
+            } else {
+                synchronized(lock) { queue.clear() }
+            }
+        } else if (recordChange && isConfigured) {
+            track("analytics_preference_changed", mapOf("enabled" to true))
+        }
+    }
+
+    fun setContext(installationRole: String? = null, transportRoute: String? = null) {
+        synchronized(lock) {
+            context =
+                context.copy(
+                    installationRole = installationRole ?: context.installationRole,
+                    transportRoute = transportRoute ?: context.transportRoute,
+                )
+        }
+    }
+
+    fun identify(accountId: String, email: String) {
+        if (accountId.isBlank() || !enabled) return
+        val previousAnon: String
+        synchronized(lock) {
+            if (identifiedAccountId == accountId) return
+            previousAnon = anonymousId
+            identifiedAccountId = accountId
+        }
+        val personSet = buildJsonObject {
+            if (email.isNotBlank()) put("email", email)
+        }
+        val props = buildJsonObject {
+            putAllBaseProperties()
+            put("\$anon_distinct_id", previousAnon)
+            put("\$set", personSet)
+        }
+        enqueueRaw(
+            buildJsonObject {
+                put("event", "\$identify")
+                put("distinct_id", accountId)
+                put("properties", props)
+                put("timestamp", nowIso())
+            }
+        )
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            identifiedAccountId = null
+            anonymousId = UUID.randomUUID().toString()
+            lastScreen = null
+            queue.clear()
+        }
+    }
+
+    fun track(event: String, properties: Map<String, Any?> = emptyMap()) {
+        if (!enabled) return
+        enqueueEvent(event, properties, bypassEnabled = false)
+    }
+
+    fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {
+        if (!enabled) return
+        val screen = normalizeAndroidScreen(route)
+        synchronized(lock) {
+            if (lastScreen == screen) return
+            lastScreen = screen
+        }
+        val merged =
+            buildMap<String, Any?> {
+                putAll(properties)
+                put("\$screen_name", screen)
+                put("screen", screen)
+            }
+        enqueueEvent("\$screen", merged, bypassEnabled = false)
+    }
+
+    fun flushAsync() {
+        scope.launch { flushNow() }
+    }
+
+    fun close() {
+        val job: Job?
+        synchronized(lock) {
+            job = flushLoop
+            flushLoop = null
+            apiKey = ""
+            endpoint = null
+            originHeader = ""
+            httpClient = null
+            queue.clear()
+        }
+        job?.cancel()
+    }
+
+    internal fun flushNow() {
+        val targetEndpoint: HttpUrl
+        val targetOrigin: String
+        val targetKey: String
+        val targetClient: OkHttpClient
+        val batch: List<JsonObject>
+        synchronized(lock) {
+            if (queue.isEmpty() || endpoint == null || apiKey.isEmpty() || httpClient == null) {
+                return
+            }
+            targetEndpoint = endpoint!!
+            targetOrigin = originHeader
+            targetKey = apiKey
+            targetClient = httpClient!!
+            batch =
+                buildList(minOf(BATCH_SIZE, queue.size)) {
+                    repeat(minOf(BATCH_SIZE, queue.size)) {
+                        queue.removeFirstOrNull()?.let(::add)
+                    }
+                }
+        }
+        if (batch.isEmpty()) return
+
+        val payload = buildJsonObject {
+            put("api_key", targetKey)
+            put("batch", JsonArray(batch))
+        }
+        val request =
+            Request.Builder()
+                .url(targetEndpoint)
+                .header("Origin", targetOrigin)
+                .header("Accept", "application/json")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        runCatching { targetClient.newCall(request).execute().use { /* Ignore upstream status */ } }
+    }
+
+    private fun enqueueEvent(
+        event: String,
+        properties: Map<String, Any?>,
+        bypassEnabled: Boolean,
+    ) {
+        if (!bypassEnabled && !enabled) return
+        val distinctId = synchronized(lock) { identifiedAccountId ?: anonymousId }
+        val props = buildJsonObject {
+            putAllBaseProperties()
+            for ((key, value) in properties) {
+                when (value) {
+                    is String -> put(key, value)
+                    is Number -> put(key, value)
+                    is Boolean -> put(key, value)
+                }
+            }
+        }
+        enqueueRaw(
+            buildJsonObject {
+                put("event", event)
+                put("distinct_id", distinctId)
+                put("properties", props)
+                put("timestamp", nowIso())
+            }
+        )
+    }
+
+    private fun enqueueRaw(item: JsonObject) {
+        val shouldFlush: Boolean
+        synchronized(lock) {
+            if (apiKey.isEmpty() || endpoint == null) return
+            while (queue.size >= MAX_QUEUE_SIZE) queue.removeFirstOrNull()
+            queue.addLast(item)
+            shouldFlush = queue.size >= BATCH_SIZE
+        }
+        if (shouldFlush) flushAsync()
+    }
+
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putAllBaseProperties() {
+        val currentContext = synchronized(lock) { context }
+        put("platform", "android")
+        put("\$lib", "cairn-android")
+        put("installation_role", currentContext.installationRole)
+        put("transport_route", currentContext.transportRoute)
+        for ((key, value) in deviceProperties()) {
+            when (value) {
+                is String -> put(key, value)
+                is Number -> put(key, value)
+                is Boolean -> put(key, value)
+            }
+        }
+    }
+}
+
+private fun defaultDeviceProperties(): Map<String, Any> =
+    mapOf(
+        "\$app_version" to BuildConfig.VERSION_NAME,
+        "\$os" to "Android",
+        "\$os_version" to (Build.VERSION.RELEASE ?: ""),
+        "\$device_manufacturer" to (Build.MANUFACTURER ?: ""),
+        "\$device_model" to (Build.MODEL ?: ""),
+    )
+
+object Analytics {
+    val client = PostHogClient()
+
+    val enabled: Boolean
+        get() = client.enabled
+
+    fun configure(origin: HttpUrl, options: PostHogOptions?, httpClient: OkHttpClient) {
+        client.configure(origin, options, httpClient)
+    }
+
+    fun setEnabled(enabled: Boolean, recordChange: Boolean = true) {
+        client.setEnabled(enabled, recordChange)
+    }
+
+    fun setContext(installationRole: String? = null, transportRoute: String? = null) {
+        client.setContext(installationRole, transportRoute)
+    }
+
+    fun identify(accountId: String, email: String) {
+        client.identify(accountId, email)
+    }
+
+    fun reset() {
+        client.reset()
+    }
+
+    fun track(event: String, properties: Map<String, Any?> = emptyMap()) {
+        client.track(event, properties)
+    }
+
+    fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {
+        client.trackScreen(route, properties)
+    }
+
+    fun flushAsync() {
+        client.flushAsync()
+    }
+}

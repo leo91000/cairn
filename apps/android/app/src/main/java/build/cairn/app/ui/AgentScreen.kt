@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AgentInput
 import build.cairn.contracts.CreateAgentInput
@@ -357,15 +358,30 @@ private fun AgentPage(
                                                         createBody()
                                                     )
                                                 }
-                                            else vm.api.createAgent(input)
+                                            else
+                                                vm.api.createAgent(input).also {
+                                                    Analytics.track(
+                                                        "agent_created",
+                                                        mapOf("coding_agent" to it.provider),
+                                                    )
+                                                }
                                         } else {
                                             if (edited.provider != baseline.provider)
                                                 requireCodingAgentConnection(edited.provider)
-                                            vm.api.replaceAgent(
-                                                wireJson.decodeFromJsonElement<ReplaceAgentInput>(
-                                                    payload
+                                            vm.api
+                                                .replaceAgent(
+                                                    wireJson.decodeFromJsonElement<
+                                                        ReplaceAgentInput
+                                                    >(
+                                                        payload
+                                                    )
                                                 )
-                                            )
+                                                .also {
+                                                    Analytics.track(
+                                                        "agent_updated",
+                                                        mapOf("coding_agent" to it.provider),
+                                                    )
+                                                }
                                         }
                                     wireJson.encodeToJsonElement(saved)
                                 },
@@ -844,6 +860,7 @@ private fun AgentPage(
         ) {
             vm.perform {
                 api.deleteAgent(AgentInput(agentId))
+                Analytics.track("agent_deleted")
                 refresh()
                 notify("Suppression effectuée")
                 deleting = false
