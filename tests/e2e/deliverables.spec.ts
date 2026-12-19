@@ -337,7 +337,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
   await publish('Launch draft', 'draft.html', 'code', encode('<p>Draft</p>'), 'launch', 1)
   await publish('Launch page', 'launch.html', 'code', encode([
-    '<!doctype html><html><head><style>@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; } h1 { color: rgb(0, 128, 0) } @media (width < 100000px) { h1 { font-style: italic } } @media (width<100000px){h1{font-weight:700}}</style></head><body>',
+    '<!doctype html><html><head><style><!-- /* reset */*{box-sizing:border-box} @property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; } h1 { color: rgb(0, 128, 0) } @media (width < 100000px) { h1 { font-style: italic } } @media (width<100000px){h1{font-weight:700}}</style></head><body>',
     '<h1>Launch ready</h1><img alt="Tracker" src="https://example.test/pixel.png">',
     '<a href="https://example.test/escape">External link</a>',
     '<meta http-equiv="refresh" content="0;url=https://example.test/refresh">',

@@ -67,21 +67,32 @@ export function deliverableFrameUrl(origin: string) {
 /**
  * DOMPurify's XML heuristic drops a whole `<style>` whose CSS has `<` before a
  * name, `/` or `!`, as in `syntax: '<number>'` or a minified `(width<48rem)`.
- * Rewrites only those: the CSS escape `\3c ` inside strings and comments, where
- * it is the same character, and `< ` elsewhere, where a space keeps the comparison.
+ * Rewrites only those, keeping their meaning: the CSS escape `\3c ` inside
+ * strings and comments, `%3C` in an unquoted `url()`, `< ` elsewhere so a
+ * comparison stays one; a top-level `<!--`, which CSS ignores, is dropped.
  */
 export function defuseStyleMarkup(css: string) {
   let out = ''
   let quote = ''
   let comment = false
+  let url = false
   for (let i = 0; i < css.length; i++) {
     const char = css[i]
     const next = css[i + 1] ?? ''
+    const markup = char === '<' && /[/\w!]/.test(next)
     if (comment) {
-      if (char === '*' && next === '/')
+      if (char === '*' && next === '/') {
         comment = false
+        out += '*/'
+        i++
+        continue
+      }
+
+      out += markup ? '\\3c ' : char
+      continue
     }
-    else if (quote) {
+
+    if (quote) {
       if (char === '\\') {
         out += char + next
         i++
@@ -90,20 +101,37 @@ export function defuseStyleMarkup(css: string) {
 
       if (char === quote || char === '\n')
         quote = ''
-    }
-    else if (char === '/' && next === '*') {
-      comment = true
-    }
-    else if (char === '"' || char === '\'') {
-      quote = char
-    }
-
-    if (char === '<' && /[/\w!]/.test(next)) {
-      out += quote || comment ? '\\3c ' : '< '
+      out += markup ? '\\3c ' : char
       continue
     }
 
-    out += char
+    if (url) {
+      if (char === ')')
+        url = false
+      out += markup ? '%3C' : char
+      continue
+    }
+
+    if (char === '/' && next === '*') {
+      comment = true
+      out += '/*'
+      i++
+      continue
+    }
+
+    if (char === '"' || char === '\'') {
+      quote = char
+    }
+    else if (/^url\(\s*[^\s'")]/i.test(css.slice(i, i + 64)) && !/[\w-]/.test(css[i - 1] ?? '')) {
+      url = true
+    }
+    else if (css.startsWith('<!--', i)) {
+      out += '    '
+      i += 3
+      continue
+    }
+
+    out += markup ? '< ' : char
   }
 
   return out
