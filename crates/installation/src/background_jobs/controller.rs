@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(crate) struct NativeResumeAdmission {
@@ -196,6 +197,13 @@ pub struct TurnReceipt {
     pub log_end: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StartWait {
+    Offset,
+    NativeReadiness,
+    NativeCursor,
+}
+
 enum StoppedTurn {
     Unstarted(String),
     Finished(TurnReceipt),
@@ -216,7 +224,8 @@ struct State {
     guest_socket: Option<std::path::PathBuf>,
     generation: Option<String>,
     turns: HashMap<String, TurnReceipt>,
-    starts: HashMap<String, u64>,
+    starts: HashMap<String, (u64, Option<Duration>)>,
+    native_ready: Option<(String, Instant)>,
     failure: Option<Error>,
     stopping: bool,
     cancellation_requested: bool,
@@ -287,6 +296,11 @@ impl Control {
         if state.channel.is_some() || state.guest_socket.is_some() || state.failure.is_some() {
             return Err(Error::conflict("Environment channel already attached."));
         }
+        state.native_ready = state
+            .canonical_plan
+            .as_ref()
+            .and_then(|plan| plan["turnId"].as_str())
+            .map(|turn| (turn.to_owned(), Instant::now()));
         state.channel = Some(channel);
         state.generation = Some(generation);
         self.changed.notify_waiters();
@@ -619,7 +633,8 @@ impl Control {
             }
             let storage = verify_storage.await;
             let admission = storage.as_ref().ok().copied().flatten();
-            self.mark_dispatch(&request, storage_paused, storage.map(|_| ()))
+            let initial_deadline = self
+                .mark_dispatch(&request, storage_paused, storage.map(|_| ()))
                 .await?;
             if let (Some(verified), Request::ResumeTurn { plan, .. }) = (admission, &mut request) {
                 plan["resumeBeforeBootMs"] = verified.deadline.into();
@@ -629,6 +644,9 @@ impl Control {
                 return channel
                     .resume_with_storage_pause(request, storage_paused)
                     .await;
+            }
+            if let Some(deadline) = initial_deadline {
+                return channel.initial_turn(request, deadline).await;
             }
             // A native storage freeze can delay an observation. A late reply
             // to a read can be discarded by its ID without fencing the guest.
@@ -691,7 +709,7 @@ impl Control {
         request: &Request,
         storage_paused: Option<StoragePaused<'_>>,
         storage: Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<Instant>> {
         if let Request::ResumeTurn { turn_id, .. } = request {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
@@ -704,16 +722,42 @@ impl Control {
                 state.preparing_turn = None;
                 return Err(super::protocol::resume_paused_by_storage());
             }
-            if storage.is_err() {
+            if let Err(error) = storage {
                 state.preparing_turn = None;
-                return storage;
+                return Err(error);
             }
+
+            // The helper acknowledges the first turn only after preparing
+            // the command. Check the original deadline while Stop can still
+            // distinguish a proven refusal from an uncertain dispatch.
+            let initial_deadline = state
+                .native_ready
+                .as_ref()
+                .filter(|(id, _)| {
+                    id == turn_id && state.starts.is_empty() && storage_paused.is_none()
+                })
+                .map(|(_, ready)| *ready + crate::runner::TURN_START_TIMEOUT);
+            if initial_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                state.preparing_turn = None;
+                return Err(Error::timeout("Native provider startup deadline elapsed."));
+            }
+
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
+            if state.channel.is_some()
+                && state
+                    .native_ready
+                    .as_ref()
+                    .is_none_or(|(turn, _)| turn != turn_id)
+            {
+                state.native_ready = Some((turn_id.clone(), Instant::now()));
+                self.changed.notify_waiters();
+            }
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
+            return Ok(initial_deadline);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) async fn has_open_turn(&self) -> bool {
@@ -722,11 +766,20 @@ impl Control {
     }
 
     pub async fn begin(&self, turn: &str, offset: u64) -> Result<()> {
+        self.begin_observed(turn, offset, Instant::now()).await
+    }
+
+    pub(crate) async fn begin_observed(
+        &self,
+        turn: &str,
+        offset: u64,
+        observed: Instant,
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.failure.is_some() || state.generation.is_none() {
             return Err(Error::conflict("Environment is not active."));
         }
-        if let Some(previous) = state.starts.get(turn) {
+        if let Some((previous, _)) = state.starts.get(turn) {
             if *previous != offset {
                 return Err(Error::conflict("Conflicting turn start."));
             }
@@ -735,7 +788,12 @@ impl Control {
         if state.starts.len() >= 4096 {
             return Err(Error::too_many_requests("Environment turn limit reached."));
         }
-        state.starts.insert(turn.into(), offset);
+        let elapsed = state
+            .native_ready
+            .as_ref()
+            .filter(|(id, _)| id == turn)
+            .map(|(_, ready)| observed.saturating_duration_since(*ready));
+        state.starts.insert(turn.into(), (offset, elapsed));
         self.changed.notify_waiters();
         Ok(())
     }
@@ -751,7 +809,7 @@ impl Control {
             .generation
             .clone()
             .ok_or_else(|| Error::conflict("Environment identity is missing."))?;
-        let log_start = *state
+        let &(log_start, _) = state
             .starts
             .get(turn)
             .ok_or_else(|| Error::conflict("Turn completion without a start."))?;
@@ -813,6 +871,32 @@ impl Control {
     }
 
     pub async fn start_offset(&self, turn: &str) -> Result<u64> {
+        let (offset, _) = self.observe_start(turn, StartWait::Offset).await?;
+        offset.ok_or_else(|| Error::unavailable("Missing turn start."))
+    }
+
+    /// Report authentication immediately, even when it happened between
+    /// polls or a previous response was lost near the preparation cutoff.
+    pub(crate) async fn native_start(
+        &self,
+        turn: &str,
+        wait_for_cursor: bool,
+    ) -> Result<(Option<u64>, Option<Duration>)> {
+        let wait = if wait_for_cursor {
+            StartWait::NativeCursor
+        } else {
+            StartWait::NativeReadiness
+        };
+        self.observe_start(turn, wait).await
+    }
+
+    async fn observe_start(
+        &self,
+        turn: &str,
+        wait: StartWait,
+    ) -> Result<(Option<u64>, Option<Duration>)> {
+        let native = wait != StartWait::Offset;
+        let until = Instant::now() + Duration::from_secs(20);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -822,17 +906,34 @@ impl Control {
                 if state.stopped_before_admission.as_deref() == Some(turn) {
                     return Err(turn_not_admitted());
                 }
+                let cursor = state.starts.get(turn);
                 if let Some(receipt) = state.turns.get(turn) {
-                    return Ok(receipt.log_start);
+                    return Ok((Some(receipt.log_start), cursor.and_then(|(_, age)| *age)));
                 }
                 if let Some(error) = &state.failure {
                     return Err(error.clone());
                 }
-                if let Some(offset) = state.starts.get(turn) {
-                    return Ok(*offset);
+                if let Some(&(offset, elapsed)) = cursor {
+                    return Ok((Some(offset), elapsed));
+                }
+                if native {
+                    let elapsed = state
+                        .native_ready
+                        .as_ref()
+                        .filter(|(id, _)| id == turn)
+                        .map(|(_, ready)| ready.elapsed());
+                    if (wait == StartWait::NativeReadiness && elapsed.is_some())
+                        || Instant::now() >= until
+                    {
+                        return Ok((None, elapsed));
+                    }
                 }
             }
-            changed.await;
+            if native {
+                let _ = tokio::time::timeout_at(until, changed).await;
+            } else {
+                changed.await;
+            }
         }
     }
 
@@ -878,6 +979,173 @@ fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn initial_native_dispatch_waits_for_the_provider_without_relaxing_other_requests() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({
+            "id": "attempt",
+            "runId": "run",
+            "turnId": "initial",
+            "backend": "native",
+            "chat": {},
+        });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        let start = Request::ResumeTurn {
+            request_id: "start".into(),
+            turn_id: "initial".into(),
+            plan,
+        };
+
+        let respond = async {
+            let frame = wire::read(&mut read).await.unwrap().unwrap();
+            assert_eq!(frame["operation"], "resume_turn");
+            // Advance only after the actual socket delivered the request.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(40)).await;
+            tokio::time::resume();
+            wire::write(
+                &mut write,
+                &Event::Accepted {
+                    request_id: "start".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = tokio::join!(control.request(start), respond);
+        assert!(matches!(reply, Ok(Event::Accepted { .. })), "{reply:?}");
+
+        let job = Request::Activity {
+            request_id: "activity".into(),
+        };
+        tokio::time::pause();
+        let reply = tokio::time::timeout(Duration::from_secs(11), control.request(job))
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap_err().status, 504);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cursor_wait_wakes_on_publication_during_the_stop_drain() {
+        let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
+        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        assert_eq!(
+            control.native_start("turn", false).await.unwrap(),
+            (None, Some(Duration::ZERO))
+        );
+        let wait = control.native_start("turn", true);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+
+        let delay = Duration::from_millis(1100);
+        tokio::time::advance(delay).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        control.begin("turn", 23).await.unwrap();
+        assert_eq!(
+            futures_util::poll!(&mut wait).map(Result::unwrap),
+            std::task::Poll::Ready((Some(23), Some(delay)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_start_keeps_the_authenticated_age_across_log_delay_and_completion() {
+        let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
+        let poll = control.native_start("turn", false);
+        tokio::pin!(poll);
+        assert!(futures_util::poll!(&mut poll).is_pending());
+
+        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        assert_eq!(poll.await.unwrap(), (None, Some(Duration::ZERO)));
+        let ready = Instant::now();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(
+            control.native_start("turn", false).await.unwrap(),
+            (None, Some(Duration::from_secs(20)))
+        );
+        assert_eq!(
+            control.native_start("another", false).await.unwrap(),
+            (None, None)
+        );
+
+        let observed = Instant::now();
+        tokio::time::advance(Duration::from_secs(150)).await;
+        control.begin_observed("turn", 23, observed).await.unwrap();
+        let expected = (Some(23), Some(observed.duration_since(ready)));
+        assert_eq!(control.native_start("turn", false).await.unwrap(), expected);
+        control.finished("attempt", "turn", 0, 29).await.unwrap();
+        assert_eq!(control.native_start("turn", false).await.unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_native_dispatch_cannot_restart_the_authenticated_clock() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({ "turnId": "initial", "chat": {} });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(160)).await;
+
+        let start = Request::ResumeTurn {
+            request_id: "start".into(),
+            turn_id: "initial".into(),
+            plan,
+        };
+        let mut read = BufReader::new(peer);
+        let dispatched = async {
+            wire::read(&mut read).await.unwrap().unwrap();
+        };
+        let since = Instant::now();
+        let (reply, ()) = tokio::join!(control.request(start), dispatched);
+        assert_eq!(reply.unwrap_err().status, 408);
+        assert!((Duration::from_secs(20)..Duration::from_secs(21)).contains(&since.elapsed()));
+        assert!(wire::read(&mut read).await.unwrap().is_none());
+        assert!(control.native_turn_was_forwarded("initial").await);
+        assert!(!control.seal_native_admission(Some("initial")).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_native_dispatch_seals_expiry_before_sending_the_first_frame() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({ "turnId": "initial", "chat": {} });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(181)).await;
+
+        let start = Request::ResumeTurn {
+            request_id: "start".into(),
+            turn_id: "initial".into(),
+            plan,
+        };
+        assert_eq!(control.request(start).await.unwrap_err().status, 408);
+        assert!(!control.native_turn_was_forwarded("initial").await);
+        assert!(control.seal_native_admission(Some("initial")).await);
+
+        let mut read = BufReader::new(peer);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), wire::read(&mut read))
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn a_bootstrap_stop_confirms_only_an_antigravity_turn_that_was_never_dispatched() {
