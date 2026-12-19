@@ -216,6 +216,12 @@ class ArtifactPreviewsTest {
         )
         assertTrue(client.shouldOverrideUrlLoading(web, request("https://attacker.example", true)))
         assertFalse(client.shouldOverrideUrlLoading(web, request(INTERACTIVE_PAGE_URL, true)))
+        assertTrue(
+            client
+                .shouldInterceptRequest(web, request("${INTERACTIVE_PAGE_URL}#notes", true))!!
+                .responseHeaders
+                .containsKey("Content-Security-Policy")
+        )
     }
 
     @Test

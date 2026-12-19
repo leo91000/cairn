@@ -382,6 +382,7 @@ class ArtifactPreviewDeviceTest {
                     "if (!ok) document.body.style.background = 'red';" +
                     "else if (window.name === 'reloaded') document.body.style.background = 'lime';" +
                     "else { window.name = 'reloaded'; document.body.style.background = 'blue';" +
+                    " location.hash = 'notes';" +
                     " location.reload() }" +
                     "</script>",
                 "page.html",

@@ -4,7 +4,7 @@ import {
   it,
   vi,
 } from 'vitest'
-import { feedDeliverableFrame } from '../src/deliverable-frame'
+import { defuseStyleMarkup, feedDeliverableFrame } from '../src/deliverable-frame'
 
 function fixture() {
   const host = new EventTarget() as unknown as Window
@@ -123,5 +123,15 @@ describe('deliverable frame', () => {
     finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('defuseStyleMarkup', () => {
+  it('keeps the meaning of every < DOMPurify would reject', () => {
+    expect(defuseStyleMarkup(`@property --p { syntax: '<number>' }`)).toBe(`@property --p { syntax: '\\3c number>' }`)
+    expect(defuseStyleMarkup('a::after { content: "</b>" }')).toBe('a::after { content: "\\3c /b>" }')
+    expect(defuseStyleMarkup('@media (width<48rem){h1{color:red}}')).toBe('@media (width< 48rem){h1{color:red}}')
+    expect(defuseStyleMarkup('/* <b> */ @media (width < 600px) {}')).toBe('/* \\3c b> */ @media (width < 600px) {}')
+    expect(defuseStyleMarkup(`a { content: 'it\\'s <i>' }`)).toBe(`a { content: 'it\\'s \\3c i>' }`)
   })
 })

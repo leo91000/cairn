@@ -237,6 +237,10 @@ internal const val INTERACTIVE_PAGE_POLICY =
 // Never resolved: the WebView client answers it with the page itself.
 internal const val INTERACTIVE_PAGE_URL = "https://deliverable.invalid/"
 
+// The page's own address, whatever anchor it last followed.
+private fun isInteractivePage(url: android.net.Uri) =
+    url.buildUpon().fragment(null).build().toString() == INTERACTIVE_PAGE_URL
+
 /** The interactive page's own document, served with [INTERACTIVE_PAGE_POLICY]. */
 internal fun interactivePageResponse(html: String) =
     WebResourceResponse(
@@ -313,9 +317,7 @@ internal fun InertWebPage(
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView,
                                         request: WebResourceRequest,
-                                    ) =
-                                        !interactive ||
-                                            request.url.toString() != INTERACTIVE_PAGE_URL
+                                    ) = !interactive || !isInteractivePage(request.url)
 
                                     override fun shouldInterceptRequest(
                                         view: WebView,
@@ -327,7 +329,7 @@ internal fun InertWebPage(
                                             interactive &&
                                                 request.isForMainFrame &&
                                                 request.method == "GET" &&
-                                                request.url.toString() == INTERACTIVE_PAGE_URL
+                                                isInteractivePage(request.url)
                                         )
                                             interactivePageResponse(html)
                                         else if (

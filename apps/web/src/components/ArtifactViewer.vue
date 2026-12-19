@@ -13,7 +13,12 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
-import { deliverableFrameUrl, feedDeliverableFrame, usercontentOrigin } from '../deliverable-frame'
+import {
+  defuseStyleMarkup,
+  deliverableFrameUrl,
+  feedDeliverableFrame,
+  usercontentOrigin,
+} from '../deliverable-frame'
 import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { highlight } from '../highlight'
 import {
@@ -149,11 +154,8 @@ const table = computed(() => rendering.value === 'table' ? parseDelimited(conten
 // Own instance, so its hook never reaches the app's other sanitizers.
 const pagePurifier = DOMPurify(window)
 pagePurifier.addHook('uponSanitizeElement', (node, data) => {
-  // DOMPurify's XML heuristic drops a whole <style> whose CSS contains `<`, as in
-  // `syntax: '<number>'`. The CSS escape `\3c ` is the same character to CSS.
-  // Only `<` before a name, `/` or `!` trips it; `width < 600px` must stay a comparison.
   if (data.tagName === 'style' && node instanceof HTMLStyleElement && node.textContent)
-    node.textContent = node.textContent.replace(/<(?=[/\w!])/g, '\\3c ')
+    node.textContent = defuseStyleMarkup(node.textContent)
 })
 const pageDocument = computed(() => {
   const sanitized = pagePurifier.sanitize(content.value, {

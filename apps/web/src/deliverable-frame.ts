@@ -63,3 +63,48 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
 export function deliverableFrameUrl(origin: string) {
   return `${origin}/?frame=${crypto.randomUUID()}`
 }
+
+/**
+ * DOMPurify's XML heuristic drops a whole `<style>` whose CSS has `<` before a
+ * name, `/` or `!`, as in `syntax: '<number>'` or a minified `(width<48rem)`.
+ * Rewrites only those: the CSS escape `\3c ` inside strings and comments, where
+ * it is the same character, and `< ` elsewhere, where a space keeps the comparison.
+ */
+export function defuseStyleMarkup(css: string) {
+  let out = ''
+  let quote = ''
+  let comment = false
+  for (let i = 0; i < css.length; i++) {
+    const char = css[i]
+    const next = css[i + 1] ?? ''
+    if (comment) {
+      if (char === '*' && next === '/')
+        comment = false
+    }
+    else if (quote) {
+      if (char === '\\') {
+        out += char + next
+        i++
+        continue
+      }
+
+      if (char === quote || char === '\n')
+        quote = ''
+    }
+    else if (char === '/' && next === '*') {
+      comment = true
+    }
+    else if (char === '"' || char === '\'') {
+      quote = char
+    }
+
+    if (char === '<' && /[/\w!]/.test(next)) {
+      out += quote || comment ? '\\3c ' : '< '
+      continue
+    }
+
+    out += char
+  }
+
+  return out
+}
