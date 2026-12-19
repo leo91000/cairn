@@ -113,7 +113,7 @@ fn invalid_prefixes_never_forward_a_suffix_or_change_history() {
     let mut history = Some(prefix::Prefix::default());
     let mut packet = json!({
         "type": "stdout.prefix",
-        "offset": 700,
+        "offset": 300 + record(false, &[0; 134]).len(),
         "base": 300,
         "count": 128,
         "length": 134,
@@ -168,7 +168,7 @@ async fn complete_answer_is_redacted_across_a_prefix_boundary() {
     let (head, bytes) = cursor(&path, 0, true).await;
     let mut packets = bytes.as_ref();
     wire::read(&mut packets).await.unwrap().unwrap();
-    let mut packet = wire::read(&mut packets).await.unwrap().unwrap();
+    let packet = wire::read(&mut packets).await.unwrap().unwrap();
     assert_eq!(packet["type"], "stdout.prefix");
     let tail = STANDARD.decode(packet["tail"].as_str().unwrap()).unwrap();
     assert!(tail.starts_with(b"sss"));
@@ -176,34 +176,43 @@ async fn complete_answer_is_redacted_across_a_prefix_boundary() {
     // A shorter, still aligned copy would leave valid JSON with only
     // part of the secret. Never write it or acknowledge its cursor.
     assert_eq!(packet["count"], 256);
-    packet["count"] = 128.into();
+    let mut shortened = packet.clone();
+    shortened["count"] = 128.into();
+
+    // A forged cursor matching a later receipt must not skip the
+    // intervening final turn marker.
+    let mut skipped = packet.clone();
+    let terminal = record(false, b"{\"type\":\"turn.completed\"}\n");
+    skipped["offset"] = (log.len() + terminal.len()).into();
     let first = bytes.split_inclusive(|byte| *byte == b'\n').next().unwrap();
-    let corrupt = [first, format!("{packet}\n").as_bytes()].concat();
-    let response = axum::http::Response::builder()
-        .header("content-type", prefix::CONTENT_TYPE)
-        .body(reqwest::Body::from(corrupt))
-        .unwrap();
-    let mut stdout = Vec::new();
-    let mut offset = 0;
-    assert!(
-        relay_cursor_output(
-            response.into(),
-            &mut offset,
-            &mut stdout,
-            &mut Vec::new(),
-            &mut OutputProgress::default(),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(offset, packet["base"].as_u64().unwrap());
-    assert_eq!(
-        stdout,
-        expected
-            .split_inclusive(|byte| *byte == b'\n')
-            .next()
-            .unwrap()
-    );
+    for invalid in [shortened, skipped] {
+        let corrupt = [first, format!("{invalid}\n").as_bytes()].concat();
+        let response = axum::http::Response::builder()
+            .header("content-type", prefix::CONTENT_TYPE)
+            .body(reqwest::Body::from(corrupt))
+            .unwrap();
+        let mut stdout = Vec::new();
+        let mut offset = 0;
+        assert!(
+            relay_cursor_output(
+                response.into(),
+                &mut offset,
+                &mut stdout,
+                &mut Vec::new(),
+                &mut OutputProgress::default(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(offset, packet["base"].as_u64().unwrap());
+        assert_eq!(
+            stdout,
+            expected
+                .split_inclusive(|byte| *byte == b'\n')
+                .next()
+                .unwrap()
+        );
+    }
 
     let mut stdout = Vec::new();
     let mut offset = 0;

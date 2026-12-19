@@ -18,6 +18,14 @@ pub(crate) fn requested(headers: &axum::http::HeaderMap) -> bool {
 const LINE_BYTES: usize = 256 * 1024;
 const MIN_MATCH: usize = 128;
 
+// v1 copies only canonical wire::write(Event::Output) records. A cursor
+// spanning a later record could acknowledge an unseen turn completion.
+fn matches_span(base: u64, offset: u64, length: usize) -> bool {
+    const ENVELOPE: usize = b"{\"type\":\"output\",\"stderr\":false,\"data\":\"\"}\n".len();
+    let encoded = length.div_ceil(3) * 4;
+    offset.checked_sub(base) == Some((ENVELOPE + encoded) as u64)
+}
+
 #[derive(Default)]
 pub(super) struct Prefix {
     // The part before column already belongs to this line. Longer lines
@@ -81,16 +89,17 @@ impl Prefix {
             * MIN_MATCH;
         self.advance(count, &bytes[count..]);
 
-        (count > 0 && bytes.len() <= wire::MAX_CHUNK).then(|| {
-            json!({
-                "type": "stdout.prefix",
-                "base": base,
-                "offset": offset,
-                "count": count,
-                "length": bytes.len(),
-                "tail": STANDARD.encode(&bytes[count..]),
+        (count > 0 && bytes.len() <= wire::MAX_CHUNK && matches_span(base, offset, bytes.len()))
+            .then(|| {
+                json!({
+                    "type": "stdout.prefix",
+                    "base": base,
+                    "offset": offset,
+                    "count": count,
+                    "length": bytes.len(),
+                    "tail": STANDARD.encode(&bytes[count..]),
+                })
             })
-        })
     }
 
     pub(super) fn expand(&mut self, packet: &Value, base: u64, offset: u64) -> Option<Vec<u8>> {
@@ -111,7 +120,7 @@ impl Prefix {
         // the original byte count before publishing or advancing history.
         if packet["length"].as_u64() != Some(bytes.len() as u64)
             || bytes.len() > wire::MAX_CHUNK
-            || offset.checked_sub(base)? < bytes.len() as u64
+            || !matches_span(base, offset, bytes.len())
         {
             return None;
         }
