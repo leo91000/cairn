@@ -91,7 +91,7 @@ for (const filesystem of ['ext4', 'xfs']) {
   const fixture = mkdtempSync(path.join(target, `quota-qualification-${filesystem}-`))
   const selected = [...tests, privilegedWriterTest, idmappedViewTest, spareClaimTest]
   if (filesystem === 'xfs')
-    selected.push(reflinkReserveTest)
+    selected.push(reflinkReserveTest, 'native::dedupe::tests::kernel_sharing_is_private_and_counted_once')
   const result = spawnSync('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'bash', '-c', script, 'cairn-quota-qualification', binary, fixture, filesystem, ...selected], {
     stdio: 'inherit',
   })
