@@ -81,7 +81,9 @@ private fun openFence(text: String): String {
 // The line as Markdown sees it: code spans and link destinations become neutral
 // letters, so their brackets and asterisks never count. Indices stay aligned.
 // An unclosed code span is closed with its own run, or dropped while empty.
-private fun maskLine(line: String): Pair<String, String> {
+private class MaskedLine(val visible: String, val masked: String, val plain: String)
+
+private fun maskLine(line: String): MaskedLine {
     var visible = line
     val masked = StringBuilder()
     var index = 0
@@ -114,8 +116,8 @@ private fun maskLine(line: String): Pair<String, String> {
         masked.append("a".repeat(close + run - index - 1)).append('`')
         index = close + run
     }
-    // A complete link is neutral too: its destination, with any balanced parentheses,
-    // and its brackets. Its edges read like quotes, so emphasis may open or close there.
+    // A complete destination, with any balanced parentheses, is neutral too.
+    val links = mutableListOf<Triple<Int, Int, Int>>()
     var start = masked.indexOf("](")
     while (start >= 0) {
         var depth = 0
@@ -131,13 +133,8 @@ private fun maskLine(line: String): Pair<String, String> {
                 if (masked[open] == ']') nested++ else if (masked[open] == '[') nested--
                 open--
             }
-            if (open < 0) {
-                for (at in start + 2 until close) masked.setCharAt(at, 'a')
-            } else {
-                masked.setCharAt(open, '"')
-                for (at in start until close) masked.setCharAt(at, 'a')
-                masked.setCharAt(close, '"')
-            }
+            for (at in start + 2 until close) masked.setCharAt(at, 'a')
+            if (open >= 0) links.add(Triple(open, start, close))
         }
         start = masked.indexOf("](", start + 2)
     }
@@ -166,7 +163,16 @@ private fun maskLine(line: String): Pair<String, String> {
         for (at in from until stop) masked.setCharAt(at, 'a')
         from = stop + 1
     }
-    return visible to masked.toString()
+    // Brackets are resolved on that mask. For emphasis a complete link reads like a
+    // quoted word, so a run may open or close at its edges.
+    val plain = masked.toString()
+    for ((open, start, close) in links) {
+        masked.setCharAt(open, '"')
+        masked.setCharAt(start, 'a')
+        masked.setCharAt(start + 1, 'a')
+        masked.setCharAt(close, '"')
+    }
+    return MaskedLine(visible, masked.toString(), plain)
 }
 
 private class Opener(val index: Int, val end: Int, val char: Char, var size: Int)
@@ -211,30 +217,34 @@ internal fun streamingText(source: String): String {
     if ((indented(line) && indentedCode(source, end)) || escaped.containsMatchIn(line))
         return source
 
-    var (visible, masked) = maskLine(line)
+    val line0 = maskLine(line)
+    var visible = line0.visible
+    var masked = line0.masked
+    var plain = line0.plain
     fun keep(start: Int, vararg parts: IntRange) {
-        visible = visible.take(start) + parts.joinToString("") { visible.substring(it) }
-        masked = masked.take(start) + parts.joinToString("") { masked.substring(it) }
+        fun cut(text: String) = text.take(start) + parts.joinToString("") { text.substring(it) }
+        visible = cut(visible)
+        masked = cut(masked)
+        plain = cut(plain)
     }
 
     // A list or quote marker never opens emphasis.
     val prefix = listMarker.find(masked)?.value?.length ?: 0
-    val bracket = lastBracket(masked)
-    val label = masked.indexOf("](", bracket)
+    val bracket = lastBracket(plain)
+    val label = plain.indexOf("](", bracket)
     if (
         bracket >= prefix &&
-            masked.getOrNull(bracket + 1) != '^' &&
-            (bracket == 0 || !wordChar(masked[bracket - 1])) &&
-            (label < 0 || destinationOpen(masked.substring(label + 2)))
+            plain.getOrNull(bracket + 1) != '^' &&
+            (bracket == 0 || !wordChar(plain[bracket - 1])) &&
+            (label < 0 || destinationOpen(plain.substring(label + 2)))
     ) {
         // Show a link label once `](` proves it is one. Until then hold the bracketed
         // text, so a citation or task box never loses its brackets for a frame.
         // An image waits for its destination: its alt text is never body text.
-        val image = masked.getOrNull(bracket - 1) == '!'
+        val image = plain.getOrNull(bracket - 1) == '!'
         val start = if (image) bracket - 1 else bracket
         if (label >= 0 && !image) keep(start, bracket + 1 until label)
-        else if (label >= 0 || ']' !in masked.substring(bracket) || masked.endsWith("]"))
-            keep(start)
+        else if (label >= 0 || ']' !in plain.substring(bracket) || plain.endsWith("]")) keep(start)
     }
     // A lone `!` may be the start of an image.
     if (masked.endsWith("!") && (masked.length == 1 || !wordChar(masked[masked.length - 2])))

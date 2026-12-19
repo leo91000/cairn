@@ -113,8 +113,8 @@ function maskLine(line: string) {
     index = close + run
   }
 
-  // A complete link is neutral too: its destination, with any balanced parentheses,
-  // and its brackets. Its edges read like quotes, so emphasis may open or close there.
+  // A complete destination, with any balanced parentheses, is neutral too.
+  const links: [number, number, number][] = []
   for (let start = masked.indexOf(']('); start >= 0; start = masked.indexOf('](', start + 2)) {
     let depth = 0
     let close = start + 2
@@ -129,9 +129,9 @@ function maskLine(line: string) {
     let open = start - 1
     for (let nested = 0; open >= 0 && (masked[open] !== '[' || nested); open--)
       nested += Number(masked[open] === ']') - Number(masked[open] === '[')
-    masked = open < 0
-      ? masked.slice(0, start + 2) + 'a'.repeat(close - start - 2) + masked.slice(close)
-      : `${masked.slice(0, open)}"${masked.slice(open + 1, start)}${'a'.repeat(close - start)}"${masked.slice(close + 1)}`
+    masked = masked.slice(0, start + 2) + 'a'.repeat(close - start - 2) + masked.slice(close)
+    if (open >= 0)
+      links.push([open, start, close])
   }
 
   // A bare address is an automatic link: its underscores and brackets are not Markdown.
@@ -151,7 +151,12 @@ function maskLine(line: string) {
     start = stop
   }
 
-  return { visible, masked }
+  // Brackets are resolved on that mask. For emphasis a complete link reads like a
+  // quoted word, so a run may open or close at its edges.
+  const plain = masked
+  for (const [open, start, close] of links)
+    masked = `${masked.slice(0, open)}"${masked.slice(open + 1, start)}aa${masked.slice(start + 2, close)}"${masked.slice(close + 1)}`
+  return { visible, masked, plain }
 }
 
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
@@ -232,25 +237,27 @@ export function streamingText(source: string) {
   if ((/^(?: {4}|\t)/.test(line) && indentedCode(source, end)) || /\\[\\`*_~[\]()!]/.test(line))
     return source
 
-  let { visible, masked } = maskLine(line)
+  let { visible, masked, plain } = maskLine(line)
   const keep = (start: number, ...parts: [number, number][]) => {
-    visible = visible.slice(0, start) + parts.map(([from, to]) => visible.slice(from, to)).join('')
-    masked = masked.slice(0, start) + parts.map(([from, to]) => masked.slice(from, to)).join('')
+    const cut = (text: string) => text.slice(0, start) + parts.map(([from, to]) => text.slice(from, to)).join('')
+    visible = cut(visible)
+    masked = cut(masked)
+    plain = cut(plain)
   }
 
   // A list or quote marker never opens emphasis.
   const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(masked)![0].length
-  const bracket = lastBracket(masked)
-  const label = masked.indexOf('](', bracket)
-  if (bracket >= marker && masked[bracket + 1] !== '^' && (bracket === 0 || !wordChar(masked[bracket - 1]!)) && (label < 0 || destinationOpen(masked.slice(label + 2)))) {
+  const bracket = lastBracket(plain)
+  const label = plain.indexOf('](', bracket)
+  if (bracket >= marker && plain[bracket + 1] !== '^' && (bracket === 0 || !wordChar(plain[bracket - 1]!)) && (label < 0 || destinationOpen(plain.slice(label + 2)))) {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
     // An image waits for its destination: its alt text is never body text.
-    const image = masked[bracket - 1] === '!'
+    const image = plain[bracket - 1] === '!'
     const start = bracket - Number(image)
     if (label >= 0 && !image)
       keep(start, [bracket + 1, label])
-    else if (label >= 0 || !masked.slice(bracket).includes(']') || masked.endsWith(']'))
+    else if (label >= 0 || !plain.slice(bracket).includes(']') || plain.endsWith(']'))
       keep(start)
   }
 

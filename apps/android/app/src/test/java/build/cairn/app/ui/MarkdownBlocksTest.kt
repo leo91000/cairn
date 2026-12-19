@@ -76,6 +76,13 @@ class MarkdownBlocksTest {
                 "Voir https://ex.com/a_(b)_c et **gras" to
                     "Voir https://ex.com/a_(b)_c et **gras**",
                 "(a+b)*c + d" to "(a+b)*c + d",
+                "[[1](u)" to "[[1](u)",
+                "Sources: [[1](https://a.b/c)][[2](https://d.e)]" to
+                    "Sources: [[1](https://a.b/c)][[2](https://d.e)]",
+                "[see [docs](u)" to "[see [docs](u)",
+                "[0, 1) see [docs](u) ok" to "[0, 1) see [docs](u) ok",
+                "[see https://a.b](u)[c](d" to "[see https://a.b](u)c",
+                "[see https://a.b](u)![i](s" to "[see https://a.b](u)",
                 "[doc](https://x.y)**bol" to "[doc](https://x.y)**bol**",
                 "(1)**Note" to "(1)**Note",
                 "`f()`**:**" to "`f()`**:**",
