@@ -171,22 +171,25 @@ pub(super) async fn copy_admitted(
     let (mut writer, reader) = tokio::io::duplex(131072);
     let source = source.to_owned();
     let send = tokio::spawn(async move { files::send(&source, &mut writer).await });
+    // Both production callers run inside ingress::write. Its isolated runtime
+    // owns the quota-limited blocking pool and outlives the receive and drain.
+    let mut syncs = files::FileSyncs::default();
     let result = files::receive_admitted(
         &mut BufReader::new(reader),
         target,
         budget,
         budget,
         |_| std::future::ready(Ok(0)),
-        files::Durability::PerFile,
+        files::Durability::Pipelined(&mut syncs),
         admit,
     )
     .await;
+    let result = syncs.finish(result).await;
     if result.is_err() {
         send.abort();
         let _ = send.await;
         return result;
     }
-    result?;
     send.await.map_err(Error::internal)??;
     sync_directories(target, None).await
 }
@@ -222,11 +225,13 @@ pub(super) async fn sync_directories(
 }
 
 /// Call only while holding the conversation's physical lock and after its cgroup is empty.
-pub async fn own_tree(root: &Path, uid: u32, gid: u32) -> Result<()> {
-    own_tree_with_stop(root, uid, gid, &tokio_util::sync::CancellationToken::new()).await
+/// Run on the owning ingress or base-warming worker. Keep the walk on that
+/// thread so no ownership changes can outlive its locks or cancellation.
+pub fn own_tree(root: &Path, uid: u32, gid: u32) -> Result<()> {
+    own_tree_with_stop(root, uid, gid, &tokio_util::sync::CancellationToken::new())
 }
 
-pub(crate) async fn own_tree_with_stop(
+pub(crate) fn own_tree_with_stop(
     root: &Path,
     uid: u32,
     gid: u32,
@@ -237,18 +242,19 @@ pub(crate) async fn own_tree_with_stop(
         if stop.is_cancelled() {
             return Err(Error::unavailable("Native base ownership stopped."));
         }
-        let metadata = tokio::fs::symlink_metadata(&path).await?;
+        let metadata = std::fs::symlink_metadata(&path)?;
         std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            let mut entries = tokio::fs::read_dir(&path).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                pending.push(entry.path());
+            for entry in std::fs::read_dir(&path)? {
+                if stop.is_cancelled() {
+                    return Err(Error::unavailable("Native base ownership stopped."));
+                }
+                pending.push(entry?.path());
             }
-            tokio::fs::set_permissions(
+            std::fs::set_permissions(
                 &path,
                 std::fs::Permissions::from_mode(metadata.permissions().mode() | 0o700),
-            )
-            .await?;
+            )?;
         }
     }
     Ok(())
@@ -551,6 +557,48 @@ pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_import_preserves_modes_and_links_across_sync_batches() {
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for index in 0..35 {
+            let file = nested.join(index.to_string());
+            fs::write(&file, [index; 8]).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o751)).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, nested.join("link")).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o550)).unwrap();
+
+        copy(&source, &target, 35 * 8).await.unwrap();
+        let imported = target.join("nested");
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&imported), 0o550);
+        let owner = fs::metadata(&target).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        assert!(own_tree_with_stop(&target, owner.uid(), owner.gid(), &stop).is_err());
+        assert_eq!(mode(&imported), 0o550);
+
+        own_tree(&target, owner.uid(), owner.gid()).unwrap();
+        assert_eq!(mode(&imported), 0o750);
+        assert_eq!(mode(&outside), 0o500);
+        assert_eq!(fs::read_link(imported.join("link")).unwrap(), outside);
+        for index in 0..35 {
+            let file = imported.join(index.to_string());
+            assert_eq!(mode(&file), 0o751);
+            assert_eq!(fs::read(file).unwrap(), [index; 8]);
+        }
+        fs::set_permissions(nested, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     #[test]
     fn reclaimable_space_excludes_hard_links_and_reflink_shared_extents() {

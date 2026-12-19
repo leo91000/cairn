@@ -841,9 +841,7 @@ async fn measure_prepared_native_bases() {
         crate::project_archives::extract_cached(&bases.data, &archive, &extracted, &stop)
             .await
             .unwrap();
-        super::workspace::own_tree(&extracted, bases.identity.0, bases.identity.1)
-            .await
-            .unwrap();
+        super::workspace::own_tree(&extracted, bases.identity.0, bases.identity.1).unwrap();
         super::directory::sync(&extracted).await.unwrap();
         let zip_sample =
             json!({ "wallMs": begin.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu });

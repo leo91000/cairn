@@ -1129,7 +1129,7 @@ impl Controller {
                         let stored = super::super::identity::stored_owner(data)
                             .await?
                             .unwrap_or(identity);
-                        workspace::own_tree(&received, stored.uid(), stored.gid()).await?;
+                        workspace::own_tree(&received, stored.uid(), stored.gid())?;
                         if stop.is_cancelled() {
                             return Err(Error::conflict("Native project import stopped."));
                         }

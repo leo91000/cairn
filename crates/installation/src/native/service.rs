@@ -2060,7 +2060,7 @@ impl Controller {
             }
             check.lock().map_err(Error::internal)?.admit(5120)?;
             private_dir(&temporary).await?;
-            workspace::own_tree(&temporary, identity.uid(), identity.gid()).await?;
+            workspace::own_tree(&temporary, identity.uid(), identity.gid())?;
             let stage = controller.data.join("runs").join(text(&plan, "runId"));
             if from_base
                 && (storage_identity.uid(), storage_identity.gid())
