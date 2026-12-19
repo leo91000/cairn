@@ -1711,10 +1711,12 @@ internal fun ChatPage(
                                 val quotaChat = chat?.takeIf {
                                     quota != null || it.codingAgentSwitch != null
                                 }
+
                                 val outcome =
                                     if (!active && delivery.sending.isEmpty() && !live.catchingUp)
                                         chat?.let { visibleOutcome(it.execution) }
                                     else null
+
                                 // Rows shown as the list appears stay still; a row joining its
                                 // end afterwards arrives. A first message rises instead. A page
                                 // swiped to or brought back to the foreground opens again.
@@ -1724,10 +1726,17 @@ internal fun ChatPage(
                                             .currentStateAsState()
                                             .value
                                             .isAtLeast(Lifecycle.State.RESUMED)
+
                                 val clock = LocalArrivalClock.current
                                 val arrivals = remember(id, shown) { RowArrivals(clock) }
                                 val rowKeys =
-                                    remember(timeline, quotaChat?.id, outcome, delivery.sending) {
+                                    remember(
+                                        timeline,
+                                        quotaChat?.id,
+                                        outcome,
+                                        delivery.sending,
+                                        chat?.exclusiveSuspended,
+                                    ) {
                                         buildList {
                                             timeline.mapTo(this, ::messageKey)
                                             quotaChat?.let { add("quota:${it.id}") }
@@ -1737,8 +1746,11 @@ internal fun ChatPage(
                                             delivery.sending.mapTo(this) {
                                                 "message:${it.message.id}"
                                             }
+                                            if (chat?.exclusiveSuspended == true)
+                                                add("exclusive-suspended")
                                         }
                                     }
+
                                 // Recorded before the list composes its rows for this frame.
                                 SideEffect { arrivals.update(rowKeys, still = id == null) }
                                 LazyColumn(
@@ -2126,10 +2138,12 @@ internal fun ChatPage(
                                     }
                                     if (chat?.exclusiveSuspended == true)
                                         item(key = "exclusive-suspended") {
-                                            Text(
-                                                "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.execution?.suspendedByExclusive?.reason.orEmpty()}",
-                                                color = signal.warning,
-                                            )
+                                            Box(Modifier.arrival("exclusive-suspended", arrivals)) {
+                                                Text(
+                                                    "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.execution?.suspendedByExclusive?.reason.orEmpty()}",
+                                                    color = signal.warning,
+                                                )
+                                            }
                                         }
                                     else if (workingRow && (id != null || launching))
                                         item(key = "agent-working") {

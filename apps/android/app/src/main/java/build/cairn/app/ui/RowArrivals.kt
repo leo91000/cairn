@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.runtime.Composable
@@ -26,7 +27,7 @@ internal const val ARRIVAL_MS = 420
 internal val ArrivalEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 
 /** The time arrivals are measured with; tests replace it to hold an arrival still. */
-internal val LocalArrivalClock = staticCompositionLocalOf<() -> Long> { System::currentTimeMillis }
+internal val LocalArrivalClock = staticCompositionLocalOf<() -> Long> { SystemClock::uptimeMillis }
 
 /** Rows that join while a conversation opens belong to its opening, as on the web. */
 internal const val OPENING_GRACE_MS = 700L
@@ -37,7 +38,7 @@ internal const val OPENING_GRACE_MS = 700L
  * older page, a row ahead of another, or one moved from the sending rows to the history never
  * arrives.
  */
-internal class RowArrivals(private val clock: () -> Long = System::currentTimeMillis) {
+internal class RowArrivals(private val clock: () -> Long = SystemClock::uptimeMillis) {
     private val openedAt = clock()
     private val known = HashSet<Any>()
     private val arrivals = HashMap<Any, Long>()
