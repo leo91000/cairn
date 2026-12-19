@@ -1,4 +1,5 @@
 import type { ActivityArtifact } from '../../apps/web/src/activity'
+import type { SendingMessage } from '../../apps/web/src/chat-delivery'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import {
   createApp,
@@ -12,6 +13,7 @@ import ActivityArtifactCard from '../../apps/web/src/components/ActivityArtifact
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import AgentActions from '../../apps/web/src/components/AgentActions.vue'
 import Markdown from '../../apps/web/src/components/Markdown.vue'
+import { launchMessage } from '../../apps/web/src/first-send'
 import { LiveTimeline } from '../../apps/web/src/live-timeline'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
@@ -285,6 +287,7 @@ async function freshMarkdownHtml(content: string, compact = false) {
 }
 
 const reply = shallowRef<TimelineEntry>()
+const sending = shallowRef<SendingMessage[]>([])
 
 function startConversation(question: string) {
   const root = document.getElementById('app')!
@@ -305,8 +308,32 @@ function startConversation(question: string) {
       trimmed: 0,
       chat: true,
       compactToolbar: true,
+      sending: sending.value,
     }),
   }).mount(root)
+}
+
+/** Sends a later message from a composer whose top is `composerTop`, as Chats.vue does. */
+async function sendMessage(id: string, text: string, composerTop: number) {
+  launchMessage(id, composerTop)
+  sending.value = [...sending.value, {
+    label: '',
+    message: {
+      id,
+      chatId: 'measurement',
+      revision: '',
+      text,
+      provider: '',
+      model: '',
+      reasoning: '',
+      speed: '',
+      mode: 'queue',
+      status: 'queued',
+      createdAt: Date.now(),
+      attachments: [],
+    },
+  }]
+  await nextTick()
 }
 
 async function streamReply(text: string, done = false) {
@@ -398,6 +425,7 @@ const harness = {
   showCard,
   startConversation,
   streamReply,
+  sendMessage,
   measure,
   scroll,
   algorithms,

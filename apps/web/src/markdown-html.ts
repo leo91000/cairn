@@ -1,4 +1,5 @@
 import type { ObjectDirective } from 'vue'
+import { DURATION, EASE_SETTLE } from './motion'
 import { ReplyTables } from './reply-tables'
 
 const tables = new WeakMap<HTMLElement, ReplyTables>()
@@ -59,6 +60,12 @@ function revealText(text: Text, start: number) {
 
   paint()
 }
+
+// A row added to a table being written fades in as it rises the last few pixels into place.
+const ROW_ARRIVAL: Keyframe[] = [
+  { opacity: 0, transform: 'translateY(4px)' },
+  { opacity: 1, transform: 'none' },
+]
 
 // Fade only the characters after the words the reader has already seen.
 function revealAfter(node: Node, seen: number) {
@@ -147,6 +154,8 @@ function updateHtml(element: HTMLElement, next: HTMLElement, animate: boolean) {
       moved = moved.slice(seen)
       if (seen || node instanceof Text)
         revealAfter(node, seen)
+      else if (node instanceof HTMLTableRowElement || node instanceof HTMLTableSectionElement)
+        node.animate(ROW_ARRIVAL, { duration: DURATION.quick, easing: EASE_SETTLE })
       else if (node instanceof HTMLElement)
         node.animate({ opacity: [0.25, 1] }, { duration: 160, easing: 'ease-out' })
     }

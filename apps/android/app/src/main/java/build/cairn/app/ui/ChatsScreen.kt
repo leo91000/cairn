@@ -49,6 +49,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
@@ -266,6 +268,9 @@ internal fun ChatPage(
     // written, while the introduction gives way; the conversation then opens at the same place.
     val launching = id == null && outgoing != null
     val rise = remember(id) { Animatable(0f) }
+    // A later message flies from the composer to its place in the conversation.
+    val arrivalClock = LocalArrivalClock.current
+    val sendFlights = remember(id) { SendFlights(arrivalClock) }
     LaunchedEffect(launching) {
         if (launching) {
             rise.snapTo(1f)
@@ -849,6 +854,7 @@ internal fun ChatPage(
                         plan = plan,
                         speed = selectedSpeed,
                     )
+            if (editing == null && id != null) sendFlights.launch(submissionId)
             val resumes = editing == null && resumesOnSend
             try {
                 val edited = editing
@@ -1815,7 +1821,13 @@ internal fun ChatPage(
                                             )
                                         }
                                     items(timeline, key = { messageKey(it) }) {
-                                        Column(Modifier.arrival(messageKey(it), arrivals)) {
+                                        Column(
+                                            Modifier.arrivalOrFlight(
+                                                messageKey(it),
+                                                arrivals,
+                                                sendFlights,
+                                            )
+                                        ) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
@@ -2134,9 +2146,10 @@ internal fun ChatPage(
                                         key = { "message:${it.message.id}" },
                                     ) { sending ->
                                         Column(
-                                            Modifier.arrival(
+                                            Modifier.arrivalOrFlight(
                                                 "message:${sending.message.id}",
                                                 arrivals,
+                                                sendFlights,
                                             )
                                         ) {
                                             MessageRow(
@@ -2286,6 +2299,9 @@ internal fun ChatPage(
                             Surface(
                                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                     .testTag("conversation-composer")
+                                    .onGloballyPositioned {
+                                        sendFlights.composerTop = it.positionInRoot().y
+                                    }
                                     // Text selection and editing own horizontal gestures in the
                                     // composer.
                                     .pointerInput(Unit) {

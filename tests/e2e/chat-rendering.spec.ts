@@ -266,6 +266,115 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
   })
 }
 
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`a message sent in an open conversation flies from the composer with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply, sendMessage } = window.chatRendering
+      startConversation('Compare les trajets.')
+      await streamReply('Le train reste le plus rapide.', true)
+      // Past the opening window, as a person writing their next message would be.
+      await new Promise(resolve => setTimeout(resolve, 800))
+      await sendMessage('later', 'Et le bus ?', innerHeight - 40)
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const bubble = document.querySelector<HTMLElement>('[data-message-id="later"]')!
+      const motions = bubble.getAnimations().map(animation => animation.effect as KeyframeEffect)
+      const departure = motions[0]?.getKeyframes()[0]
+      const distance = typeof departure?.transform === 'string' ? Number(/translateY\(([\d.]+)px\)/.exec(departure.transform)?.[1]) : null
+      const flying = motions.length
+      bubble.getAnimations().forEach(animation => animation.finish())
+      return {
+        motions: flying,
+        departure: typeof departure?.transform === 'string' ? departure.transform.replace(/translateY\([\d.]+px\)/, 'translateY(distance)') : null,
+        // It leaves from the composer's top and lands in its own place.
+        fromComposer: distance !== null && Math.abs(bubble.getBoundingClientRect().top + distance - (innerHeight - 40)) < 2,
+        timing: motions[0] ? { duration: motions[0].getTiming().duration, easing: motions[0].getTiming().easing } : null,
+        // The generic arrival (which blurs) leaves the flying bubble alone.
+        arrivals: motions.filter(motion => motion.getKeyframes().some(frame => frame.filter)).length,
+      }
+    })
+    expect(result).toEqual(reducedMotion === 'reduce'
+      ? {
+          motions: 0,
+          departure: null,
+          fromComposer: false,
+          timing: null,
+          arrivals: 0,
+        }
+      : {
+          motions: 1,
+          departure: 'translateY(distance) scale(0.96)',
+          fromComposer: true,
+          timing: { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+          arrivals: 0,
+        })
+  })
+
+  test(`a streaming reply ends on a caret that leaves once it is complete with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply } = window.chatRendering
+      startConversation('Compare les trajets.')
+      const caret = (element: Element | null | undefined) => element ? getComputedStyle(element, '::after').content : null
+      await streamReply('Le train\n\n- reste\n- le plus')
+      const root = document.querySelector('.activity-message .markdown')!
+      const items = root.querySelectorAll('li')
+      const streaming = { paragraph: caret(root.querySelector('p')), first: caret(items[0]), last: caret(items[1]) }
+      const range = new Range()
+      range.selectNodeContents(root)
+      const copied = range.toString()
+      await streamReply('Le train\n\n- reste\n- le plus rapide.', true)
+      const completing = root.getAttribute('data-caret')
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return {
+        streaming,
+        copied,
+        completing,
+        completed: caret(root.querySelectorAll('li')[1]),
+        attribute: root.getAttribute('data-caret'),
+      }
+    })
+    expect(result).toEqual({
+      streaming: { paragraph: 'none', first: 'none', last: '""' },
+      copied: expect.stringMatching(/le plus\s*$/),
+      completing: reducedMotion === 'reduce' ? null : 'ending',
+      completed: 'none',
+      attribute: null,
+    })
+  })
+}
+
+test('a row added to a streaming table fades in as it rises into place', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { startConversation, streamReply } = window.chatRendering
+    startConversation('Trains')
+    let text = '| Train | Durée |\n| --- | --- |\n| TGV | 2 h |\n'
+    await streamReply(text)
+    const root = document.querySelector('.activity-message .markdown')!
+    const first = root.querySelector('tbody tr')!
+    text += '| TER | 3 h |\n'
+    await streamReply(text)
+    const rows = root.querySelectorAll('tbody tr')
+    const added = rows[1]!.getAnimations().map(animation => animation.effect as KeyframeEffect)
+    return {
+      kept: rows[0] === first,
+      rows: rows.length,
+      steady: first.getAnimations().length,
+      added: added.map(effect => ({
+        from: { opacity: effect.getKeyframes()[0]!.opacity, transform: effect.getKeyframes()[0]!.transform },
+        duration: effect.getTiming().duration,
+      })),
+    }
+  })
+  expect(result).toEqual({
+    kept: true,
+    rows: 2,
+    steady: 0,
+    added: [{ from: { opacity: '0', transform: 'translateY(4px)' }, duration: 160 }],
+  })
+})
+
 test('streaming keeps selection within a growing paragraph and the scroll offset within a growing table', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 })
   const result = await page.evaluate(async () => {

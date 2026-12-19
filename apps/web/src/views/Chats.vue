@@ -113,7 +113,7 @@ import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { takeTransferredConversationText } from '../draft-transfer'
-import { launchFirstMessage } from '../first-send'
+import { launchMessage } from '../first-send'
 import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
@@ -1099,9 +1099,10 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     }
 
     if (direct) {
-      // A new conversation's first message rises from the composer to the top.
-      if (!target && composerForm.value)
-        launchFirstMessage(submission.message.id, composerForm.value.getBoundingClientRect().top)
+      // The message leaves from the composer: a new conversation's first message rises to the top,
+      // a later one flies to its place at the end of the conversation.
+      if (composerForm.value)
+        launchMessage(submission.message.id, composerForm.value.getBoundingClientRect().top, { first: !target })
       outgoing.value = {
         ...submission.message,
         chatId: chat.id,

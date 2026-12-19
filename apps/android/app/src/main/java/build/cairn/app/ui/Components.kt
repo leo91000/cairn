@@ -652,6 +652,7 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
                         linkColor,
                         copyText,
                         streaming = streaming,
+                        caret = streaming && index == blocks.lastIndex,
                     )
                 }
             }
@@ -669,6 +670,7 @@ private fun MarkdownBlockView(
     modifier: Modifier = Modifier.fillMaxWidth(),
     streaming: Boolean = false,
     tableWidth: Int = 0,
+    caret: Boolean = false,
 ) {
     val style =
         when {
@@ -705,6 +707,9 @@ private fun MarkdownBlockView(
             it.setTextColor(color)
             it.setLinkTextColor(linkColor)
             it.bind(markwon, block, streaming, tableWidth)
+            // The caret follows the last words while the reply is written, and fades once the
+            // reply is complete.
+            it.showCaret(caret, fade = !streaming)
         },
     )
 }

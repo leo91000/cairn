@@ -471,6 +471,7 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        drawCaret(canvas)
         if (bound?.tableColumns == 0) return
         val lines = layout ?: return
         divider.color = currentTextColor
@@ -479,6 +480,81 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
             val y = totalPaddingTop + lines.getLineTop(line).toFloat()
             canvas.drawLine(0f, y, width.toFloat(), y, divider)
         }
+    }
+
+    /**
+     * The caret after the last words of a reply being written: fully shown while it streams, then
+     * fading for a moment once the reply is complete. It is drawn over the text, never part of it,
+     * so selecting or copying the reply never includes it. As on the web, it holds still.
+     */
+    internal var caretAlpha = 0f
+        private set
+
+    private var caretFade: ValueAnimator? = null
+
+    internal val caretFading
+        get() = caretFade?.isRunning == true
+
+    private val caretPaint by lazy { Paint(Paint.ANTI_ALIAS_FLAG) }
+
+    /**
+     * Shows the caret while [live]. Otherwise it leaves: with a short fade when the reply has just
+     * been completed ([fade]), at once when the text moved on to a following block or when the
+     * system turned animations off.
+     */
+    fun showCaret(live: Boolean, fade: Boolean) {
+        if (live) {
+            caretFade?.cancel()
+            caretFade = null
+            if (caretAlpha != 1f) {
+                caretAlpha = 1f
+                invalidate()
+            }
+            return
+        }
+
+        if (caretAlpha == 0f || caretFade != null) return
+        if (!fade || !ValueAnimator.areAnimatorsEnabled()) {
+            caretAlpha = 0f
+            invalidate()
+            return
+        }
+
+        caretFade =
+            ValueAnimator.ofFloat(caretAlpha, 0f).apply {
+                duration = CARET_FADE_MS
+                addUpdateListener {
+                    caretAlpha = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+    }
+
+    private fun drawCaret(canvas: Canvas) {
+        if (caretAlpha <= 0f) return
+        val lines = layout ?: return
+        val end = text.trimEnd().length
+        val line = lines.getLineForOffset(end)
+        val density = resources.displayMetrics.density
+        val width = 2 * density
+        val x =
+            (totalPaddingLeft + lines.getPrimaryHorizontal(end) + 3 * density).coerceAtMost(
+                this.width - width
+            )
+        val baseline = totalPaddingTop + lines.getLineBaseline(line).toFloat()
+        val height = textSize * 1.1f
+        caretPaint.color = currentTextColor
+        caretPaint.alpha = (255 * 0.55f * caretAlpha).toInt()
+        canvas.drawRoundRect(
+            x,
+            baseline + 0.2f * textSize - height,
+            x + width,
+            baseline + 0.2f * textSize,
+            density,
+            density,
+            caretPaint,
+        )
     }
 
     /** Markwon's table hit test omits the leading margin and the cell's drawing offsets. */
@@ -609,6 +685,9 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
             }
     }
 }
+
+/** The web's `--duration-quick`: the caret's fade once a reply is complete. */
+internal const val CARET_FADE_MS = 160L
 
 /** Initial async measurement must finish before restoring a saved pixel offset. */
 internal class MarkdownRendering {

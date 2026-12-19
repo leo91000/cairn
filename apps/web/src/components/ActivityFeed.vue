@@ -26,7 +26,12 @@ import { latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
-import { RISE_MS, riseOf } from '../first-send'
+import {
+  flight,
+  flightOf,
+  RISE_MS,
+  riseOf,
+} from '../first-send'
 import {
   ArrowDown,
   Hammer,
@@ -515,6 +520,24 @@ watch([scroller, conversation], ([element, content]) => {
 let arrivalsFrom = 0
 watch(() => props.cacheKey, () => arrivalsFrom = Date.now() + 700, { immediate: true })
 
+// A message sent in this conversation flies from the composer to its place instead of arriving.
+// It is measured once following has pinned the end, where the reader will see it land.
+function flies(row: HTMLElement) {
+  const id = row.dataset.messageId
+  const launched = id ? flightOf(id) : null
+  if (!launched)
+    return false
+
+  stick()
+  const distance = launched.top - row.getBoundingClientRect().top
+  if (distance <= 0)
+    return false
+
+  const { keyframes, options } = flight(distance)
+  row.animate(keyframes, options).currentTime = launched.elapsed
+  return true
+}
+
 function observeArrivals(content: HTMLElement) {
   arrivals = new MutationObserver((records) => {
     if (Date.now() < arrivalsFrom || props.loading || prependPending || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -527,7 +550,7 @@ function observeArrivals(content: HTMLElement) {
         let next = node.nextElementSibling
         while (next && (next.classList.contains('working-slot') || next.classList.contains('activity-working') || next.matches('[role="status"]')))
           next = next.nextElementSibling
-        if (next)
+        if (next || flies(node))
           continue
         node.animate(ARRIVAL.keyframes, ARRIVAL.options)
       }
