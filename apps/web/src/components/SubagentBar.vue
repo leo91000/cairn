@@ -21,6 +21,7 @@ import {
   subagentElapsed,
   subagentLabels,
   subagentState,
+  useSubagentSettling,
 } from '../subagents'
 import SubagentMark from './SubagentMark.vue'
 
@@ -35,6 +36,7 @@ onBeforeUnmount(() => clearInterval(timer))
 const delegated = inject(delegatedChatsKey, null)
 const state = (agent: ActivityArtifact) => subagentState(agent, props.active, delegated?.value)
 const running = computed(() => props.agents.filter(agent => state(agent) === 'running'))
+const settling = useSubagentSettling(() => props.agents, state)
 const first = computed(() => running.value[0] ?? props.agents[0])
 
 // A queued message can appear between press and release and move these buttons. The browser
@@ -223,7 +225,13 @@ function openFromClick(id: string, event: MouseEvent) {
       >
         <SubagentMark :agent="agent" :size="20" />
         <span class="max-w-40 truncate">{{ agent.title }}</span>
-        <span class="size-1.5 shrink-0 rounded-full" :class="dots[state(agent)]" aria-hidden="true" />
+        <span
+          class="size-1.5 shrink-0 rounded-full transition-colors duration-(--duration-base) motion-reduce:transition-none"
+          :class="[dots[state(agent)], { 'subagent-settle': settling.has(agent.id) }]"
+          aria-hidden="true"
+          data-testid="subagent-dot"
+          @animationend="settling.settle(agent.id)"
+        />
         <span v-if="state(agent) === 'running'" class="tabular-nums text-muted" aria-hidden="true">{{ subagentElapsed(agent, active, now) }}</span>
       </button>
     </div>

@@ -34,8 +34,25 @@ const summary = computed(() => {
       :aria-controls="listId"
       @click="toggled = !open"
     >
-      <span class="grid size-7.5 shrink-0 place-items-center rounded-[10px]" :class="finished ? 'bg-variant text-success' : 'bg-soft text-accent'" aria-hidden="true">
-        <Icon :name="finished ? Check : ListTodo" :size="15" />
+      <!-- A plan completed while shown fades its list out as its check pops in. -->
+      <span
+        class="grid size-7.5 shrink-0 place-items-center rounded-[10px] transition-colors duration-(--duration-base) motion-reduce:transition-none"
+        :class="finished ? 'bg-variant text-success' : 'bg-soft text-accent'"
+        aria-hidden="true"
+        data-testid="plan-mark"
+      >
+        <Icon
+          :name="ListTodo"
+          :size="15"
+          class="col-start-1 row-start-1 transition-[opacity,scale] duration-(--duration-quick) motion-reduce:transition-none"
+          :class="finished ? 'scale-60 opacity-0' : ''"
+        />
+        <Icon
+          :name="Check"
+          :size="15"
+          class="col-start-1 row-start-1 transition-[opacity,scale] duration-(--duration-base) ease-(--ease-spring) motion-reduce:transition-none"
+          :class="finished ? '' : 'scale-60 opacity-0'"
+        />
       </span>
       <span class="min-w-0 flex-1">
         <span class="block font-heading text-base font-semibold text-ink">{{ finished ? 'Plan complete' : 'Plan' }}</span>

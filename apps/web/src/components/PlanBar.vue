@@ -87,9 +87,10 @@ onBeforeUnmount(() => {
       @click="open = !open"
     >
       <span
-        class="grid size-5.5 shrink-0 place-items-center rounded-full"
-        :style="{ background: `conic-gradient(var(--color-success) ${percent}%, var(--color-variant) 0)` }"
+        class="plan-ring grid size-5.5 shrink-0 place-items-center rounded-full"
+        :style="{ '--plan-ring': `${percent}%` }"
         aria-hidden="true"
+        data-testid="plan-ring"
       ><span class="size-3.5 rounded-full bg-surface" /></span>
       <span class="shrink-0 font-heading text-xs font-semibold text-ink phone:hidden" aria-hidden="true">Plan</span>
       <PlanProgress :steps="plan.steps" class="w-24 shrink-0 phone:hidden" />
@@ -104,3 +105,23 @@ onBeforeUnmount(() => {
     </button>
   </div>
 </template>
+
+<style>
+/* The ring sweeps to its new share when a step finishes; a bar shown at rest does not sweep. */
+@property --plan-ring {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 0%;
+}
+
+.plan-ring {
+  background: conic-gradient(var(--color-success) var(--plan-ring), var(--color-variant) 0);
+  transition: --plan-ring var(--duration-slow) var(--ease-settle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plan-ring {
+    transition: none;
+  }
+}
+</style>

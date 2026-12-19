@@ -113,6 +113,8 @@ it('lists the conditions of a group with their results as they arrive', async ()
   expect(live).toContain('aria-expanded="false"')
   expect(live).not.toContain('data-testid="wait-member"')
   expect(live).toContain('1/2')
+  // The ring sweeps to its share through a registered property as results arrive.
+  expect(live).toMatch(/class="wait-ring[^"]*" style="--wait-ring:50%;"/)
   expect(live).toContain('The task failed')
   const list = await render({ wakeup: group }, { wakeup: group, paused: true })
   expect(list).toContain('PR #1 checks')

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import type { PlanStep } from '../agent-plan'
 
-// One segment per step: done, in progress, dropped or still to do.
+// One segment per step: done, in progress, dropped or still to do. A step finished while shown
+// fills its segment from the left; the other changes of colour fade.
 defineProps<{ steps: PlanStep[] }>()
-const colors = {
-  done: 'bg-success',
+const tracks = {
+  done: 'bg-variant',
   active: 'subagent-pulse bg-accent',
   cancelled: 'bg-variant opacity-50',
   pending: 'bg-variant',
@@ -16,8 +17,16 @@ const colors = {
     <span
       v-for="(step, index) in steps"
       :key="index"
-      class="h-1.25 min-w-1.5 flex-1 rounded-full"
-      :class="colors[step.state]"
-    />
+      class="h-1.25 min-w-1.5 flex-1 overflow-hidden rounded-full transition-[background-color,opacity] duration-(--duration-base) motion-reduce:transition-none"
+      :class="tracks[step.state]"
+      :data-state="step.state"
+      data-testid="plan-segment"
+    >
+      <span
+        class="block size-full origin-left rounded-full bg-success transition-transform duration-(--duration-slow) ease-(--ease-settle) motion-reduce:transition-none"
+        :class="step.state === 'done' ? 'scale-x-100' : 'scale-x-0'"
+        data-testid="plan-segment-fill"
+      />
+    </span>
   </span>
 </template>

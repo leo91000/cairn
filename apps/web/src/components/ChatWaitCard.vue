@@ -324,7 +324,12 @@ const tones: Record<string, string> = {
         :aria-expanded="showDetails"
         @click="showDetails = !showDetails"
       >
-        <span v-if="members.length" class="grid min-h-11 min-w-11 shrink-0 place-items-center rounded-full bg-soft p-[3px] text-xs font-bold tabular-nums text-accent" :style="{ background: `conic-gradient(currentColor ${100 * (1 - remaining.length / members.length)}%, var(--color-line) 0)` }">
+        <span
+          v-if="members.length"
+          class="wait-ring grid min-h-11 min-w-11 shrink-0 place-items-center rounded-full bg-soft p-[3px] text-xs font-bold tabular-nums text-accent"
+          :style="{ '--wait-ring': `${100 * (1 - remaining.length / members.length)}%` }"
+          data-testid="wait-ring"
+        >
           <span class="grid size-full place-items-center rounded-full bg-surface px-1">{{ members.length - remaining.length }}/{{ members.length }}</span>
         </span>
         <Icon
@@ -463,3 +468,23 @@ const tones: Record<string, string> = {
     </div>
   </article>
 </template>
+
+<style>
+/* The group's ring sweeps to its new share as each result arrives; a card shown at rest does not. */
+@property --wait-ring {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 0%;
+}
+
+.wait-ring {
+  background: conic-gradient(currentColor var(--wait-ring), var(--color-line) 0);
+  transition: --wait-ring var(--duration-slow) var(--ease-settle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wait-ring {
+    transition: none;
+  }
+}
+</style>

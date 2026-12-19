@@ -26,6 +26,7 @@ import {
   subagentPills,
   subagentState,
   subagentSummary,
+  useSubagentSettling,
 } from '../subagents'
 import { chatPath } from '../workspace-links'
 import AgentActions from './AgentActions.vue'
@@ -50,6 +51,7 @@ const state = (agent: ActivityArtifact) => subagentState(agent, props.active, de
 const summary = (agent: ActivityArtifact) => subagentSummary(agent, props.active, delegated?.value)
 const elapsed = (agent: ActivityArtifact) => subagentElapsed(agent, props.active, now.value)
 const states = computed(() => props.agents.map(state))
+const settling = useSubagentSettling(() => props.agents, state)
 const running = computed(() => states.value.filter(value => value === 'running').length)
 const failed = computed(() => states.value.filter(value => value === 'failed').length)
 const open = computed(() => toggled.value ?? (running.value > 0 || failed.value > 0 || states.value.includes('loading')))
@@ -138,7 +140,13 @@ function toggle(id: string) {
             <span class="block truncate text-2xs text-muted">{{ summary(agent) }}</span>
           </span>
           <span v-if="elapsed(agent)" class="shrink-0 text-2xs tabular-nums text-muted" aria-hidden="true">{{ elapsed(agent) }}</span>
-          <span class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-2xs font-semibold" :class="pills[state(agent)]" aria-hidden="true">
+          <span
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-2xs font-semibold transition-colors duration-(--duration-base) motion-reduce:transition-none"
+            :class="[pills[state(agent)], { 'subagent-settle': settling.has(agent.id) }]"
+            aria-hidden="true"
+            data-testid="subagent-pill"
+            @animationend.self="settling.settle(agent.id)"
+          >
             <span v-if="state(agent) === 'running'" class="subagent-pulse size-1.5 rounded-full bg-current" />{{ labels[state(agent)] }}
           </span>
         </component>

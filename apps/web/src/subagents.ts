@@ -2,6 +2,7 @@ import type { ComputedRef, InjectionKey } from 'vue'
 import type { ChatView } from '../../../packages/contracts/chats'
 import type { ActivityArtifact, ActivityEntry, ActivitySubagent } from './activity'
 import { teamEntries } from './activity'
+import { useLiveChanges } from './live-changes'
 import { identityColor, liveElapsed } from './signal'
 import { loadedSteps } from './subagent-steps'
 
@@ -29,6 +30,19 @@ export const subagentDots: Record<SubagentState, string> = {
   done: 'bg-success',
   failed: 'bg-coral',
   stopped: 'bg-subtle',
+}
+
+const settled: SubagentState[] = ['done', 'failed', 'stopped']
+
+/**
+ * The subagents that reported back while shown: their pill or dot pops once as it takes its new
+ * colour. Those already finished when shown rest.
+ */
+export function useSubagentSettling(agents: () => ActivityArtifact[], state: (agent: ActivityArtifact) => SubagentState) {
+  return useLiveChanges(
+    () => agents().map(agent => [agent.id, state(agent)] as const),
+    (before, after) => before === 'running' && settled.includes(after),
+  )
 }
 
 /** Opens a subagent's full activity beside the conversation, when the page offers it. */

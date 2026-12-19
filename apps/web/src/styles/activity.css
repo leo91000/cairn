@@ -607,8 +607,18 @@
     transform: scale(0.7);
   }
 }
+/* A subagent that reports back while shown: its pill or dot pops once as it takes its colour. */
+.subagent-settle {
+  animation: subagent-settle var(--duration-base) var(--ease-spring);
+}
+@keyframes subagent-settle {
+  from {
+    transform: scale(0.9);
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  .subagent-pulse {
+  .subagent-pulse,
+  .subagent-settle {
     animation: none;
   }
 }
