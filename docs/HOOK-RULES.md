@@ -75,9 +75,9 @@ key is already bound, and the tree chooses to steer instead. With a key, `ifBoun
 "steer"` sends the prompt to the bound conversation instead, and `deduplicationKey`
 delivers each of its values to that conversation at most once
 ([one conversation per key](#start-or-steer-once)). With `unlessRuleWorking: true`,
-the launch transaction starts nothing while a conversation started by the rule is
-queued, working or waiting for a wakeup: the action completes with `{skipped: true}`,
-uses neither hourly cap and the next steps run. `steerConversation`,
+the launch transaction starts or steers nothing while any conversation started by the
+rule is queued, working or waiting for a wakeup: the action completes with
+`{skipped: true}`, uses neither hourly cap and the next steps run. `steerConversation`,
 `cancelConversation` and `answerQuestion` reach a conversation only by its key (see
 [conversation keys](#conversation-keys)). `storeValue` remembers a value with the
 rule, or with the conversation of a key. `wait` waits from one second to seven days,
@@ -176,13 +176,15 @@ Actions:
 
 ### Budget
 
-A triggering counts against the hourly cap when it runs its first action. Beyond the
+A triggering counts against the hourly cap when it runs its first action; a launch
+skipped by `unlessRuleWorking` does not count. Beyond the
 cap, that triggering fails, the rule becomes `budgetExhausted` and its creator receives
 an ordinary push notification; the triggerings already counted finish. Push delivery
 respects device preferences and the usual delivery window. The lasting signal is the
 `budgetExhausted` block, exposed by list/get until the creator or owner lifts it. A triggering that ends without
-any action is not kept, including failures and stops before the first action: the
-history only counts them by hour. Each triggering runs at
+any action is not kept, including failures and stops before the first action and
+triggerings whose only actions were skipped launches: the history only counts them by
+hour. Each triggering runs at
 most 500 control steps and 50 tool calls (retries included). Each `if` or `forEach`
 block counts once, and each loop iteration also counts once, including the first;
 actions do not count as control steps. A loop with only actions can therefore run
@@ -474,8 +476,9 @@ in order. Return values from the body are ignored. The available calls are:
   Set `handler.projectId` to select a project. Permission checks and exposure
   warnings conservatively assume the handler can launch that agent and steer by key.
   With `unlessRuleWorking: true` the launch transaction checks again whether a
-  conversation started by this rule works. If one does, nothing starts and the call
-  returns `{skipped: true}` without using either hourly cap; the handler continues.
+  conversation started by this rule works. If one does, nothing starts or is steered
+  and the call returns `{skipped: true}` without using either hourly cap; the handler
+  continues.
 - `cairn.callTool(instanceId, tool, input)` requires a matching
   `{instanceId, tool}` in `handler.tools` and the execution agent's grant.
   The service checks the actual input against the plugin schema at dispatch.

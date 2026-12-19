@@ -36,7 +36,7 @@ enum HandlerRequest {
         #[serde(default, deserialize_with = "supplied")]
         deduplication_key: Option<Json>,
         #[serde(default)]
-        unless_rule_working: bool,
+        unless_rule_working: Option<bool>,
     },
     SteerConversation {
         key: String,
@@ -128,7 +128,7 @@ fn action(
                 if_bound,
                 author: author.map(literal),
                 deduplication_key: deduplication_key.map(literal), // explicit null fails deduplication_key() in the planner
-                unless_rule_working,
+                unless_rule_working: unless_rule_working.unwrap_or(false),
             }
         }
         HandlerRequest::SteerConversation {
