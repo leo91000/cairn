@@ -744,8 +744,7 @@ fn supervise(
             // A native volume freeze can span the whole grace period. Start
             // this budget only once the forced pidfd pass can actually run.
             if !within_grace {
-                let started = force_started.get_or_insert_with(Instant::now);
-                check_force_deadline(started.elapsed(), &known, &killed)?;
+                force_started.get_or_insert_with(Instant::now);
             }
             let mut denied = Vec::new();
             for (pid, process) in &known {
@@ -792,6 +791,11 @@ fn supervise(
                 {
                     return Err(unstopped(*pid));
                 }
+            }
+            // Judge only after this pass: a child adopted while its killed
+            // parent was exiting must receive SIGKILL before its deadline.
+            if let Some(started) = force_started {
+                check_force_deadline(started.elapsed(), &known, &killed)?;
             }
         }
         let mut poll = libc::pollfd {
@@ -1118,13 +1122,17 @@ mod tests {
     #[test]
     #[ignore = "isolated helper whose killed child exits after the forced budget"]
     fn helper_with_slow_killed_exit() {
-        let mut delayed = false;
+        let mut slow = None;
         run_helper(false, |process, signal| {
             if signal != libc::SIGKILL {
                 return Ok(());
             }
-            if !delayed {
-                delayed = true;
+            let pid = pinned_pid(process);
+            if slow.is_some_and(|slow| slow != pid) {
+                return process.signal(signal);
+            }
+            if slow.is_none() {
+                slow = Some(pid);
                 // A large process accepts SIGKILL but releases its memory and
                 // dirty pages for longer than the forced inventory budget.
                 let pinned = Process {
@@ -1140,6 +1148,18 @@ mod tests {
         .unwrap();
     }
 
+    fn pinned_pid(process: &Process) -> u32 {
+        let fd = process.descriptor.as_raw_fd();
+        fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Pid:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
     #[test]
     fn an_accepted_kill_may_exit_after_the_forced_budget() {
         let (child, control) = launch_with_helper(
@@ -1151,6 +1171,19 @@ mod tests {
         let result = receipt(child, control);
         assert_eq!(result.exit_code, Some(0));
         assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn a_child_adopted_from_a_slowly_killed_parent_is_killed_before_its_deadline() {
+        let (child, control) = launch_with_helper(
+            "helper_with_slow_killed_exit",
+            "/bin/sh -c 'sleep 8 & wait' >/dev/null 2>&1 & exit 0",
+            8000,
+            HashMap::new(),
+        );
+        let result = receipt(child, control);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.elapsed_ms < 6000);
     }
 
     #[test]
@@ -1186,6 +1219,21 @@ mod tests {
         assert!(check_force_deadline(Duration::ZERO, &missing, &killed).is_ok());
         let error = check_force_deadline(FORCE_BUDGET, &missing, &killed).unwrap_err();
         assert!(error.to_string().contains("UID"));
+    }
+
+    #[test]
+    fn an_accepted_kill_cannot_extend_the_wait_beyond_its_budget() {
+        let mut child = Command::new("/bin/sleep").arg("8").spawn().unwrap();
+        let pid = child.id();
+        let known = HashMap::from([(pid, Process::open(pid).unwrap())]);
+        let killed = HashSet::from([pid]);
+        let waiting = KILLED_EXIT_BUDGET - Duration::from_millis(1);
+        assert!(check_force_deadline(waiting, &known, &killed).is_ok());
+        let error = check_force_deadline(KILLED_EXIT_BUDGET, &known, &killed).unwrap_err();
+        assert!(error.to_string().contains("UID"));
+        assert!(check_force_deadline(FORCE_BUDGET, &known, &HashSet::new()).is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
