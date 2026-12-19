@@ -322,9 +322,9 @@ pub enum RuleAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         deduplication_key: Option<RuleValue>,
-        /// Start nothing while a conversation started by this rule works. The check
-        /// shares the launch transaction; a skipped start completes with
-        /// `{skipped: true}` without using the rule's hourly caps.
+        /// Start or steer nothing while a conversation started by this rule works. The
+        /// check shares the launch transaction; a skipped start completes with
+        /// `{started: false, skipped: true}` without using the rule's hourly caps.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         unless_rule_working: bool,

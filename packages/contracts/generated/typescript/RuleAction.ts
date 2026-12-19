@@ -36,9 +36,9 @@ export type RuleAction = {
    */
   deduplicationKey?: RuleValue | null
   /**
-   * Start nothing while a conversation started by this rule works. The check
-   * shares the launch transaction; a skipped start completes with
-   * `{skipped: true}` without using the rule's hourly caps.
+   * Start or steer nothing while a conversation started by this rule works. The
+   * check shares the launch transaction; a skipped start completes with
+   * `{started: false, skipped: true}` without using the rule's hourly caps.
    */
   unlessRuleWorking?: boolean
 } | { type: 'steerConversation', key: RuleValue, message: RuleValue } | { type: 'cancelConversation', key: RuleValue } | { type: 'answerQuestion', key: RuleValue, answer: RuleValue } | {

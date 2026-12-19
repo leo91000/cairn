@@ -9173,7 +9173,7 @@
               "type": "string"
             },
             "unlessRuleWorking": {
-              "description": "Start nothing while a conversation started by this rule works. The check\nshares the launch transaction; a skipped start completes with\n`{skipped: true}` without using the rule's hourly caps.",
+              "description": "Start or steer nothing while a conversation started by this rule works. The\ncheck shares the launch transaction; a skipped start completes with\n`{started: false, skipped: true}` without using the rule's hourly caps.",
               "type": "boolean"
             }
           },
@@ -19599,7 +19599,7 @@
               "type": "string"
             },
             "unlessRuleWorking": {
-              "description": "Start nothing while a conversation started by this rule works. The check\nshares the launch transaction; a skipped start completes with\n`{skipped: true}` without using the rule's hourly caps.",
+              "description": "Start or steer nothing while a conversation started by this rule works. The\ncheck shares the launch transaction; a skipped start completes with\n`{started: false, skipped: true}` without using the rule's hourly caps.",
               "type": "boolean"
             }
           },

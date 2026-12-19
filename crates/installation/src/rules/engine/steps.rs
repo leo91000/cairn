@@ -1065,7 +1065,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 acting.cursor = cursor;
                 acting.actions += 1;
                 acting.cursor.skipped += 1;
-                let result = json!({ "skipped": true });
+                let result = json!({ "started": false, "skipped": true });
                 let skipped = StepRecord {
                     status: "completed",
                     input: Some(&input),
@@ -1412,17 +1412,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_guarded_clock_launch_skips_work_queued_after_planning() {
-        launch_after_work_queued_after_planning(false).await;
+        launch_after_work_queued_after_planning(false, false).await;
     }
 
     #[tokio::test]
     async fn an_unless_rule_working_launch_skips_work_queued_after_planning() {
-        launch_after_work_queued_after_planning(true).await;
+        launch_after_work_queued_after_planning(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_rule_stopped_after_a_skipped_launch_keeps_no_triggering() {
+        launch_after_work_queued_after_planning(true, true).await;
     }
 
     /// The quick schedule's guard finishes the triggering. `unlessRuleWorking`
     /// continues it with a skipped result. Neither uses an hourly cap.
-    async fn launch_after_work_queued_after_planning(unless_rule_working: bool) {
+    async fn launch_after_work_queued_after_planning(unless_rule_working: bool, stop: bool) {
         use crate::run_fixture::DbRunFixture;
 
         let root = tempfile::tempdir().unwrap();
@@ -1567,16 +1572,26 @@ mod tests {
                     [&triggering],
                     |row| row.get(0),
                 )?;
-                assert_eq!(result, r#"{"skipped":true}"#);
+                assert_eq!(result, r#"{"skipped":true,"started":false}"#);
                 Ok((rule, Some(current)))
             })
             .await
             .unwrap();
 
-        // A triggering whose only action was a skipped launch had no effect.
+        // A triggering whose only action was a skipped launch had no effect,
+        // whether it finishes or its rule stops it.
         if let Some(current) = triggering {
             let id = current.id.clone();
-            finish(&service, current, "completed", None).await.unwrap();
+            if stop {
+                let rule = rule.clone();
+                service
+                    .store
+                    .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
+                    .await
+                    .unwrap();
+            } else {
+                finish(&service, current, "completed", None).await.unwrap();
+            }
             service
                 .store
                 .read(move |db| {

@@ -76,8 +76,9 @@ key is already bound, and the tree chooses to steer instead. With a key, `ifBoun
 delivers each of its values to that conversation at most once
 ([one conversation per key](#start-or-steer-once)). With `unlessRuleWorking: true`,
 the launch transaction starts or steers nothing while any conversation started by the
-rule is queued, working or waiting for a wakeup: the action completes with
-`{skipped: true}`, uses neither hourly cap and the next steps run. `steerConversation`,
+rule is queued, working or waiting for a wakeup, even for a deduplicated or held key:
+the action completes with `{started: false, skipped: true}`, uses neither hourly cap
+and the next steps run. Later steps that read the action's `conversationId` fail. `steerConversation`,
 `cancelConversation` and `answerQuestion` reach a conversation only by its key (see
 [conversation keys](#conversation-keys)). `storeValue` remembers a value with the
 rule, or with the conversation of a key. `wait` waits from one second to seven days,
@@ -477,8 +478,8 @@ in order. Return values from the body are ignored. The available calls are:
   warnings conservatively assume the handler can launch that agent and steer by key.
   With `unlessRuleWorking: true` the launch transaction checks again whether a
   conversation started by this rule works. If one does, nothing starts or is steered
-  and the call returns `{skipped: true}` without using either hourly cap; the handler
-  continues.
+  and the call returns `{started: false, skipped: true}` without using either hourly
+  cap; the handler continues.
 - `cairn.callTool(instanceId, tool, input)` requires a matching
   `{instanceId, tool}` in `handler.tools` and the execution agent's grant.
   The service checks the actual input against the plugin schema at dispatch.
