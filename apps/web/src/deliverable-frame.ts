@@ -18,8 +18,9 @@ export interface DeliverableFrameOptions {
  * Sends `html` to the user content loader in `frame` each time it announces itself,
  * so a page that reloads itself (`location.reload()`) renders again.
  * The loader runs sandboxed without `allow-same-origin`, so its messages come from
- * the opaque origin `null`. It must also echo the random fragment of `frame.src`:
- * a site the deliverable navigated its frame to runs there too, but cannot know it.
+ * the opaque origin `null`. It must also echo the random `frame` parameter of
+ * `frame.src`: a site the deliverable navigated its frame to runs there too, but
+ * cannot know it.
  */
 export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, options: DeliverableFrameOptions = {}) {
   const {
@@ -41,7 +42,7 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
     const target = frame.contentWindow
     if (!target || event.source !== target || event.origin !== 'null' || event.data?.type !== 'cairn:deliverable-ready')
       return
-    const token = new URL(frame.src).hash.slice(1)
+    const token = new URL(frame.src).searchParams.get('frame')
     if (!token || event.data.frame !== token)
       return
     announced = true
@@ -60,5 +61,5 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
 
 /** A fresh, unguessable frame name for the user content loader's URL fragment. */
 export function deliverableFrameUrl(origin: string) {
-  return `${origin}/#${crypto.randomUUID()}`
+  return `${origin}/?frame=${crypto.randomUUID()}`
 }

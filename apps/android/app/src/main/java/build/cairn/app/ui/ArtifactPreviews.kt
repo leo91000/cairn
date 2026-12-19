@@ -223,37 +223,38 @@ internal fun htmlSourceChunks(text: String): List<String> = buildList {
     }
 }
 
-// Same policy as the web's user content loader: HTTPS resources only, no nested
-// frames, form submissions or base URL changes.
-private const val INTERACTIVE_PAGE_POLICY =
-    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; " +
+// Same policy as the web's user content loader, sent as a response header the page cannot
+// outrun: an opaque origin, HTTPS resources only, no nested frames, form submissions or base URL
+// changes.
+internal const val INTERACTIVE_PAGE_POLICY =
+    "sandbox allow-scripts allow-forms; default-src 'none'; " +
+        "script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; " +
         "style-src 'unsafe-inline' https: data:; font-src https: data:; " +
         "img-src https: data: blob:; media-src https: data: blob:; " +
         "connect-src https: data: blob:; worker-src blob:; frame-src 'none'; " +
         "object-src 'none'; form-action 'none'; base-uri 'none'"
 
-// Leading whitespace, comments and doctype: the policy goes after them so the page
-// keeps its standards mode.
-private val documentPrologue =
-    Regex(
-        "^(?:\\s|<!--.*?-->)*(?:<!doctype[^>]*>)?",
-        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-    )
+// Never resolved: the WebView client answers it with the page itself.
+internal const val INTERACTIVE_PAGE_URL = "https://deliverable.invalid/"
 
-/** Places the interactive page policy before the document's own content. */
-internal fun interactiveDocument(html: String): String {
-    // A byte order mark kept by the reader would precede the policy and force quirks mode.
-    val html = html.removePrefix("\uFEFF")
-    val prologue = documentPrologue.find(html)?.value ?: ""
-    val policy =
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"$INTERACTIVE_PAGE_POLICY\">"
-    return prologue + policy + html.substring(prologue.length)
-}
+/** The interactive page's own document, served with [INTERACTIVE_PAGE_POLICY]. */
+internal fun interactivePageResponse(html: String) =
+    WebResourceResponse(
+        "text/html",
+        "utf-8",
+        200,
+        "OK",
+        mapOf(
+            "Content-Security-Policy" to INTERACTIVE_PAGE_POLICY,
+            "Cache-Control" to "no-store",
+        ),
+        html.byteInputStream(),
+    )
 
 /**
  * Renders untrusted HTML without network, file or content access. With [interactive], scripts run
- * and HTTPS resources load under [interactiveDocument]'s policy, in an opaque origin without
- * JavaScript bridge, storage or top-level navigation.
+ * and HTTPS resources load under [INTERACTIVE_PAGE_POLICY], in an opaque origin without JavaScript
+ * bridge, storage or top-level navigation; a reload serves the same page again.
  */
 @Composable
 internal fun InertWebPage(
@@ -320,6 +321,13 @@ internal fun InertWebPage(
                                         // A POST form skips shouldOverrideUrlLoading: never let a
                                         // page load anything else as the main frame.
                                         if (
+                                            interactive &&
+                                                request.isForMainFrame &&
+                                                request.method == "GET" &&
+                                                request.url.toString() == INTERACTIVE_PAGE_URL
+                                        )
+                                            interactivePageResponse(html)
+                                        else if (
                                             request.url.scheme == "data" ||
                                                 (interactive &&
                                                     !request.isForMainFrame &&
@@ -328,13 +336,8 @@ internal fun InertWebPage(
                                             null
                                         else WebResourceResponse("text/plain", "utf-8", null)
                                 }
-                            loadDataWithBaseURL(
-                                null,
-                                if (interactive) interactiveDocument(html) else html,
-                                "text/html",
-                                "utf-8",
-                                null,
-                            )
+                            if (interactive) loadUrl(INTERACTIVE_PAGE_URL)
+                            else loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                         }
                     },
                     onRelease = { it.destroy() },

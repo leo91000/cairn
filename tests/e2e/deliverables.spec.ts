@@ -264,13 +264,15 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
   async function htmlPageJourney() {
   // Chromium's local network checks block a loopback frame from this page; fetch the
   // real loader, with its headers, outside the browser instead.
-    await page.context().route(`${usercontent}/`, async route => route.fulfill({ response: await route.fetch() }))
+    const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
+    await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
     await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
       '<!doctype html><html><head><style>',
       '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
       'h1 { color: rgb(0, 128, 0) }',
       '</style></head><body><h1>Interactive</h1>',
       '<form onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
+      '<a href="#notes">Notes</a>',
       '<button onclick="location.reload()">Restart</button>',
       '<a href="https://elsewhere.test/">Source site</a>',
       '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
@@ -290,13 +292,15 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
     const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
     const iframe = viewer.locator('iframe[title="Interactive page"]')
-    await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/#[0-9a-f-]{36}$`))
+    await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/\\?frame=[0-9a-f-]{36}$`))
     await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
     const frame = viewer.frameLocator('iframe[title="Interactive page"]')
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
     await expect(frame.locator('body')).toHaveAttribute('data-runs', '1')
     await frame.getByRole('button', { name: 'Submit answer' }).click()
     await expect(frame.locator('body')).toHaveAttribute('data-submitted', 'yes')
+    // The page's own anchors keep working, and a reload from one still renders it.
+    await frame.getByRole('link', { name: 'Notes' }).click()
     await frame.getByRole('button', { name: 'Restart' }).click()
     await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
@@ -306,7 +310,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
       contentType: 'text/html',
       body: `<!doctype html><h1>Elsewhere</h1><script>
         addEventListener('message', event => { if (event.data?.html) document.body.dataset.leaked = 'yes' })
-        for (const frame of ['', 'guess', location.hash.slice(1)])
+        for (const frame of ['', 'guess', new URLSearchParams(location.search).get('frame')])
           parent.postMessage({ type: 'cairn:deliverable-ready', frame }, '*')
       </script>`,
     }))
@@ -316,8 +320,8 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await expect(frame.locator('body')).not.toHaveAttribute('data-leaked')
 
     // An unreachable user content domain falls back to the script-less preview.
-    await page.context().unroute(`${usercontent}/`)
-    await page.context().route(`${usercontent}/`, route => route.abort())
+    await page.context().unroute(loader)
+    await page.context().route(loader, route => route.abort())
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })

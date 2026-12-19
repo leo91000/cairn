@@ -10,7 +10,7 @@ function fixture() {
   const host = new EventTarget() as unknown as Window
   const sent: Array<{ message: unknown, origin: string }> = []
   const target = { postMessage: (message: unknown, origin: string) => sent.push({ message, origin }) }
-  const frame = Object.assign(new EventTarget(), { contentWindow: target, src: 'https://cairnusercontent.com/#frame-1' }) as unknown as HTMLIFrameElement
+  const frame = Object.assign(new EventTarget(), { contentWindow: target, src: 'https://cairnusercontent.com/?frame=frame-1' }) as unknown as HTMLIFrameElement
   const announce = (source: unknown, origin = 'null', type = 'cairn:deliverable-ready', name = 'frame-1') => {
     const event = new Event('message')
     Object.assign(event, { data: { type, frame: name }, origin, source })

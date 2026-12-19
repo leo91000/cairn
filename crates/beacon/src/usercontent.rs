@@ -258,9 +258,10 @@ fn loader(beacon_origin: &str, subdomains: bool) -> String {
     document.write(data.html)
     document.close()
   }})
-  // The fragment names this frame to the viewer; a site the frame navigates to cannot know it.
+  // The `frame` parameter names this frame to the viewer; a site the frame navigates to cannot
+  // know it. A query, not the fragment, which belongs to the page's own anchors and routes.
   if (parent !== window)
-    parent.postMessage({{ type: 'cairn:deliverable-ready', frame: location.hash.slice(1) }}, '*')
+    parent.postMessage({{ type: 'cairn:deliverable-ready', frame: new URLSearchParams(location.search).get('frame') || '' }}, '*')
 }})()
 </script>
 </body>

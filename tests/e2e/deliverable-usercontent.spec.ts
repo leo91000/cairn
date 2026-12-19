@@ -27,7 +27,7 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
       const frame = document.createElement('iframe')
       frame.title = 'Deliverable'
       frame.setAttribute('sandbox', 'allow-scripts allow-forms')
-      frame.src = `${origin}/#frame-1`
+      frame.src = `${origin}/?frame=frame-1`
       const html = [
         '<!doctype html><html><head><style>',
         '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
@@ -88,7 +88,7 @@ test('the loader serves installation subdomains and refuses other parents', asyn
     await fixture.waitForBeacon(beacon)
     // Stand-in parent documents; the loader and its policy come from Beacon, fetched
     // outside the browser because Chromium's local network checks block it from them.
-    await page.route(`${usercontent}/`, async route => route.fulfill({ response: await route.fetch() }))
+    await page.route(url => url.origin === usercontent && url.pathname === '/', async route => route.fulfill({ response: await route.fetch() }))
     const parent = '<!doctype html><title>Parent</title>'
     await page.route(`http://leo.cairn.localhost:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
     await page.route(`http://evil.test:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
@@ -98,7 +98,7 @@ test('the loader serves installation subdomains and refuses other parents', asyn
       const frame = document.createElement('iframe')
       frame.title = 'Deliverable'
       frame.setAttribute('sandbox', 'allow-scripts allow-forms')
-      frame.src = `${origin}/#frame-1`
+      frame.src = `${origin}/?frame=frame-1`
       const announced = new Promise<boolean>((resolve) => {
         window.addEventListener('message', (event) => {
           if (event.source !== frame.contentWindow || event.data?.type !== 'cairn:deliverable-ready' || event.data.frame !== 'frame-1')

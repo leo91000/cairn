@@ -180,11 +180,7 @@ class ArtifactPreviewsTest {
         assertFalse(web.settings.domStorageEnabled)
         assertFalse(web.settings.allowFileAccess)
         assertFalse(web.settings.allowContentAccess)
-        val loaded = shadowOf(web).lastLoadDataWithBaseURL
-        assertEquals(null, loaded.baseUrl)
-        assertTrue(loaded.data.startsWith("<meta http-equiv=\"Content-Security-Policy\""))
-        assertTrue(loaded.data.contains("form-action 'none'"))
-        assertTrue(loaded.data.endsWith("<script>document.title = 'ran'</script>"))
+        assertEquals(INTERACTIVE_PAGE_URL, shadowOf(web).lastLoadedUrl)
 
         val client = shadowOf(web).webViewClient
         fun request(url: String, mainFrame: Boolean = false) =
@@ -201,6 +197,15 @@ class ArtifactPreviewsTest {
 
                 override fun getRequestHeaders() = emptyMap<String, String>()
             }
+        // The page arrives with its policy as a header, before any of its own markup runs.
+        val page = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
+        assertEquals(INTERACTIVE_PAGE_POLICY, page.responseHeaders["Content-Security-Policy"])
+        assertTrue(INTERACTIVE_PAGE_POLICY.startsWith("sandbox allow-scripts allow-forms;"))
+        assertTrue(INTERACTIVE_PAGE_POLICY.contains("form-action 'none'"))
+        assertEquals(
+            "<script>document.title = 'ran'</script>",
+            page.data.bufferedReader().readText(),
+        )
         assertEquals(
             null,
             client.shouldInterceptRequest(web, request("https://cdn.example/app.js")),
@@ -216,12 +221,21 @@ class ArtifactPreviewsTest {
     fun onlyDeliverablesRunHtmlScripts() {
         val file = File.createTempFile("page", ".html")
         file.writeText("<script>document.title = 'ran'</script>")
-        var runPages by mutableStateOf(false)
+        var runPages by mutableStateOf(true)
+        var active by mutableStateOf(false)
         compose.setContent {
-            key(runPages) {
-                FileContent(file, "page.html", "text/html", "code", true, {}, runPages = runPages)
+            key(runPages, active) {
+                FileContent(file, "page.html", "text/html", "code", active, {}, runPages = runPages)
             }
         }
+        // A preloaded neighbour in the pager has no page at all until it is opened.
+        compose.waitForIdle()
+        Thread.sleep(200)
+        compose.waitForIdle()
+        assertEquals(null, findWebView(compose.activity.window.decorView))
+
+        runPages = false
+        active = true
         compose.waitUntil(5000) { findWebView(compose.activity.window.decorView) != null }
         assertFalse(findWebView(compose.activity.window.decorView)!!.settings.javaScriptEnabled)
 
@@ -230,25 +244,6 @@ class ArtifactPreviewsTest {
             findWebView(compose.activity.window.decorView)?.settings?.javaScriptEnabled == true
         }
         file.delete()
-    }
-
-    @Test
-    fun interactivePolicyFollowsTheDoctype() {
-        val document = interactiveDocument("<!DOCTYPE html><html><body>Page</body></html>")
-        assertTrue(
-            document.startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\"")
-        )
-        assertTrue(document.endsWith("<html><body>Page</body></html>"))
-        val commented = interactiveDocument("<!-- generated -->\n<!DOCTYPE html><p>Page</p>")
-        assertTrue(
-            commented.startsWith(
-                "<!-- generated -->\n<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\""
-            )
-        )
-        assertTrue(
-            interactiveDocument("\uFEFF<!DOCTYPE html><p>Page</p>")
-                .startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\"")
-        )
     }
 
     @Test

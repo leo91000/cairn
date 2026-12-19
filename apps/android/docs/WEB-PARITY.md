@@ -120,10 +120,12 @@ Les pages HTML publiées s’exécutent avec leurs scripts. Le web les isole sur
 domaine `CAIRN_BEACON_USERCONTENT_ORIGIN` (voir
 [pages HTML](../../../docs/DELIVERABLES.md#html-pages)) ; sans ce réglage, il les
 affiche sans script ni réseau. Android n’a pas besoin de ce domaine : la WebView
-charge la page dans une origine opaque, sans pont JavaScript, cookies, stockage,
-fichiers ni navigation de la page principale, avec la même politique de contenu
-que le chargeur web (ressources HTTPS, ni cadres imbriqués ni envoi de
-formulaire). Android exécute ces pages même sans le réglage Beacon. Les images SVG restent sans
+sert la page elle-même avec la politique de contenu du chargeur web en en-tête
+(origine opaque, ressources HTTPS, ni cadres imbriqués ni envoi de formulaire),
+sans pont JavaScript, cookies, stockage, fichiers ni navigation de la page
+principale ; un rechargement la sert à nouveau. Android exécute ces pages même
+sans le réglage Beacon, uniquement dans le lecteur de livrables et pour la page
+ouverte : les pièces jointes HTML restent sans script. Les images SVG restent sans
 script ni réseau sur les deux plateformes. Sur Android, si le
 processus de rendu est arrêté, le lecteur propose de réessayer et laisse
 la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
