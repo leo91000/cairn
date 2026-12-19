@@ -1037,6 +1037,13 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
     let meters = conversations::meters(&action);
     let guard_working = matches!(action, RuleAction::StartAgent { .. })
         && guarded_clock_launch(&version.definition);
+    let skip_working = matches!(
+        action,
+        RuleAction::StartAgent {
+            unless_rule_working: true,
+            ..
+        }
+    );
     let effect = action.clone();
     let (step, result) = s
         .store
@@ -1049,6 +1056,25 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             if guard_working && conversations::rule_has_working_conversation(db, &row.id)? {
                 db.save_hook_triggering(&triggering, "completed", None, None)?;
                 return Ok((Step::Done, None));
+            }
+
+            // An explicit request continues the rule with a result instead. Like the
+            // quick schedule's guard, a skipped launch uses neither hourly cap.
+            if skip_working && conversations::rule_has_working_conversation(db, &row.id)? {
+                let mut acting = triggering.clone();
+                acting.cursor = cursor;
+                acting.actions += 1;
+                let result = json!({ "skipped": true });
+                let skipped = StepRecord {
+                    status: "completed",
+                    input: Some(&input),
+                    result: Some(&result),
+                    error: None,
+                };
+                db.record_step(&acting.id, position, &node, 1, skipped)?;
+                acting.cursor.steps.insert(node.id().to_owned(), result);
+                db.save_hook_triggering(&acting, "running", None, None)?;
+                return Ok((Step::Continue, None));
             }
             let mut acting = triggering.clone();
             acting.cursor = cursor;

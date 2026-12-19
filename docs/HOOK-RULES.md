@@ -74,7 +74,10 @@ bound to a key and recording the external `author` it starts for; it fails when 
 key is already bound, and the tree chooses to steer instead. With a key, `ifBound:
 "steer"` sends the prompt to the bound conversation instead, and `deduplicationKey`
 delivers each of its values to that conversation at most once
-([one conversation per key](#start-or-steer-once)). `steerConversation`,
+([one conversation per key](#start-or-steer-once)). With `unlessRuleWorking: true`,
+the launch transaction starts nothing while a conversation started by the rule is
+queued, working or waiting for a wakeup: the action completes with `{skipped: true}`,
+uses neither hourly cap and the next steps run. `steerConversation`,
 `cancelConversation` and `answerQuestion` reach a conversation only by its key (see
 [conversation keys](#conversation-keys)). `storeValue` remembers a value with the
 rule, or with the conversation of a key. `wait` waits from one second to seven days,
@@ -466,10 +469,13 @@ The handler receives `payload`, `event` (id, hook, instanceId, receivedAt),
 milliseconds). Use ordinary functions, loops and conditionals. Await each action
 in order. Return values from the body are ignored. The available calls are:
 
-- `cairn.startAgent({prompt, key?, author?, ifBound?, deduplicationKey?})` uses
-  the execution agent unless `handler.startAgentId` selects another agent.
+- `cairn.startAgent({prompt, key?, author?, ifBound?, deduplicationKey?, unlessRuleWorking?})`
+  uses the execution agent unless `handler.startAgentId` selects another agent.
   Set `handler.projectId` to select a project. Permission checks and exposure
   warnings conservatively assume the handler can launch that agent and steer by key.
+  With `unlessRuleWorking: true` the launch transaction checks again whether a
+  conversation started by this rule works. If one does, nothing starts and the call
+  returns `{skipped: true}` without using either hourly cap; the handler continues.
 - `cairn.callTool(instanceId, tool, input)` requires a matching
   `{instanceId, tool}` in `handler.tools` and the execution agent's grant.
   The service checks the actual input against the plugin schema at dispatch.
@@ -481,6 +487,8 @@ Two awaited predicates return booleans. Use
 `if (await cairn.ruleConversationWorking()) return` to skip a scheduled run
 if a conversation started by this rule has work at the time of the check.
 Unlike the quick schedule, a JavaScript check does not reserve the next launch.
+For a guarded schedule, prefer the atomic launch option:
+`await cairn.startAgent({prompt, unlessRuleWorking: true})`.
 `await cairn.valueEquals(name, expected)` compares a rule-scoped value with
 the expected JSON value at the start of the current planning pass. It compares
 numbers as the handler sees them, including large IDs as strings. A missing

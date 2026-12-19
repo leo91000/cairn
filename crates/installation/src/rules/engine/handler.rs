@@ -35,6 +35,8 @@ enum HandlerRequest {
         if_bound: Option<StartAgentIfBound>,
         #[serde(default, deserialize_with = "supplied")]
         deduplication_key: Option<Json>,
+        #[serde(default)]
+        unless_rule_working: bool,
     },
     SteerConversation {
         key: String,
@@ -106,6 +108,7 @@ fn action(
             author,
             if_bound,
             deduplication_key,
+            unless_rule_working,
         } => {
             if bound.is_none()
                 && (if_bound == Some(StartAgentIfBound::Steer) || deduplication_key.is_some())
@@ -125,6 +128,7 @@ fn action(
                 if_bound,
                 author: author.map(literal),
                 deduplication_key: deduplication_key.map(literal), // explicit null fails deduplication_key() in the planner
+                unless_rule_working,
             }
         }
         HandlerRequest::SteerConversation {

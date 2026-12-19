@@ -9171,6 +9171,10 @@
             "type": {
               "const": "startAgent",
               "type": "string"
+            },
+            "unlessRuleWorking": {
+              "description": "Start nothing while a conversation started by this rule works. The check\nshares the launch transaction; a skipped start completes with\n`{skipped: true}` without using the rule's hourly caps.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -19593,6 +19597,10 @@
             "type": {
               "const": "startAgent",
               "type": "string"
+            },
+            "unlessRuleWorking": {
+              "description": "Start nothing while a conversation started by this rule works. The check\nshares the launch transaction; a skipped start completes with\n`{skipped: true}` without using the rule's hourly caps.",
+              "type": "boolean"
             }
           },
           "required": [
