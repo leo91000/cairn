@@ -393,6 +393,13 @@ pub struct NodeDiskAccounting {
     pub unused_granted_bytes: u64,
     #[ts(type = "number")]
     pub host_free_bytes: u64,
+    /// Newly shared extent bytes since this controller started.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub deduplicated_bytes: Option<u64>,
+    /// Free slots covered by the standard native disk budget before project staging.
+    #[serde(default)]
+    pub estimated_starts: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

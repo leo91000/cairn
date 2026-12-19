@@ -21,7 +21,7 @@ use std::{
 /// How long a new reservation stays valid before its execution must renew it.
 const RESERVATION_LEASE_MS: i64 = 60_000;
 /// Remote nodes must have sent a heartbeat this recently to receive work.
-const FRESH_HEARTBEAT_MS: i64 = 30_000;
+pub(super) const FRESH_HEARTBEAT_MS: i64 = 30_000;
 /// Disk headroom kept for VM image preparation.
 const IMAGE_HEADROOM_MIB: u64 = 128;
 /// The seed must be remeasured on a new worker attempt before using a pressure eviction.
@@ -61,6 +61,28 @@ fn native_default_disk_mib(limit: u64) -> u64 {
     defaults()
         .disk_mi_b
         .min(limit.saturating_sub(IMAGE_HEADROOM_MIB) / 4 * 4)
+}
+
+pub(super) const STANDARD_NATIVE_MIB: u64 = 8192;
+
+/// Leave room for extraction and writes before the first growth heartbeat.
+/// Large trees can exhaust project inodes before reaching the byte limit.
+fn elastic_start_mib(
+    seed: super::workspace::WorkSeed,
+    quota: super::disk_capacity::WorkQuotaGeometry,
+) -> u64 {
+    let allocation = super::files::entry_allocation(quota.allocation_unit);
+    let bytes = seed
+        .payload_bytes
+        .saturating_add(seed.inodes.saturating_mul(allocation))
+        .saturating_add(super::disk_capacity::MIB);
+    [4096, STANDARD_NATIVE_MIB, 16384]
+        .into_iter()
+        .find(|mib| {
+            let granted = mib * super::disk_capacity::MIB;
+            bytes <= granted / 2 && seed.inodes <= quota.inode_limit(granted) / 2
+        })
+        .unwrap_or(defaults().disk_mi_b)
 }
 
 fn disk_total(volume: &Value, requested: u64) -> u64 {
@@ -218,17 +240,47 @@ impl<'a> Request<'a> {
             && ready
     }
 
+    fn sized_resources(
+        &self,
+        node: &Value,
+        pressure: Option<&super::disk_capacity::PressureSample>,
+    ) -> Option<Resources> {
+        let mut resources = self.resources_for(node)?;
+        if !crate::native::policy::node_native(node) || self.prior_disk_mib().is_some() {
+            return Some(resources);
+        }
+        let Some(staging) = pressure.and_then(|sample| sample.staging) else {
+            return Some(resources);
+        };
+        let start = match self.preparation {
+            PreparationProof::Measured(bound) => {
+                elastic_start_mib(bound.workload(false), staging.work_quota)
+            }
+            PreparationProof::InspectSource => 4096,
+            // A reservation without a later measured pass still needs the old upper bound.
+            _ => return Some(resources),
+        };
+        resources.disk_mi_b = resources.disk_mi_b.min(start);
+        Some(resources)
+    }
+
+    fn prior_disk_mib(&self) -> Option<u64> {
+        // Neither a retired environment nor a fenced first attempt has a
+        // live grant to preserve, even if the previous placement is recorded.
+        if self.run["environmentExpired"] == true
+            || self.checkpoint["nativePreparationRefusedNode"].is_string()
+        {
+            return None;
+        }
+        self.run["resources"]["diskMiB"]
+            .as_u64()
+            .or(self.checkpoint["resources"]["diskMiB"].as_u64())
+    }
+
     /// Native negotiated allowances reserve capacity; VM ceilings retain their policy.
     fn resources_for(&self, node: &Value) -> Option<Resources> {
         let limits: Resources = serde_json::from_value(node["limits"].clone()).ok()?;
-        let prior = if self.checkpoint["nativePreparationRefusedNode"].is_string() {
-            None
-        } else {
-            self.run["resources"]["diskMiB"]
-                .as_u64()
-                .or(self.checkpoint["resources"]["diskMiB"].as_u64())
-        };
-        let disk = prior.unwrap_or_else(|| {
+        let disk = self.prior_disk_mib().unwrap_or_else(|| {
             if crate::native::policy::node_native(node) {
                 native_default_disk_mib(limits.disk_mi_b)
             } else {
@@ -901,7 +953,7 @@ impl Snapshot {
                     continue;
                 }
             }
-            let Some(resources) = request.resources_for(node) else {
+            let Some(resources) = request.sized_resources(node, pressure.as_ref()) else {
                 let requested = request.run["resources"]["diskMiB"]
                     .as_u64()
                     .or(request.checkpoint["resources"]["diskMiB"].as_u64())
@@ -1590,10 +1642,10 @@ impl Snapshot {
                 }
                 continue;
             }
-            let allowance = candidate
-                .resources
-                .disk_mi_b
-                .saturating_mul(super::disk_capacity::MIB);
+            let Some(sized) = request.sized_resources(node, Some(pressure)) else {
+                continue;
+            };
+            let allowance = sized.disk_mi_b.saturating_mul(super::disk_capacity::MIB);
             let peak = preparation.direct().unwrap_or(preparation);
             let staging = self.preparation_capacity(request, node, pressure, allowance, peak);
             let model =
@@ -2598,6 +2650,33 @@ mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
 
+    #[test]
+    fn elastic_starts_leave_half_the_quota_for_growth_and_respect_inode_pressure() {
+        use super::super::{
+            disk_capacity::{MIB, WorkQuotaGeometry},
+            workspace::WorkSeed,
+        };
+        let geometry = WorkQuotaGeometry {
+            total_bytes: 128 * 1024 * MIB,
+            workload_inodes: 1_280_000,
+            allocation_unit: 4096,
+        };
+        let size = |gib, inodes| {
+            elastic_start_mib(
+                WorkSeed {
+                    payload_bytes: gib * 1024 * MIB,
+                    inodes,
+                },
+                geometry,
+            )
+        };
+        assert_eq!(size(1u64, 10), 4096);
+        assert_eq!(size(3, 10), 8192);
+        assert_eq!(size(0, 20_001), 8192);
+        assert_eq!(size(6, 10), 16384);
+        assert_eq!(size(20, 10), 32768);
+    }
+
     #[tokio::test]
     async fn capacity_wait_explains_the_limiting_resource_on_the_named_node() {
         use super::super::disk_capacity::{MIB, report};
@@ -3192,6 +3271,7 @@ mod tests {
 
             let incoming = db.add_run_fixture(&json!({
                 "chatId": waiting, "status": "queued", "createdAt": at,
+                "resources": { "diskMiB": 32 * 1024 },
                 "snapshot": { "agent": agent },
                 "nativeProvenanceUnknown": false,
                 "nativePrincipals": [principal], "nativeAuthorityNodes": [node],
@@ -3896,6 +3976,20 @@ mod tests {
                 assert!(snapshot.pressure(db, &refused, true, Some(&ready), &HashSet::new())?.is_none());
                 assert_eq!(
                     snapshot.pressure(db, &refused, true, None, &HashSet::new())?,
+                    None,
+                    "the replacement fits without expiring another workspace",
+                );
+                let mut constrained = measured.clone();
+                constrained.free_bytes = 1024 * MIB;
+                constrained.observed_free_bytes = Some(constrained.free_bytes);
+                constrained.stamp = Some(pressure_sample.stamp.clone());
+                constrained.staging = Some(staging);
+                constrained.reclaimable = pressure_sample.reclaimable.clone();
+                let original = snapshot.nodes[0].clone();
+                db.0.execute_batch("SAVEPOINT refused_pressure")?;
+                publish(&mut snapshot.nodes[0], &mut constrained)?;
+                assert_eq!(
+                    snapshot.pressure(db, &refused, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim {
                         node: primary.clone(),
                         name: primary.clone(),
@@ -3903,6 +3997,8 @@ mod tests {
                     }),
                     "only a lone refusable node can retry through a newer capacity report"
                 );
+                db.0.execute_batch("ROLLBACK TO refused_pressure; RELEASE refused_pressure")?;
+                snapshot.nodes[0] = original;
 
                 // A change to the separately mounted staging reserve takes
                 // effect before its fresh controller telemetry arrives.

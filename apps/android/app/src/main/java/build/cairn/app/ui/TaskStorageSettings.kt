@@ -58,7 +58,7 @@ internal fun TaskStorageSettings(
     Panel {
         Text("Stockage par tâche", style = MaterialTheme.typography.titleLarge)
         Text(
-            "Chaque conversation démarre avec au plus 32 Gio. Les environnements natifs peuvent grandir jusqu’à cette limite commune à l’installation. L’espace de travail et les fichiers temporaires gérés sont comptés ensemble."
+            "Une conversation native démarre généralement avec 4 ou 8 Gio, jusqu’à 32 Gio pour les gros projets. Les environnements natifs peuvent grandir jusqu’à cette limite commune à l’installation. L’espace de travail et les fichiers temporaires gérés sont comptés ensemble."
         )
         Text(
             "Les changements limitent les futurs agrandissements. L’espace déjà accordé est conservé ; les environnements plus grands ne peuvent plus grandir. Aucun fichier n’est supprimé."

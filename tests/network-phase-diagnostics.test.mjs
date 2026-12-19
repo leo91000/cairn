@@ -29,6 +29,7 @@ nodeTest('phase evidence survives a real Playwright timeout that removes every P
     const isolation = new URL('../scripts/dev/test-environment.mjs', import.meta.url).href
     const output = join(directory, 'scenario.json')
     const state = join(directory, 'cleanup.json')
+    const qualification = join(directory, 'qualification.json')
     const config = join(directory, 'playwright.config.mjs')
     writeFileSync(config, `
       import { isolateTestCredentials } from ${JSON.stringify(isolation)}
@@ -60,12 +61,23 @@ nodeTest('phase evidence survives a real Playwright timeout that removes every P
           await browser.close()
         }
       })
+      test('controlled pending client with no open page', async () => {
+        const phases = networkPhaseDiagnostics(${JSON.stringify(qualification)})
+        phases.enter('rust-request-recoverable')
+        phases.event('rust-spawned')
+        test.setTimeout(1000)
+        await new Promise(() => {})
+      })
     `)
     const command = fileURLToPath(new URL('../node_modules/@playwright/test/cli.js', import.meta.url))
     const result = spawnSync(process.execPath, [command, 'test', '--config', config], { encoding: 'utf8', timeout: 30000 })
     assert.ifError(result.error)
     assert.equal(result.status, 1, 'the controlled global timeout must remain a test failure')
-    assert.match(result.stdout, /Test timeout of \d+ms exceeded/)
+    assert.equal(result.stdout.match(/Test timeout of \d+ms exceeded/g)?.length, 2, result.stdout)
+    const pending = JSON.parse(readFileSync(join(directory, 'qualification.phases.json'), 'utf8'))
+    assert.equal(pending.testPhase, 'rust-request-recoverable')
+    assert.equal(pending.cleanupPhase, undefined)
+    assert.equal(pending.entered.at(-1).event, 'rust-spawned')
     const report = JSON.parse(readFileSync(join(directory, 'scenario.phases.json'), 'utf8'))
     assert.equal(report.testPhase, 'message-heading')
     assert.equal(report.cleanupPhase, 'capture-transport')

@@ -105,6 +105,8 @@ test('shows disk accounting and keeps the storage draft revision through invento
     capturedAt: Date.now(),
     localBytes: 80 * 1024 ** 3,
     unusedGrantedBytes: 12 * 1024 ** 3,
+    deduplicatedBytes: 3 * 1024 ** 3,
+    estimatedStarts: 2,
     hostFreeBytes: 90 * 1024 ** 3,
   }
   node.exclusiveReservation = {
@@ -152,6 +154,8 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await expect(panel).toBeVisible()
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
+  await expect(figure(details, 'Deduplicated since node start')).toHaveText('3 GiB')
+  await expect(figure(details, 'Estimated starts before staging (8 GiB each)')).toHaveText('2')
   await expect(details).not.toContainText('Reclaimable, at least')
   await expect(details).toContainText('Disks remain on this node')
   await page.setViewportSize({ width: 390, height: 844 })

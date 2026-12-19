@@ -7,11 +7,17 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class NodeDiskAccounting(
     val capturedAt: Long,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val deduplicatedBytes: Long? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val estimatedStarts: Long? = null,
     val hostFreeBytes: Long,
     val localBytes: Long,
     val unusedGrantedBytes: Long,
 ) {
     init {
+        deduplicatedBytes?.let { require(it >= 0L) }
+        estimatedStarts?.let { require(it >= 0L) }
         require(hostFreeBytes >= 0L)
         require(localBytes >= 0L)
         require(unusedGrantedBytes >= 0L)
