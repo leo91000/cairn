@@ -160,6 +160,14 @@ async function main() {
       status = 401
     else if (body.includes('fixture:opencode-region') || body.includes('fixture:opencode-unknown-error'))
       status = 400
+    if (provider === 'opencode-go' && config.fixtureQuotaError) {
+      const error = { ...config.fixtureQuotaError, message: 'Sensitive provider detail' }
+      session.messages.push({ type: 'idle', outcome: 'failed', error })
+      await persist()
+      emit('session.execution.failed', { sessionID: session.id, error })
+      return
+    }
+
     if (status) {
       const message = body.includes('fixture:opencode-region')
         ? 'Upstream request failed: This Go model requires Global regions.'
@@ -438,7 +446,18 @@ async function main() {
         return
       }
 
-      const interrupted = config.fixtureAbortError === 'MessageAbortedError'
+      const interrupted = ['MessageAbortedError', 'StreamAborted', 'StreamFailure'].includes(config.fixtureAbortError)
+      if (config.fixtureAbortError.startsWith('Stream')) {
+        const type = config.fixtureAbortError === 'StreamAborted' ? 'aborted' : 'provider.auth'
+        session.messages.push({
+          id: id('msg'),
+          type: 'assistant',
+          finish: 'error',
+          error: { type, message: 'Interrupted' },
+          time: { completed: Date.now() },
+        })
+      }
+
       const error = interrupted ? undefined : { type: config.fixtureAbortError, message: 'Interrupted' }
       session.messages.push({ type: 'idle', outcome: interrupted ? 'interrupted' : 'failed', error })
       await persist()

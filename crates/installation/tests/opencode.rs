@@ -578,9 +578,18 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
                 "content": [{ "type": "text", "text": "No idle yet." }],
             }));
         }
-        "truncated" => {
+        "truncated" | "continuing" => {
             messages.pop();
             messages[1]["finish"] = "length".into();
+            if phase == "continuing" {
+                messages.push(notice);
+                messages.push(json!({
+                    "id": "msg_partial",
+                    "type": "assistant",
+                    "time": { "created": 3 },
+                    "content": [],
+                }));
+            }
         }
         "exhausted" => {
             messages[1]["finish"] = "length".into();
@@ -622,14 +631,14 @@ async fn restarted_server_never_waits_for_or_replays_unconfirmed_background_work
 
 #[tokio::test]
 async fn restart_continues_pending_work_before_completing_the_original_request() {
-    for phase in ["queued", "promoted", "truncated"] {
+    for phase in ["queued", "promoted", "truncated", "continuing"] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         connect(&s).await;
         let input = interrupted_turn(&root, &s, phase).await;
         run(&s, input.clone()).await.0.unwrap();
         let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
-        let expected = if phase == "truncated" {
+        let expected = if matches!(phase, "truncated" | "continuing") {
             "Partial.Continued."
         } else {
             "Partial.\n\nContinued."
@@ -725,6 +734,42 @@ async fn a_provider_without_enabled_models_keeps_other_auto_routes_available() {
         .await
         .unwrap();
     assert!(selected.is_some());
+}
+
+#[tokio::test]
+async fn structured_provider_caps_allow_replacement_without_exposing_provider_details() {
+    for refusal in [
+        json!({ "type": "APIError", "status": 402 }),
+        json!({ "type": "provider.quota" }),
+        json!({ "type": "provider.go-limit" }),
+        json!({ "type": "provider.model-budget-limit" }),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        s.accounts
+            .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
+            .await
+            .unwrap();
+        let mut input = plan(&root, "Build the status panel");
+        input["model"] = "opencode-go/ling-3.1-flash-free".into();
+        input["opencodeConfig"] = json!({ "fixtureQuotaError": refusal });
+        let (result, events) = run(&s, input.clone()).await;
+        let error = result.unwrap_err();
+        assert!(!error.message.contains("Sensitive provider detail"));
+        assert!(cairn_installation::run_output::exhausted(&json!({
+            "type": "turn.failed",
+            "error": { "code": error.code, "message": error.message },
+        })));
+        input["sessionId"] = events
+            .iter()
+            .find(|e| e["type"] == "thread.started")
+            .unwrap()["thread_id"]
+            .clone();
+        input["model"] = MODEL.into();
+        input["execution"]["recovery"] = true.into();
+        run(&s, input).await.0.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1024,6 +1069,8 @@ async fn cancellation_stops_a_busy_native_turn() {
         ("MessageAbortedError", true),
         ("APIError", true),
         ("DelayedInterruption", true),
+        ("StreamAborted", true),
+        ("StreamFailure", true),
         ("StillActive", true),
         ("NoTerminal", true),
     ] {
@@ -1069,7 +1116,10 @@ async fn cancellation_stops_a_busy_native_turn() {
         assert_eq!(
             stopped.code.as_deref()
                 == Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
-            matches!(error, "MessageAbortedError" | "DelayedInterruption"),
+            matches!(
+                error,
+                "MessageAbortedError" | "DelayedInterruption" | "StreamAborted"
+            ),
             "{error}: {stopped:?}"
         );
     }

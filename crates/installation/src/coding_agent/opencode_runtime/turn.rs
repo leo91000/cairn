@@ -241,6 +241,32 @@ fn native_error(error: &Value, native: bool) -> Error {
     let status = error["status"].as_u64().or(error["data"]["statusCode"]
         .as_u64()
         .or(error["statusCode"].as_u64()));
+    // V2 reports account caps in streamed errors too, without an HTTP
+    // status. Only the structured category or status can trigger failover.
+    let category = text(error, "type");
+    let quota = matches!(
+        category,
+        "provider.quota"
+            | "provider.rate-limit"
+            | "provider.budget-limit"
+            | "provider.model-budget-limit"
+            | "provider.free-limit"
+            | "provider.go-limit"
+            | "provider.chatgpt-limit"
+            | "provider.chatgpt-workspace-limit"
+    );
+    if quota || matches!(status, Some(402 | 429)) {
+        return Error::coded(
+            502,
+            "usage_limit_reached",
+            "Usage limit reached for OpenCode. Check this model provider's capacity or connect another account.",
+        );
+    }
+    if category == "provider.auth" || matches!(status, Some(401 | 403)) {
+        return Error::bad_gateway(
+            "OpenCode authentication failed. Check the model provider and replace its API key in Connections.",
+        );
+    }
     let detail = error["message"]
         .as_str()
         .or(error["data"]["message"].as_str());
@@ -257,12 +283,6 @@ fn native_error(error: &Value, native: bool) -> Error {
             }) =>
         {
             "OpenCode Go requires Global regions for this model. Review your OpenCode workspace Privacy settings and select Global if appropriate, then retry. To keep your current settings, start a new conversation with another model."
-        }
-        Some(401 | 403) => {
-            "OpenCode authentication failed. Check the model provider and replace its API key in Connections."
-        }
-        Some(429) => {
-            "Usage limit reached for OpenCode. Check this model provider's capacity or connect another account."
         }
         _ => {
             "OpenCode could not complete this response. Check the model, provider connection, and available capacity."
@@ -514,13 +534,14 @@ impl Turn<'_> {
             // A promoted notice starts new work after a previous idle
             // marker. A length fragment can also precede its own notice.
             // Resume within the same native user turn to keep both pieces.
-            let mut work = messages
+            // An assistant row can be created before the first token of
+            // the next step. Inspect the unfinished execution back to the
+            // latest user/idle boundary, including the preceding notice.
+            let unfinished = messages
                 .iter()
-                .take_while(|row| !matches!(text(row, "type"), "idle" | "user"));
-            let interrupted =
-                work.find(|row| row["type"] == "synthetic" || row["type"] == "assistant");
-            let unfinished = interrupted
-                .is_some_and(|row| row["type"] == "synthetic" || row["finish"] == "length");
+                .take_while(|row| !matches!(text(row, "type"), "idle" | "user"))
+                .take_while(|row| row["finish"] != "stop" && row["error"].is_null())
+                .any(|row| row["type"] == "synthetic" || row["finish"] == "length");
             if notice.is_none() && !unfinished {
                 return Ok(false);
             }
@@ -1017,10 +1038,17 @@ impl Turn<'_> {
                 .unwrap_or_default();
             let terminal = latest_work.iter().find(|row| row["type"] == "idle");
             let latest = latest_work.iter().find(|row| row["type"] == "assistant");
-            let error = terminal
-                .and_then(|idle| idle.get("error"))
-                .or_else(|| latest.and_then(|m| m.get("error")));
-            if let Some(error) = error.filter(|e| !e.is_null()) {
+            let interrupted = terminal.is_some_and(|idle| idle["outcome"] == "interrupted");
+            // A streaming stop records both an aborted assistant and an
+            // interrupted idle marker. Only that pair (or the marker alone)
+            // confirms a requested stop. Keep any real failure from either row.
+            let error = [terminal, latest]
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get("error"))
+                .filter(|error| !error.is_null())
+                .find(|error| !interrupted || error["type"] != "aborted");
+            if let Some(error) = error {
                 if error["type"] == "output-limit" && current == Some(wire) {
                     return Err(Error::bad_gateway(
                         "OpenCode exhausted its output limit continuations.",
@@ -1031,7 +1059,7 @@ impl Turn<'_> {
                 }
                 return Err(native_error(error, self.plan["backend"] == "native"));
             }
-            if terminal.is_some_and(|idle| idle["outcome"] == "interrupted") {
+            if interrupted {
                 if self.interrupt_requested
                     && current == Some(wire)
                     && latest_work.first().is_some_and(|row| row["type"] == "idle")
