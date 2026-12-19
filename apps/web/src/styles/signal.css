@@ -8,6 +8,15 @@
 :root {
   --ease-signal: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  /* Content that arrives settles quickly, then glides to rest without overshooting. */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Motion scale: presses, small marks, label changes, arriving rows, then rare large moves.
+     motion.ts mirrors the values its scripted animations use. */
+  --duration-instant: 90ms;
+  --duration-quick: 160ms;
+  --duration-base: 260ms;
+  --duration-slow: 420ms;
+  --duration-epic: 700ms;
 }
 
 .eyebrow {
@@ -95,7 +104,7 @@
 .working-slot { display: grid; grid-template-rows: 1fr; }
 .working-slot > * { overflow: hidden; }
 .working-slot-enter-active, .working-slot-leave-active {
-  transition: grid-template-rows 0.26s var(--ease-signal), opacity 0.2s var(--ease-signal);
+  transition: grid-template-rows var(--duration-base) var(--ease-signal), opacity 0.2s var(--ease-signal);
 }
 .working-slot-enter-from, .working-slot-leave-to { grid-template-rows: 0fr; opacity: 0; }
 /* The working indicator's detail line opens under its centred title. */

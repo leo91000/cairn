@@ -38,6 +38,7 @@ import {
   X,
 } from '../icons'
 import { messageTimeContext } from '../message-times'
+import { ARRIVAL } from '../motion'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
 import { backgroundWait, waitingStep, workingStep } from '../signal'
@@ -509,7 +510,7 @@ watch([scroller, conversation], ([element, content]) => {
     observeArrivals(content)
 })
 
-// What the feed opens with appears at once; what arrives at its end afterwards eases in. Older
+// What the feed opens with appears at once; what arrives at its end afterwards rises into place. Older
 // pages and replaced rows never move, and reduced motion keeps every row still.
 let arrivalsFrom = 0
 watch(() => props.cacheKey, () => arrivalsFrom = Date.now() + 700, { immediate: true })
@@ -528,10 +529,7 @@ function observeArrivals(content: HTMLElement) {
           next = next.nextElementSibling
         if (next)
           continue
-        node.animate(
-          [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
-          { duration: 240, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)' },
-        )
+        node.animate(ARRIVAL.keyframes, ARRIVAL.options)
       }
     }
   })

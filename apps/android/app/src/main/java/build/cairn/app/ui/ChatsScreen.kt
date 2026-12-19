@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1706,6 +1707,14 @@ internal fun ChatPage(
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
+                                // Rows shown when the list appears stay still; later ones arrive.
+                                val arrivals =
+                                    remember(id) {
+                                        RowArrivals(
+                                            timeline.map(::messageKey) +
+                                                delivery.sending.map { "message:${it.message.id}" }
+                                        )
+                                    }
                                 LazyColumn(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to
@@ -1751,8 +1760,18 @@ internal fun ChatPage(
                                                 chooseProject = { project = it },
                                             )
                                         }
-                                    items(timeline, key = { messageKey(it) }) {
-                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
+                                    itemsIndexed(
+                                        timeline,
+                                        key = { _, entry -> messageKey(entry) },
+                                    ) { index, it ->
+                                        Column(
+                                            Modifier.animateItem(arrivalSpec(), null, null)
+                                                .arrivalRise(
+                                                    messageKey(it),
+                                                    arrivals,
+                                                    atEnd = index == timeline.lastIndex,
+                                                )
+                                        ) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
@@ -2051,7 +2070,14 @@ internal fun ChatPage(
                                         delivery.sending,
                                         key = { "message:${it.message.id}" },
                                     ) { sending ->
-                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
+                                        Column(
+                                            Modifier.animateItem(arrivalSpec(), null, null)
+                                                .arrivalRise(
+                                                    "message:${sending.message.id}",
+                                                    arrivals,
+                                                    atEnd = true,
+                                                )
+                                        ) {
                                             MessageRow(
                                                 vm,
                                                 user = true,
@@ -2848,9 +2874,6 @@ internal fun OpeningOutline(status: String, modifier: Modifier = Modifier) {
         )
     }
 }
-
-/** New rows of a conversation ease in; rows already shown never move or fade. */
-private val arrivalFade = tween<Float>(240, easing = FastOutSlowInEasing)
 
 private const val FIRST_MESSAGE_HANDOFF_MS = 5000L
 
