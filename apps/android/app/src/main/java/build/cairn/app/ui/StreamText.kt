@@ -8,7 +8,7 @@ import androidx.compose.ui.text.AnnotatedString
 
 private val containerPrefix = Regex("""^\s*(?:(?:>|[-*+]|\d+[.)])\s*)+""")
 private val listMarker = Regex("""^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*""")
-private val pipeRow = Regex("""^ {0,3}\|.*""")
+private val pipeRow = Regex("""^ {0,3}\|[\s\S]*""")
 private val partialDelimiter = Regex("""^ {0,3}\|[\s:|-]*$""")
 private val delimiterCell = Regex("""^:?-+:?$""")
 
@@ -103,8 +103,12 @@ private fun maskLine(line: String): Pair<String, String> {
             close = if (next > close) next else close + 1
         }
         if (close >= line.length) {
-            val empty = line.substring(after).isBlank()
-            visible = if (empty) line.take(index) else line + line.substring(index, after)
+            // Trailing backticks may begin the closing run: leave them out until it is whole.
+            val body = line.substring(after).trimEnd('`')
+            val empty = body.isBlank()
+            visible =
+                if (empty) line.take(index)
+                else line.take(after) + body + line.substring(index, after)
             if (!empty) masked.append("a".repeat(visible.length - index))
             break
         }
@@ -115,14 +119,20 @@ private fun maskLine(line: String): Pair<String, String> {
     return visible to neutral
 }
 
-private class Opener(val index: Int, val run: String)
+private class Opener(val index: Int, val end: Int, val char: Char, var size: Int)
+
+private val quote = Regex("""^(?: {0,3}>[ \t]?)+""")
+private val fenceStart = Regex("""^\s*(?:`{3,}|~{3,})""")
+
+private fun lonelyLine(text: String) =
+    lonelyMarker.matches(text) || lonelyMarker.matches(text.replaceFirst(quote, ""))
 
 // Keep the original reply for copying, history, and the final Markdown parse.
 internal fun streamingText(source: String): String {
     val end = source.lastIndexOf('\n') + 1
     val line = source.substring(end)
     val table = pendingTable(source, end, line)
-    val lonely = lonelyMarker.matches(line) || taskBox.matches(line)
+    val lonely = lonelyLine(line) || taskBox.matches(line.replaceFirst(quote, ""))
     if ((table < 0 && !lonely && line.none { it in "`*[~_!" }) || line.length > 4096) return source
     val fence = openFence(source.substring(0, end))
     if (fence.isNotEmpty()) {
@@ -132,7 +142,7 @@ internal fun streamingText(source: String): String {
             partial.isNotEmpty() && partial.all { it == fence[0] } && partial.length < fence.length
         return if (closing) source.substring(0, end) else source
     }
-    if (line.trimStart().startsWith("```") || line.trimStart().startsWith("~~~")) return source
+    if (fenceStart.containsMatchIn(line.replaceFirst(containerPrefix, ""))) return source
     if (table >= 0) return source.substring(0, table)
     if (lonely) return source.substring(0, end)
     if ((indented(line) && indentedCode(source, end)) || escaped.containsMatchIn(line))
@@ -170,6 +180,7 @@ internal fun streamingText(source: String): String {
         keep(masked.length - 1)
 
     // Close every open emphasis in reverse order, so nested italics stay inside bold.
+    // A closing run uses up the nearest openers of its character, as Markdown does.
     // A run at the very end that opens nothing yet, or begins a longer closer, waits.
     val open = mutableListOf<Opener>()
     var strip = -1
@@ -182,32 +193,46 @@ internal fun streamingText(source: String): String {
         }
         var after = index
         while (masked.getOrNull(after) == char) after++
-        val run = masked.substring(index, after)
+        val size = after - index
         val before = masked.getOrNull(index - 1) ?: ' '
         val next = masked.getOrNull(after)
         val closes = !before.isWhitespace()
-        if (char != '~' || run.length == 2) {
-            val match = if (closes) open.indexOfLast { it.run == run } else -1
-            val top = open.lastOrNull()
-            if (match >= 0) open.subList(match, open.size).clear()
-            else if (next != null && !next.isWhitespace() && opensAfter(before))
-                open.add(Opener(index, run))
-            else if (
-                next == null &&
-                    (!closes || (top != null && top.run[0] == char && top.run.length > run.length))
-            )
-                strip = index
-        } else if (next == null && (!closes || open.lastOrNull()?.run == "~~")) {
+        val nearest = open.indexOfLast { it.char == char }
+        if (char == '~' && size != 2) {
+            if (next == null && (!closes || nearest >= 0)) strip = index
+        } else if (closes && nearest >= 0) {
+            if (next == null && open[nearest].size > size) strip = index
+            else {
+                var left = size
+                while (left > 0) {
+                    val at = open.indexOfLast { it.char == char }
+                    if (at < 0) break
+                    open.subList(at + 1, open.size).clear()
+                    val used = minOf(open[at].size, left)
+                    open[at].size -= used
+                    left -= used
+                    if (open[at].size == 0) open.removeAt(at)
+                }
+            }
+        } else if (next != null && !next.isWhitespace() && opensAfter(before)) {
+            open.add(Opener(index, after, char, size))
+        } else if (next == null && (!closes || !before.isLetterOrDigit())) {
             strip = index
         }
         index = after
     }
     if (strip >= 0) keep(strip)
+    // An opener with nothing after it yet waits for its text.
+    while (open.isNotEmpty() && open.last().end >= visible.trimEnd().length) keep(
+        open.removeAt(open.lastIndex).index
+    )
     if (open.isNotEmpty())
-        visible = visible.trimEnd() + open.asReversed().joinToString("") { it.run }
+        visible =
+            visible.trimEnd() +
+                open.asReversed().joinToString("") { it.char.toString().repeat(it.size) }
 
     // Hiding a bracket or delimiter can leave only a list marker behind.
-    return source.take(end) + if (lonelyMarker.matches(visible)) "" else visible
+    return source.take(end) + if (lonelyLine(visible)) "" else visible
 }
 
 private fun opensAfter(char: Char) = char.isWhitespace() || char in "([{\"'“‘*_~"

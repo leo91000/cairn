@@ -100,8 +100,10 @@ function maskLine(line: string) {
     }
 
     if (close >= line.length) {
-      const empty = !line.slice(after).trim()
-      visible = empty ? line.slice(0, index) : line + line.slice(index, after)
+      // Trailing backticks may begin the closing run: leave them out until it is whole.
+      const body = line.slice(after).replace(/`+$/, '')
+      const empty = !body.trim()
+      visible = empty ? line.slice(0, index) : line.slice(0, after) + body + line.slice(index, after)
       masked += empty ? '' : 'a'.repeat(visible.length - index)
       break
     }
@@ -115,13 +117,15 @@ function maskLine(line: string) {
 }
 
 const opensAfter = /[\s([{"'“‘*_~]/
+const quote = /^(?: {0,3}>[ \t]?)+/
+const lonelyLine = (text: string) => lonelyMarker.test(text) || lonelyMarker.test(text.replace(quote, ''))
 
 // Only the unfinished tail is provisional. Always parse the original source at rest.
 export function streamingText(source: string) {
   const end = source.lastIndexOf('\n') + 1
   const line = source.slice(end)
   const table = pendingTable(source, end, line)
-  const lonely = lonelyMarker.test(line) || taskBox.test(line)
+  const lonely = lonelyLine(line) || taskBox.test(line.replace(quote, ''))
   if ((table < 0 && !lonely && !/[`*[~_!]/.test(line)) || line.length > 4096)
     return source
   const fence = openFence(source.slice(0, end))
@@ -132,7 +136,7 @@ export function streamingText(source: string) {
     return closing ? source.slice(0, end) : source
   }
 
-  if (/^ {0,3}(?:`{3,}|~{3,})/.test(line))
+  if (/^\s*(?:`{3,}|~{3,})/.test(line.replace(containerPrefix, '')))
     return source
   if (table >= 0)
     return source.slice(0, table)
@@ -168,8 +172,14 @@ export function streamingText(source: string) {
     keep(masked.length - 1)
 
   // Close every open emphasis in reverse order, so nested italics stay inside bold.
+  // A closing run uses up the nearest openers of its character, as Markdown does.
   // A run at the very end that opens nothing yet, or begins a longer closer, waits.
-  const open: { index: number, run: string }[] = []
+  const open: {
+    index: number
+    end: number
+    char: string
+    size: number
+  }[] = []
   let strip = -1
   for (let index = marker; index < masked.length;) {
     const char = masked[index]!
@@ -181,21 +191,42 @@ export function streamingText(source: string) {
     let after = index
     while (masked[after] === char)
       after++
-    const run = masked.slice(index, after)
+    const size = after - index
     const before = masked[index - 1] ?? ' '
     const next = masked[after]
     const closes = !/\s/.test(before)
-    if (char !== '~' || run.length === 2) {
-      const match = closes ? open.findLastIndex(item => item.run === run) : -1
-      const top = open.at(-1)
-      if (match >= 0)
-        open.length = match
-      else if (next !== undefined && !/\s/.test(next) && opensAfter.test(before))
-        open.push({ index, run })
-      else if (next === undefined && (!closes || (top?.run[0] === char && top.run.length > run.length)))
+    const nearest = open.findLastIndex(item => item.char === char)
+    if (char === '~' && size !== 2) {
+      if (next === undefined && (!closes || nearest >= 0))
         strip = index
     }
-    else if (next === undefined && (!closes || open.at(-1)?.run === '~~')) {
+    else if (closes && nearest >= 0) {
+      if (next === undefined && open[nearest]!.size > size) {
+        strip = index
+      }
+      else {
+        for (let left = size; left > 0;) {
+          const at = open.findLastIndex(item => item.char === char)
+          if (at < 0)
+            break
+          open.length = at + 1
+          const used = Math.min(open[at]!.size, left)
+          open[at]!.size -= used
+          left -= used
+          if (!open[at]!.size)
+            open.pop()
+        }
+      }
+    }
+    else if (next !== undefined && !/\s/.test(next) && opensAfter.test(before)) {
+      open.push({
+        index,
+        end: after,
+        char,
+        size,
+      })
+    }
+    else if (next === undefined && (!closes || !/[\p{L}\p{N}]/u.test(before))) {
       strip = index
     }
 
@@ -204,9 +235,12 @@ export function streamingText(source: string) {
 
   if (strip >= 0)
     keep(strip)
+  // An opener with nothing after it yet waits for its text.
+  while (open.length && open.at(-1)!.end >= visible.trimEnd().length)
+    keep(open.pop()!.index)
   if (open.length)
-    visible = visible.trimEnd() + open.reverse().map(item => item.run).join('')
+    visible = visible.trimEnd() + open.reverse().map(item => item.char.repeat(item.size)).join('')
 
   // Hiding a bracket or delimiter can leave only a list marker behind.
-  return source.slice(0, end) + (lonelyMarker.test(visible) ? '' : visible)
+  return source.slice(0, end) + (lonelyLine(visible) ? '' : visible)
 }

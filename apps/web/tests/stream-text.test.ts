@@ -62,6 +62,25 @@ describe('provisional streaming text', () => {
     expect(streamingText('Run ``a ` b`` then **go')).toBe('Run ``a ` b`` then **go**')
   })
 
+  it('matches closers to the nearest openers and holds quoted markers', () => {
+    expect(streamingText('- ```bash')).toBe('- ```bash')
+    expect(streamingText('> ```py')).toBe('> ```py')
+    expect(streamingText('1. a\n    ```bash')).toBe('1. a\n    ```bash')
+    expect(streamingText('**Important : *vraiment***')).toBe('**Important : *vraiment***')
+    expect(streamingText('- **Clé : *valeur*** puis la suite')).toBe('- **Clé : *valeur*** puis la suite')
+    expect(streamingText('*Voir **ceci*** et plus')).toBe('*Voir **ceci*** et plus')
+    expect(streamingText('Nested ***a* b** and')).toBe('Nested ***a* b** and')
+    expect(streamingText('*italic with **nested bold*')).toBe('*italic with **nested bold***')
+    expect(streamingText('Use ``foo`')).toBe('Use ``foo``')
+    expect(streamingText('Edge: ``a `')).toBe('Edge: ``a ``')
+    expect(streamingText('Note : l\'**')).toBe('Note : l\'')
+    expect(streamingText('Text (**')).toBe('Text (')
+    expect(streamingText('Voir __*')).toBe('Voir ')
+    expect(streamingText('> Quote line\n> -')).toBe('> Quote line\n')
+    expect(streamingText('> Quote line\n> =')).toBe('> Quote line\n')
+    expect(streamingText('Text\n> 1')).toBe('Text\n')
+  })
+
   it('holds a list number until its dot arrives', () => {
     expect(streamingText('1. First\n2')).toBe('1. First\n')
     expect(streamingText('1. First\n\n2')).toBe('1. First\n\n')
