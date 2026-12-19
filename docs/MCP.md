@@ -528,7 +528,8 @@ To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
 settings and the async event body in `definition.code`. Include `ruleId` when editing. Check
 `problems` first. Only a valid program returns a `definition`. Inspect it and pass it unchanged to
 `create_hook_rule` or `replace_hook_rule`. Saving verifies syntax and targets.
-Handlers can await `cairn.ruleConversationWorking()` to skip overlaps and
+Handlers can pass `unlessRuleWorking: true` to `cairn.startAgent` to skip overlaps
+atomically, await `cairn.ruleConversationWorking()` to test them, and await
 `cairn.valueEquals(name, expected)` to check a rule value after a tool call.
 Top-level `code` alone selects the legacy definition builder.
 `list_hook_rule_versions` returns source and compiled steps in pages, newest first.
@@ -583,8 +584,8 @@ A schedule is an ordinary rule with a Clock trigger and a `startAgent`
 action. For recurring work set `trigger` to
 `{type: "clock", cron: "0 9 * * 1", timezone: "Europe/Paris"}`. For a one-time
 schedule use an epoch timestamp in milliseconds in `at` with the IANA
-`timezone`. Add a negated `ruleConversationWorking` condition to skip
-overlaps. `preview_schedule` (read) returns upcoming cron occurrences.
+`timezone`. Add a negated `ruleConversationWorking` condition, or set
+`unlessRuleWorking` on the `startAgent` action, to skip overlaps. `preview_schedule` (read) returns upcoming cron occurrences.
 `run_hook_rule` (run) accepts `{ruleId}`. The rule creator can trigger it
 without changing its next scheduled occurrence. The same operations are
 available through the apps and `cairn_installation`.
