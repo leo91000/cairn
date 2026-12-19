@@ -5,4 +5,12 @@ export interface NodeDiskAccounting {
   localBytes: number
   unusedGrantedBytes: number
   hostFreeBytes: number
+  /**
+   * Newly shared extent bytes since this controller started.
+   */
+  deduplicatedBytes: number | null
+  /**
+   * Free slots covered by the standard native disk budget before project staging.
+   */
+  estimatedStarts: number | null
 }

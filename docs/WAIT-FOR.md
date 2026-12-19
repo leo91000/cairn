@@ -177,8 +177,9 @@ vérifiées par l’observateur durable : au plus 16 cibles distinctes par passa
 quatre en parallèle, avec déduplication et nouvelle vérification des autorisations.
 Un grand groupe peut donc rendre `deferred: true` même si des résultats distants
 sont déjà disponibles mais pas encore observés. Le délai du groupe reste global.
-Les cartes web et Android affichent dix conditions par page, un compteur global
-et une jauge agrégée par état au-delà de dix conditions.
+Sur le web et Android, le résumé indique le nombre de résultats reçus et
+l’heure limite. Dépliez la carte pour voir dix conditions par page. En pause
+et dans l’historique, la jauge regroupe les résultats par état au-delà de dix conditions.
 
 Avec plusieurs conditions différentes, `mode` choisit quand reprendre :
 
@@ -245,10 +246,11 @@ Exemple abrégé d’un groupe `any` repris au premier résultat :
 
 Chaque condition de plugin du groupe est observée, dédupliquée et planifiée
 séparément. Les résultats sont enregistrés sur le réveil au fur et à mesure
-(`members`), ce qui permet au web et à Android d’afficher la progression : une
-carte par attente, avec le mode, une jauge segmentée et une ligne par condition
-(résultat, prochaine vérification ou exécution à ouvrir). Une fois la
-conversation reprise, la liste se replie derrière sa jauge. Le groupe reçoit son
+(`members`). La carte active indique la tâche restante ou un problème. Le détail
+donne le mode de reprise, le motif et les résultats. Un travail de fond affiche
+son nom si disponible. Les liens GitHub ouvrent la PR ou l’exécution Actions
+suivie. Une fois la conversation reprise, la liste se replie derrière la jauge
+segmentée décrite dans l’ADR-0060. Le groupe reçoit son
 résultat et un événement `wait_ready` dès qu’il peut reprendre. La détection des
 cycles parcourt toutes les exécutions accessibles, sans plafond sur leur nombre.
 

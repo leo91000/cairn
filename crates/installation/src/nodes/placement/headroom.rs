@@ -80,7 +80,7 @@ fn select(
     };
     let slots = nodes::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
     let limit_mib = node["limits"]["diskMiB"].as_u64().unwrap_or(0);
-    let allowance_mib = native_default_disk_mib(limit_mib);
+    let allowance_mib = native_default_disk_mib(limit_mib).min(super::STANDARD_NATIVE_MIB);
     if allowance_mib == 0 {
         return Ok(None);
     }
@@ -403,7 +403,53 @@ mod tests {
             let attempts = db.attempts()?;
             let excluded = HashSet::new();
 
-            publish(&mut node, report(90, Value::Null))?;
+            let mut first = report(18, Value::Null);
+            first["deduplicatedBytes"] = (5 * gib).into();
+            first["observedFreeBytes"] = (19 * gib).into();
+            publish(&mut node, first)?;
+            node["availableSlots"] = 4.into();
+            let accounting = disk_capacity::accounting(db, &node, &attempts)?;
+            assert_eq!(accounting["estimatedStarts"], 2);
+            assert_eq!(accounting["hostFreeBytes"], 19 * gib);
+            for (field, value) in [("maintenance",json!("updating")), ("exclusiveReservation",json!({}))] {
+                let mut busy = node.clone();
+                busy[field] = value;
+                assert_eq!(disk_capacity::accounting(db, &busy, &attempts)?["estimatedStarts"], 0);
+            }
+            assert_eq!(accounting["deduplicatedBytes"], 5 * gib);
+            assert!(node["diskCapacity"].get("deduplicatedBytes").is_none());
+            let sample = disk_capacity::observation(&node).unwrap();
+            let pressure = disk_capacity::pressure_sample(db, &node, &sample)?.unwrap();
+            let refused = json!({
+                "nativePreparationRefusedNode": "other",
+                "resources": { "diskMiB": 32768 }
+            });
+            for (prior, checkpoint, expected) in [
+                (Value::Null, Value::Null, 4096),
+                (json!(32768), Value::Null, 32768),
+                (json!(32768), refused, 4096),
+            ] {
+                let run = json!({"resources":{"diskMiB":prior}});
+                let mut request = super::super::Request::new(&run, &Value::Null, &checkpoint);
+                request.preparation = super::super::PreparationProof::Measured(
+                    crate::nodes::workspace::empty_preparation_bound()
+                );
+                assert_eq!(request.sized_resources(&node, Some(&pressure)).unwrap().disk_mi_b, expected);
+            }
+            let source = tempfile::tempdir()?;
+            let project = source.path().join("workspace");
+            std::fs::create_dir(&project)?;
+            std::fs::File::create(project.join("large"))?.set_len(5 * gib)?;
+            let bound = crate::nodes::workspace::prepared_seed_bound(source.path(), &project, 0)?;
+            let mut vm = node.clone();
+            vm["capabilities"]["backend"] = "firecracker".into();
+            for (expired, native_size, vm_size) in [(true, 16384, 32768), (false, 4096, 4096)] {
+                let run = json!({"environmentExpired":expired, "resources":{"diskMiB":4096}});
+                let mut request = super::super::Request::new(&run, &Value::Null, &Value::Null);
+                request.preparation = super::super::PreparationProof::Measured(bound);
+                assert_eq!(request.sized_resources(&node, Some(&pressure)).unwrap().disk_mi_b, native_size);
+                assert_eq!(request.sized_resources(&vm, None).unwrap().disk_mi_b, vm_size);
+            }
             assert_eq!(select(db, &node, &attempts, 2, &excluded)?, None);
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no live native authority");
             let mut agent = db.agent(MAIN_AGENT_ID)?.unwrap();
@@ -427,23 +473,23 @@ mod tests {
                 json!([victim]),
             );
 
-            publish(&mut node, report(90, json!(gib)))?;
+            publish(&mut node, report(18, json!(gib)))?;
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
-            publish(&mut node, report(90, json!(20 * gib)))?;
+            publish(&mut node, report(18, json!(20 * gib)))?;
             assert_eq!(select(db, &node, &attempts, 3, &HashSet::from([victim.clone()]))?, None);
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Expire(victim.clone())));
 
-            let mut starved = report(90, json!(20 * gib));
+            let mut starved = report(18, json!(20 * gib));
             starved["staging"]["freeInodes"] = 1.into();
             publish(&mut node, starved)?;
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "a separate staging volume must hold the minimum seed");
-            let mut starved = report(90, json!(20 * gib));
+            let mut starved = report(18, json!(20 * gib));
             starved["staging"]["headroomBytes"] = 1.into();
             publish(&mut node, starved)?;
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
 
-            let mut margin = report(96, json!(20 * gib));
-            margin["freeBytes"] = (96 * gib - crate::native::disk::METADATA_RESERVE).into();
+            let mut margin = report(24, json!(20 * gib));
+            margin["freeBytes"] = (24 * gib - crate::native::disk::METADATA_RESERVE).into();
             publish(&mut node, margin)?;
             assert_eq!(
                 select(db, &node, &attempts, 3, &excluded)?,
@@ -451,31 +497,31 @@ mod tests {
                 "the fixed work-pool metadata margin also applies with separate staging",
             );
 
-            let mut shared = report(96, json!(20 * gib));
+            let mut shared = report(24, json!(20 * gib));
             shared["staging"]["sharesPool"] = true.into();
-            shared["staging"]["headroomBytes"] = (96 * gib).into();
+            shared["staging"]["headroomBytes"] = (24 * gib).into();
             publish(&mut node, shared)?;
             assert_eq!(
                 select(db, &node, &attempts, 3, &excluded)?,
                 Some(Plan::Expire(victim.clone())),
                 "minimum staging exceeds three allowances on an exactly sized shared pool",
             );
-            let mut shared = report(90, json!(20 * gib));
+            let mut shared = report(18, json!(20 * gib));
             shared["staging"]["sharesPool"] = true.into();
             shared["staging"]["headroomBytes"] = 0.into();
             shared["staging"]["headroomDeficitBytes"] = (30 * gib).into();
-            shared["staging"]["operatingReserveBytes"] = (120 * gib).into();
+            shared["staging"]["operatingReserveBytes"] = (48 * gib).into();
             publish(&mut node, shared)?;
             assert_eq!(
                 select(db, &node, &attempts, 3, &excluded)?,
                 None,
                 "reclaimable bytes must cover the shared staging floor too",
             );
-            publish(&mut node, report(90, json!(20 * gib)))?;
+            publish(&mut node, report(18, json!(20 * gib)))?;
 
             db.0.execute_batch("SAVEPOINT distinct_pool")?;
             let mut distinct = node.clone();
-            distinct["limits"]["diskMiB"] = (129 * 1024).into();
+            distinct["limits"]["diskMiB"] = (57 * 1024).into();
             let active = id();
             db.put_attempt_fixture(&json!({
                 "id": active, "runId": busy, "nodeId": node_id, "createdAt": at - 1,

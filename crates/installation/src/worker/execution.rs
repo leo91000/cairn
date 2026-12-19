@@ -50,11 +50,10 @@ pub(super) async fn execute(
         stop_heartbeat.clone(),
     ));
     let sensitive = History::default();
-    s.worker
-        .job_redactions
-        .lock()
-        .await
-        .insert(text(&run, "chatId").to_owned(), sensitive.clone());
+    s.worker.job_contexts.lock().await.insert(
+        text(&run, "chatId").to_owned(),
+        super::jobs::JobContext::new(sensitive.clone()),
+    );
     let result = launch::execute(
         s,
         &mut run,

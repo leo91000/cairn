@@ -216,7 +216,7 @@ abstract class NodePlacementCases {
     @Test
     fun nativeSupervisorRecoveryIsVisibleWithoutOpeningDetails() {
         withFleet(
-            """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+            """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"diskAccounting":{"capturedAt":1,"localBytes":0,"unusedGrantedBytes":0,"hostFreeBytes":9999,"deduplicatedBytes":4096,"estimatedStarts":0},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
         ) {
             val recovery =
                 hasText("superviseur natif", substring = true) and
@@ -225,6 +225,15 @@ abstract class NodePlacementCases {
                 compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNode(recovery).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("Desktop").performScrollTo().performClick()
+            compose
+                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de la node")
+                .performScrollTo()
+                .assertIsDisplayed()
+            compose
+                .onNodeWithText("Démarrages estimés avant préparation (8 Gio chacun) · 0")
+                .performScrollTo()
+                .assertIsDisplayed()
         }
     }
 

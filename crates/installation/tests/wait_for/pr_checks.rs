@@ -110,6 +110,7 @@ async fn required_pr_checks_resume_once_without_waiting_for_optional_checks() {
     pending(&f);
     let wait = f.schedule(condition(&f)).await;
     assert_eq!(wait["deferred"], true);
+    assert_eq!(wait["wakeup"]["display"]["details"][1], "fixture/repo");
     let calls = f.calls().len();
     assert_eq!(f.schedule(condition(&f)).await, wait);
     assert_eq!(f.calls().len(), calls);

@@ -7039,6 +7039,26 @@
           "format": "int64",
           "type": "integer"
         },
+        "deduplicatedBytes": {
+          "default": null,
+          "description": "Newly shared extent bytes since this controller started.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "estimatedStarts": {
+          "default": null,
+          "description": "Free slots covered by the standard native disk budget before project staging.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "hostFreeBytes": {
           "format": "uint64",
           "minimum": 0,
@@ -16850,6 +16870,26 @@
           "format": "int64",
           "type": "integer"
         },
+        "deduplicatedBytes": {
+          "default": null,
+          "description": "Newly shared extent bytes since this controller started.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "estimatedStarts": {
+          "default": null,
+          "description": "Free slots covered by the standard native disk budget before project staging.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "hostFreeBytes": {
           "format": "uint64",
           "minimum": 0,
@@ -16870,7 +16910,9 @@
         "capturedAt",
         "localBytes",
         "unusedGrantedBytes",
-        "hostFreeBytes"
+        "hostFreeBytes",
+        "deduplicatedBytes",
+        "estimatedStarts"
       ],
       "type": "object"
     },
