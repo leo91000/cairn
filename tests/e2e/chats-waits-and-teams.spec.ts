@@ -484,7 +484,7 @@ test('verbose tool calls keep their action steps with abbreviated details', asyn
 
   // The fixture also searches once. Navigate the full run without mounting all its details.
   await expect(actions).toHaveCount(1)
-  await expect(actions).toContainText('Ran 60 commands')
+  await expect(actions).toContainText(/ran 60 commands/i)
   const steps = actions.getByTestId('agent-step').filter({ hasText: 'fixture verbose output' })
   await expect(steps).toHaveCount(30)
   await actions.getByText('Previous steps').click()

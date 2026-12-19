@@ -8,11 +8,15 @@ function settledRead(item: ActivityArtifact) {
   return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
 }
 
-function endOfStep(artifacts: ActivityArtifact[], start: number) {
+function endOfStep(artifacts: ActivityArtifact[], start: number, opened: string | null = null) {
   let end = start + 1
   if (settledRead(artifacts[start]!)) {
-    while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!))
+    while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!)) {
+      // A prepend must not absorb the beginning of an open sheet.
+      if (opened !== null && matchesEvent(artifacts[end]!, opened))
+        break
       end++
+    }
   }
 
   return end
@@ -42,21 +46,24 @@ export interface AgentStep {
 }
 
 /** Anchor pages and sheets to persisted events, even across a prepend or a folded run opening. */
-export function stepAnchor(step: AgentStep) {
-  const item = step.items.at(-1)!
+export function eventAnchor(item: ActivityArtifact) {
   return item.sourceIds?.at(-1) ?? item.id
+}
+
+function matchesEvent(item: ActivityArtifact, anchor: string) {
+  return item.sourceIds?.includes(anchor) ?? item.id === anchor
 }
 
 export function stepIndex(steps: AgentStep[], anchor: string | null) {
   if (anchor === null)
     return -1
-  return steps.findLastIndex(step => step.items.some(item => item.sourceIds?.includes(anchor) ?? item.id === anchor))
+  return steps.findLastIndex(step => step.items.some(item => matchesEvent(item, anchor)))
 }
 
 const fileName = (path: string) => path.split('/').at(-1) ?? path
 const isRunning = (artifact: ActivityArtifact) => artifact.status === 'running'
 
-export function agentSteps(artifacts: ActivityArtifact[]): AgentStep[] {
+export function agentSteps(artifacts: ActivityArtifact[], opened: string | null = null): AgentStep[] {
   const steps: AgentStep[] = []
   const step = (items: ActivityArtifact[], title: string, detail: string): AgentStep => ({
     id: items[0]!.id,
@@ -70,7 +77,7 @@ export function agentSteps(artifacts: ActivityArtifact[]): AgentStep[] {
   while (index < artifacts.length) {
     const artifact = artifacts[index]!
     if (settledRead(artifact)) {
-      const end = endOfStep(artifacts, index)
+      const end = endOfStep(artifacts, index, opened)
       const group = artifacts.slice(index, end)
       const files = [...new Set(group.flatMap(item => item.files.map(file => fileName(file.path))))]
       steps.push(step(group, group.length > 1 ? `Read ${files.length} files` : artifact.title, files.join(' · ')))

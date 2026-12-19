@@ -103,6 +103,31 @@ class AgentStepsTest {
     private val presentations = events.map(::presentActivity)
 
     @Test
+    fun `a parallel completion does not push a visible call off the open page`() {
+        val calls = (1L..31L).map { presentActivity(command(it, "echo task-$it")) }
+        var finished by mutableStateOf(false)
+        compose.setContent {
+            val items =
+                if (finished) calls
+                else calls.map { if (it.eventId == 11L) it.copy(state = "En cours") else it }
+            CairnTheme { AgentActions("parallel", items, hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { finished = true }
+        compose.onNodeWithText("echo task-1").assertExists()
+        compose.onNodeWithText("Afficher les mises à jour (1)").performClick()
+        compose.onNodeWithText("echo task-1").assertDoesNotExist()
+        compose.onNodeWithText("echo task-11").assertExists()
+    }
+
+    @Test
+    fun `an older read cannot displace any card of the open step`() {
+        val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val steps = agentSteps(reads, opened = 2L)
+        assertEquals(reads.drop(1), steps.last().items)
+    }
+
+    @Test
     fun `a thousand reads split into steps of at most thirty calls`() {
         val items = (1L..1001L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(items)

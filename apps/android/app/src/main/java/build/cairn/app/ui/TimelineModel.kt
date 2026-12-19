@@ -587,8 +587,13 @@ internal fun timelineEntries(
                 )
                 continue
             }
-            // An engine marker Cairn does not know yet stays in the run log.
-            if (chat && presentActivity(event).let { it.kind == ActivityKind.NOTICE && !it.failed })
+            // An item always presents as activity. Only engine markers need the notice
+            // check here, so appending a call does not parse every earlier command again.
+            if (
+                chat &&
+                    event.item() == null &&
+                    presentActivity(event).let { it.kind == ActivityKind.NOTICE && !it.failed }
+            )
                 continue
             team = null
             activity.add(event)

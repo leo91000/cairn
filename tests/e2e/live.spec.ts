@@ -323,12 +323,12 @@ test('automatic history pauses on errors and resumes only after retry', async ({
   await expect.poll(() => requests).toBeGreaterThanOrEqual(3)
   await expectFollowing(page)
 
-  // All summaries here fit on one line. Distant rows must reserve the
-  // same space as the visible ones while following through a resize.
-  const summaries = page.getByTestId('agent-actions')
-  await expect(summaries).toHaveCount(Math.ceil(events.length / 30))
-  const heights = await summaries.evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height))
-  expect(new Set(heights).size).toBe(1)
+  const summary = page.getByTestId('agent-actions')
+  await expect(summary).toHaveCount(1)
+  await expect(summary).toContainText(/Read 1,?400 files/)
+  await summary.locator(':scope > button').click()
+  await expect(summary.getByTestId('agent-step')).toHaveCount(30)
+  await expect(summary).toContainText('18–47 of 47')
 })
 
 test('signing out closes live subscriptions before the session is revoked', async ({ page, workspace }) => {

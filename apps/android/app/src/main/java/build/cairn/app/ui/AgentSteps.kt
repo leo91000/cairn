@@ -118,7 +118,9 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
     }
 }
 
-internal fun agentSteps(items: List<ActivityPresentation>): List<AgentStep> {
+private fun ActivityPresentation.matchesEvent(id: Long) = eventId == id || id in sourceIds
+
+internal fun agentSteps(items: List<ActivityPresentation>, opened: Long? = null): List<AgentStep> {
     val steps = mutableListOf<AgentStep>()
     var index = 0
     while (index < items.size) {
@@ -129,7 +131,11 @@ internal fun agentSteps(items: List<ActivityPresentation>): List<AgentStep> {
                 end - index + 1 < MAX_READS_PER_STEP &&
                     end + 1 < items.size &&
                     items[end + 1].let {
-                        it.kind == ActivityKind.READ && !it.failed && !it.isRunning()
+                        // A prepend must not absorb the beginning of an open sheet.
+                        it.kind == ActivityKind.READ &&
+                            !it.failed &&
+                            !it.isRunning() &&
+                            (opened == null || !it.matchesEvent(opened))
                     }
             ) end++
             val group = items.subList(index, end + 1)
@@ -159,7 +165,7 @@ internal fun agentSteps(items: List<ActivityPresentation>): List<AgentStep> {
 }
 
 private fun List<AgentStep>.indexOfEvent(id: Long): Int = indexOfLast { step ->
-    step.items.any { it.eventId == id || id in it.sourceIds }
+    step.items.any { it.matchesEvent(id) }
 }
 
 /**
@@ -177,7 +183,20 @@ internal fun AgentActions(
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val expanded = pageAnchor != null
     var opened by rememberSaveable(key) { mutableStateOf<Long?>(null) }
-    val steps = remember(shown) { agentSteps(shown) }
+    // A parallel call may finish in the middle of the page, before its last step.
+    var pending by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
+    val listed =
+        remember(shown, pending) {
+            if (pending.isEmpty()) shown
+            else {
+                val hidden = pending.toSet()
+                shown.filterNot { item ->
+                    item.eventId in hidden || item.sourceIds.any { it in hidden }
+                }
+            }
+        }
+    val updates = shown.size - listed.size
+    val steps = remember(listed, opened) { agentSteps(listed, opened) }
     val sentence = remember(shown) { actionSentence(shown.filter { !it.isRunning() }) }
     val failures = steps.count { it.failed }
     val shape = RoundedCornerShape(18.dp)
@@ -192,7 +211,17 @@ internal fun AgentActions(
     ) {
         Column {
             Surface(
-                onClick = { pageAnchor = if (expanded) null else shown.last().eventId },
+                onClick = {
+                    pageAnchor = if (expanded) null else shown.last().eventId
+                    pending =
+                        if (expanded || !hideRunning) longArrayOf()
+                        else
+                            presentations
+                                .takeWhile { it !== shown.last() }
+                                .filter { it.isRunning() }
+                                .map { it.eventId }
+                                .toLongArray()
+                },
                 color = Color.Transparent,
                 modifier =
                     Modifier.testTag("agent-actions").semantics {
@@ -292,6 +321,10 @@ internal fun AgentActions(
             if (expanded)
                 Column(Modifier.padding(start = 14.dp, end = 10.dp, bottom = 12.dp)) {
                     val reader = LocalActivityReader.current
+                    if (updates > 0)
+                        TextButton(onClick = { pending = longArrayOf() }) {
+                            Text("Afficher les mises à jour ($updates)")
+                        }
                     // Pin the last visible event while older pages or live calls arrive.
                     val anchor = pageAnchor?.let { steps.indexOfEvent(it) } ?: -1
                     val end = if (anchor < 0) steps.size else anchor + 1
@@ -313,7 +346,7 @@ internal fun AgentActions(
                                     Text("Précédentes")
                                 }
                             Text(
-                                "${start+1}–$end sur ${steps.size}",
+                                "${start + 1}–$end sur ${steps.size}",
                                 style = MaterialTheme.typography.labelSmall,
                             )
                             if (newer > 0)

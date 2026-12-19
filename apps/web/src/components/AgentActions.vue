@@ -10,8 +10,8 @@ import { expandFoldedKey } from '../activity-details'
 import {
   actionSentence,
   agentSteps,
+  eventAnchor,
   STEP_PAGE_SIZE,
-  stepAnchor,
   stepCounts,
   stepIndex,
 } from '../agent-steps'
@@ -48,7 +48,13 @@ const opened = ref<string | null>(null)
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
-const steps = computed(() => agentSteps(shown.value))
+// Defer out-of-order completions inside the page until the reader asks for them.
+const pending = ref(new Set<string>())
+const listed = computed(() => pending.value.size
+  ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
+  : shown.value)
+const updates = computed(() => shown.value.length - listed.value.length)
+const steps = computed(() => agentSteps(listed.value, opened.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
@@ -85,14 +91,19 @@ const openedIndex = computed(() => stepIndex(steps.value, opened.value))
 const openedStep = computed(() => opened.value === null ? undefined : steps.value[openedIndex.value])
 
 function showThrough(limit: number) {
-  pageAnchor.value = stepAnchor(steps.value[Math.min(limit, steps.value.length) - 1]!)
+  pageAnchor.value = eventAnchor(steps.value[Math.min(limit, steps.value.length) - 1]!.items.at(-1)!)
 }
 
 function toggle() {
-  if (expanded.value)
+  if (expanded.value) {
     pageAnchor.value = null
-  else
+    pending.value.clear()
+  }
+  else {
     showThrough(steps.value.length)
+    const last = props.artifacts.lastIndexOf(shown.value.at(-1)!)
+    pending.value = new Set(props.artifacts.slice(0, last).filter(running).map(eventAnchor))
+  }
 }
 
 const expandFolded = inject(expandFoldedKey, null)
@@ -103,7 +114,7 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
-    opened.value = stepAnchor(step)
+    opened.value = eventAnchor(step.items[0]!)
     return
   }
 
@@ -175,6 +186,9 @@ function stepState(step: (typeof steps.value)[number]) {
         class="size-[18px] text-muted transition-transform"
         :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
+    </button>
+    <button v-if="expanded && updates" class="min-h-11 px-3 text-xs text-accent" @click="pending.clear()">
+      Show updates ({{ updates }})
     </button>
     <div v-if="expanded && (start || newer)" class="flex flex-wrap items-center justify-between gap-1 px-3 pb-2 text-xs">
       <button v-if="start" class="min-h-11 text-accent" @click="showThrough(start)">
