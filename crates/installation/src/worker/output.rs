@@ -455,17 +455,31 @@ pub(super) async fn record(
         record_raw(s, id, "output", raw, secrets, log_total).await?;
         return Ok(false);
     };
+    if event["type"] == "runtime.command_failed" {
+        // A request for a local capacity check carries no diagnosis.
+        return Ok(false);
+    }
     if event["type"] == "runtime.disk_failure_hint" {
-        // A provider can finish before the controller's recovery probe.
-        // Preserve the reported symptom in the sealed turn's activity.
+        // A capacity observation can coincide with an unrelated nonzero exit.
+        let message = if event["measured"] == true {
+            "Cairn detected an exhausted workspace quota or shared volume during this turn."
+        } else {
+            "An execution process reported a disk-space or disk-quota error. Check the workspace quota and the failing path before retrying."
+        };
         let run = id.to_owned();
         let scoped = checkpoint.snapshot().await.runner_id().map(str::to_owned);
-        s.store.write(move |db| {
-            let message = "An execution process reported a disk-space or disk-quota error. Check the workspace quota and the failing path before retrying.";
-            db.event(&run, &EventKind::EngineNotice, message, Some(&json!({
-                "level": "warning", "message": message, "diskFailureAttempt": scoped,
-            })))
-        }).await?;
+        s.store
+            .write(move |db| {
+                db.event(
+                    &run,
+                    &EventKind::EngineNotice,
+                    message,
+                    Some(&json!({
+                        "level": "warning", "message": message, "diskFailureAttempt": scoped,
+                    })),
+                )
+            })
+            .await?;
         return Ok(false);
     }
     if event["type"] == "runtime.disk_notice" {
