@@ -43,6 +43,12 @@ function metric(id, value) {
 const values = expressions => run(expressions.map((expr, i) => metric(`answer${i}`, expr)))
 
 describe('local grid and analysis', () => {
+  it.each(['column', 'by', 'pivot'])('identifies a missing aggregate %s in the source or edits', (field) => {
+    const aggregate = { op: 'sum', column: 'ms', [field]: 'missing' }
+    expect(run([{ ...table, aggregate }]).error).toContain(`nodes[0].aggregate.${field}:`)
+    expect(run([table], { jobs: { aggregate } }).error).toContain(`values.jobs.aggregate.${field}:`)
+  })
+
   it('keeps pending changes out of formulas and linked views until committed', () => {
     const grid = { ...table, columns: [table.columns[0], col('ms', 'number', { editable: true, min: 0, max: 10 }), col('seconds', 'number', { formula: ['convert', ['cell', 'ms'], 'ms', 's'] })], rows: rows([['A', 3, null], ['B', 2, null]]) }
     const nodes = [grid, {
@@ -175,7 +181,11 @@ describe('accessible chart and graph geometry', () => {
     expect(result.scene.marks[2][0]).toBe('d')
     for (const plot of ['calendar', 'gantt'])
       expect(run([{ ...schedule, plot }]).valid).toBe(true)
-    expect(run([{ ...schedule, edges: [...schedule.edges, ['r2', 'r0']] }])).toHaveProperty('error')
+    const cyclic = { ...schedule, edges: [...schedule.edges, ['r2', 'r0']] }
+    expect(run([cyclic])).toHaveProperty('error')
+    const transform = [{ op: 'search', value: 'absent' }]
+    expect(run([{ ...cyclic, transform }]).error).toContain('nodes[0].edges: remove circular')
+    expect(run([{ ...schedule, transform }]).valid).toBe(true)
   })
   it.each(['graph', 'architecture', 'sequence'])('collapses descendants and traces both directions in %s', (plot) => {
     const graph = { ...chart(plot), edges: [['r0', 'r1'], ['r1', 'r2']] }
@@ -232,4 +242,47 @@ it('locks links to hidden selection owners without destroying personal edits', (
   expect(hidden.nodes.at(-1)).toMatchObject({ selection: [], locked: true })
   expect(JSON.parse(hidden.review.split('\n\n').at(-1)).selected).toEqual({})
   expect(run(nodes, values, hidden.memo).nodes.at(-1)).toMatchObject({ selection: ['r0'], locked: false })
+})
+
+it('points to named data in the source while keeping controls on the consuming node', () => {
+  const jobs = { source: 'Tests', columns: [col('cost')], rows: rows([['bad']]) }
+  const node = {
+    kind: 'table',
+    id: 'list',
+    label: 'Results',
+    dataset: 'jobs',
+  }
+  const doc = {
+    version: 1,
+    id: 'test',
+    summary: 'Example',
+    datasets: { jobs },
+    nodes: [node],
+  }
+  const error = () => JSON.parse(interactive(JSON.stringify({ source: JSON.stringify(doc) }))).error
+  expect(error()).toContain('datasets.jobs.rows[0].cells[0]:')
+  jobs.rows[0].cells = [null]
+  jobs.columns[0].formula = 'bad'
+  expect(error()).toContain('datasets.jobs.columns[0].formula:')
+  jobs.columns[0].formula = 5
+  jobs.source = ''
+  expect(error()).toContain('datasets.jobs.source:')
+  jobs.source = 'Test'
+  node.aggregate = { op: 'sum', column: 'missing' }
+  expect(error()).toContain('nodes[0].aggregate.column:')
+})
+
+it('reports the exact authored entry for inspector paths and chart annotations', () => {
+  for (const [kind, field] of [['sourceTree', 'files'], ['diff', 'hunks']]) {
+    const node = {
+      kind,
+      id: 'changes',
+      label: 'Changes',
+      [field]: [{ path: 'a' }, { path: '' }],
+    }
+    expect(run([node]).error).toContain(`nodes[0].${field}[1].path:`)
+  }
+
+  const annotations = [{ row: 'r0', label: 'One' }, { row: 'missing', label: 'Two' }]
+  expect(run([{ ...chart('line'), annotations }]).error).toContain('nodes[0].annotations[1].row:')
 })

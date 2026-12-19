@@ -29,6 +29,12 @@ export default (function interactive(input) {
   let summary = ''
   let path = 'request'
 
+  // Limits count UTF-16 units. Never leave a high surrogate at the cut.
+  function prefix(text, limit) {
+    const last = text.charCodeAt(limit - 1)
+    return text.slice(0, last >= 0xD800 && last <= 0xDBFF ? limit - 1 : limit)
+  }
+
   function check(condition, message, property) {
     if (!condition)
       throw new Error(`${path}${property ? `.${property}` : ''}: ${message}`)
@@ -73,7 +79,7 @@ export default (function interactive(input) {
   function known(object, allowed) {
     for (const key of Object.keys(object)) {
       if (!has(allowed, key)) {
-        path += `.${key.slice(0, 40)}`
+        path += `.${prefix(key, 40)}`
         check(false, 'remove unexpected property')
       }
     }
@@ -93,7 +99,32 @@ export default (function interactive(input) {
     let body = 0
     let blocks = 0
     let displayEnd = -1
-    const fences = /(?:^|(?<=\n)) {0,3}(`{3,}|~{3,})([^\n]*)/g
+    const fence = /^ {0,3}(`{3,}|~{3,})([^\n]*)/
+
+    // An HTML literal block owns its lines, including Markdown fence examples.
+    // Start fresh for each prose fragment scanned for reference definitions.
+    function literalScanner() {
+      let end = ''
+      return (line) => {
+        if (!end) {
+          const tag = /^ {0,3}<(pre|code|script|style|textarea)(?=[\s>]|$)/i.exec(line)
+          if (tag)
+            end = `</${tag[1].toLowerCase()}>`
+          else if (/^ {0,3}<!--/.test(line))
+            end = '-->'
+          else if (/^ {0,3}<!\[CDATA\[/.test(line))
+            end = ']]>'
+          else if (/^ {0,3}<\?/.test(line))
+            end = '?>'
+          else
+            return false
+        }
+
+        if (line.toLowerCase().includes(end))
+          end = ''
+        return true
+      }
+    }
 
     function add(end, pending) {
       snapshot += text.slice(start, open)
@@ -127,13 +158,19 @@ export default (function interactive(input) {
       blocks++
     }
 
-    for (const match of text.matchAll(fences)) {
-      const end = match.index + match[0].length
+    const literal = literalScanner()
+    for (const line of text.matchAll(/[^\n]+/g)) {
+      if (!marker && literal(line[0]))
+        continue
+      const match = fence.exec(line[0])
+      if (!match)
+        continue
+      const end = line.index + line[0].length
       if (marker) {
         if (match[1][0] === marker[0] && match[1].length >= marker.length && !match[2].trim()) {
           marker = ''
           if (open >= 0) {
-            add(match.index, false)
+            add(line.index, false)
             open = -1
             start = end
             if (blocks === 8 && displayEnd === -1)
@@ -144,7 +181,7 @@ export default (function interactive(input) {
       else {
         marker = match[1]
         if (/^```cairn-ui[ \t\r]*$/.test(match[0])) {
-          open = match.index
+          open = line.index
           body = end + 1
         }
       }
@@ -172,8 +209,11 @@ export default (function interactive(input) {
         if (!part.text)
           continue
         let code = ''
+        const inLiteral = literalScanner()
         for (const line of part.text.split('\n')) {
-          const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line)
+          if (!code && inLiteral(line))
+            continue
+          const delimiter = fence.exec(line)
           if (delimiter) {
             if (!code)
               code = delimiter[1]
@@ -199,6 +239,8 @@ export default (function interactive(input) {
 
   // Track authored locations separately from the expanded, serializable tree.
   const locations = new WeakMap()
+  const dataLocations = new WeakMap()
+  const rangeEnds = new WeakMap()
   const instances = new WeakMap()
 
   // Instantiate literal patterns before type checking. No recursion through
@@ -323,6 +365,7 @@ export default (function interactive(input) {
           const data = datasets[id(node.dataset, 'dataset')]
           check(has('table chart', node.kind) && record(data), 'choose a named table dataset', 'dataset')
           path = `datasets.${node.dataset}`
+          dataLocations.set(node, path)
           known(data, 'columns rows source')
           path = here
           check(!owns(node, 'columns') && !owns(node, 'rows') && !owns(node, 'source'), 'use one data source')
@@ -364,7 +407,12 @@ export default (function interactive(input) {
               },
             ],
           })
-          locations.set(result.at(-1), here)
+          const range = result.at(-1)
+          locations.set(range, here)
+          range.children.forEach((child, index) => {
+            locations.set(child, here)
+            rangeEnds.set(child, index)
+          })
           continue
         }
 
@@ -442,34 +490,74 @@ export default (function interactive(input) {
 
   function signatures(doc) {
     const signatures = dictionary()
-    const sources = dictionary()
-    const dependencies = dictionary()
+    const earlier = dictionary()
+    const contexts = dictionary()
 
-    function visit(nodes) {
+    // Inspector navigation and its dependents can refer to an ordinal JSON entry.
+    function definition(node) {
+      return node.kind === 'json'
+        ? { ...node, payload: JSON.stringify(node.payload), compare: JSON.stringify(node.compare) }
+        : node
+    }
+
+    // A computed label or row can change meaning without changing its expression.
+    // Keep references flat so repeated joins and expressions never multiply the tree.
+    function identitySources(node, labels) {
+      const visited = new Set()
+
+      function include(key) {
+        if (!owns(earlier, key) || visited.has(key))
+          return
+        visited.add(key)
+        const source = earlier[key]
+        collect(source.value)
+        collect(source.visible)
+        collect(source.label)
+        collect(source.max)
+        collect(source.disabled)
+        collect(source.validate)
+        contexts[key].labels.forEach(collect)
+        contexts[key].visibility.forEach(collect)
+        collectData(source)
+      }
+
+      function collect(expression) {
+        if (!Array.isArray(expression))
+          return
+        if (expression[0] === 'get')
+          include(expression[1])
+        else
+          expression.forEach(collect)
+      }
+
+      function collectData(source) {
+        if (!has(types.data, source.kind))
+          return
+        include(source.from)
+        include(source.link)
+        for (const step of source.transform ?? []) {
+          include(step.from)
+          collect(step.value)
+        }
+
+        for (const row of source.rows ?? [])
+          row.cells.forEach(collect)
+        for (const column of source.columns ?? [])
+          collect(column.formula)
+      }
+
+      collect(node.label)
+      labels.forEach(collect)
+      collectData(node)
+      return [...visited].map(key => [definition(earlier[key]), contexts[key]])
+    }
+
+    function visit(nodes, labels = [], visibility = []) {
       check(Array.isArray(nodes), 'reset incompatible edits')
       for (const node of nodes) {
         const key = id(node.id, 'id')
-        if (has(types.inspection, node.kind)) {
-          // Inspector navigation can refer to an ordinal JSON entry.
-          signatures[key] = node.kind === 'json'
-            ? signature({ ...node, payload: JSON.stringify(node.payload), compare: JSON.stringify(node.compare) })
-            : signature(node)
-        }
-
-        if (has(types.data, node.kind)) {
-          const deps = new Set([key])
-          for (const upstream of [node.from, node.link, ...(node.transform ?? []).map(step => step.from)]) {
-            if (upstream && owns(dependencies, upstream)) {
-              for (const source of dependencies[upstream])
-                deps.add(source)
-            }
-          }
-
-          dependencies[key] = deps
-          sources[key] = node
-          // Keep the transitive source set flat. Duplicate joins cannot expand it.
-          signatures[key] = signature([...deps].map(source => sources[source]))
-        }
+        if (has(types.inspection, node.kind) || has(types.data, node.kind))
+          signatures[key] = signature(definition(node))
 
         if (node.kind === 'repeat' || has(types.input, node.kind)) {
           signatures[key] = signature([
@@ -493,10 +581,17 @@ export default (function interactive(input) {
           ])
         }
 
-        if (instances.has(node) && owns(signatures, key))
-          signatures[key] += instances.get(node)
-        if (node.children)
-          visit(node.children)
+        // Preserve a hidden edit for later restoration. A dependent control
+        // must account for the default that replaces that edit while hidden.
+        const instance = instances.get(node)
+        if (owns(signatures, key))
+          signatures[key] += signature([instance, labels, identitySources(node, labels)])
+
+        earlier[key] = node
+        contexts[key] = { instance, labels, visibility }
+        if (node.children) {
+          visit(node.children, node.label === undefined ? labels : [...labels, node.label], node.visible === undefined ? visibility : [...visibility, node.visible])
+        }
       }
     }
 
@@ -847,7 +942,7 @@ export default (function interactive(input) {
       out.ticks = Math.floor(span / micros(step))
       const onScale = n => exact(n) && n >= min && n <= max && (micros(n) - micros(min)) % micros(step) === 0
 
-      check(onScale(node.value), 'supply an initial number on the scale', 'value')
+      check(onScale(node.value), 'supply an initial number on the scale', rangeEnds.has(node) ? `value[${rangeEnds.get(node)}]` : 'value')
       if (!onScale(value)) {
         value = issue('Choose a number on the scale')
       }
@@ -963,10 +1058,12 @@ export default (function interactive(input) {
       return value
     }
 
-    function filePath(value) {
-      const name = string(value, 160)
+    function filePath(item, index) {
+      path = `${location}.${kind === 'diff' ? 'hunks' : 'files'}[${index}].path`
+      const name = string(item.path, 160)
       const parts = name.split('/')
       check(parts.length <= 10 && parts.every(p => p.trim() && p !== '.' && p !== '..') && !/[\r\n]/.test(name), 'use a relative display path')
+      path = location
       return name
     }
 
@@ -985,7 +1082,7 @@ export default (function interactive(input) {
         view.entries.push(entry)
         if (entry.id === focus) {
           selection.push(focus)
-          view.selection = summary.slice(0, 500)
+          view.selection = prefix(summary, 500)
         }
       }
     }
@@ -993,7 +1090,7 @@ export default (function interactive(input) {
     if (kind === 'sourceTree') {
       spec('files', 'file focus through query toggled')
       const files = list(node.files, 20)
-      const names = files.map(file => filePath(file.path))
+      const names = files.map(filePath)
       check(new Set(names).size === names.length, 'use unique paths')
       const file = choice('file', names)
       view.breadcrumb = file.split('/').join(' › ')
@@ -1002,7 +1099,7 @@ export default (function interactive(input) {
         path = `${location}.files[${index}]`
         known(item, 'path text start symbols artifact')
         const start = item.start === undefined ? 1 : integer(item.start)
-        const lines = string(item.text, 12000, true).split('\n')
+        const lines = string(item.text, 12000, true, 'text').split('\n')
         lineCount += lines.length
         check(lineCount <= 200, 'provide excerpts of at most 200 lines in total')
         const last = start + lines.length - 1
@@ -1016,7 +1113,7 @@ export default (function interactive(input) {
           path = `${location}.files[${index}].symbols[${j}]`
           known(symbol, 'line name end')
           const line = integer(symbol.line, start, last)
-          names[line] = string(symbol.name, 80)
+          names[line] = string(symbol.name, 80, false, 'name')
           if (symbol.end !== undefined) {
             const end = integer(symbol.end, line + 1, last)
             const mark = `${index}:${line}`
@@ -1035,7 +1132,7 @@ export default (function interactive(input) {
         lines.forEach((line, i) => {
           const n = start + i
           const id = `${index}:${n}`
-          const symbol = names[n] || (/\.md$/i.test(file) && /^#{1,6} /.test(line) ? line.slice(0, 80) : '')
+          const symbol = names[n] || (/\.md$/i.test(file) && /^#{1,6} /.test(line) ? prefix(line, 80) : '')
           if (symbol)
             view.symbols.push({ id, label: `${n} · ${symbol}` })
           const folded = hidden.some(([first, end]) => n > first && n <= end)
@@ -1056,7 +1153,7 @@ export default (function interactive(input) {
     else if (kind === 'diff') {
       spec('hunks', 'file focus query mode reviews review')
       const hunks = list(node.hunks, 40)
-      const file = choice('file', ['', ...hunks.map(h => filePath(h.path))])
+      const file = choice('file', ['', ...hunks.map(filePath)])
       const mode = choice('mode', ['unified', 'split', 'inline'])
       const reviews = state.reviews === undefined ? {} : state.reviews
       check(record(reviews) && (state.review === undefined || typeof state.review === 'boolean'), 'provide a patch review draft')
@@ -1064,11 +1161,11 @@ export default (function interactive(input) {
       for (const [i, hunk] of hunks.entries()) {
         path = `${location}.hunks[${i}]`
         known(hunk, 'id path line severity before after')
-        const anchor = id(hunk.id)
+        const anchor = id(hunk.id, 'id')
         check(!indexed.includes(anchor), 'use unique hunk IDs')
-        const label = `${hunk.path}#L${integer(hunk.line)} · ${string(hunk.severity, 32)}`
-        const before = string(hunk.before, 6000, true)
-        const after = string(hunk.after, 6000, true)
+        const label = `${hunk.path}#L${integer(hunk.line)} · ${string(hunk.severity, 32, false, 'severity')}`
+        const before = string(hunk.before, 6000, true, 'before')
+        const after = string(hunk.after, 6000, true, 'after')
         const entry = {
           id: anchor,
           label,
@@ -1136,9 +1233,9 @@ export default (function interactive(input) {
           foldable.push(id)
           entry.folded = expandable ? collapsed : !toggled.includes(id)
           if (large && entry.folded) {
-            entry.text = `${content.slice(0, 100)}…`
+            entry.text = `${prefix(content, 100)}…`
             if (entry.previous)
-              entry.previous = `${entry.previous.slice(0, 100)}…`
+              entry.previous = `${prefix(entry.previous, 100)}…`
           }
         }
 
@@ -1400,10 +1497,10 @@ export default (function interactive(input) {
     })
   }
 
-  function columnIndex(columns, key) {
-    id(key)
+  function columnIndex(columns, key, property) {
+    id(key, property)
     const index = columns.findIndex(c => c.id === key)
-    check(index >= 0, 'use an existing column')
+    check(index >= 0, 'use an existing column', property)
     return index
   }
 
@@ -1488,12 +1585,12 @@ export default (function interactive(input) {
     check(record(spec), 'provide an aggregation')
     known(spec, 'op by pivot column p')
     const { op, p } = spec
-    check(has('sum count min max mean percentile', string(op, 12)), 'choose a supported aggregation')
-    check(op === 'percentile' ? number(p) && p >= 0 && p <= 100 : p === undefined, 'provide p from 0 to 100 for percentile')
-    const value = columnIndex(columns, spec.column)
-    check(columns[value].type === 'number' || op === 'count', 'aggregate numeric values')
-    const by = spec.by === undefined ? -1 : columnIndex(columns, spec.by)
-    const pivot = spec.pivot === undefined ? -1 : columnIndex(columns, spec.pivot)
+    check(has('sum count min max mean percentile', string(op, 12, false, 'op')), 'choose a supported aggregation', 'op')
+    check(op === 'percentile' ? number(p) && p >= 0 && p <= 100 : p === undefined, 'provide p from 0 to 100 for percentile', 'p')
+    const value = columnIndex(columns, spec.column, 'column')
+    check(columns[value].type === 'number' || op === 'count', 'aggregate numeric values', 'column')
+    const by = spec.by === undefined ? -1 : columnIndex(columns, spec.by, 'by')
+    const pivot = spec.pivot === undefined ? -1 : columnIndex(columns, spec.pivot, 'pivot')
     const groups = new Map()
     const headings = new Set()
     const all = []
@@ -1611,15 +1708,17 @@ export default (function interactive(input) {
           label,
         }))
       : node.columns
+    const location = path
+    const dataPath = dataLocations.get(node) ?? location
+    path = dataPath
     choices(columns, 8, 'columns')
     const rows = inherited ? inherited.rows : node.rows
     const rowKeys = inherited ? inherited.keys : choices(rows, limits.rows, 'rows')
     rowsLeft -= rows.length
     check(rowsLeft >= 0, 'use at most 200 rows per block', 'rows')
     out.source = string(inherited ? inherited.source : node.source, 300, false, 'source')
-    const location = path
     columns.forEach((column, i) => {
-      const here = `${location}.columns[${i}]`
+      const here = `${dataPath}.columns[${i}]`
       path = here
       known(column, 'type id label unit editable min max required formula')
       string(column.label, 80, false, 'label')
@@ -1638,18 +1737,18 @@ export default (function interactive(input) {
     const evaluated = inherited
       ? rows
       : rows.map((row, i) => {
-          path = `${location}.rows[${i}]`
+          path = `${dataPath}.rows[${i}]`
           known(row, 'id cells')
           check(Array.isArray(row.cells) && row.cells.length === columns.length, 'match column count', 'cells')
           rowScope = dictionary()
           const cells = row.cells.map((cell, j) => {
-            path = `${location}.rows[${i}].cells[${j}]`
+            path = `${dataPath}.rows[${i}].cells[${j}]`
             const column = columns[j]
             const key = `${row.id}.${column.id}`
             if (column.formula !== undefined)
               check(cell === null, 'use null placeholders for formula columns')
             if (column.formula !== undefined)
-              path = `${location}.columns[${j}].formula`
+              path = `${dataPath}.columns[${j}].formula`
             // The authored pass validated the expression. A locally committed
             // replacement takes its place, including in downstream formulas.
             const value = changes.has(key) ? changes.get(key) : evaluate(column.formula === undefined ? cell : column.formula, column.type)
@@ -1717,8 +1816,12 @@ export default (function interactive(input) {
     // The initial pass checks the authored default. A replacement must
     // report only errors from the calculation the reader actually sees.
     const calculation = state.aggregate === undefined ? node.aggregate : state.aggregate
-    if (calculation !== undefined)
+    if (calculation !== undefined) {
+      path = state.aggregate === undefined ? `${location}.aggregate` : `values.${node.id}.aggregate`
       out.analysis = aggregate(out.rows, out.columns, calculation)
+      path = location
+    }
+
     out.value = state
     values[node.id] = state
     bindings[node.id] = 'record'
@@ -1781,12 +1884,16 @@ export default (function interactive(input) {
 
     if (node.annotations !== undefined) {
       check(Array.isArray(node.annotations) && node.annotations.length <= 20, 'use up to 20 annotations')
-      out.annotations = node.annotations.map((annotation) => {
-        check(record(annotation) && owns(rowKeys, id(annotation.row)), 'choose an existing annotation row')
+      const parent = path
+      out.annotations = node.annotations.map((annotation, i) => {
+        path = `${parent}.annotations[${i}]`
+        check(record(annotation), 'provide an annotation')
+        check(owns(rowKeys, id(annotation.row, 'row')), 'choose an existing annotation row', 'row')
         known(annotation, 'row label')
-        string(annotation.label, 120)
+        string(annotation.label, 120, false, 'label')
         return annotation
       })
+      path = parent
     }
 
     if (state.zoom !== undefined)
@@ -1800,6 +1907,31 @@ export default (function interactive(input) {
     check(Array.isArray(edges) && edges.length <= 100 && (graph || schedule || !edges.length), 'use up to 100 dependency edges')
     for (const pair of edges)
       check(Array.isArray(pair) && pair.length === 2 && pair[0] !== pair[1] && pair.every(key => owns(rowKeys, id(key))), 'connect existing, different row IDs')
+    if (schedule && edges.length) {
+      // Validate every declared dependency, even for filtered or collapsed jobs.
+      const parents = new Map()
+      for (const [from, to] of edges) {
+        if (!parents.has(to))
+          parents.set(to, [])
+        parents.get(to).push(from)
+      }
+
+      const visiting = new Set()
+
+      function visit(job) {
+        check(!visiting.has(job), 'remove circular schedule dependencies', 'edges')
+        if (!parents.has(job))
+          return
+        visiting.add(job)
+        parents.get(job).forEach(visit)
+        visiting.delete(job)
+        parents.delete(job)
+      }
+
+      for (const job of parents.keys())
+        visit(job)
+    }
+
     if (edges.length)
       out.edges = edges
 
@@ -1898,7 +2030,6 @@ export default (function interactive(input) {
       }
 
       if (schedule && links.length) {
-        check(order.length === n, 'remove circular schedule dependencies')
         out.critical = []
         // Prefer terminal milestones when several jobs finish together.
         const finish = Math.max(...duration)
@@ -2520,7 +2651,7 @@ export default (function interactive(input) {
     }
     const text = draft.join('\n')
     const review = `${text}\n\n${JSON.stringify(fields)}`
-    const details = explanation.join('\n\n').slice(0, 12000)
+    const details = prefix(explanation.join('\n\n'), 12000)
     return {
       revision,
       explanation: details,

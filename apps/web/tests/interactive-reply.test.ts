@@ -63,3 +63,17 @@ describe('interactive answers', () => {
 it('rounds display ties consistently with Android', () => {
   expect(displayValue(0.0078125)).toBe((0.007813).toLocaleString(undefined, { maximumFractionDigits: 6 }))
 })
+
+it.each([['<PRE><code>', '</code></pre>'], ['<!--', '-->'], ['<![CDATA[', ']]>'], ['<textarea>', '</textarea>']])('leaves examples inside %s inert when a real block follows', (start, end) => {
+  const block = `\`\`\`cairn-ui\n${fixtures[0]!.source}\n\`\`\``
+  const quoted = `${start}\n${block}\n${end}\n`
+  expect(replyParts(quoted + block)).toMatchObject([{ text: quoted }, { pending: false }])
+  expect(replySnapshot(quoted + block)).toBe(quoted + JSON.parse(fixtures[0]!.source).summary)
+})
+
+it('keeps folded JSON readable at emoji boundaries', () => {
+  const sample = fixtures.find(example => example.name === 'Unicode inspector at truncation boundary')!
+  const output = JSON.stringify(evaluateReply(sample.source, {}))
+  expect(output).toContain(`${'x'.repeat(98)}…`)
+  expect(output).not.toContain('\\ud83d')
+})

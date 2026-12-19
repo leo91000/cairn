@@ -1792,6 +1792,13 @@ test('interactive inspection loads only chosen chat images and stages attachment
   await expect(upload.locator('img')).toHaveCount(0)
   await expect(page.locator('[data-draft-files]')).toBeEmpty()
   await upload.locator('input[type=file]').setInputFiles(picked)
+  await page.evaluate(() => window.setReplyWritable(false))
+  await expect(upload.locator('input[type=file]')).toHaveCount(0)
+  await expect(upload).toContainText('Attachments require a writable conversation')
+  await expect(upload.getByRole('button', { name: 'Attach original to draft' })).toHaveCount(0)
+  await expect(upload.getByRole('button', { name: 'Add region note' })).toHaveCount(0)
+  await expect(upload.getByRole('button', { name: 'Remove' })).toBeVisible()
+  await page.evaluate(() => window.setReplyWritable(true))
   await upload.getByRole('button', { name: 'Attach original to draft' }).click()
   await expect(page.locator('[data-draft-files]')).toHaveText('local.png')
   await expect(page.locator('output')).toBeEmpty()
@@ -1932,4 +1939,29 @@ test('interactive analysis keeps draft settings through recalculation and restor
   await page.getByRole('button', { name: 'Restore', exact: true }).click()
   await expect(statistic).toHaveValue('mean')
   await expect(analysis).toContainText('8')
+})
+
+test('interactive replies label disclosures around required fields', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const doc = {
+    version: 1,
+    id: 'feedback',
+    summary: 'First impressions',
+    nodes: [{
+      id: 'more',
+      kind: 'details',
+      children: [{
+        id: 'note',
+        kind: 'input',
+        label: 'Comment',
+        required: true,
+      }],
+    }],
+  }
+  await page.evaluate(text => window.setReply(text), `\`\`\`cairn-ui\n${JSON.stringify(doc)}\n\`\`\``)
+  const disclosure = page.locator('[data-reply-node="more"] summary')
+  await expect(disclosure).toHaveText('Details')
+  await disclosure.press('Enter')
+  await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })

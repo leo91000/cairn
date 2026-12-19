@@ -148,7 +148,7 @@ import { connectionTone, installationKey, routeLabel } from '../installation-con
 import { modelCatalogs } from '../models'
 import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
-import { decisionChat, decisionFork, decisionResumes } from '../reply-decision'
+import { decisionChat, decisionComposer, decisionFork } from '../reply-decision'
 import { useRetryState } from '../run-retry'
 import {
   canStopRun,
@@ -773,7 +773,7 @@ function saveForkDraft(fork: Chat, text: string) {
 }
 
 provide(decisionChat, () => detail.value)
-provide(decisionResumes, () => resumesOnSend.value)
+provide(decisionComposer, () => ({ provider: chosenProvider.value, resumes: resumesOnSend.value, steers: steers.value }))
 provide(decisionFork, openFork)
 
 function appendResults(summary: string) {

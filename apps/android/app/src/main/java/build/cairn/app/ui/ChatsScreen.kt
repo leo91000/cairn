@@ -1711,6 +1711,8 @@ internal fun ChatPage(
                                                             vm,
                                                             state,
                                                             owner,
+                                                            chosenProvider,
+                                                            steers,
                                                             resumesOnSend,
                                                             !readOnly &&
                                                                 !noAgent &&

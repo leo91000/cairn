@@ -16,7 +16,8 @@ import { attachToDraft, inspectArtifact } from '../reply-inspection'
 const props = defineProps<{ node: Inspection, actions: ReplyActions }>()
 const ArtifactPdf = defineAsyncComponent(() => import('./ArtifactPdf.vue'))
 const resolve = inject(inspectArtifact, undefined)
-const attach = inject(attachToDraft, undefined)
+const composer = inject(attachToDraft, undefined)
+const attach = computed(() => composer?.())
 const view = computed(() => props.node.inspect)
 const file = computed(() => resolve?.(view.value.artifact ?? '', 'reference'))
 const before = computed(() => resolve?.(view.value.before ?? '', 'reference'))
@@ -92,7 +93,7 @@ function pick(event: Event) {
 }
 
 function stage() {
-  if (props.node.kind === 'upload' && local.value && attach?.(local.value)) {
+  if (props.node.kind === 'upload' && local.value && attach.value?.(local.value)) {
     const name = local.value.name
     clear()
     notice.value = `${name} added to the message. Review or remove it in the composer before sending.`
@@ -118,7 +119,7 @@ const transform = computed(() => ({
     <template v-if="node.kind === 'upload'">
       <label v-if="attach" class="block">Choose a file or photo<input class="block max-w-full py-3" type="file" @change="pick"></label>
       <p v-else>
-        Use the chat composer to attach a file.
+        Attachments require a writable conversation and an available message composer.
       </p>
       <p v-if="local">
         {{ local.name }} · {{ size(local.size) }} · {{ local.type }}
@@ -185,13 +186,15 @@ const transform = computed(() => ({
       Preview unavailable. Choose a different file or retry.
     </p>
     <template v-if="node.kind === 'upload' && local">
-      <p>The agent will receive the entire original after you send the message. Add the region separately to include this note {{ view.selection }}</p>
-      <button type="button" class="min-h-11 px-2 text-accent underline" @click="stage">
-        Attach original to draft
-      </button>
-      <button type="button" class="min-h-11 px-2 text-accent underline" @click="actions.ask(`${node.label} · ${local.name} ${view.selection}`)">
-        Add region note
-      </button>
+      <template v-if="attach">
+        <p>The agent will receive the entire original after you send the message. Add the region separately to include this note {{ view.selection }}</p>
+        <button type="button" class="min-h-11 px-2 text-accent underline" @click="stage">
+          Attach original to draft
+        </button>
+        <button type="button" class="min-h-11 px-2 text-accent underline" @click="actions.ask(`${node.label} · ${local.name} ${view.selection}`)">
+          Add region note
+        </button>
+      </template>
       <button type="button" class="min-h-11 px-2 text-accent underline" @click="clear">
         Remove
       </button>

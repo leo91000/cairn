@@ -318,6 +318,8 @@ it('points to the authored nested range or individual template argument', () => 
   pattern.nodes[0].each[1].price = 'bad'
   expect(run(pattern).error).toContain('nodes[0].each[1].price:')
   const form = structuredClone(examples[0])
+  form.nodes[0].children[0].children[2].value = [1, 1e10]
+  expect(run(form).error).toContain('nodes[0].children[0].children[2].value[1]:')
   form.nodes[0].children[0].children[2].value = [1]
   expect(run(form).error).toContain('nodes[0].children[0].children[2].value:')
 })
@@ -522,4 +524,203 @@ it('hidden edits do not affect calculations until restored', () => {
   expect(hidden.review).toEqual(run(doc, { show: false }).review)
   const restored = run(doc, { extra: 8, show: true }, { memo: hidden.memo })
   expect(restored.errors.extra).toBe('Too high')
+})
+
+it('resets answers when a transitive label binding repurposes the control', () => {
+  const product = {
+    id: 'product',
+    kind: 'metric',
+    label: 'Item',
+    value: 'Laptops',
+  }
+  const doc = {
+    version: 1,
+    id: 'order',
+    summary: 'Order',
+    nodes: [
+      product,
+      {
+        id: 'name',
+        kind: 'metric',
+        label: 'Description',
+        value: ['get', 'product'],
+      },
+      {
+        id: 'qty',
+        kind: 'number',
+        label: ['concat', 'Order qty for ', ['get', 'name']],
+        min: 0,
+        max: 20,
+        value: 0,
+      },
+      {
+        id: 'note',
+        kind: 'input',
+        label: 'Note',
+        value: '',
+      },
+    ],
+  }
+  const previous = JSON.stringify(doc)
+  const edits = { qty: 9, note: 'Keep' }
+  doc.summary = 'Updated'
+  expect(run(doc, edits, { previous, reconcile: true }).discarded).toBeUndefined()
+  product.value = 'Phones'
+  const result = run(doc, edits, { previous, reconcile: true })
+  expect(result.discarded).toEqual(['qty'])
+  expect(result.values).toMatchObject({ qty: 0, note: 'Keep' })
+  expect(result.review).not.toContain('Order qty for Phones: 9')
+})
+
+it.each(['cells', 'formula', 'transform'])('tracks %s dependencies through linked rows and labels', (source) => {
+  const product = {
+    id: 'product',
+    kind: 'metric',
+    label: 'Item',
+    value: 'Laptop',
+  }
+  const ref = ['get', 'product']
+  const catalog = {
+    id: 'catalog',
+    label: 'Catalog',
+    kind: 'table',
+    source: 'Example',
+    columns: [
+      {
+        id: 'item',
+        label: 'Item',
+        type: 'string',
+        formula: source === 'formula' ? ref : undefined,
+      },
+      {
+        id: 'qty',
+        label: 'Qty',
+        type: 'number',
+        editable: true,
+      },
+    ],
+    rows: [{ id: 'first', cells: [source === 'formula' ? null : source === 'cells' ? ref : 'Laptop', 1] }],
+    transform: source === 'transform' ? [{ op: 'search', value: ref }] : undefined,
+    aggregate: { op: 'sum', column: 'qty' },
+  }
+  const doc = {
+    version: 1,
+    id: 'order',
+    summary: 'Example',
+    nodes: [
+      product,
+      catalog,
+      {
+        id: 'detail',
+        kind: 'table',
+        label: 'Detail',
+        from: 'catalog',
+      },
+      { id: 'answer', kind: 'input', label: ['if', ['eq', ['field', ['get', 'catalog'], 'result'], 1], 'A', 'B'] },
+      { id: 'note', kind: 'input', label: 'Notes' },
+    ],
+  }
+  const previous = JSON.stringify(doc)
+  const edits = {
+    catalog: { selected: ['first'], committed: [{ row: 'first', column: 'qty', value: '9' }] },
+    detail: { selected: ['first'] },
+    answer: '9',
+    note: 'Keep',
+  }
+  expect(run(doc, edits).valid).toBe(true)
+  product.value = 'Phone'
+  const result = run(doc, edits, { previous, reconcile: true })
+  expect(result.discarded).toEqual(['catalog', 'detail', 'answer'])
+  expect(result.values.note).toBe('Keep')
+  expect(result.nodes[1].selected).toEqual([])
+})
+
+it.each(['parent', 'condition', 'instance'])('invalidates dependent labels when the source %s changes', (change) => {
+  const product = {
+    id: 'product',
+    kind: 'input',
+    label: 'Product',
+    value: 'Laptop',
+  }
+  const customer = { name: 'East' }
+  const gate = {
+    kind: 'toggle',
+    id: 'gate',
+    label: 'Enabled',
+    value: true,
+  }
+  const group = {
+    kind: 'stack',
+    id: 'group',
+    visible: ['get', 'gate'],
+    children: [product],
+  }
+  const template = change === 'instance'
+  const id = template ? 'shop_0_product' : 'product'
+  const doc = {
+    version: 1,
+    id: 'order',
+    summary: 'Example',
+    templates: { shop: { params: { name: 'string' }, nodes: [product] } },
+    nodes: [
+      gate,
+      template
+        ? {
+            kind: 'use',
+            id: 'shop',
+            template: 'shop',
+            args: customer,
+          }
+        : group,
+      {
+        id: 'qty',
+        kind: 'number',
+        label: ['concat', 'Qty for ', ['get', id]],
+        min: 0,
+        max: 10,
+        value: 0,
+      },
+      { id: 'note', kind: 'input', label: 'Notes' },
+    ],
+  }
+  const previous = JSON.stringify(doc)
+  const edits = { [id]: 'Phone', qty: 9, note: 'Keep' }
+  expect(run(doc, edits).draft).toContain('Qty for Phone: 9')
+  if (change === 'condition')
+    gate.value = false
+  else if (template)
+    customer.name = 'West'
+  else
+    group.visible = false
+  const result = run(doc, edits, { previous, reconcile: true })
+  expect(result.discarded).toEqual(template ? [id, 'qty'] : ['qty'])
+  expect(result.values).toMatchObject({ qty: 0, note: 'Keep' })
+})
+
+it.each(['payload', 'compare'])('keeps ordinal %s identity for controls derived from an inspector', (key) => {
+  const tree = {
+    id: 'tree',
+    kind: 'json',
+    label: 'Inspect',
+    payload: {},
+    [key]: { a: 1, b: 2 },
+  }
+  const doc = {
+    version: 1,
+    id: 'feedback',
+    summary: 'Notes',
+    nodes: [
+      tree,
+      { id: 'note', kind: 'input', label: ['if', ['gt', ['length', ['field', ['get', 'tree'], 'selected']], 0], 'Note for selection', 'General note'] },
+      { id: 'other', kind: 'input', label: 'Other' },
+    ],
+  }
+  const edits = { tree: { focus: '1' }, note: 'For a', other: 'Keep' }
+  expect(run(doc, edits).draft).toContain('Note for selection: For a')
+  const previous = JSON.stringify(doc)
+  tree[key] = { b: 2, a: 1 }
+  const result = run(doc, edits, { previous, reconcile: true })
+  expect(result.discarded).toEqual(['tree', 'note'])
+  expect(result.values.other).toBe('Keep')
+  expect(result.review).not.toContain('For a')
 })

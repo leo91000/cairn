@@ -116,7 +116,7 @@ export function useChatAttachments({
     focus()
   }
 
-  provide(attachToDraft, (file) => {
+  function attachFile(file: File) {
     const count = attachments.value.length
     addFiles([file])
     if (attachments.value.length === count)
@@ -131,7 +131,9 @@ export function useChatAttachments({
 
     focus()
     return true
-  })
+  }
+
+  provide(attachToDraft, () => !busy.value && canAdd() ? attachFile : undefined)
   provide(reuseAttachmentKey, { chatId, reuse: reuseAttachment })
 
   function dropFiles(event: DragEvent) {

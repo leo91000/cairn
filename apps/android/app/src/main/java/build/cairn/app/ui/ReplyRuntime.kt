@@ -10,6 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
+internal fun String.replyPrefix(limit: Int): String =
+    take(limit).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+
 /** Only the build's fixed evaluator is compiled. No reply text is ever a script or module. */
 internal object ReplyRuntime {
     internal val failures = java.util.concurrent.atomic.AtomicLong()
@@ -32,19 +35,45 @@ internal object ReplyRuntime {
 
     // Mirror the column-zero opt-in in reply.js without parsing JSON or starting an engine.
     // Longer and tilde fences keep quoted examples literal. Never include a partial body.
-    private val fence = Regex("""(?:^|(?<=\n)) {0,3}(`{3,}|~{3,})([^\n]*)""")
+    private val fence = Regex(""" {0,3}(`{3,}|~{3,})([^\n]*)""")
+
+    private val literalTag =
+        Regex("""^ {0,3}<(pre|code|script|style|textarea)(?=[\s>]|$)""", RegexOption.IGNORE_CASE)
+
+    private fun literalEnd(line: String): String? {
+        val start = line.trimStart(' ')
+        if (line.length - start.length > 3) return null
+        return when {
+            start.startsWith("<!--") -> "-->"
+            start.startsWith("<![CDATA[") -> "]]>"
+            start.startsWith("<?") -> "?>"
+            else -> literalTag.find(line)?.let { "</${it.groupValues[1]}>" }
+        }
+    }
 
     internal fun fallbackSnapshot(text: String): String = buildString {
         var marker = ""
         var interactive = false
         var start = 0
-        for (match in fence.findAll(text)) {
+        var literal: String? = null
+        var offset = 0
+        for (line in text.splitToSequence('\n')) {
+            val position = offset
+            offset += line.length + 1
+            if (marker.isEmpty()) {
+                val end = literal ?: literalEnd(line)
+                if (end != null) {
+                    literal = end.takeUnless { line.contains(it, ignoreCase = true) }
+                    continue
+                }
+            }
+            val match = fence.matchEntire(line) ?: continue
             val current = match.groupValues[1]
             if (marker.isEmpty()) {
                 marker = current
                 interactive = match.value.trimEnd(' ', '\t', '\r') == "```cairn-ui"
                 if (interactive) {
-                    append(text, start, match.range.first)
+                    append(text, start, position)
                     append("[Réponse interactive]")
                 }
             } else if (
@@ -54,7 +83,7 @@ internal object ReplyRuntime {
             ) {
                 marker = ""
                 if (interactive) {
-                    start = match.range.last + 1
+                    start = position + line.length
                     if (text[start - 1] == '\r') start--
                     interactive = false
                 }

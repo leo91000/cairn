@@ -7,6 +7,29 @@ import org.junit.Test
 
 class ReplyDraftsTest {
     @Test
+    fun recreatedDocumentHandlerConsumesOriginalExportOnlyOnce() {
+        val retained = ReplyDrafts()
+        val snapshot = ReplyDrafts.Export("chat", "pdf", "Original")
+        assertTrue(retained.beginExport(snapshot))
+        assertFalse(retained.beginExport(snapshot.copy(text = "Replacement")))
+        val recreated = retained::takeExport
+        assertEquals(snapshot, recreated())
+        assertNull(recreated())
+        assertTrue(retained.beginExport(snapshot))
+        retained.discard("chat")
+        assertNull(recreated())
+        assertTrue(retained.beginExport(snapshot))
+        retained.clear()
+        assertNull(recreated())
+    }
+
+    @Test
+    fun unicodeIsNotSplitAcrossDraftLimits() {
+        assertEquals("a", "a🙂b".replyPrefix(2))
+        assertEquals("a🙂", "a🙂b".replyPrefix(3))
+    }
+
+    @Test
     fun reviewUsesPendingCellsAcrossPercentileNormalization() {
         val raw =
             """{"aggregate":{"op":"percentile","p":50.0},"pending":[{"row":"a","column":"cost","value":"7"}]}"""
@@ -59,6 +82,16 @@ class ReplyDraftsTest {
         assertEquals(
             example + "before\r\n[Réponse interactive]\r\nafter\n[Réponse interactive]",
             ReplyRuntime.fallbackSnapshot(source),
+        )
+    }
+
+    @Test
+    fun preserveLiteralHtmlInFallbackCopy() {
+        val block = "```cairn-ui\n{}\n```"
+        val quoted = "<PRE><code>\n$block\n</code></pre>\n<!--\n$block\n-->\n"
+        assertEquals(
+            quoted + "[Réponse interactive]",
+            ReplyRuntime.fallbackSnapshot(quoted + block),
         )
     }
 

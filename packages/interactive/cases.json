@@ -252,5 +252,13 @@
     "expect": {
       "error": "nodes[0]: supply a chat artifact ID"
     }
+  },
+  {
+    "name": "Unicode inspector at truncation boundary",
+    "source": "{\"version\":1,\"id\":\"preview\",\"summary\":\"Example\",\"nodes\":[{\"id\":\"tree\",\"kind\":\"json\",\"label\":\"Object\",\"payload\":{\"paragraph\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx🙂tailtailtailtailtailtailtailtailtailtail\"}}]}",
+    "values": {},
+    "expect": {
+      "valid": true
+    }
   }
 ]

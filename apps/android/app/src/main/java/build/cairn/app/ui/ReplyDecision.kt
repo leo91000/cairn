@@ -13,6 +13,8 @@ internal data class DecisionChat(
     val vm: CairnViewModel,
     val state: Workspace,
     val chat: Chat,
+    val composerProvider: String,
+    val steers: Boolean,
     val resumes: Boolean,
     val canReview: Boolean,
     val source: Long?,
@@ -20,6 +22,9 @@ internal data class DecisionChat(
 )
 
 internal val LocalDecisionChat = compositionLocalOf<DecisionChat?> { null }
+
+internal fun ChatQuestion.acceptsReceipt(requestId: String): Boolean =
+    messageId == requestId && (status == "answering" || status == "answered")
 
 internal class QuestionReview(
     val field: String,
@@ -29,14 +34,20 @@ internal class QuestionReview(
     val receipt: (String) -> Unit,
 ) {
     var current = true
+
+    fun report(response: ChatQuestion, requestId: String) {
+        val accepted = response.acceptsReceipt(requestId)
+        countReplyEvent(if (accepted) "accepted" else "pending")
+        receipt(if (accepted) "Acceptée · $requestId" else "Livraison non confirmée · $requestId")
+    }
 }
 
 internal val LocalQuestionReview = compositionLocalOf<QuestionReview?> { null }
 
-internal fun Chat.replyDestination() =
-    listOfNotNull(title, agentName, provider).filter { it.isNotBlank() }.joinToString(" · ")
+internal fun Chat.replyDestination(targetProvider: String? = provider) =
+    listOfNotNull(title, agentName, targetProvider).filter { it.isNotBlank() }.joinToString(" · ")
 
-internal fun Chat.replyRoute(resumes: Boolean = false) =
+internal fun Chat.replyRoute(resumes: Boolean = false, steers: Boolean = false) =
     when {
         exclusiveSuspended || (paused && !resumes) ->
             if (wakeup != null)
@@ -46,9 +57,9 @@ internal fun Chat.replyRoute(resumes: Boolean = false) =
             if (wakeup != null) "L’envoi remplace l’attente programmée et relance la conversation."
             else "L’envoi relance la conversation."
         wakeup != null -> "L’envoi remplace l’attente programmée."
-        execution?.status == "running" ->
+        execution?.status == "running" && steers ->
             "Oriente le travail en cours si possible, sinon lance un tour ensuite."
-        execution?.status in listOf("waiting", "queued") ->
+        execution?.status in listOf("waiting", "queued", "running") ->
             "Mise en file jusqu’à la disponibilité de l’agent."
         else -> "L’envoi lance un tour."
     }
@@ -59,7 +70,11 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
     val chat = context.chat
     val destination = chat.replyDestination()
     val style = MaterialTheme.typography.labelMedium
-    Text("Cairn · $destination · Message · ${chat.replyRoute(context.resumes)}", style = style)
+    val composer = chat.replyDestination(context.composerProvider)
+    Text(
+        "Cairn · $composer · Message · ${chat.replyRoute(context.resumes, context.steers)}",
+        style = style,
+    )
     if (context.canReview && context.source != null && payload.isNotBlank()) {
         val proposal =
             remember(chat.id, chat.agentId, context.source, payload) { ForkProposal(payload) }
@@ -80,7 +95,7 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
     var receipt by remember(chat.id, id) { mutableStateOf("") }
     val status =
         when (question?.status) {
-            "cancelled" -> "Retirée"
+            "cancelled" -> if (question.messageId != null) "Livraison non confirmée" else "Retirée"
             "answered" -> "Réponse envoyée"
             "answering" -> "Acceptée · En attente de livraison"
             "pending" ->

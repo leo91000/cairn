@@ -328,7 +328,7 @@ private fun Hunk(
     }
     OutlinedTextField(
         review["note"]?.jsonPrimitive?.content.orEmpty(),
-        { patch("note", it.take(300)) },
+        { patch("note", it.replyPrefix(300)) },
         enabled = enabled,
         label = { Text("Annotation") },
     )
@@ -408,7 +408,7 @@ private fun InspectionControl(
     } else
         OutlinedTextField(
             value,
-            { edit(JsonPrimitive(it.take(160))) },
+            { edit(JsonPrimitive(it.replyPrefix(160))) },
             enabled = enabled,
             label = { Text(label) },
             singleLine = true,

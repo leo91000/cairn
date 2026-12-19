@@ -214,7 +214,7 @@ internal fun ReplyGridChanges(
         var paste by pane.bulkText
         OutlinedTextField(
             paste,
-            { paste = it.take(8000) },
+            { paste = it.replyPrefix(8000) },
             maxLines = 5,
             label = { Text("Tabulations · " + editable.joinToString(", ") { it.caption() }) },
             enabled = enabled,

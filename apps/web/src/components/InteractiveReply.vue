@@ -177,7 +177,7 @@ const actions: ReplyActions = {
   ask(selection) {
     if (!ready.value)
       return
-    selected.value = `About ${ready.value.id} · ${ready.value.revision}\n${selection.slice(0, 4000)}`
+    selected.value = `About ${ready.value.id} · ${ready.value.revision}\n${selection.slice(0, 4000).replace(/[\uD800-\uDBFF]$/u, '')}`
     nextTick(() => region.value?.querySelector<HTMLElement>('[data-selection-review]')?.focus())
   },
   summary: () => ready.value?.draft ?? '',

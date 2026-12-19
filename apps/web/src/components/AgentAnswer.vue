@@ -17,7 +17,7 @@ const props = defineProps<{
 const emit = defineEmits<{ draft: [summary: string] }>()
 const attach = inject(attachToDraft, undefined)
 if (attach)
-  provide(attachToDraft, file => !!props.canDraft && attach(file))
+  provide(attachToDraft, () => props.canDraft ? attach() : undefined)
 provide(decisionSource, () => props.forkSource)
 provide(inspectArtifact, (id, source) => props.resolveArtifact?.(id, source))
 const parts = computed(() => replyParts(props.content))

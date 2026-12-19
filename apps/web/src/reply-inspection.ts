@@ -2,7 +2,7 @@ import type { InjectionKey } from 'vue'
 import type { ArtifactResolver } from './markdown-media'
 
 export const inspectArtifact: InjectionKey<ArtifactResolver> = Symbol('inspectArtifact')
-export const attachToDraft: InjectionKey<(file: File) => boolean> = Symbol('attachToDraft')
+export const attachToDraft: InjectionKey<() => ((file: File) => boolean) | undefined> = Symbol('attachToDraft')
 
 export interface HunkReview {
   decision?: 'accept' | 'reject'

@@ -8,8 +8,8 @@ import {
 } from 'vue'
 import {
   decisionChat,
+  decisionComposer,
   decisionFork,
-  decisionResumes,
   decisionSource,
   replyDestination,
   replyRoute,
@@ -20,7 +20,7 @@ import UiButton from './UiButton.vue'
 
 const props = defineProps<{ questionId?: string, questionField?: string, payload?: string }>()
 const context = inject(decisionChat, undefined)
-const resumes = inject(decisionResumes, () => false)
+const composer = computed(inject(decisionComposer, () => ({ provider: undefined, resumes: false, steers: false })))
 const chat = computed(() => context?.())
 const fork = inject(decisionFork, undefined)
 const source = inject(decisionSource, undefined)
@@ -56,7 +56,7 @@ const status = computed(() => {
   if (receipt.value && q.status === 'pending')
     return receipt.value
   if (q.status === 'cancelled')
-    return 'Withdrawn'
+    return q.messageId ? 'Delivery unconfirmed' : 'Withdrawn'
   if (q.status === 'answered')
     return 'Answered'
   if (q.status === 'answering')
@@ -80,7 +80,7 @@ watch([destination, () => chat.value?.id, () => chat.value?.agentId, () => props
 
 <template>
   <div v-if="chat" class="space-y-2 border-t border-line pt-3 text-xs text-muted">
-    <p>Cairn · {{ destination }} · Composer · {{ replyRoute(chat, resumes()) }}</p>
+    <p>Cairn · {{ replyDestination(chat, composer.provider) }} · Composer · {{ replyRoute(chat, composer.resumes, composer.steers) }}</p>
     <UiButton v-if="fork && source?.() !== undefined && payload" size="small" @click="proposeFork">
       Draft in a fork
     </UiButton>

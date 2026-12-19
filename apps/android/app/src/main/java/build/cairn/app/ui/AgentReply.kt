@@ -274,7 +274,7 @@ private fun ReplyBlock(
                     if (report != null)
                         history.selection =
                             "À propos de ${report.string("id")} · ${report.string("revision")}\n" +
-                                selection.take(4000)
+                                selection.replyPrefix(4000)
                 },
                 summary = { rendered?.output?.string("draft").orEmpty() },
                 section = { sections },
@@ -426,7 +426,7 @@ private fun ReplyBlock(
                     if (show)
                         SelectionContainer {
                             Text(
-                                source.take(16384) +
+                                source.replyPrefix(16384) +
                                     if (source.length > 16384) "\n… (extrait)" else "",
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.bodySmall,

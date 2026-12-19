@@ -21,6 +21,15 @@ import kotlinx.serialization.json.*
 internal fun JsonObject.caption() =
     listOf(string("label"), string("unit")).filter(String::isNotEmpty).joinToString(" · ")
 
+// Read through the owner on every event. QuickJS can still be evaluating the previous tap.
+internal fun JsonObject.tableSelection(owner: JsonObject): List<JsonElement> =
+    if (flag("locked")) elements("selection") else owner.elements("selected")
+
+internal fun JsonObject.toggleRow(owner: JsonObject, key: JsonElement): List<JsonElement> {
+    val selected = tableSelection(owner)
+    return if (flag("locked")) selected else if (key in selected) selected - key else selected + key
+}
+
 @Composable
 internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val numbers = replyNumbers()
@@ -31,12 +40,13 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val columns = node.items("columns")
     val controls = (state.edits()[id] ?: node.getValue("value")).jsonObject
     val selectionId = node.string("selectionId").ifEmpty { id }
-    val selection = state.edits()[selectionId] as? JsonObject ?: JsonObject(emptyMap())
-    val selected = node.elements("selection")
+    fun owner() = state.edits()[selectionId] as? JsonObject ?: JsonObject(emptyMap())
+    val selected = node.tableSelection(owner())
     val chosen = rows.filter { it["id"] in selected }
     val selectable = enabled && !node.flag("locked")
     fun select(ids: List<JsonElement>) {
-        state.edit(selectionId, JsonObject(selection + ("selected" to JsonArray(ids))))
+        if (selectable)
+            state.edit(selectionId, JsonObject(owner() + ("selected" to JsonArray(ids))))
     }
     val sort = controls.string("sort")
     fun update(field: String, value: JsonElement) {
@@ -183,7 +193,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                     Checkbox(
                         checked,
                         {
-                            select(if (it) selected + key else selected - key)
+                            select(node.toggleRow(owner(), key))
                         },
                         modifier =
                             Modifier.width(48.dp).semantics {

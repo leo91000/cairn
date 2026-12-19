@@ -119,7 +119,7 @@ function navigate(event: KeyboardEvent) {
       :class="{ 'rounded-xl border border-line bg-inset p-3': node.kind === 'card' }"
     >
       <summary v-if="node.kind === 'details'" class="min-h-11 py-2 font-semibold">
-        {{ node.label }}
+        {{ node.label || 'Details' }}
       </summary>
       <h3 v-else-if="node.label" class="mb-2 font-semibold">
         {{ node.label }}

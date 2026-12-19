@@ -261,8 +261,7 @@ internal fun QuestionDialog(
                                         }
                                         val latest = chat.questions.find { it.id == question.id }
                                         if (latest?.messageId == submission) {
-                                            countReplyEvent("accepted")
-                                            review.receipt("Acceptée · $submission")
+                                            review.report(latest, submission)
                                             close()
                                             return@perform
                                         }
@@ -280,20 +279,20 @@ internal fun QuestionDialog(
                                         }
                                         outcome = "Envoi en cours…"
                                     }
-                                    api.answerChatQuestion(
-                                        AnswerChatQuestionInput(
-                                            chatId = question.chatId,
-                                            questionId = question.id,
-                                            answer =
-                                                QuestionAnswerInput(
-                                                    id = submission,
-                                                    answers =
-                                                        wireJson.decodeFromJsonElement(values),
-                                                ),
+                                    val response =
+                                        api.answerChatQuestion(
+                                            AnswerChatQuestionInput(
+                                                chatId = question.chatId,
+                                                questionId = question.id,
+                                                answer =
+                                                    QuestionAnswerInput(
+                                                        id = submission,
+                                                        answers =
+                                                            wireJson.decodeFromJsonElement(values),
+                                                    ),
+                                            )
                                         )
-                                    )
-                                    if (review != null) countReplyEvent("accepted")
-                                    review?.receipt("Acceptée · $submission")
+                                    review?.report(response, submission)
                                 } catch (e: Exception) {
                                     if (review != null) {
                                         val rejected =

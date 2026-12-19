@@ -118,7 +118,7 @@ internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boole
     OutlinedTextField(
         query,
         {
-            gallery.query = it.take(120)
+            gallery.query = it.replyPrefix(120)
             gallery.page = 0
         },
         Modifier.fillMaxWidth(),

@@ -9,6 +9,7 @@ const deliverables = ref<Deliverable[]>([])
 const revision = ref(0)
 const response = ref('')
 const draft = ref('')
+const canDraft = ref(true)
 
 function card(): TimelineEntry {
   return {
@@ -54,7 +55,7 @@ createApp({
         loading: false,
         trimmed: 0,
         chat: true,
-        canDraftResults: true,
+        canDraftResults: canDraft.value,
         onDraftResults: (text: string) => draft.value = text,
       }),
       h('output', draft.value),
@@ -66,8 +67,13 @@ createApp({
 declare global {
   interface Window {
     replyEventCounts: typeof replyEventCounts
+    setReplyWritable: (value: boolean) => void
     setReply: (text: string, files?: Deliverable[]) => void
   }
+}
+
+window.setReplyWritable = (value) => {
+  canDraft.value = value
 }
 
 window.replyEventCounts = replyEventCounts

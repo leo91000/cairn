@@ -110,6 +110,25 @@ async fn render(args: Value, access: Option<Access<'_>>) -> Result<Value> {
     })?)
 }
 
+fn literal_end(line: &str) -> Option<&'static str> {
+    if line.starts_with("<!--") {
+        return Some("-->");
+    }
+    if line.starts_with("<![CDATA[") {
+        return Some("]]>");
+    }
+    if line.starts_with("<?") {
+        return Some("?>");
+    }
+    let tag = line
+        .strip_prefix('<')?
+        .split([' ', '\t', '\r', '\n', '>'])
+        .next()?;
+    ["</pre>", "</code>", "</script>", "</style>", "</textarea>"]
+        .into_iter()
+        .find(|end| tag.eq_ignore_ascii_case(&end[2..end.len() - 1]))
+}
+
 /// A fork is a Markdown transcript. Keep the original conclusion but do not
 /// instantiate a new form, interpret Markdown in a label, or carry edits over.
 /// Scan lines without starting a script runtime in the store transaction.
@@ -119,6 +138,7 @@ pub(crate) fn fork_snapshot(text: String) -> String {
     }
 
     let mut result = String::new();
+    let mut literal = None;
     let mut marker: Option<(char, usize)> = None;
     let mut body = None;
     let mut offset = 0;
@@ -126,6 +146,19 @@ pub(crate) fn fork_snapshot(text: String) -> String {
         let start = offset;
         offset += line.len();
         let trimmed = line.trim_start_matches(' ');
+        if marker.is_none()
+            && let Some(end) = literal.or_else(|| {
+                if line.len() - trimmed.len() <= 3 {
+                    literal_end(trimmed)
+                } else {
+                    None
+                }
+            })
+        {
+            literal = (!line.to_ascii_lowercase().contains(end)).then_some(end);
+            result.push_str(line);
+            continue;
+        }
         if line.len() - trimmed.len() <= 3
             && let Some(ch @ ('`' | '~')) = trimmed.chars().next()
         {
@@ -198,6 +231,15 @@ mod tests {
         assert!(projected.ends_with("```\nConclusion"));
         assert_eq!(projected.matches("```cairn-ui").count(), 1);
         assert_eq!(fork_snapshot(projected.clone()), projected);
+    }
+
+    #[test]
+    fn raw_examples_stay_inert_in_forks() {
+        let quoted =
+            "<PRE><code>\n```cairn-ui\n{}\n```\n</code></pre>\n<!--\n```cairn-ui\n{}\n```\n-->\n";
+        let result = fork_snapshot(format!("{quoted}```cairn-ui\n{{}}\n```"));
+        assert!(result.starts_with(quoted));
+        assert_eq!(result.matches("```cairn-ui").count(), 2);
     }
 
     #[tokio::test]

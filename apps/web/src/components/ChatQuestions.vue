@@ -124,6 +124,13 @@ function selectionFeedback(field: ChatQuestion['fields'][number]) {
   return `${count} selected`
 }
 
+function reportReceipt(response: ChatQuestion, requestId: string) {
+  const accepted = response.messageId === requestId && (response.status === 'answering' || response.status === 'answered')
+  countReplyEvent(accepted ? 'accepted' : 'pending')
+  emit('receipt', `${accepted ? 'Accepted' : 'Delivery unconfirmed'} · ${requestId}`)
+  return accepted
+}
+
 async function send() {
   const current = question.value
   if (props.readOnly || !current || !fields.value || !ready.value || busy.value)
@@ -150,8 +157,7 @@ async function send() {
       }
 
       if (latest?.messageId === requestId) {
-        countReplyEvent('accepted')
-        emit('receipt', `Accepted · ${requestId}`)
+        reportReceipt(latest, requestId)
         open.value = false
         return
       }
@@ -164,10 +170,12 @@ async function send() {
       }
     }
 
-    await answerChatQuestion(api, { chatId: current.chatId, questionId: current.id, answer: { id: submission.id, answers: values } })
-    if (props.review)
-      countReplyEvent('accepted')
-    emit('receipt', `Accepted · ${requestId}`)
+    const response = await answerChatQuestion(api, { chatId: current.chatId, questionId: current.id, answer: { id: submission.id, answers: values } })
+    if (props.review && !reportReceipt(response, requestId)) {
+      open.value = false
+      return
+    }
+
     navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
     delete answers.value[current.id]
     delete custom.value[current.id]
