@@ -111,6 +111,8 @@ async function main() {
     },
     connected: Object.keys(auth),
   }
+  const delayedGo = auth['opencode-go']?.options?.apiKey === 'fixture-delayed-provider'
+  const readyAt = Date.now() + (delayedGo ? 500 : 0)
 
   function idle(session) {
     const terminal = session.messages.at(-1)
@@ -318,15 +320,34 @@ async function main() {
       return
     }
 
+    if (url.pathname === '/api/plugin') {
+      const ready = Date.now() >= readyAt
+      json(200, {
+        data: ready
+          ? [{
+              id: 'opencode.config.policy',
+              source: { type: 'builtin' },
+              features: { server: true },
+              state: { status: 'active' },
+            }]
+          : [],
+      })
+      return
+    }
+
     if (url.pathname === '/api/integration') {
-      json(200, { data: providers.all.map(({ id, name }) => ({ id, name })) })
+      const ready = Date.now() >= readyAt
+      const listed = ready ? providers.all : providers.all.filter(p => p.id !== 'opencode-go')
+      json(200, { data: listed.map(({ id, name }) => ({ id, name })) })
       return
     }
 
     if (url.pathname === '/api/model') {
       if (auth.openai?.options?.apiKey === 'fixture-no-enabled-models')
         providers.all.find(p => p.id === 'openai').models = {}
-      json(200, { data: providers.all.flatMap(p => Object.values(p.models).map(model => ({ ...model, providerID: p.id }))) })
+      const ready = Date.now() >= readyAt
+      const listed = ready ? providers.all : providers.all.filter(p => p.id !== 'opencode-go')
+      json(200, { data: listed.flatMap(p => Object.values(p.models).map(model => ({ ...model, providerID: p.id }))) })
       return
     }
 
@@ -409,7 +430,7 @@ async function main() {
       questions.delete(question[2])
       await writeFile(path.join(root, 'form-rejected'), question[2])
       json(204)
-      await finishAnswer(pending, 'Native question tools are disabled. Use cairn_workspace.ask_questions to ask the user.')
+      await finishAnswer(pending, url.searchParams.get('message') || 'Form cancelled without guidance.')
       return
     }
 

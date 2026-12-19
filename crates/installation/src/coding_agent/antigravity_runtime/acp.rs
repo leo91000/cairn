@@ -1081,6 +1081,106 @@ fn take_worker_warning(errors: &mut WorkerErrors, warning: &str) -> Option<Nativ
     None
 }
 
+fn classify_iso_bmff(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() < 16 || bytes.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 16 || box_size > bytes.len() || !(box_size - 16).is_multiple_of(4) {
+        return None;
+    }
+    let major = &bytes[8..12];
+    let compatible = &bytes[16..box_size];
+    let is_image_brand = |brand: &[u8]| {
+        matches!(
+            brand,
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"hevm"
+                | b"hevs"
+                | b"mif1"
+                | b"msf1"
+                | b"avif"
+                | b"avis"
+        )
+    };
+    if is_image_brand(major) || compatible.chunks_exact(4).any(is_image_brand) {
+        return None;
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_brand = |brands: &[&[u8; 4]]| {
+        compatible
+            .chunks_exact(4)
+            .any(|brand| brands.iter().any(|candidate| brand == candidate.as_slice()))
+    };
+    if major == b"M4A " {
+        return Some(("audio", "audio/mp4"));
+    }
+    if matches!(major, b"mp41" | b"mp42" | b"M4V ") {
+        if major != b"M4V " && (extension == "m4a" || has_brand(&[b"M4A "])) {
+            return Some(("audio", "audio/mp4"));
+        }
+        return Some(("video", "video/mp4"));
+    }
+    if matches!(major, b"isom" | b"iso2" | b"avc1") {
+        if has_brand(&[b"M4A "]) || (extension == "m4a" && has_brand(&[b"mp41", b"mp42"])) {
+            return Some(("audio", "audio/mp4"));
+        }
+        if major == b"avc1" || has_brand(&[b"mp41", b"mp42", b"M4V ", b"avc1"]) {
+            return Some(("video", "video/mp4"));
+        }
+    }
+    None
+}
+
+fn classify_inline_media(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some(("pdf", "application/pdf"));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        return Some(("audio", "audio/wav"));
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some(("audio", "audio/ogg"));
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some(("audio", "audio/flac"));
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 4
+            && bytes[0] == 0xff
+            && bytes[1] & 0xe0 == 0xe0
+            && (bytes[1] >> 3) & 0x03 != 1
+            && (bytes[1] >> 1) & 0x03 == 1
+            && (bytes[2] >> 4) != 0x0f
+            && (bytes[2] >> 2) & 0x03 != 0x03)
+    {
+        return Some(("audio", "audio/mpeg"));
+    }
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        let header = &bytes[..bytes.len().min(64)];
+        if header
+            .windows(7)
+            .any(|window| window == b"\x42\x82\x84webm")
+        {
+            return Some(("video", "video/webm"));
+        }
+        return None;
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return classify_iso_bmff(name, bytes);
+    }
+    None
+}
+
 /// Keep the local path for every upload. Only verified staged bytes may
 /// also travel inline, sharing one budget across all media in this prompt.
 async fn attachment_block(
@@ -1116,8 +1216,12 @@ async fn attachment_block(
         return None;
     }
     // Cairn uploads non-images as application/octet-stream. Detect the
-    // format from the verified bytes, without trusting a filename alone.
-    let (kind, mime) = crate::artifacts::file::classify(text(attachment, "name"), &bytes);
+    // format conservatively from verified bytes without trusting a filename alone.
+    let (kind, mime) = if image {
+        crate::artifacts::file::classify(text(attachment, "name"), &bytes)
+    } else {
+        classify_inline_media(text(attachment, "name"), &bytes)?
+    };
     let block = match kind {
         "image" if image && attachment["mediaType"] == mime => json!({
             "type": "image",
@@ -1464,6 +1568,88 @@ mod tests {
         std::fs::write(&target, bytes).unwrap();
         std::os::unix::fs::symlink(target, path).unwrap();
         assert!(read(size, &caps).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn heic_and_unrelated_iso_or_ebml_containers_remain_reference_only() {
+        let root = tempfile::tempdir().unwrap();
+        let caps = json!({ "embeddedContext": true, "audio": true, "image": true });
+        let ftyp = |major: &[u8; 4], compatible: &[&[u8; 4]]| {
+            let size = (16 + compatible.len() * 4) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(b"ftyp");
+            out.extend_from_slice(major);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            for brand in compatible {
+                out.extend_from_slice(*brand);
+            }
+            out
+        };
+        let stage = |name: &str, bytes: &[u8]| {
+            let id = crate::config::id();
+            let dir = root.path().join("attachments").join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), bytes).unwrap();
+            json!({
+                "id": id,
+                "name": name,
+                "mediaType": "application/octet-stream",
+                "kind": "file",
+                "digest": hex::encode(Sha256::digest(bytes)),
+            })
+        };
+
+        let rejected = [
+            ("photo.heic", ftyp(b"heic", &[b"mif1", b"heic"])),
+            ("photo.m4a", ftyp(b"heic", &[b"mif1", b"heic"])),
+            ("image.heif", ftyp(b"mif1", &[b"mif1", b"heic", b"isom"])),
+            ("clip.mov", ftyp(b"qt  ", &[b"qt  "])),
+            ("raw.cr3", ftyp(b"crx ", &[b"crx ", b"isom"])),
+            ("generic.bin", ftyp(b"isom", &[b"isom", b"iso2"])),
+            (
+                "movie.mkv",
+                b"\x1a\x45\xdf\xa3\x9f\x42\x82\x88matroska".to_vec(),
+            ),
+        ];
+        for (name, bytes) in rejected {
+            let upload = stage(name, &bytes);
+            assert!(
+                attachment_block(&upload, root.path(), bytes.len(), &caps)
+                    .await
+                    .is_none(),
+                "{name} must stay reference-only"
+            );
+            let references = attachments::input("Check attachment", &json!([upload]), root.path());
+            assert!(
+                references.to_string().contains(name),
+                "{name} must keep its local path reference"
+            );
+        }
+
+        let mp4 = stage(
+            "clip.mp4",
+            &ftyp(b"isom", &[b"isom", b"iso2", b"avc1", b"mp41"]),
+        );
+        let (mp4_block, _) = attachment_block(&mp4, root.path(), 64, &caps)
+            .await
+            .unwrap();
+        assert_eq!(mp4_block["type"], "resource");
+        assert_eq!(mp4_block["resource"]["mimeType"], "video/mp4");
+
+        let m4a = stage("voice.m4a", &ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]));
+        let (m4a_block, _) = attachment_block(&m4a, root.path(), 64, &caps)
+            .await
+            .unwrap();
+        assert_eq!(m4a_block["type"], "audio");
+        assert_eq!(m4a_block["mimeType"], "audio/mp4");
+
+        let webm = stage("clip.webm", b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm");
+        let (webm_block, _) = attachment_block(&webm, root.path(), 64, &caps)
+            .await
+            .unwrap();
+        assert_eq!(webm_block["type"], "resource");
+        assert_eq!(webm_block["resource"]["mimeType"], "video/webm");
     }
 
     #[test]

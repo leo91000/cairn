@@ -4497,6 +4497,28 @@ async fn native_acp_sends_verified_media_alongside_local_paths() {
         }));
         expected.push(json!({ "mimeType": mime, "data": STANDARD.encode(bytes) }));
     }
+    for (name, bytes) in [
+        (
+            "photo.heic",
+            b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".as_slice(),
+        ),
+        (
+            "clip.mov",
+            b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ".as_slice(),
+        ),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = root.path().join("inbox/attachments").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+        uploads.push(json!({
+            "id": id,
+            "kind": "file",
+            "mediaType": "application/octet-stream",
+            "name": name,
+            "digest": hex::encode(Sha256::digest(bytes)),
+        }));
+    }
     input["execution"]["attachments"] = uploads.into();
     let (result, _) = run(&s, input).await;
     server.abort();
@@ -4516,6 +4538,8 @@ async fn native_acp_sends_verified_media_alongside_local_paths() {
     }
     assert!(contents.to_string().contains("Local path:"));
     assert!(contents.to_string().contains("review.pdf"));
+    assert!(contents.to_string().contains("photo.heic"));
+    assert!(contents.to_string().contains("clip.mov"));
 }
 
 #[tokio::test]

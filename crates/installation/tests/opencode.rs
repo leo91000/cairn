@@ -695,6 +695,44 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
                 "content": [{ "type": "text", "text": "No idle yet." }],
             }));
         }
+        "unconfirmed-text" => {
+            messages.pop();
+        }
+        "unconfirmed-tool" => {
+            messages.pop();
+            messages[1]["content"] = json!([{
+                "type": "tool",
+                "id": "call_step",
+                "name": "shell",
+                "state": { "status": "completed", "output": "ok" },
+            }]);
+        }
+        "tool-stop-refused" => {
+            messages.pop();
+            messages[1]["content"] = json!([
+                { "type": "text", "text": "Partial." },
+                {
+                    "type": "tool",
+                    "id": "call_step",
+                    "name": "shell",
+                    "state": { "status": "completed", "output": "ok" },
+                }
+            ]);
+            let error = json!({ "type": "provider.quota" });
+            messages.push(json!({
+                "id": "msg_refused",
+                "type": "assistant",
+                "finish": "error",
+                "error": error,
+                "time": { "created": 3, "completed": 4 },
+                "content": [],
+            }));
+            messages.push(json!({
+                "type": "idle",
+                "outcome": "failed",
+                "error": error,
+            }));
+        }
         "truncated" | "continuing" | "interrupted" | "refused" => {
             messages.pop();
             messages[1]["finish"] = "length".into();
@@ -744,6 +782,8 @@ async fn restarted_server_never_waits_for_or_replays_unconfirmed_background_work
         ("orphan", "background work"),
         ("exhausted", "output limit"),
         ("unconfirmed", "without confirming completion"),
+        ("unconfirmed-text", "without confirming completion"),
+        ("unconfirmed-tool", "without confirming completion"),
     ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
@@ -769,6 +809,7 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
         "continuing",
         "interrupted",
         "refused",
+        "tool-stop-refused",
     ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
@@ -808,6 +849,39 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
                 .unwrap();
             assert_eq!(projected, expected);
         }
+    }
+}
+
+#[tokio::test]
+async fn imported_v1_receipt_recovers_completed_text_and_continues_tool_stop() {
+    for (phase, expected_answer, expected_continuations) in [
+        ("unconfirmed-text", "Partial.", 0),
+        ("unconfirmed-tool", "Continued.", 1),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let input = interrupted_turn(&root, &s, phase).await;
+        let receipt_path = root.path().join("result.opencode-receipt.json");
+        let mut receipt: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        receipt.as_object_mut().unwrap().remove("sessionId");
+        std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+
+        run(&s, input).await.0.unwrap();
+        let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
+        assert_eq!(answer, expected_answer, "{phase}");
+        let path = Provider::Opencode
+            .driver()
+            .home(&s, "protocol-test")
+            .join("data/opencode/fixture-sessions.json");
+        let history = std::fs::read_to_string(path).unwrap();
+        assert_eq!(history.matches("Run this once").count(), 1, "{phase}");
+        assert_eq!(
+            history.matches("Continued.").count(),
+            expected_continuations,
+            "{phase}"
+        );
     }
 }
 
@@ -1003,6 +1077,53 @@ async fn a_provider_without_enabled_models_keeps_other_auto_routes_available() {
         .await
         .unwrap();
     assert!(selected.is_some());
+}
+
+#[tokio::test]
+async fn delayed_preferred_provider_waits_for_plugin_activation_before_admitting_credits() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let go = s
+        .accounts
+        .connect_api_key(
+            &s,
+            Provider::Opencode,
+            "Go",
+            "opencode-go",
+            "fixture-delayed-provider",
+            None,
+        )
+        .await
+        .unwrap();
+    let _zen = connect(&s).await;
+
+    let models = s.opencode.models(&s).await.unwrap();
+    let entry = models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["model"] == "auto/ling-3-1-flash-free")
+        .unwrap();
+    let providers = entry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| text(route, "provider"))
+        .collect::<Vec<_>>();
+    assert_eq!(providers, vec!["opencode-go", "opencode"]);
+
+    let lease = s
+        .accounts
+        .acquire(
+            &s,
+            "delayed-provider-order",
+            Provider::Opencode,
+            "auto/ling-3-1-flash-free",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.account_id, go.id);
 }
 
 #[tokio::test]

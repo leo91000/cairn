@@ -475,33 +475,35 @@ impl Server {
             .map_err(|_| Error::bad_gateway("OpenCode returned an invalid session response."))
     }
 
-    // Catalog endpoints return snapshots, including during plugin startup.
-    async fn catalog(&self, path: &str, connected: &[String]) -> Result<Value> {
+    // Built-in provider and model plugins activate asynchronously after the
+    // listener opens. /api/plugin stays empty until the activation batch has
+    // committed integrations, providers and models.
+    async fn wait_for_plugins(&self) -> Result<()> {
         let start = Instant::now();
         loop {
-            let response = self.get(path).await?;
+            let response = self.get("/api/plugin").await?;
             let rows = response["data"]
                 .as_array()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode catalog."))?;
-            let offered = |provider: &String| {
-                rows.iter()
-                    .any(|row| row["enabled"] != false && row["providerID"] == provider.as_str())
-            };
-            // Switch options have a three-second end-to-end budget. Allow
-            // late plugins a few snapshots, but don't spend the whole budget
-            // waiting for an account which legitimately offers no models.
-            let elapsed = start.elapsed();
-            if !rows.is_empty()
-                && (connected.iter().all(offered)
-                    || (elapsed >= Duration::from_millis(300) && connected.iter().any(offered)))
-            {
-                return Ok(response);
+            if !rows.is_empty() {
+                return Ok(());
             }
-            if elapsed >= Duration::from_secs(5) {
+            if start.elapsed() >= Duration::from_secs(5) {
                 return Err(Error::bad_gateway("OpenCode catalog unavailable."));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    async fn catalog_list(&self, path: &str, require_non_empty: bool) -> Result<Value> {
+        let response = self.get(path).await?;
+        let rows = response["data"]
+            .as_array()
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode catalog."))?;
+        if require_non_empty && rows.is_empty() {
+            return Err(Error::bad_gateway("OpenCode catalog unavailable."));
+        }
+        Ok(response)
     }
 
     pub(super) async fn post(&self, path: &str, body: &Value) -> Result<()> {
@@ -742,7 +744,8 @@ impl Catalog {
             "plugin": [],
         });
         let server = Server::start(&s.config, &home, &home, &native, None, false).await?;
-        let response = server.catalog("/api/integration", &[]).await?;
+        server.wait_for_plugins().await?;
+        let response = server.catalog_list("/api/integration", true).await?;
         let rows = response["data"]
             .as_array()
             .into_iter()
@@ -841,8 +844,9 @@ impl Catalog {
             false,
         )
         .await?;
-        let providers = server.catalog("/api/integration", &[]).await?;
-        let models = server.catalog("/api/model", &connected).await?;
+        server.wait_for_plugins().await?;
+        let providers = server.catalog_list("/api/integration", true).await?;
+        let models = server.catalog_list("/api/model", false).await?;
         let default = server.get("/api/model/default").await?;
         let raw = inventory(&providers, &models, &default["data"]);
         let value = json!({

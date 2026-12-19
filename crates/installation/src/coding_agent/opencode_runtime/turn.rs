@@ -198,10 +198,17 @@ impl Receipt {
     }
 }
 
+fn has_tool_call(row: &Value) -> bool {
+    row["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool"))
+}
+
 // The transcript is newest first. An interruption or a provider refusal
 // can terminate a step without finishing the answer. Keep walking back
 // through those steps until the last completed answer or the user boundary.
-fn needs_continuation(messages: &[Value]) -> bool {
+fn needs_continuation(messages: &[Value], legacy_v1: bool) -> bool {
+    let mut seen_failed_or_interrupted = false;
     for row in messages {
         if row["error"]["type"] == "output-limit" {
             return false;
@@ -209,7 +216,20 @@ fn needs_continuation(messages: &[Value]) -> bool {
         match text(row, "type") {
             "user" => return false,
             "idle" if row["outcome"] == "succeeded" => return false,
-            "assistant" if row["finish"] == "stop" => return false,
+            "idle" => seen_failed_or_interrupted = true,
+            "assistant" if row["finish"] == "stop" => {
+                if !has_tool_call(row) {
+                    return false;
+                }
+                if seen_failed_or_interrupted {
+                    return true;
+                }
+                // Native v2 needs a durable idle marker to confirm whether a
+                // tool-bearing stop step ended the turn or crashed before the
+                // next step; let settle(true) fail closed. Imported v1 has no
+                // idle marker and never completed a turn on a tool-bearing step.
+                return legacy_v1;
+            }
             "assistant" if row["finish"] == "length" => return true,
             "synthetic" => return true,
             _ => {}
@@ -483,6 +503,7 @@ struct Turn<'a> {
     interrupt_requested: bool,
     parked: HashSet<String>,
     last_success: Option<String>,
+    legacy_v1_recovery: bool,
     started: bool,
     settling: bool,
 }
@@ -742,7 +763,7 @@ impl Turn<'_> {
             if self.receipt.submissions.is_empty() {
                 return Ok(Recovery::Submit);
             }
-            if notice.is_none() && !needs_continuation(&messages) {
+            if notice.is_none() && !needs_continuation(&messages, self.legacy_v1_recovery) {
                 if self.settle(true).await? {
                     return Ok(Recovery::Complete);
                 }
@@ -1005,10 +1026,16 @@ impl Turn<'_> {
                 if !valid_id(id, "frm_") {
                     return Err(Error::bad_gateway("OpenCode returned an invalid form."));
                 }
+                let guidance = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair(
+                        "message",
+                        "Native question tools are disabled. Use cairn_workspace.ask_questions to ask the user.",
+                    )
+                    .finish();
                 self.server
                     .response(
                         reqwest::Method::DELETE,
-                        &format!("/api/session/{owner}/form/{id}"),
+                        &format!("/api/session/{owner}/form/{id}?{guidance}"),
                         None,
                     )
                     .await?;
@@ -1351,8 +1378,11 @@ impl Turn<'_> {
                 }
                 return Ok(false);
             }
-            if latest_work.len() < turn.len() && (terminal.is_none() || latest.is_none()) {
-                if recovering && latest.is_some_and(|row| row["finish"] == "stop") {
+            let succeeded = terminal.is_some_and(|idle| idle["outcome"] == "succeeded");
+            let unconfirmed_stop =
+                |row: &Value| row["finish"] == "stop" && !row["time"]["completed"].is_null();
+            if latest_work.len() < turn.len() && (!succeeded || latest.is_none()) {
+                if recovering && terminal.is_none() && latest.is_some_and(unconfirmed_stop) {
                     return Err(Error::conflict(
                         "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
                     ));
@@ -1360,6 +1390,14 @@ impl Turn<'_> {
                 return Ok(false);
             }
             let Some(latest) = latest else { continue };
+            if !self.legacy_v1_recovery && !succeeded {
+                if recovering && terminal.is_none() && unconfirmed_stop(latest) {
+                    return Err(Error::conflict(
+                        "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
+                    ));
+                }
+                return Ok(false);
+            }
             if latest["time"]["completed"].is_null() {
                 return Ok(false);
             }
@@ -1372,6 +1410,9 @@ impl Turn<'_> {
                 return Err(Error::bad_gateway(
                     "OpenCode stopped before completing the response. Check the model output limit and provider policy.",
                 ));
+            }
+            if self.legacy_v1_recovery && has_tool_call(latest) {
+                return Ok(false);
             }
             response = Some((index, turn));
             break;
@@ -1607,6 +1648,9 @@ async fn execute(
     // before the manager can retry with the newly announced session ID.
     let bind_handoff =
         resume.is_none() && saved.is_some() && plan["execution"]["context"].is_string();
+    let legacy_v1_recovery = saved
+        .as_ref()
+        .is_some_and(|r| r.session_id.is_none() && !r.submissions.is_empty());
     let mut receipt = saved.unwrap_or_else(|| Receipt {
         message_id: initial.into(),
         ..Receipt::default()
@@ -1645,6 +1689,7 @@ async fn execute(
         interrupt_requested: false,
         parked: HashSet::new(),
         last_success: None,
+        legacy_v1_recovery,
         started: false,
         settling: false,
     };
