@@ -5,6 +5,13 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuSession
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
+import androidx.compose.foundation.text.contextmenu.modifier.filterTextContextMenuComponents
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -16,6 +23,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.*
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
@@ -27,26 +37,79 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import io.noties.markwon.core.spans.LinkSpan
 
+private val plainNumber = Regex("""^[-+]?\d+(?:[.,]\d+)*%?$""")
+
+// Signed numbers and a lone dash placeholder cannot call a function; keep them numeric.
+private fun spreadsheetSafe(value: CharSequence): String {
+    val field = value.toString()
+    val trimmed = field.trim()
+    val formula =
+        trimmed != "-" &&
+            !plainNumber.matches(trimmed) &&
+            trimmed.firstOrNull() in listOf('=', '+', '-', '@', '＝', '＋', '－', '＠')
+    return if (formula) "'$field" else field
+}
+
+// Quote every field, including embedded lines, and neutralise spreadsheet formulas.
 internal fun tableCsv(rows: List<List<CharSequence>>) =
     rows.joinToString("\r\n") { row ->
-        row.joinToString(",") { value ->
-            val field = value.toString()
-            val prefix =
-                if (
-                    field.trimStart().firstOrNull() in
-                        listOf('=', '+', '-', '@', '＝', '＋', '－', '＠')
-                )
-                    "'"
-                else ""
-            "\"" + prefix + field.replace("\"", "\"\"") + "\""
+        row.joinToString(",") { "\"" + spreadsheetSafe(it).replace("\"", "\"\"") + "\"" }
+    }
+
+// Spreadsheets split pasted HTML into cells; plain-text editors receive the CSV.
+internal fun tableHtml(rows: List<List<CharSequence>>) =
+    rows.withIndex().joinToString("", "<table>", "</table>") { (index, row) ->
+        val tag = if (index == 0) "th" else "td"
+        row.joinToString("", "<tr>", "</tr>") {
+            "<$tag>" + android.text.TextUtils.htmlEncode(spreadsheetSafe(it)) + "</$tag>"
         }
     }
+
+// On a narrow pane, scale the columns so a boundary meets the right edge: the first
+// view never ends on a sliver. Boundaries are rounded once, so pixel errors never add up.
+internal fun tableWidths(weights: List<Int>, viewport: Float, minColumn: Float): List<Float> {
+    val count = weights.size
+    val slots = (viewport / minColumn).toInt().coerceAtLeast(1)
+    val total = weights.sum().toFloat()
+    val columns =
+        if (count <= slots) {
+            val minimum = viewport / slots
+            val spare = viewport - minimum * count
+            weights.map { minimum + spare * it / total }
+        } else {
+            val natural = viewport / slots * count
+            val narrowest = weights.min() / total
+            var best = natural
+            var distance = Float.MAX_VALUE
+            var edge = 0f
+            for (weight in weights.dropLast(1)) {
+                edge += weight / total
+                val scaled = viewport / edge
+                val change = kotlin.math.abs(kotlin.math.ln(scaled / natural))
+                if (narrowest * scaled >= minColumn * 6 / 7 && change < distance) {
+                    best = scaled
+                    distance = change
+                }
+            }
+            weights.map { best * it / total }
+        }
+
+    var edge = 0f
+    var previous = 0f
+    return columns.map {
+        edge += it
+        val bound = kotlin.math.round(edge)
+        (bound - previous).also { previous = bound }
+    }
+}
 
 @Composable
 internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink: (String) -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableIntStateOf(-1) }
     val csv = remember(rows) { tableCsv(rows) }
+    val html = remember(rows) { tableHtml(rows) }
+    val askAbout = LocalSideQuestionAsk.current
 
     @Composable
     fun Panel(full: Boolean) {
@@ -56,7 +119,7 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.End,
             ) {
-                CopyButton("Copier CSV", csv)
+                CopyButton("Copier CSV", csv, html = html)
                 ActionIcon(
                     if (full) "Fermer le tableau" else "Agrandir le tableau",
                     if (full) CairnIcons.Close else CairnIcons.Expand,
@@ -67,7 +130,6 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 val viewport = maxWidth
-                val count = rows.first().size
                 // Freeze the first sample until the header or viewport changes.
                 val widths =
                     remember(rows.first().map { it.toString() }, maxWidth, density) {
@@ -79,14 +141,8 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                                     ) + 2)
                                     .coerceIn(9, 24)
                             }
-                        val minColumn = with(density) { 84.sp.toDp() }
-                        val minimum = maxWidth / (maxWidth / minColumn).toInt().coerceAtLeast(1)
-                        val spare = (maxWidth - minimum * count).coerceAtLeast(0.dp)
-                        val sum = weights.sum()
-                        weights.map {
-                            minimum +
-                                spare * (it.toFloat() / sum) +
-                                if (spare.value == 0f) ((it - 9) * 5).dp else 0.dp
+                        with(density) {
+                            tableWidths(weights, maxWidth.toPx(), 84.sp.toPx()).map { it.toDp() }
                         }
                     }
                 val previousCount = remember { intArrayOf(rows.size) }
@@ -98,97 +154,105 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                 var shift by remember { mutableFloatStateOf(0f) }
                 var headerHeight by remember { mutableIntStateOf(0) }
                 val view = if (full) Modifier.verticalScroll(rememberScrollState()) else Modifier
-                Column(
-                    Modifier.fillMaxWidth()
-                        .drawWithContent {
-                            drawContent()
-                            val fade = 16.dp.toPx()
-                            val x = widths.first().toPx()
-                            if (scroll.canScrollForward)
-                                drawRect(
-                                    Brush.horizontalGradient(
-                                        listOf(base.copy(alpha = 0f), base),
-                                        size.width - fade,
-                                        size.width,
-                                    ),
-                                    Offset(size.width - fade, 0f),
-                                    Size(fade, size.height),
-                                )
-                            if (scroll.canScrollBackward)
-                                drawRect(
-                                    Brush.horizontalGradient(
-                                        listOf(base, base.copy(alpha = 0f)),
-                                        x,
-                                        x + fade,
-                                    ),
-                                    Offset(x, 0f),
-                                    Size(fade, size.height),
-                                )
-                        }
-                        .horizontalScroll(scroll)
-                        .testTag("markdown-table")
-                        .then(view)
-                        .onGloballyPositioned {
-                            val clipped = it.boundsInWindow().top - it.positionInWindow().y
-                            shift =
-                                clipped.coerceIn(
-                                    0f,
-                                    (it.size.height - headerHeight).coerceAtLeast(0).toFloat(),
-                                )
-                        }
-                ) {
-                    rows.forEachIndexed { index, row ->
-                        val header = index == 0
-                        val background =
-                            if (index == selected) MaterialTheme.colorScheme.secondaryContainer
-                            else base
-                        val rowModifier =
-                            if (header)
-                                Modifier.zIndex(2f)
-                                    .onSizeChanged { headerHeight = it.height }
-                                    .graphicsLayer { translationY = shift }
-                            else
-                                Modifier.clickable {
-                                    selected = if (selected == index) -1 else index
-                                }
-                        Column(
-                            rowModifier
-                                .width(widths.reduce { a, b -> a + b })
-                                .background(background)
-                        ) {
-                            Row(Modifier.height(IntrinsicSize.Min)) {
-                                widths.forEachIndexed { i, width ->
-                                    val cell = row.getOrNull(i)
-                                    val pin = i == 0 && width < viewport * 0.6f
-                                    Box(
-                                        Modifier.width(width)
-                                            .fillMaxHeight()
-                                            .then(
-                                                if (pin)
-                                                    Modifier.zIndex(1f).graphicsLayer {
-                                                        translationX = scroll.value.toFloat()
-                                                    }
-                                                else Modifier
-                                            )
-                                            .background(background)
-                                            .padding(horizontal = 7.dp, vertical = 10.dp)
-                                    ) {
-                                        if (cell != null)
-                                            GridText(
-                                                cell,
-                                                streaming,
-                                                index >= previousCount[0],
-                                                header || i == 0,
-                                                openLink,
-                                            )
+                TableSelection(askAbout) {
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .drawWithContent {
+                                drawContent()
+                                val fade = 16.dp.toPx()
+                                val x = widths.first().toPx()
+                                if (scroll.canScrollForward)
+                                    drawRect(
+                                        Brush.horizontalGradient(
+                                            listOf(base.copy(alpha = 0f), base),
+                                            size.width - fade,
+                                            size.width,
+                                        ),
+                                        Offset(size.width - fade, 0f),
+                                        Size(fade, size.height),
+                                    )
+                                if (scroll.canScrollBackward)
+                                    drawRect(
+                                        Brush.horizontalGradient(
+                                            listOf(base, base.copy(alpha = 0f)),
+                                            x,
+                                            x + fade,
+                                        ),
+                                        Offset(x, 0f),
+                                        Size(fade, size.height),
+                                    )
+                            }
+                            .horizontalScroll(scroll)
+                            .testTag("markdown-table")
+                            .then(view)
+                            .onGloballyPositioned {
+                                val clipped = it.boundsInWindow().top - it.positionInWindow().y
+                                shift =
+                                    clipped.coerceIn(
+                                        0f,
+                                        (it.size.height - headerHeight).coerceAtLeast(0).toFloat(),
+                                    )
+                            }
+                    ) {
+                        rows.forEachIndexed { index, row ->
+                            val header = index == 0
+                            val background =
+                                if (index == selected) MaterialTheme.colorScheme.secondaryContainer
+                                else base
+                            val rowModifier =
+                                if (header)
+                                    Modifier.zIndex(2f)
+                                        .onSizeChanged { headerHeight = it.height }
+                                        .graphicsLayer { translationY = shift }
+                                else
+                                    Modifier.clickable {
+                                        selected = if (selected == index) -1 else index
+                                    }
+                            Column(
+                                rowModifier
+                                    .width(widths.reduce { a, b -> a + b })
+                                    .background(background)
+                            ) {
+                                Row(Modifier.height(IntrinsicSize.Min)) {
+                                    widths.forEachIndexed { i, width ->
+                                        val cell = row.getOrNull(i)
+                                        val pin = i == 0 && width < viewport * 0.6f
+                                        Box(
+                                            Modifier.width(width)
+                                                .then(
+                                                    if (header) Modifier.testTag("table-heading")
+                                                    else Modifier
+                                                )
+                                                .fillMaxHeight()
+                                                .then(
+                                                    if (pin)
+                                                        Modifier.zIndex(1f).graphicsLayer {
+                                                            translationX = scroll.value.toFloat()
+                                                        }
+                                                    else Modifier
+                                                )
+                                                .background(background)
+                                                .padding(horizontal = 7.dp, vertical = 10.dp)
+                                        ) {
+                                            if (cell != null)
+                                                GridText(
+                                                    cell,
+                                                    streaming,
+                                                    index >= previousCount[0],
+                                                    header || i == 0,
+                                                    openLink,
+                                                )
+                                        }
                                     }
                                 }
+                                if (index < rows.lastIndex)
+                                    HorizontalDivider(
+                                        color =
+                                            MaterialTheme.colorScheme.outlineVariant.copy(
+                                                alpha = 0.55f
+                                            )
+                                    )
                             }
-                            if (index < rows.lastIndex)
-                                HorizontalDivider(
-                                    color =
-                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                                )
                         }
                     }
                 }
@@ -253,10 +317,65 @@ private fun GridText(
                     prefix.length,
                     raw.length,
                 )
+                // A link fades from its own colour.
+                for (link in cell.getSpans(0, cell.length, LinkSpan::class.java)) {
+                    val start = maxOf(prefix.length, cell.getSpanStart(link))
+                    val end = cell.getSpanEnd(link)
+                    if (start < end)
+                        addStyle(SpanStyle(color = accent.copy(alpha = opacity.value)), start, end)
+                }
             }
         else shown,
         color = ink,
         style = MaterialTheme.typography.bodyLarge,
         fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
     )
+}
+
+// Copy routes through the clipboard; asking captures that copy instead of replacing
+// the reader's clipboard, so table cells offer the same actions as reply text.
+private class CapturingClipboard(private val system: Clipboard) : Clipboard {
+    var capture: ((String) -> Unit)? = null
+
+    override suspend fun getClipEntry() = system.getClipEntry()
+
+    override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+        val target = capture ?: return system.setClipEntry(clipEntry)
+        capture = null
+        val quote = clipEntry?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
+        quote?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(target)
+    }
+
+    override val nativeClipboard
+        get() = system.nativeClipboard
+}
+
+private object AskAboutSelection
+
+@Composable
+private fun TableSelection(askAbout: ((String) -> Unit)?, content: @Composable () -> Unit) {
+    val system = LocalClipboard.current
+    val clipboard = remember(system) { CapturingClipboard(system) }
+    // Filters run after every component is collected, so the item reads the copy at click time.
+    val copy = remember { arrayOfNulls<TextContextMenuSession.() -> Unit>(1) }
+    val menu =
+        if (askAbout == null) Modifier
+        else
+            Modifier.filterTextContextMenuComponents {
+                    if (it is TextContextMenuItem && it.key == TextContextMenuKeys.CopyKey)
+                        copy[0] = it.onClick
+                    true
+                }
+                .appendTextContextMenuComponents {
+                    item(AskAboutSelection, "Demander à côté") {
+                        copy[0]?.let { selectionCopy ->
+                            clipboard.capture = askAbout
+                            selectionCopy()
+                        }
+                        close()
+                    }
+                }
+    CompositionLocalProvider(LocalClipboard provides clipboard) {
+        SelectionContainer(menu) { content() }
+    }
 }

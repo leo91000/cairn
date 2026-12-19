@@ -26,6 +26,54 @@ class MarkdownBlocksTest {
             .build()
 
     @Test
+    fun `a streamed table appears with its header, delimiter and first row`() {
+        val table = "Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n"
+        for (end in 7 until table.length) assertEquals("Intro\n\n", streamingText(table.take(end)))
+        assertEquals(table, streamingText(table))
+        assertEquals("$table| B | 2", streamingText("$table| B | 2"))
+        for (text in listOf("a | b", "| a |\n| b |\n", "```\n| a |\n")) assertEquals(
+            text,
+            streamingText(text),
+        )
+    }
+
+    @Test
+    fun `table export keeps signed numbers numeric and neutralises formulas`() {
+        val rows = listOf(listOf("A", "B", "C", "D", "E"), listOf("-12", "+3,5", "-", "=1", "@cmd"))
+        assertEquals(
+            "\"A\",\"B\",\"C\",\"D\",\"E\"\r\n\"-12\",\"+3,5\",\"-\",\"'=1\",\"'@cmd\"",
+            tableCsv(rows),
+        )
+        assertEquals(
+            "<table><tr><th>&lt;b&gt;</th></tr><tr><td>&#39;-A1</td></tr></table>",
+            tableHtml(listOf(listOf("<b>"), listOf("-A1"))),
+        )
+    }
+
+    @Test
+    fun `code highlighting follows the fence language`() {
+        val syntax =
+            RuleSyntax(
+                keyword = androidx.compose.ui.text.SpanStyle(),
+                string = androidx.compose.ui.text.SpanStyle(),
+                number = androidx.compose.ui.text.SpanStyle(),
+                comment = androidx.compose.ui.text.SpanStyle(),
+                call = androidx.compose.ui.text.SpanStyle(),
+            )
+        fun ranges(code: String, language: String) =
+            syntax
+                .highlight(androidx.compose.ui.text.AnnotatedString(code), language)
+                .spanStyles
+                .map {
+                    code.substring(it.start, it.end)
+                }
+        assertEquals(listOf("# don't stop"), ranges("# don't stop", "python"))
+        assertEquals(listOf("-- it's fine"), ranges("-- it's fine", "sql"))
+        assertEquals(listOf("fn"), ranges("fn f<'a>(x: &'a str)", "rust"))
+        assertEquals(listOf("def", "\"a\""), ranges("def x = \"a\"", "python"))
+    }
+
+    @Test
     fun `nested fences keep raw code while prose following inline code remains provisional`() {
         for (prefix in listOf("> ```js\n> ", "1. ```js\n   ")) {
             val text = prefix + "let a = [123"

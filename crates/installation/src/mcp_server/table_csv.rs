@@ -36,10 +36,7 @@ fn export(text: &str, index: u32) -> Result<String> {
                 }
                 first = false;
                 csv.push('"');
-                if cell
-                    .trim_start()
-                    .starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
-                {
+                if formula(&cell) {
                     csv.push('\'');
                 }
                 csv.push_str(&cell.replace('"', "\"\""));
@@ -52,9 +49,31 @@ fn export(text: &str, index: u32) -> Result<String> {
     Err(Error::bad("Table not found in this reply."))
 }
 
+// Signed numbers and a lone dash placeholder cannot call a function; keep them numeric.
+fn formula(cell: &str) -> bool {
+    let field = cell.trim();
+    let unsigned = field.strip_prefix(['-', '+']).unwrap_or(field);
+    let digits = unsigned.strip_suffix('%').unwrap_or(unsigned);
+    let number = !digits.is_empty()
+        && digits
+            .split(['.', ','])
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+
+    field != "-" && !number && field.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
+}
+
 #[test]
 fn selects_a_rendered_table_and_escapes_spreadsheet_formulas() {
     let text = "| A | B |\n|---|---|\n|one|two|\n\n| C | D |\n|---|---|\n| **é** | =1 |";
     assert_eq!(export(text, 1).unwrap(), "\"C\",\"D\"\r\n\"é\",\"'=1\"");
     assert!(export(text, 2).is_err());
+}
+
+#[test]
+fn keeps_signed_numbers_and_placeholders_numeric() {
+    let text = "| A | B | C | D | E |\n|---|---|---|---|---|\n| -12 | +3,5 | -8% | - | -A1 |";
+    assert_eq!(
+        export(text, 0).unwrap(),
+        "\"A\",\"B\",\"C\",\"D\",\"E\"\r\n\"-12\",\"+3,5\",\"-8%\",\"-\",\"'-A1\""
+    );
 }

@@ -24,7 +24,7 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
     fun growingTableKeepsItsMeasuredRows() {
         var source by
             androidx.compose.runtime.mutableStateOf(
-                "| Trajet | Durée |\n| --- | --- |\n| Train | Deux heures avec une correspondance à la gare centrale |"
+                "| Trajet | Durée |\n| --- | --- |\n| Train | Deux heures avec une correspondance à la gare centrale |\n"
             )
         val heights = mutableListOf<Int>()
         compose.setContent {
@@ -41,7 +41,7 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
         compose.onNodeWithTag("markdown-table").assertIsDisplayed()
         compose.waitForIdle()
         val initial = heights.last()
-        compose.runOnIdle { source += "\n| Bus | Trois heures |" }
+        compose.runOnIdle { source += "| Bus | Trois heures |" }
         compose.waitUntil(10000) { heights.last() > initial }
         compose.waitForIdle()
         assertTrue(

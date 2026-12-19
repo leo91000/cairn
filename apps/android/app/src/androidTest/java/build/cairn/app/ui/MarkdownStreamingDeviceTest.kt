@@ -26,7 +26,7 @@ class MarkdownStreamingDeviceTest {
     fun wideReplyTableRetainsItsPositionAndExportsTheLatestVersion() {
         var source by
             mutableStateOf(
-                "| Trip | Departure | Arrival | Via | Seats | Price |\n|---|---|---|---|---|---|\n| T01 | 10:00 | 11:50 | Lyon | 12 | =1 |"
+                "| Trip | Departure | Arrival | Via | Seats | Price |\n|---|---|---|---|---|---|\n| T01 | 10:00 | 11:50 | Lyon | 12 | =1 |\n"
             )
         compose.setContent {
             CairnTheme("dark") {
@@ -35,12 +35,20 @@ class MarkdownStreamingDeviceTest {
         }
         val table = compose.onNodeWithTag("markdown-table")
         val key = androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange
+        // The first view ends on a column boundary, never on a sliver of the next column.
+        val right = table.fetchSemanticsNode().boundsInRoot.right
+        val edges =
+            compose
+                .onAllNodesWithTag("table-heading", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .map { kotlin.math.abs(it.boundsInRoot.right - right) }
+        org.junit.Assert.assertTrue("$edges", edges.min() <= 1.5f)
         table.performTouchInput { swipeLeft() }
         compose.waitForIdle()
         val left = table.fetchSemanticsNode().config[key].value()
         org.junit.Assert.assertTrue(left > 0f)
         compose.onNodeWithText("T01", useUnmergedTree = true).assertIsDisplayed()
-        compose.runOnIdle { source += "\n| T02 | 11:00 | 12:00 | Nice | 13 | 20 |" }
+        compose.runOnIdle { source += "| T02 | 11:00 | 12:00 | Nice | 13 | 20 |" }
         compose.waitUntil(10000) {
             compose
                 .onAllNodesWithText("T02", useUnmergedTree = true)

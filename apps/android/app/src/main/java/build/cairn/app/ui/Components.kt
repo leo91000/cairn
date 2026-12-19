@@ -744,7 +744,7 @@ fun ExternalButton(label: String, url: String) {
 }
 
 @Composable
-fun CopyButton(label: String, value: String, sensitive: Boolean = false) {
+fun CopyButton(label: String, value: String, sensitive: Boolean = false, html: String? = null) {
     val context = LocalContext.current
     var text by remember(value, label) { mutableStateOf(label) }
     TextButton(
@@ -753,7 +753,9 @@ fun CopyButton(label: String, value: String, sensitive: Boolean = false) {
                 try {
                     val clipboard =
                         context.getSystemService(android.content.ClipboardManager::class.java)
-                    val clip = android.content.ClipData.newPlainText(label, value)
+                    val clip =
+                        if (html == null) android.content.ClipData.newPlainText(label, value)
+                        else android.content.ClipData.newHtmlText(label, value, html)
                     if (sensitive)
                         clip.description.extras =
                             android.os.PersistableBundle().apply {

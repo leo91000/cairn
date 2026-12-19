@@ -7,15 +7,39 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.AnnotatedString
 
 private val containerPrefix = Regex("""^\s*(?:(?:>|[-*+]|\d+[.)])\s*)+""")
+private val pipeRow = Regex("""^ {0,3}\|.*""")
+private val partialDelimiter = Regex("""^ {0,3}\|[\s:|-]*$""")
+private val delimiterCell = Regex("""^:?-+:?$""")
 
-// Keep the original reply for copying, history, and the final Markdown parse.
-internal fun streamingText(source: String): String {
-    val end = source.lastIndexOf('\n') + 1
-    val line = source.substring(end)
-    if (line.length > 4096 || line.none { it in "`*[|~" }) return source
+private fun delimiterRow(row: String) =
+    row.trim().removePrefix("|").removeSuffix("|").split('|').all {
+        delimiterCell.matches(it.trim())
+    }
 
+// Reveal a table with its header, delimiter and first row at once. Its pipes never
+// flash as a paragraph, and its column sample matches the reply once it is stored.
+private fun pendingTable(source: String, end: Int, line: String): Int {
+    if (line.isNotEmpty() && !pipeRow.matches(line)) return -1
+
+    val rows = ArrayDeque<String>()
+    var start = end
+    while (start > 0 && rows.size < 3) {
+        val previous = source.lastIndexOf('\n', start - 2) + 1
+        val row = source.substring(previous, start - 1)
+        if (!pipeRow.matches(row)) break
+        rows.addFirst(row)
+        start = previous
+    }
+
+    val table =
+        if (rows.size < 2) rows.isEmpty() || line.isEmpty() || partialDelimiter.matches(line)
+        else delimiterRow(rows[1])
+    return if (rows.size < 3 && (rows.isNotEmpty() || line.isNotEmpty()) && table) start else -1
+}
+
+private fun openFence(text: String): Boolean {
     var fence = ""
-    for (part in source.substring(0, end).lineSequence()) {
+    for (part in text.lineSequence()) {
         val body = part.replaceFirst(containerPrefix, "").trimStart()
         val ch = body.firstOrNull() ?: continue
         if (ch != '`' && ch != '~') continue
@@ -24,12 +48,22 @@ internal fun streamingText(source: String): String {
         if (fence.isEmpty()) fence = marker
         else if (marker.startsWith(fence) && body.trimEnd() == marker) fence = ""
     }
+    return fence.isNotEmpty()
+}
+
+// Keep the original reply for copying, history, and the final Markdown parse.
+internal fun streamingText(source: String): String {
+    val end = source.lastIndexOf('\n') + 1
+    val line = source.substring(end)
+    val table = pendingTable(source, end, line)
+    if ((table < 0 && line.none { it in "`*[~" }) || line.length > 4096) return source
     if (
-        fence.isNotEmpty() ||
+        openFence(source.substring(0, end)) ||
             line.trimStart().startsWith("```") ||
             line.trimStart().startsWith("~~~")
     )
         return source
+    if (table >= 0) return source.substring(0, table)
 
     if (line.startsWith("    ") || line.startsWith("\t") || '\\' in line) return source
     if ("``" in line) return source
@@ -68,7 +102,7 @@ internal fun streamingText(source: String): String {
 internal fun highlightSnippet(block: MarkdownBlock, syntax: RuleSyntax): MarkdownBlock {
     val language = block.codeLanguage?.lowercase() ?: return block
     if (language in listOf("text", "plaintext", "code")) return block
-    val styled = syntax.highlight(AnnotatedString(block.text.toString()))
+    val styled = syntax.highlight(AnnotatedString(block.text.toString()), language)
     val result = SpannableString(block.text)
     for (span in styled.spanStyles) {
         result.setSpan(

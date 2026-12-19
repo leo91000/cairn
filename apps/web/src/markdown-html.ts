@@ -3,25 +3,50 @@ import { ReplyTables } from './reply-tables'
 
 const tables = new WeakMap<HTMLElement, ReplyTables>()
 
+const arrivalAlpha = [25, 45, 64, 78, 89, 96]
+const arrivalTones = new Map<string, number>()
+let arrivalSheet: CSSStyleSheet | undefined
+
+// Fade each fragment from its own colour: links, quotes and code keep their tone.
+// Chromium can resolve currentColor in ::highlight() to black, so use the computed value.
+function arrivalTone(color: string) {
+  let tone = arrivalTones.get(color)
+  if (tone !== undefined)
+    return tone
+
+  if (!arrivalSheet) {
+    arrivalSheet = new CSSStyleSheet()
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, arrivalSheet]
+  }
+
+  tone = arrivalTones.size
+  arrivalTones.set(color, tone)
+  arrivalAlpha.forEach((alpha, step) => {
+    arrivalSheet!.insertRule(`::highlight(cairn-arrival-${tone}-${step}) { color: color-mix(in srgb, ${color} ${alpha}%, transparent); }`)
+  })
+  return tone
+}
+
 // A range changes paint only. Wrapping individual tokens would split words, selection
 // and shaping, and force the next Markdown comparison to replace those wrappers.
 function revealText(text: Text, start: number) {
-  if (!CSS.highlights || !text.data.slice(start).trim())
+  if (!CSS.highlights || !text.parentElement || !text.data.slice(start).trim())
     return
 
   const range = new Range()
   range.setStart(text, start)
   range.setEnd(text, text.length)
+  const tone = arrivalTone(getComputedStyle(text.parentElement).color)
   const began = performance.now()
   let previous: Highlight | undefined
 
   function paint() {
     previous?.delete(range)
     const step = Math.floor((performance.now() - began) / 24)
-    if (step >= 6 || !text.isConnected)
+    if (step >= arrivalAlpha.length || !text.isConnected)
       return
 
-    const name = `cairn-arrival-${step}`
+    const name = `cairn-arrival-${tone}-${step}`
     previous = CSS.highlights.get(name)
     if (!previous) {
       previous = new Highlight()

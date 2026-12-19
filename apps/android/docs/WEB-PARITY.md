@@ -10,11 +10,18 @@ système. L’historique chargé s’affiche directement.
 
 Les tableaux des réponses gardent leurs en-têtes et leur première colonne
 pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
-La largeur de départ tient compte des titres et de la première ligne disponible.
-On peut surligner une ligne, agrandir le tableau en portrait ou en paysage et
-copier les données courantes au format CSV. Le MCP public et `cairn_installation`
+Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
+complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
+La largeur de départ tient compte des titres et de la première ligne, comme après
+rechargement. Sur un écran étroit, une limite de colonne tombe sur le bord droit.
+On peut surligner une ligne (au survol aussi sur le web), sélectionner le texte
+des cellules et demander à côté, agrandir le tableau en portrait ou en paysage et
+copier les données courantes. La copie fournit du CSV en texte et un tableau HTML,
+que les tableurs collent en cellules. Dans le tableau agrandi, les liens suivent
+le même traitement que dans la réponse. Le MCP public et `cairn_installation`
 acceptent le même index de tableau dans `read_chat_content` avec le droit de lecture.
-La copie protège les champs qui pourraient être lus comme des formules.
+La copie protège les champs qui pourraient être lus comme des formules ; les
+nombres signés et le tiret seul restent des valeurs.
 
 Le bouton de navigation ouvre les questions déjà chargées, de la plus récente
 à la plus ancienne, et permet de charger la suite. Les agents accèdent aux
@@ -25,8 +32,8 @@ Le flux de révisions du même outil donne le texte et la position des ajouts.
 
 Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
 inachevés en fin de réponse. À la fin du flux il relit le texte original.
-La zone de saisie flotte sur une surface translucide avec flou d’arrière-plan
-sur le web et ombre d’élévation sur Android. Les actions de message restent
+Sur le web, la conversation défile sous la zone de saisie translucide, floutée
+et estompée vers le bas. Android garde une ombre d’élévation, sans flou. Les actions de message restent
 accessibles au toucher. Le changement d’étape se fait en fondu.
 
 Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
@@ -37,7 +44,9 @@ retour signale que la réponse continue.
 Les blocs de code délimités au premier niveau portent le nom du langage et
 permettent de copier le code affiché sans les délimiteurs. Le web utilise
 highlight.js et Android applique une coloration légère au texte monospace
-sélectionnable avec le lexeur natif de l’éditeur de règles.
+sélectionnable avec le lexeur natif de l’éditeur de règles, adapté aux
+commentaires et chaînes du langage indiqué (`#` en Python ou shell, `--` en SQL).
+Le fondu d’arrivée part de la couleur propre du texte (lien, citation, code).
 Les diagrammes et les aperçus de données structurées conservent leurs
 commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
 Les agents autorisés retrouvent le Markdown de la réponse avec

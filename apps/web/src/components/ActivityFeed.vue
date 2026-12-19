@@ -1224,7 +1224,7 @@ defineExpose({
           <div
             ref="scroller"
             :class="{ '[overflow-anchor:none]': follow }"
-            class="activity-scroll relative flex flex-col flex-1 min-h-0 overflow-auto overscroll-contain will-change-scroll [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
+            class="activity-scroll relative flex flex-col flex-1 scroll-pb-[var(--dock-overlap,0px)] min-h-0 overflow-auto overscroll-contain will-change-scroll [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
             tabindex="0"
             role="region"
             aria-label="Activity output"
@@ -1246,7 +1246,7 @@ defineExpose({
             />
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a
                  run's short activity sits at the bottom, next to the latest step. -->
-            <div ref="conversation" :class="{ 'mt-auto': !chat, 'defer-layout': follow || pausePending }" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
+            <div ref="conversation" :class="{ 'mt-auto': !chat, 'defer-layout': follow || pausePending }" class="activity-conversation w-full max-w-205 pt-5 pb-[calc(var(--dock-overlap,0px)+1.75rem)] px-9 mx-auto my-0 phone:px-4 phone:pt-6 phone:pb-[calc(var(--dock-overlap,0px)+1.5rem)]">
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
@@ -1428,7 +1428,7 @@ defineExpose({
           <template v-if="chat && (prompts.length > 1 || more)">
             <button
               type="button"
-              class="absolute bottom-2 right-3 z-10 grid size-11 place-items-center rounded-full border border-line bg-raised/95 text-muted shadow-sm hover:text-ink"
+              class="absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] right-3 z-10 grid size-11 place-items-center rounded-full border border-line bg-raised/95 text-muted shadow-sm hover:text-ink"
               aria-label="Jump to question"
               title="Jump to question"
               @click="jumpMenu?.showModal()"
@@ -1476,7 +1476,7 @@ defineExpose({
           >
             <button
               v-if="showLatest"
-              class="absolute bottom-2 left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
+              class="absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
               :class="scrolling && !latestFocused ? 'pointer-events-none opacity-0 duration-120' : 'duration-180 delay-120'"
               :aria-label="chat ? 'Latest messages' : 'Latest activity'"
               :title="chat ? 'Latest messages' : 'Latest activity'"

@@ -1,12 +1,37 @@
-// Only the unfinished tail is provisional. Always parse the original source at rest.
-export function streamingText(source: string) {
-  const end = source.lastIndexOf('\n') + 1
-  const line = source.slice(end)
-  if (!/[`*[|~]/.test(line) || line.length > 4096)
-    return source
+const pipeRow = /^ {0,3}\|/
+const partialDelimiter = /^ {0,3}\|[\s:|-]*$/
 
+function delimiterRow(row: string) {
+  return row.trim().replace(/^\||\|$/g, '').split('|').every(cell => /^:?-+:?$/.test(cell.trim()))
+}
+
+// Reveal a table with its header, delimiter and first row at once. Its pipes never
+// flash as a paragraph, and its column sample matches the reply once it is stored.
+function pendingTable(source: string, end: number, line: string) {
+  if (line && !pipeRow.test(line))
+    return -1
+
+  const rows: string[] = []
+  let start = end
+  while (start > 0 && rows.length < 3) {
+    const previous = source.lastIndexOf('\n', start - 2) + 1
+    const row = source.slice(previous, start - 1)
+    if (!pipeRow.test(row))
+      break
+    rows.unshift(row)
+    start = previous
+  }
+
+  const second = rows[1] ?? line
+  const table = rows.length < 2
+    ? !rows.length || !line || partialDelimiter.test(line)
+    : delimiterRow(second)
+  return rows.length < 3 && (rows.length || line) && table ? start : -1
+}
+
+function openFence(text: string) {
   let fence = ''
-  for (const part of source.slice(0, end).split('\n')) {
+  for (const part of text.split('\n')) {
     const body = part.replace(/^\s*(?:(?:[>\-*+]|\d+[.)])\s*)+/, '')
     const marker = /^\s*(`{3,}|~{3,})/.exec(body)?.[1]
     if (!marker)
@@ -17,8 +42,20 @@ export function streamingText(source: string) {
       fence = ''
   }
 
-  if (fence || /^ {0,3}(?:`{3,}|~{3,})/.test(line))
+  return fence
+}
+
+// Only the unfinished tail is provisional. Always parse the original source at rest.
+export function streamingText(source: string) {
+  const end = source.lastIndexOf('\n') + 1
+  const line = source.slice(end)
+  const table = pendingTable(source, end, line)
+  if ((table < 0 && !/[`*[~]/.test(line)) || line.length > 4096)
     return source
+  if (openFence(source.slice(0, end)) || /^ {0,3}(?:`{3,}|~{3,})/.test(line))
+    return source
+  if (table >= 0)
+    return source.slice(0, table)
 
   if (/^(?: {4}|\t)/.test(line) || line.includes('\\'))
     return source

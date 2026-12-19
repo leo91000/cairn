@@ -92,13 +92,39 @@ test('a fragment fades in using the actual ink colour in dark mode', async ({ pa
     const paragraph = document.querySelector('.activity-message .markdown p')!
     // Chromium can resolve currentColor in ::highlight() to black even on a dark canvas.
     const paint = document.createElement('canvas').getContext('2d')!
-    paint.fillStyle = getComputedStyle(paragraph, '::highlight(cairn-arrival-2)').color
+    paint.fillStyle = getComputedStyle(paragraph, '::highlight(cairn-arrival-0-2)').color
     paint.fillRect(0, 0, 1, 1)
     return Array.from(paint.getImageData(0, 0, 1, 1).data)
   })
   expect(Math.min(...colour.slice(0, 3))).toBeGreaterThan(200)
   expect(colour[3]).toBeGreaterThan(100)
   expect(colour[3]).toBeLessThan(200)
+})
+
+test('a quoted fragment fades from its own colour rather than the body ink', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const [quote, fading, ink] = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('Intro\n\n> Début')
+    await window.chatRendering.streamReply('Intro\n\n> Début de citation')
+    const quoted = document.querySelector('.activity-message .markdown blockquote p')!
+    const body = document.querySelector('.activity-message .markdown > p')!
+    const paint = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
+    const rgb = (color: string) => {
+      paint.clearRect(0, 0, 1, 1)
+      paint.fillStyle = color
+      paint.fillRect(0, 0, 1, 1)
+      return Array.from(paint.getImageData(0, 0, 1, 1).data.slice(0, 3))
+    }
+
+    return [
+      rgb(getComputedStyle(quoted).color),
+      rgb(getComputedStyle(quoted, '::highlight(cairn-arrival-0-5)').color),
+      rgb(getComputedStyle(body).color),
+    ]
+  })
+  expect(quote).not.toEqual(ink)
+  fading.forEach((channel, index) => expect(Math.abs(channel - quote[index]!)).toBeLessThanOrEqual(3))
 })
 
 test('a selection in the last line survives streaming a plain code fence', async ({ page }) => {
@@ -169,13 +195,13 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
         stable &&= first.isConnected && paragraph.getBoundingClientRect().top === top && paragraph.textContent === text
       }
 
-      text += '\n\n| Trajet | Durée |\n| --- | --- |\n| Train | 2 h |'
+      text += '\n\n| Trajet | Durée |\n| --- | --- |\n| Train | 2 h |\n'
       await streamReply(text)
       const table = root.querySelector('table')!
       const animated = root.getAnimations({ subtree: true }).length > 0
       const header = table.querySelector('th')!
       const width = header.getBoundingClientRect().width
-      for (const part of ['\n| Bus | 3 h', ' avec une correspondance à la gare routière |', '\n\n## Bilan']) {
+      for (const part of ['| Bus | 3 h', ' avec une correspondance à la gare routière |', '\n\n## Bilan']) {
         text += part
         await streamReply(text)
         await frame()
@@ -1287,13 +1313,24 @@ test('a live wide table pins both axes, retains a selection and exports the late
   const source = `| Train | Departure | Arrival | Via | Seats | Price |\n|---|---|---|---|---|---|\n${Array.from({ length: 28 }, (_, i) => `| T${i} | 10:00 | 12:00 | Paris | 36 | 21 € |`).join('\n')}`
   await page.evaluate(async (source) => {
     Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: async (value: string) => { document.body.dataset.clip = value } },
+      value: {
+        write: async ([item]: ClipboardItem[]) => {
+          document.body.dataset.clip = await (await item!.getType('text/plain')).text()
+          document.body.dataset.html = await (await item!.getType('text/html')).text()
+        },
+      },
     })
     window.chatRendering.startConversation('Trains')
     await window.chatRendering.streamReply(source)
   }, source)
   const grid = page.locator('.reply-grid').first()
   const pane = grid.locator('.markdown-table')
+  // The first view ends on a column boundary, never on a sliver of the next column.
+  const edges = await pane.evaluate((el) => {
+    const right = el.getBoundingClientRect().right
+    return [...el.querySelectorAll('thead th')].map(cell => Math.abs(cell.getBoundingClientRect().right - right))
+  })
+  expect(Math.min(...edges)).toBeLessThan(1.5)
   await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 320)
   await pane.evaluate(el => el.scrollLeft = el.scrollWidth)
   await expect(grid).toHaveClass(/more-left/)
@@ -1318,7 +1355,8 @@ test('a live wide table pins both axes, retains a selection and exports the late
   expect(await page.evaluate(() => getSelection()?.toString())).toBe('T0')
   expect(await modal.locator('.markdown-table').evaluate(el => el.scrollLeft)).toBe(120)
   await modal.getByRole('button', { name: 'Copy CSV' }).click()
-  expect(await page.locator('body').getAttribute('data-clip')).toContain('"T28","12:00","13:30","Lyon","12","\'=1"')
+  await expect.poll(() => page.locator('body').getAttribute('data-clip')).toContain('"T28","12:00","13:30","Lyon","12","\'=1"')
+  expect(await page.locator('body').getAttribute('data-html')).toContain('<td>T28</td><td>12:00</td><td>13:30</td><td>Lyon</td><td>12</td><td>\'=1</td>')
   await modal.getByRole('button', { name: 'Close table' }).click()
   await expect(modal).toHaveCount(0)
   await expect(grid.locator('.row-picked')).toContainText('T10')
@@ -1341,6 +1379,33 @@ test('incomplete markup is provisional, without changing code or the final sourc
 
   await page.evaluate(() => window.chatRendering.streamReply('See `docs` and [link](https://exam'))
   await expect(reply).toHaveText('See docs and link')
+  for (const partial of ['Intro\n\n| Trajet | Du', 'Intro\n\n| Trajet | Durée |\n', 'Intro\n\n| Trajet | Durée |\n| --- | -', 'Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1']) {
+    await page.evaluate(text => window.chatRendering.streamReply(text), partial)
+    await expect(reply).toHaveText('Intro')
+  }
+
+  await page.evaluate(() => window.chatRendering.streamReply('Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n| B'))
+  await expect(reply.locator('tbody tr')).toHaveCount(2)
+
   await page.evaluate(() => window.chatRendering.streamReply('See **bold', true))
   await expect(reply).toHaveText('See **bold')
+})
+
+test('a link in the expanded table goes through the reply link handler', async ({ page }) => {
+  await page.evaluate(async () => {
+    window.chatRendering.startConversation('Links')
+    await window.chatRendering.streamReply('| Doc | Note |\n|---|---|\n| [Guide](https://example.com/guide) | ok |', true)
+  })
+  const grid = page.locator('.reply-grid').first()
+  await grid.getByRole('link', { name: 'Guide' }).evaluate((link) => {
+    link.addEventListener('click', (event) => {
+      event.preventDefault()
+      document.body.dataset.followed = link.getAttribute('href')!
+    })
+  })
+  await grid.getByRole('button', { name: 'Expand table' }).click()
+  const modal = page.getByRole('dialog', { name: 'Expanded table' })
+  await modal.getByRole('link', { name: 'Guide' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-followed', 'https://example.com/guide')
+  await expect(modal).toBeVisible()
 })

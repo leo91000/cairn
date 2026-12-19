@@ -212,13 +212,6 @@
   margin-bottom: 0;
 }
 
-.markdown ::highlight(cairn-arrival-0) { color: color-mix(in srgb, var(--color-ink) 25%, transparent); }
-.markdown ::highlight(cairn-arrival-1) { color: color-mix(in srgb, var(--color-ink) 45%, transparent); }
-.markdown ::highlight(cairn-arrival-2) { color: color-mix(in srgb, var(--color-ink) 64%, transparent); }
-.markdown ::highlight(cairn-arrival-3) { color: color-mix(in srgb, var(--color-ink) 78%, transparent); }
-.markdown ::highlight(cairn-arrival-4) { color: color-mix(in srgb, var(--color-ink) 89%, transparent); }
-.markdown ::highlight(cairn-arrival-5) { color: color-mix(in srgb, var(--color-ink) 96%, transparent); }
-
 .read-preview-content .markdown h1 {
   font-size: 19px;
 }
@@ -473,6 +466,11 @@
   z-index: 3;
 }
 .reply-grid tbody tr { cursor: pointer; }
+@media (hover: hover) {
+  .activity-message .reply-grid tbody tr:not(.row-picked):hover td {
+    background: color-mix(in srgb, var(--color-ink) 4%, var(--grid-bg));
+  }
+}
 .activity-message .reply-grid .row-picked td { background: var(--grid-pick); }
 .grid-actions {
   display: flex;

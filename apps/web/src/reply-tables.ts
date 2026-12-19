@@ -1,14 +1,7 @@
 import { notify } from './api'
 import { Copy, Maximize2, X } from './icons'
+import { tableCsv, tableHtml } from './table-csv'
 import { iconBase } from './ui'
-
-// Quote every field, including embedded lines, and neutralise spreadsheet formulas.
-export function tableCsv(rows: string[][]) {
-  return rows.map(row => row.map((field) => {
-    const safe = /^\s*[=+@＝＋－＠-]/.test(field) ? `'${field}` : field
-    return `"${safe.replaceAll('"', '""')}"`
-  }).join(',')).join('\r\n')
-}
 
 function button(label: string, icon: string) {
   const action = document.createElement('button')
@@ -55,35 +48,77 @@ export function prepareReplyTables(container: HTMLElement, marker: string) {
 function widths(table: HTMLTableElement) {
   const header = table.tHead!.rows[0]!
   // Sample once. Subsequent fragments must not shift a column under the finger.
-  const weights = Array.from(header.cells, (cell, i) => {
+  return Array.from(header.cells, (cell, i) => {
     const length = Math.max(cell.textContent.length, table.rows[1]?.cells[i]?.textContent.length ?? 0)
     return Math.max(9, Math.min(24, length + 2))
   })
+}
+
+// On a narrow pane, scale the table so a column boundary meets the right edge:
+// the first view never ends on a sliver of a column.
+export function tableWidth(weights: number[], width: number) {
+  const slots = Math.max(1, Math.floor(width / 84))
+  if (weights.length <= slots)
+    return width
+
   const total = weights.reduce((sum, weight) => sum + weight, 0)
-  return weights.map(weight => `${100 * weight / total}%`)
+  const natural = width / slots * weights.length
+  const narrowest = Math.min(...weights) / total
+  let best = natural
+  let distance = Infinity
+  let edge = 0
+  for (const weight of weights.slice(0, -1)) {
+    edge += weight / total
+    const scaled = width / edge
+    const change = Math.abs(Math.log(scaled / natural))
+    if (narrowest * scaled >= 72 && change < distance) {
+      best = scaled
+      distance = change
+    }
+  }
+
+  return best
 }
 
 export class ReplyTables {
   constructor(private reconcile: (element: HTMLElement, next: HTMLElement, animate: boolean) => void) {}
   private panels = new Map<HTMLElement, () => void>()
-  private sizes = new WeakMap<HTMLTableElement, string[]>()
+  private sizes = new WeakMap<HTMLTableElement, number[]>()
+  private paneWidths = new WeakMap<HTMLElement, number>()
   private picked = new WeakMap<HTMLTableElement, number>()
   private modal?: { original: HTMLElement, dialog: HTMLDialogElement, grid: HTMLElement }
   private viewport?: HTMLElement
-  private resize = new ResizeObserver(() => this.position())
+  private resize = new ResizeObserver(() => {
+    for (const panel of this.panels.keys()) {
+      const area = panel.lastElementChild as HTMLElement
+      this.paneWidths.set(area, area.clientWidth)
+    }
+
+    this.position()
+  })
 
   private position = () => {
+    // Restore every width before reading layout. Laying out the reconciled table
+    // without its width would clamp the reader's horizontal scroll position.
+    for (const panel of this.panels.keys()) {
+      const area = panel.lastElementChild as HTMLElement
+      const table = area.firstElementChild as HTMLTableElement
+      let width = this.paneWidths.get(area)
+      if (width === undefined) {
+        width = area.clientWidth
+        this.paneWidths.set(area, width)
+      }
+
+      table.style.minWidth = `${tableWidth(this.sizes.get(table)!, width)}px`
+    }
+
     for (const panel of this.panels.keys()) {
       const area = panel.lastElementChild as HTMLElement
       const { scrollLeft, scrollWidth, clientWidth } = area
       panel.classList.toggle('more-left', scrollLeft > 1)
       panel.classList.toggle('more-right', scrollWidth - clientWidth - scrollLeft > 1)
+
       const table = area.firstElementChild as HTMLTableElement
-      const weights = this.sizes.get(table)!
-      // Fit a whole number of compact columns on phones, including at the far edge.
-      const slots = Math.max(1, Math.floor(clientWidth / 84))
-      const target = Math.ceil(clientWidth / slots * weights.length)
-      table.style.minWidth = `${target}px`
       const head = table.tHead
       if (!head || panel === this.modal?.grid)
         continue
@@ -159,12 +194,31 @@ export class ReplyTables {
     }
 
     mark(this.picked.get(table) ?? -1)
+    const total = sizes.reduce((sum, weight) => sum + weight, 0)
     cells.forEach((cell, index) => {
-      cell.style.width = sizes[index] ?? ''
+      cell.style.width = index < sizes.length ? `${100 * sizes[index]! / total}%` : ''
     })
     area.addEventListener('scroll', this.position, { passive: true, signal })
     this.resize.observe(area)
     this.resize.observe(table)
+
+    // The expanded copy sits outside the reply, so its links go through the reply's handler.
+    if (original) {
+      table.addEventListener('click', (event) => {
+        const link = event.target instanceof Element ? event.target.closest('a') : null
+        const cell = link?.closest<HTMLTableCellElement>('td,th')
+        const row = cell?.parentElement
+        if (!link || !cell || !(row instanceof HTMLTableRowElement) || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)
+          return
+
+        const position = [...cell.querySelectorAll('a')].indexOf(link)
+        const twin = original.rows[row.rowIndex]?.cells[cell.cellIndex]?.querySelectorAll('a')[position]
+        if (twin?.getAttribute('href') !== link.getAttribute('href'))
+          return
+        event.preventDefault()
+        twin!.click()
+      }, { signal })
+    }
 
     table.addEventListener('click', (event) => {
       if (!(event.target instanceof Element) || event.target.closest('a,button,input') || !getSelection()?.isCollapsed)
@@ -178,9 +232,19 @@ export class ReplyTables {
       }
     }, { signal })
     controls.firstElementChild!.addEventListener('click', async () => {
-      const csv = tableCsv([...table.rows].map(row => [...row.cells].map(cell => cell.getAttribute('data-export') ?? cell.textContent)))
+      const rows = [...table.rows].map(row => [...row.cells].map(cell => cell.getAttribute('data-export') ?? cell.textContent))
+      const csv = tableCsv(rows)
       try {
-        await navigator.clipboard.writeText(csv)
+        if (typeof ClipboardItem === 'undefined' || !navigator.clipboard.write) {
+          await navigator.clipboard.writeText(csv)
+        }
+        else {
+          await navigator.clipboard.write([new ClipboardItem({
+            'text/plain': new Blob([csv], { type: 'text/plain' }),
+            'text/html': new Blob([tableHtml(rows)], { type: 'text/html' }),
+          })])
+        }
+
         notify('Table copied as CSV')
       }
       catch { notify('Clipboard unavailable. Select the table to copy it.') }
@@ -228,7 +292,10 @@ export class ReplyTables {
       if (picked?.className === '')
         picked.removeAttribute('class')
       for (const [el, style] of styles) {
+        // Chromium can serialise a CSSOM-written inline style back as style="" after removal.
         if (style === null) {
+          // Serialise the CSSOM edits first. Otherwise Chromium recreates style=""
+          // after removal and the next comparison replaces the whole table.
           el.getAttribute('style')
           el.removeAttribute('style')
         }
