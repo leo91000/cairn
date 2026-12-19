@@ -492,7 +492,10 @@ impl Controller {
                 }
             }
         } else {
-            control.request(start()).await?
+            tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                reply = control.request(start()) => reply?,
+            }
         };
         if let EnvironmentEvent::Refused { message, .. } =
             self.retain_native_resume_refusal(id, turn, initial).await?
@@ -727,6 +730,7 @@ impl Controller {
         control: &crate::background_jobs::controller::Control,
         turn_id: &str,
     ) -> Result<()> {
+        let observed = tokio::time::Instant::now();
         let mut log = self.log_lock.lock().await;
         log.partial_stdout.remove(id);
         let length = match tokio::fs::metadata(self.file(id, "log")).await {
@@ -734,7 +738,7 @@ impl Controller {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
-        control.begin(turn_id, length).await?;
+        control.begin_observed(turn_id, length, observed).await?;
         log.budget_starts.insert(id.to_owned(), length);
         Ok(())
     }
