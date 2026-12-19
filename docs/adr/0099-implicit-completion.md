@@ -25,9 +25,12 @@ tâche est coincée.
   plus tôt dans le même tour. Ce résultat explicite retire encore les
   questionnaires en attente.
 - Un tour qui finit sans résultat ni attente programmée retire les questionnaires
-  posés avant son message, comme le faisait le `completed` obligatoire ; ceux du
-  tour lui-même restent en attente. Un tour de plan, qui ne peut pas déclarer de
-  blocage, conserve tout.
+  posés avant son début, comme le faisait le `completed` obligatoire ; ceux du
+  tour lui-même restent en attente. Le début est celui du lancement du tour,
+  message ou reprise d'une attente, pas l'heure d'envoi d'un message en file.
+  Un tour de plan, qui ne peut pas déclarer de blocage, conserve tout. Un tour
+  relancé garde son début, et un blocage déclaré avant la relance continue de
+  protéger ces questionnaires.
 - Une tâche déléguée terminée sans résultat mais avec une question en attente
   apparaît à l'agent demandeur comme `needs_input`, pas comme terminée.
 - Les applications web et Android n'affichent plus de résultat `completed` sous

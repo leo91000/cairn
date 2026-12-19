@@ -730,10 +730,7 @@ pub(crate) fn ready_task_result(
     let reported = run
         .and_then(|run| run["outcome"]["status"].as_str())
         .map(str::to_owned);
-    let asking = || -> Result<bool> {
-        let view = chats::view(db, serde_json::to_value(chat)?)?;
-        Ok(view["pendingQuestions"].as_u64().unwrap_or(0) > 0)
-    };
+    let asking = || -> Result<bool> { Ok(db.pending_question_summary(&chat.id)?.0 > 0) };
     let outcome_status = match reported {
         Some(reported) => Some(reported),
         None if status == "succeeded" && asking()? => Some("needs_input".to_owned()),

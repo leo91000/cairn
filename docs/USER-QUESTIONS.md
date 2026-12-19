@@ -47,12 +47,14 @@ Les opérations correspondantes conservent la parité avec le MCP public et
   sont désactivés lorsque le moteur le permet. Un appel natif résiduel est refusé
   avec une indication d’utiliser l’outil Cairn, sans maintien d’un second contrat.
 - Un résultat `blocked` conserve les questionnaires en attente. La fin d’un tour
-  vaut achèvement sans déclaration ([ADR-0099](adr/0099-implicit-completion.md)) :
-  sans résultat ni attente programmée, elle retire les questionnaires posés avant
-  son message et conserve ceux du tour, qu’un tour de plan garde tous. L’agent
-  retire lui-même une question du tour devenue inutile. Un résultat `completed` explicite, déclaré pour lever
-  un blocage du même tour, retire encore les questionnaires en attente. Un retrait
-  manuel reste possible et ne constitue jamais une réponse ni une autorisation.
+  vaut achèvement sans déclaration
+  ([ADR-0099](adr/0099-implicit-completion.md)) : sans résultat ni attente
+  programmée, elle retire les questionnaires posés avant le début du tour et
+  conserve ceux du tour ; un tour de plan les garde tous. L’agent retire
+  lui-même une question du tour devenue inutile. Un résultat `completed`
+  explicite, déclaré pour lever un blocage du même tour, retire encore les
+  questionnaires en attente. Un retrait manuel reste possible et ne constitue
+  jamais une réponse ni une autorisation.
 
 Exemple : sélectionner « Android » et « Web », puis ajouter « Android en
 priorité ».

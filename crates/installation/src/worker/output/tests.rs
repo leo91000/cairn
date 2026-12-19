@@ -2333,14 +2333,14 @@ async fn a_completed_outcome_retires_questions_but_blocked_and_old_reports_do_no
 
 #[tokio::test]
 async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
-    for (outcome, plan, pending) in [
-        (Value::Null, false, 1),
-        (
-            json!({ "status": "blocked", "messageId": "current" }),
-            false,
-            2,
-        ),
-        (Value::Null, true, 2),
+    let none = Value::Null;
+    let blocked = json!({ "status": "blocked", "messageId": "current" });
+    // (outcome, plan turn, a relaunch kept the earlier questions, pending afterwards)
+    for (outcome, plan, kept, pending) in [
+        (&none, false, false, 1),
+        (&blocked, false, false, 2),
+        (&none, true, false, 2),
+        (&none, false, true, 2),
     ] {
         let mut fixture = Fixture::new().await;
         let chat = fixture.chat_id.clone();
@@ -2356,19 +2356,16 @@ async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
-        let message = crate::config::id();
-        fixture
-            .service
-            .chat_send(&chat, json!({ "id": message, "text": "Next turn" }))
-            .await
-            .unwrap();
+        // The turn start, not a queued message's time, separates the turns.
         fixture
             .service
             .store
             .update_run_boundary(
                 &fixture.id,
                 json!({
-                    "chatExecution": { "messageId": message, "plan": plan },
+                    "chatExecution": { "messageId": "current", "plan": plan },
+                    "turnStartedAt": crate::config::now(),
+                    "earlierQuestionsKept": kept,
                     "outcome": outcome,
                 }),
             )

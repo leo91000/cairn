@@ -826,6 +826,7 @@ pub(super) fn continue_run(
     // selecting a live queue entry. Keep its original edit/withdrawal guard.
     let same_frozen_message =
         same_input && execution.recovery && wakeup_id.is_none() && !compaction;
+    let recovery = execution.recovery;
     let mut patch = crate::runs::RunChanges {
         snapshot: Some(serde_json::from_value(snapshot["snapshot"].clone())?),
         status: Some(RunStatus::Queued),
@@ -854,7 +855,20 @@ pub(super) fn continue_run(
     // A compaction answers no message: the last reply and its outcome stay current.
     if !compaction {
         patch.summary = Some(String::new());
-        patch.boundary.as_mut().unwrap()["outcome"] = Value::Null;
+        let boundary = patch.boundary.as_mut().unwrap();
+        boundary["outcome"] = Value::Null;
+
+        // Implicit completion retires questions asked before this turn (ADR-0099). A relaunch
+        // of the same turn keeps its start, and a blocked report it loses still protects them.
+        let relaunch = recovery && run["turnStartedAt"].is_i64();
+        let blocked = run["outcome"]["status"] == "blocked";
+        boundary["turnStartedAt"] = if relaunch {
+            run["turnStartedAt"].clone()
+        } else {
+            now().into()
+        };
+        boundary["earlierQuestionsKept"] =
+            (relaunch && (blocked || run["earlierQuestionsKept"] == true)).into();
     }
     db.change_run(run_id, patch)?;
     Ok(())

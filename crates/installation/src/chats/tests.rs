@@ -1055,6 +1055,42 @@ async fn planned_native_pause_does_not_bind_a_provider_handoff_to_the_old_sessio
 }
 
 #[tokio::test]
+async fn a_turn_records_its_start_and_a_relaunch_keeps_what_its_block_protected() {
+    for recovery in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(move |db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "succeeded",
+                "turnStartedAt": 10,
+                "outcome": { "status": "blocked", "reason": "CI failed", "evidence": [], "messageId": "input" },
+                "chatExecution": { "messageId": "input", "text": "Continue", "attachments": [], "recovery": recovery },
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary("run", &json!({ "launched": true, "launchedTurn": "input" }))?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            continue_run(db, &chat, &run, &run, serde_json::from_value(run["chatExecution"].clone())?)?;
+
+            let next = db.run("run")?.unwrap();
+            assert!(next["outcome"].is_null());
+            if recovery {
+                assert_eq!(next["turnStartedAt"], 10);
+                assert_eq!(next["earlierQuestionsKept"], true);
+            } else {
+                assert!(next["turnStartedAt"].as_i64().unwrap() > 10);
+                assert_eq!(next["earlierQuestionsKept"], false);
+            }
+            Ok(())
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn switching_before_wait_dispatch_keeps_the_receipt_binding() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
@@ -1922,6 +1958,8 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
             // The previous reply and its outcome are not replaced by a compaction.
             assert_eq!(compacting["summary"], "Last reply");
             assert_eq!(compacting["outcome"], outcome);
+            // A compaction is not a turn: it leaves the turn start alone.
+            assert!(compacting["turnStartedAt"].is_null());
             assert!(db.messages("chat")?.is_empty());
 
             // A retried request keeps the compaction already started.

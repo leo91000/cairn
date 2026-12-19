@@ -888,6 +888,9 @@ pub(crate) fn requeue(
         retry: Some(None),
         boundary: Some(json!({
             "outcome": null,
+            // The resumed turn keeps the earlier questions its blocked report protected.
+            "earlierQuestionsKept": run["outcome"]["status"] == "blocked"
+                || run["earlierQuestionsKept"] == true,
             (crate::nodes::disk_capacity::MEASUREMENT_ADMISSION): {
                 "generation": crate::config::id(),
             },

@@ -108,8 +108,8 @@ pub(crate) fn close_open(db: &Db<'_>, chat_id: &str) -> Result<()> {
 }
 
 /// Implicit completion (ADR-0099): a turn that ends without a blocked report no longer waits on
-/// questions asked before its message. Its own questions stay, and a scheduled wait keeps them all.
-fn close_earlier(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
+/// questions asked before it started. Its own questions stay, and a scheduled wait keeps them all.
+fn close_earlier(db: &Db<'_>, run_id: &str, turn_started_at: i64) -> Result<()> {
     let Some(chat) = chat_for_run(db, run_id)? else {
         return Ok(());
     };
@@ -117,13 +117,8 @@ fn close_earlier(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
         return Ok(());
     }
 
-    let chat_id = text(&chat, "id");
-    let Some(message) = find_message(db, chat_id, message_id)? else {
-        return Ok(());
-    };
-    let turn_start = message.content.created_at;
-    for mut question in questions(db, chat_id)? {
-        let earlier = question.created_at.is_some_and(|at| at < turn_start);
+    for mut question in questions(db, text(&chat, "id"))? {
+        let earlier = question.created_at.is_none_or(|at| at < turn_started_at);
         if earlier && question.status == QuestionStatus::Pending {
             question.status = QuestionStatus::Cancelled;
             question.blocking = false;
@@ -417,11 +412,14 @@ impl Service {
             .await
     }
 
-    pub async fn question_complete_earlier(&self, run_id: &str, message_id: &str) -> Result<()> {
+    pub async fn question_complete_earlier(
+        &self,
+        run_id: &str,
+        turn_started_at: i64,
+    ) -> Result<()> {
         let run_id = run_id.to_owned();
-        let message_id = message_id.to_owned();
         self.store
-            .transaction(move |db| close_earlier(db, &run_id, &message_id))
+            .transaction(move |db| close_earlier(db, &run_id, turn_started_at))
             .await
     }
 
