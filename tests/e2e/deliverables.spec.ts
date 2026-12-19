@@ -235,6 +235,58 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   expect(download.headers()['content-disposition']).toContain('attachment;')
 })
 
+test('HTML pages run with scripts and forms on the user content origin when Beacon names one', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, publish } = await deliverableChat(workspace)
+  const usercontent = 'http://usercontent.test'
+  await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
+    '<!doctype html><html><head><style>',
+    '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
+    'h1 { color: rgb(0, 128, 0) }',
+    '</style></head><body><h1>Interactive</h1>',
+    '<form onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
+    '<button onclick="location.reload()">Restart</button>',
+    '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
+    '</body></html>',
+  ].join('')))
+  // Stand-in for Beacon's loader (covered by deliverable-usercontent.spec.ts):
+  // only the viewer's framing and feeding run here.
+  await page.context().route(`${usercontent}/`, route => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><script>
+      addEventListener('message', (event) => {
+        if (event.source !== parent || event.data?.type !== 'cairn:deliverable-render') return
+        document.open(); document.write(event.data.html); document.close()
+      })
+      parent.postMessage({ type: 'cairn:deliverable-ready' }, '*')
+    </script>`,
+  }))
+  await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
+    if (route.request().resourceType() !== 'document')
+      return route.fallback()
+    const response = await route.fetch()
+    const body = (await response.text()).replace('id="app"', `id="app" data-usercontent-origin="${usercontent}"`)
+    await route.fulfill({ response, body })
+  })
+
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  const iframe = viewer.locator('iframe[title="Interactive page"]')
+  await expect(iframe).toHaveAttribute('src', `${usercontent}/`)
+  await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
+  const frame = viewer.frameLocator('iframe[title="Interactive page"]')
+  await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+  await expect(frame.locator('body')).toHaveAttribute('data-runs', '1')
+  await frame.getByRole('button', { name: 'Submit answer' }).click()
+  await expect(frame.locator('body')).toHaveAttribute('data-submitted', 'yes')
+  await frame.getByRole('button', { name: 'Restart' }).click()
+  await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
+  await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
+})
+
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
@@ -242,7 +294,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
   await publish('Launch draft', 'draft.html', 'code', encode('<p>Draft</p>'), 'launch', 1)
   await publish('Launch page', 'launch.html', 'code', encode([
-    '<!doctype html><html><head><style>h1 { color: rgb(0, 128, 0) }</style></head><body>',
+    '<!doctype html><html><head><style>@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; } h1 { color: rgb(0, 128, 0) }</style></head><body>',
     '<h1>Launch ready</h1><img alt="Tracker" src="https://example.test/pixel.png">',
     '<a href="https://example.test/escape">External link</a>',
     '<meta http-equiv="refresh" content="0;url=https://example.test/refresh">',

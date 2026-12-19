@@ -22,7 +22,7 @@ function fixture() {
 }
 
 describe('deliverable frame', () => {
-  it('sends the page once, after the sandboxed loader announces itself', () => {
+  it('sends the page each time the sandboxed loader announces itself', () => {
     const {
       host,
       sent,
@@ -34,8 +34,9 @@ describe('deliverable frame', () => {
     expect(sent).toEqual([])
 
     announce(target)
-    announce(target)
     expect(sent).toEqual([{ message: { type: 'cairn:deliverable-render', html: '<h1>Page</h1>' }, origin: '*' }])
+    announce(target)
+    expect(sent).toHaveLength(2)
   })
 
   it('ignores other windows, non-opaque origins and unrelated messages', () => {

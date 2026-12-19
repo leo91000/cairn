@@ -15,7 +15,9 @@ use axum::{
 };
 use url::Url;
 
-const ARTIFACT_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; \
+// `sandbox` keeps the page in an opaque origin even if a Cairn page frames it
+// without the iframe attribute.
+const ARTIFACT_POLICY: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; \
 style-src 'unsafe-inline' https: data:; font-src https: data:; img-src https: data: blob:; \
 media-src https: data: blob:; connect-src https: data: blob:; worker-src blob:; frame-src 'none'; \
 object-src 'none'; form-action 'none'; base-uri 'none'";
@@ -35,6 +37,11 @@ pub struct UserContent {
 impl UserContent {
     /// `origin` serves artifacts; `beacon` and, with installation subdomains, its
     /// direct subdomains are the only pages allowed to frame and feed it.
+    ///
+    /// The host check rejects the Beacon host and its parents or children. It has no
+    /// public suffix list: sibling hosts such as `app.example.com` and
+    /// `files.example.com` share a site, so operators must choose another
+    /// registrable domain.
     pub fn new(origin: &str, beacon: &str, subdomains: bool) -> Result<Self, String> {
         let origin = parse_origin(origin, "CAIRN_BEACON_USERCONTENT_ORIGIN")?;
         let beacon = parse_origin(beacon, "CAIRN_BEACON_ORIGIN")?;
@@ -68,6 +75,7 @@ impl UserContent {
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
         };
+        let authority = normalize(&authority, origin.scheme() == "https");
 
         Ok(Self {
             secure: origin.scheme() == "https",
@@ -120,7 +128,7 @@ impl UserContent {
                     .and_then(|host| host.to_str().ok())
                     .map(str::to_owned)
             });
-        authority.is_some_and(|authority| authority.eq_ignore_ascii_case(&self.authority))
+        authority.is_some_and(|authority| normalize(&authority, self.secure) == self.authority)
     }
 
     fn respond(&self, request: &Request) -> Response {
@@ -178,6 +186,23 @@ impl UserContent {
             );
         }
         response
+    }
+}
+
+/// Lowercase, without a trailing root dot or the scheme's default port.
+fn normalize(authority: &str, secure: bool) -> String {
+    let authority = authority.to_ascii_lowercase();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (authority.as_str(), None),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let default_port = if secure { "443" } else { "80" };
+    match port {
+        Some(port) if port != default_port => format!("{host}:{port}"),
+        _ => host.to_owned(),
     }
 }
 
@@ -339,12 +364,10 @@ mod tests {
         assert_eq!(page.status(), 200);
         let headers = page.headers().clone();
         assert_eq!(headers["content-type"], "text/html; charset=utf-8");
-        assert!(
-            headers["content-security-policy"]
-                .to_str()
-                .unwrap()
-                .contains("script-src 'unsafe-inline'")
-        );
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        assert!(policy.starts_with("sandbox allow-scripts allow-forms;"));
+        assert!(policy.contains("script-src 'unsafe-inline'"));
+        assert!(policy.contains("form-action 'none'"));
         assert_eq!(headers["referrer-policy"], "no-referrer");
         assert_eq!(headers["strict-transport-security"], "max-age=31536000");
         assert!(headers.get("x-frame-options").is_none());
@@ -386,6 +409,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(robots.text().await.unwrap(), "User-agent: *\nDisallow: /\n");
+
+        for host in ["content.test.", "content.test:443"] {
+            let response = client
+                .get(format!("{base}/"))
+                .header("host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{host}");
+        }
 
         let beacon = client
             .get(format!("{base}/"))

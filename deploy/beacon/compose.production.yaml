@@ -72,7 +72,8 @@ services:
       traefik.http.routers.cairn-beacon.tls.certresolver: ${CAIRN_PROXY_CERT_RESOLVER:-letsencrypt}
       traefik.http.routers.cairn-beacon.service: cairn-beacon
       traefik.http.services.cairn-beacon.loadbalancer.server.port: '4311'
-      # Only routed when CAIRN_BEACON_USERCONTENT_ORIGIN names this host.
+      # Always active: point this host's DNS at the server before deploying, and keep
+      # it equal to the host of CAIRN_BEACON_USERCONTENT_ORIGIN (otherwise Beacon answers 421).
       traefik.http.routers.cairn-usercontent.rule: Host(`${CAIRN_USERCONTENT_HOST:-cairnusercontent.com}`)
       traefik.http.routers.cairn-usercontent.entrypoints: ${CAIRN_PROXY_HTTPS_ENTRYPOINT:-https}
       traefik.http.routers.cairn-usercontent.tls: 'true'

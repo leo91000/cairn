@@ -116,7 +116,11 @@ rétablit les commandes. Le web propose aussi la molette, les flèches du clavie
 + et −, et la touche 0 pour ajuster. Android utilise les mêmes gestes de zoom
 pour la page PDF. Le web garde les commandes de zoom de PDF.js.
 
-Les aperçus HTML restent sans script ni accès au réseau. Sur Android, si le
+Différence de plateforme : sur le web servi par Beacon avec
+`CAIRN_BEACON_USERCONTENT_ORIGIN`, les pages HTML s’exécutent avec leurs scripts
+sur un domaine isolé (voir [pages HTML](../../../docs/DELIVERABLES.md#html-pages)).
+Android, comme le web sans ce réglage, affiche encore les aperçus HTML sans
+script ni accès au réseau. Sur Android, si le
 processus de rendu est arrêté, le lecteur propose de réessayer et laisse
 la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
 sur Android ou de 512 Ko sur le web se téléchargent pour une lecture complète.
