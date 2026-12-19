@@ -171,6 +171,13 @@ class TimelineTest {
         assertEquals(64, extended.last().events.size)
         assertEquals(original.last().key, extended.last().key)
         assertNotEquals(extended.first().key, extended.last().key)
+
+        val focused = TimelineKeys()
+        val open = focused.stabilize("h", fixtureEntries(window, chat = true)).last().key
+        focused.anchor(open, 3L)
+        val split = focused.stabilize("h", fixtureEntries(earlier, chat = true))
+        assertEquals(open, split.first().key)
+        assertNotEquals(open, split.last().key)
     }
 
     @Test

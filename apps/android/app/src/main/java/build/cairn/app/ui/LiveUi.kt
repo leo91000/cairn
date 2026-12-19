@@ -346,6 +346,7 @@ internal fun TimelineRow(
     implement: (() -> Unit)? = null,
     canImplement: Boolean = false,
     appendResults: ((String) -> Unit)? = null,
+    timelineKeys: TimelineKeys? = null,
 ) {
     if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files)
     else if (entry.agents.isNotEmpty()) SubagentTeam(entry.agents, active, identity = entry.key)
@@ -383,7 +384,7 @@ internal fun TimelineRow(
             remember(entry.events, entry.sourceIds, entry.notices, entry.card) {
                 cache.present(entry)
             }
-        AgentActions(entry.key, presentations, hideRunning)
+        AgentActions(entry.key, presentations, hideRunning, timelineKeys)
     }
 }
 

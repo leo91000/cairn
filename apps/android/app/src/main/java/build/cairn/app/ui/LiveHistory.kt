@@ -189,11 +189,17 @@ internal class TimelineKeys {
     private var history: String? = null
     private var owners = mapOf<Long, String>()
     private var teamKeys = SubagentTeamKeys()
+    private val anchors = mutableMapOf<String, Long>()
+
+    fun anchor(key: String, event: Long?) {
+        if (event == null) anchors.remove(key) else anchors[key] = event
+    }
 
     fun stabilize(history: String?, input: List<TimelineEntry>): List<TimelineEntry> {
         if (history != this.history) {
             this.history = history
             owners = emptyMap()
+            anchors.clear()
             teamKeys = SubagentTeamKeys()
         }
         val identities =
@@ -208,14 +214,18 @@ internal class TimelineKeys {
         val used =
             entries.filter { !it.key.startsWith("activity:") }.mapTo(mutableSetOf()) { it.key }
         val keys = arrayOfNulls<String>(entries.size)
-        // A prepend can move one call across a message. Keep the old row with
-        // the most matching calls, counting each call once regardless of updates.
+        // A prepend can move a call across a message. Follow the open sheet or
+        // page first, then match the remaining rows by the number of shared calls.
         val matches = mutableListOf<Triple<Int, String, Int>>()
         entries.forEachIndexed { index, entry ->
             if (!entry.key.startsWith("activity:")) return@forEachIndexed
             val counts = mutableMapOf<String, Int>()
             for (event in entry.events) {
-                val owner = entry.sources(event).firstNotNullOfOrNull(owners::get) ?: continue
+                val sources = entry.sources(event)
+                val owner = sources.firstNotNullOfOrNull(owners::get) ?: continue
+                if (keys[index] == null && anchors[owner] in sources && used.add(owner)) {
+                    keys[index] = owner
+                }
                 counts[owner] = counts.getOrDefault(owner, 0) + 1
             }
             counts.forEach { (owner, count) -> matches.add(Triple(index, owner, count)) }
@@ -231,6 +241,7 @@ internal class TimelineKeys {
             used.add(key)
             if (key == entry.key) entry else entry.copy(key = key)
         }
+        anchors.keys.retainAll(used)
         owners = buildMap {
             for (entry in result) if (entry.key.startsWith("activity:"))
                 for (event in entry.events) {

@@ -1813,6 +1813,7 @@ internal fun ChatPage(
                                                         chat?.execution?.status == "running",
                                                     active = active,
                                                     livePlan = livePlan,
+                                                    timelineKeys = timelineKeys,
                                                     implement =
                                                         if (it.key == implementable)
                                                             ({ implementPlan(it) })

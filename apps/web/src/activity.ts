@@ -1098,6 +1098,14 @@ function foldedArtifact(event: ChatEvent): ActivityArtifact {
 /** Keep the same component and its open page when earlier calls join a group. */
 export class ActivityGroups {
   private owners = new Map<string, string>()
+  private anchors = new Map<string, string>()
+
+  anchor(key: string, event: string | null) {
+    if (event === null)
+      this.anchors.delete(key)
+    else
+      this.anchors.set(key, event)
+  }
 
   // LiveTimeline publishes immutable events. Cache only the event-local part:
   // a prepend can change turn IDs, start times, parents and group boundaries.
@@ -1139,6 +1147,7 @@ export class ActivityGroups {
 
     type Group = Extract<ActivityEntry, { kind: 'group' }>
 
+    const used = new Set<string>()
     const matches: { group: Group, owner: string, count: number }[] = []
     const appendTools = (artifacts: ActivityArtifact[]) => {
       if (!artifacts.length)
@@ -1146,13 +1155,20 @@ export class ActivityGroups {
       const group: Group = { kind: 'group', id: '', artifacts }
       result.push(group)
 
-      // An older start can move one call across a message. Count each call
-      // once so the larger part of a split group keeps the open page.
+      // An older start can move a call across a message. The open sheet or
+      // page takes priority over the number of shared calls.
       const counts = new Map<string, number>()
       for (const item of artifacts) {
-        for (const source of item.sourceIds ?? [item.id]) {
+        const sources = item.sourceIds ?? [item.id]
+        for (const source of sources) {
           const owner = this.owners.get(source)
           if (owner) {
+            const anchor = this.anchors.get(owner)
+            if (!group.id && anchor && sources.includes(anchor) && !used.has(owner)) {
+              group.id = owner
+              used.add(owner)
+            }
+
             counts.set(owner, (counts.get(owner) ?? 0) + 1)
             break
           }
@@ -1191,7 +1207,6 @@ export class ActivityGroups {
       appendTools(tools)
     }
 
-    const used = new Set<string>()
     for (const { group, owner } of matches.sort((a, b) => b.count - a.count)) {
       if (!group.id && !used.has(owner)) {
         group.id = owner
@@ -1222,6 +1237,11 @@ export class ActivityGroups {
       if (previous?.length === entry.artifacts.length && previous.every((item, index) => item === entry.artifacts[index]))
         entry.artifacts = previous
       nextGroups.set(entry.id, entry.artifacts)
+    }
+
+    for (const key of this.anchors.keys()) {
+      if (!nextGroups.has(key))
+        this.anchors.delete(key)
     }
 
     this.previousGroups = nextGroups

@@ -183,12 +183,15 @@ internal fun AgentActions(
     key: String,
     presentations: List<ActivityPresentation>,
     hideRunning: Boolean,
+    timelineKeys: TimelineKeys? = null,
 ) {
     val shown = if (hideRunning) presentations.filter { !it.isRunning() } else presentations
     if (shown.isEmpty()) return
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val expanded = pageAnchor != null
     var opened by rememberSaveable(key) { mutableStateOf<Long?>(null) }
+    SideEffect { timelineKeys?.anchor(key, opened ?: pageAnchor) }
+
     // A parallel call may finish in the middle of the page, before its last step.
     var pending by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     val listed =

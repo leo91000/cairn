@@ -5,6 +5,7 @@ import {
   inject,
   ref,
   useId,
+  watch,
 } from 'vue'
 import { expandFoldedKey } from '../activity-details'
 import {
@@ -42,9 +43,11 @@ import Modal from './Modal.vue'
 // is left to the working indicator below. A folded run of finished calls is one step until it
 // opens: the calls it stands for are then read and take its place.
 const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, suspended?: boolean }>()
+const emit = defineEmits<{ anchor: [event: string | null] }>()
 const pageAnchor = ref<string | null>(null)
 const expanded = computed(() => pageAnchor.value !== null)
 const opened = ref<string | null>(null)
+watch(() => opened.value ?? pageAnchor.value, event => emit('anchor', event), { flush: 'sync' })
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
@@ -98,6 +101,7 @@ function showThrough(limit: number) {
     pageAnchor.value = null
     return
   }
+
   const first = steps.value[Math.max(0, end - STEP_PAGE_SIZE)]!.items[0]!
   if (first.kind === 'read')
     readStarts.value.add(eventAnchor(first))

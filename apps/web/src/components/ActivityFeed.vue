@@ -1405,6 +1405,7 @@ defineExpose({
                     :artifacts="entry.artifacts"
                     :active="active"
                     :suspended="active && suspended"
+                    @anchor="activityGroups.anchor(entry.id, $event)"
                   />
                   <ChatOutcome
                     v-if="visibleOutcome && entry.id === outcomeEntryId"

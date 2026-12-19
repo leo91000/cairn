@@ -962,6 +962,13 @@ it('lets groups grow while preserving message boundaries', () => {
   expect(split.map(entry => entry.kind)).toEqual(['group', 'message', 'group'])
   expect(split.at(-1)!.id).toBe(initial.at(-1)!.id)
   expect(split[0]!.id).not.toBe(split.at(-1)!.id)
+
+  const focused = new ActivityGroups()
+  const key = activityEntries([message, ...window], true, focused, undefined, [card]).at(-1)!.id
+  focused.anchor(key, 'r:1201')
+  const moved = activityEntries([start, message, ...window], true, focused, undefined, [card])
+  expect(moved[0]!.id).toBe(key)
+  expect(moved.at(-1)!.id).not.toBe(key)
 })
 
 it('keeps side question identity from timeline cards even without raw reply events', () => {
