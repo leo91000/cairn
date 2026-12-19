@@ -116,6 +116,10 @@ Cairn limits the serialized receipt (answer, timeline items and delivery
 records together) to 8,000,000 bytes for compatibility with the v1 reader.
 An unreadable receipt blocks automatic resubmission. If a response exceeds
 the receipt limit, the turn fails explicitly before reporting completion.
+Older v1 releases could write larger receipts. On a distinct new turn,
+Cairn can recover delivery acknowledgements from a legacy receipt up to
+40,000,000 bytes. It never replays an oversized answer or resubmits that
+same request automatically.
 
 ### Session upgrades and rollback
 

@@ -1031,6 +1031,81 @@ async fn blocked_steered_turn(root: &TempDir, s: &Service) -> (Value, Value) {
 }
 
 #[tokio::test]
+async fn oversized_v1_receipt_preserves_acknowledgements_without_blocking_a_new_turn() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let path = root.path().join("result.opencode-receipt.json");
+    let answer = "a".repeat(4_100_000);
+    let legacy = json!({
+        "messageId": "before-upgrade",
+        "submissions": [["before-upgrade", "msg_first"], ["steer", "msg_second"]],
+        "submittedAt": 123,
+        "delivered": ["before-upgrade", "steer"],
+        "previouslyDelivered": ["earlier"],
+        "operationalNotices": [],
+        "complete": true,
+        "answer": answer,
+        "items": [{ "id": "prt_answer", "type": "agent_message", "text": answer }],
+    });
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    assert!(bytes.len() > 8_000_000);
+    std::fs::write(&path, bytes).unwrap();
+
+    let (result, events) = run(&s, plan(&root, "A new request")).await;
+    result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["messageId"], "initial");
+    let prior = saved["previouslyDelivered"].as_array().unwrap();
+    for id in ["before-upgrade", "steer", "earlier"] {
+        assert!(prior.contains(&json!(id)));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_v1_handoff_cannot_rebind_steering_to_the_new_session() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let (mut input, previous) = blocked_steered_turn(&root, &s).await;
+    let path = root.path().join("result.opencode-receipt.json");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let fields = legacy.as_object_mut().unwrap();
+    fields.remove("sessionId");
+    fields.remove("fingerprints");
+    std::fs::write(&path, legacy.to_string()).unwrap();
+
+    input["execution"]["context"] = "User: Inspect only".into();
+    let lease = s
+        .accounts
+        .acquire(&s, "protocol-test", Provider::Opencode, MODEL)
+        .await
+        .unwrap()
+        .unwrap();
+    let broker = broker::serve(&s, &lease).await.unwrap();
+    let mut config = s.config.clone();
+    config.home = lease.home.parent().unwrap().to_owned();
+    let session = interrupt_at_session_start(&config, input.clone()).await;
+    assert_ne!(session, previous);
+    drop(broker);
+    s.accounts.release(&s, &lease).await.unwrap();
+
+    input["sessionId"] = session.clone().into();
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["sessionId"], session);
+    assert_eq!(saved["submissions"].as_array().unwrap().len(), 1);
+    assert!(
+        saved["previouslyDelivered"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("steer"))
+    );
+}
+
+#[tokio::test]
 async fn returning_to_opencode_transfers_delivered_steering_once_into_a_new_session() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

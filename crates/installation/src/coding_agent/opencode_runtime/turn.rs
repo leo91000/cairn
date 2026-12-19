@@ -22,6 +22,18 @@ const LIMIT: usize = 2_000_000;
 // Match the v1 reader as well. This is the encoded receipt including both
 // the plain answer and the timeline items needed for replay.
 const RECEIPT_LIMIT: usize = 8_000_000;
+// V1 could write its 16 MB transcript response twice (answer and items)
+// in addition to the delivery record. Never replay that oversized output.
+const LEGACY_RECEIPT_LIMIT: usize = 2 * 16_000_000 + RECEIPT_LIMIT;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyDeliveries {
+    message_id: String,
+    delivered: HashSet<String>,
+    previously_delivered: HashSet<String>,
+    complete: bool,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,7 +104,24 @@ impl Receipt {
         if !file.metadata().await?.is_file() {
             return Err(invalid());
         }
-        let bytes = crate::process::read_bounded(file, RECEIPT_LIMIT).await?;
+        let id = text(&plan["execution"], "messageId");
+        let bytes = crate::process::read_bounded(file, LEGACY_RECEIPT_LIMIT).await?;
+        if bytes.len() > RECEIPT_LIMIT {
+            // Skip the old answer and timeline without allocating either.
+            // Only a distinct turn can proceed with delivery evidence alone.
+            let prior: LegacyDeliveries = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if prior.message_id.is_empty()
+                || prior.message_id == id
+                || (prior.complete && !prior.delivered.contains(&prior.message_id))
+            {
+                return Err(invalid());
+            }
+            return Ok(Some(Self::next_turn(
+                id,
+                prior.previously_delivered,
+                prior.delivered,
+            )));
+        }
         let value = serde_json::from_slice::<Self>(&bytes).map_err(|_| invalid())?;
         if value.complete && !value.delivered.contains(&value.message_id) {
             return Err(invalid());
@@ -100,7 +129,6 @@ impl Receipt {
         // Switching agents keeps the Cairn message ID but clears the native
         // session and transfers delivered steering in the handoff context.
         // Old receipts without a session ID can still resume on v1 upgrades.
-        let id = text(&plan["execution"], "messageId");
         let same_session = match plan["sessionId"].as_str() {
             Some(session) => value
                 .session_id
@@ -112,18 +140,26 @@ impl Receipt {
             return Ok(Some(value));
         }
 
+        Ok(Some(Self::next_turn(
+            id,
+            value.previously_delivered,
+            value.delivered,
+        )))
+    }
+
+    fn next_turn(
+        id: &str,
+        mut previously_delivered: HashSet<String>,
+        delivered: HashSet<String>,
+    ) -> Self {
         // The manager can still be replacing the previous turn's inbox file.
         // Keep only its acknowledgements; a new turn must not replay old output.
-        let previously_delivered = value
-            .previously_delivered
-            .union(&value.delivered)
-            .cloned()
-            .collect();
-        Ok(Some(Self {
+        previously_delivered.extend(delivered);
+        Self {
             message_id: id.into(),
             previously_delivered,
             ..Self::default()
-        }))
+        }
     }
 
     async fn save(&self, path: &Path) -> Result<()> {
@@ -1448,6 +1484,18 @@ async fn execute(
             Some(&json!({ "variables": super::environment(config, &home) })),
         )
         .await?;
+    // A handoff can reuse a v1 message ID. Replace its unbound receipt
+    // before the manager can retry with the newly announced session ID.
+    let bind_handoff =
+        resume.is_none() && saved.is_some() && plan["execution"]["context"].is_string();
+    let mut receipt = saved.unwrap_or_else(|| Receipt {
+        message_id: initial.into(),
+        ..Receipt::default()
+    });
+    receipt.session_id = Some(session.clone());
+    if bind_handoff {
+        receipt.save(&receipt_path).await?;
+    }
     emit(
         &events,
         json!({
@@ -1456,11 +1504,6 @@ async fn execute(
         }),
     )
     .await?;
-    let mut receipt = saved.unwrap_or_else(|| Receipt {
-        message_id: initial.into(),
-        ..Receipt::default()
-    });
-    receipt.session_id = Some(session.clone());
     let mut turn = Turn {
         server,
         cancel: &cancel,
