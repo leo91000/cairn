@@ -32,6 +32,8 @@ import build.cairn.contracts.ChatWaitResume
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
+private fun jobName(result: JsonObject?) = result?.get("jobResult").asObject()?.get("name").text()
+
 /** What a conversation waits for: a timer, a plugin's condition, a delegated task or several. */
 internal enum class WaitKind {
     TIMER,
@@ -72,6 +74,8 @@ internal data class WaitMember(
     val lastError: String? = null,
     /** The delegated conversation, which its row opens. */
     val chatId: String? = null,
+    val jobStatus: String? = null,
+    val links: List<WaitLink> = emptyList(),
 )
 
 /** A durable wait the agent scheduled with `sleep` or `wait_for`, then how it ended. */
@@ -248,9 +252,11 @@ internal fun waitMembers(
         wakeup?.conditionJson?.takeIf { waitGroupMode(it) != null }?.get("conditions").asArray()
             ?: final?.map { it.asObject()?.get("condition") ?: JsonNull }
             ?: return emptyList()
+    // Converting the typed progress list encodes every result, including job receipts.
+    val progressByIndex = wakeup?.membersJson
     return conditions.mapIndexed { index, element ->
         val condition = element.asObject()
-        val progress = wakeup?.membersJson?.getOrNull(index).asObject()
+        val progress = progressByIndex?.getOrNull(index).asObject()
         val recorded = progress?.get("observation").asObject()
         val recordedJob =
             retired &&
@@ -273,32 +279,47 @@ internal fun waitMembers(
         } else {
             // A plugin condition reads as its plugin words it, or by its type.
             val display = progress?.get("display").asObject()
+            val job = condition.string("type") == "job_finished"
+            val details =
+                display
+                    ?.get("details")
+                    .asArray()
+                    .orEmpty()
+                    .map { it.text() }
+                    .filter { it.isNotBlank() }
+            val links = githubWaitLinks(condition, details, result)
+            val githubDetails =
+                links.firstOrNull()?.let { link ->
+                    val sha =
+                        condition.string("headSha").take(7).ifBlank {
+                            details.firstOrNull { it.matches(Regex("[a-fA-F0-9]{7}")) }.orEmpty()
+                        }
+                    listOf(link.repository, sha).filter { it.isNotBlank() }
+                }
             val title =
                 display
                     ?.get("short")
                     .text()
                     .ifBlank { display?.get("title").text() }
                     .ifBlank {
-                        condition
-                            .string("type")
-                            .ifBlank { "condition" }
-                            .replace('_', ' ')
-                            .replaceFirstChar {
-                                it.uppercase()
+                        if (job)
+                            jobName(result).ifBlank {
+                                "Travail ${condition.string("jobId").take(8)}"
                             }
+                        else
+                            condition
+                                .string("type")
+                                .ifBlank { "condition" }
+                                .replace('_', ' ')
+                                .replaceFirstChar { it.uppercase() }
                     }
             WaitMember(
                 WaitKind.CONDITION,
                 title,
-                display
-                    ?.get("details")
-                    .asArray()
-                    .orEmpty()
-                    .map { it.text() }
-                    .filter {
-                        it.isNotBlank()
-                    },
+                githubDetails ?: details,
                 outcome = outcome,
+                links = links,
+                jobStatus = if (job) jobStatus(result, outcome) else null,
                 nextCheckAt =
                     if (outcome == null)
                         (progress?.get("nextCheckAt") as? JsonPrimitive)?.longOrNull
@@ -347,8 +368,8 @@ internal fun waitTarget(wakeup: ChatWakeup, now: Long = System.currentTimeMillis
         condition.string("type") == "job_finished" ->
             WaitTarget(
                 WaitKind.CONDITION,
-                "Attente de la fin du travail de fond",
-                "Travail de fond",
+                wakeup.display?.title ?: "Attente de la fin du travail de fond",
+                wakeup.display?.short ?: "Travail de fond",
                 listOf(condition.string("jobId").take(8)),
             )
         // A plugin condition reads as its plugin words it.
@@ -479,15 +500,11 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
     if (observation.string("type") == "task_finished") {
         val status = observation.string("status")
         if (status == "succeeded")
-            return WaitOutcome(
-                WaitTone.OK,
-                "La tâche est terminée",
-                when (observation.string("outcomeStatus")) {
-                    "blocked" -> "Bloquée"
-                    "needs_input" -> "Attend votre réponse"
-                    else -> ""
-                },
-            )
+            return when (observation.string("outcomeStatus")) {
+                "blocked" -> WaitOutcome(WaitTone.WARNING, "Tâche bloquée", "")
+                "needs_input" -> WaitOutcome(WaitTone.WARNING, "Attend votre réponse", "")
+                else -> WaitOutcome(WaitTone.OK, "La tâche est terminée", "")
+            }
         val title =
             when (status) {
                 "failed" -> "La tâche a échoué"
@@ -591,7 +608,8 @@ internal fun observedTarget(observation: JsonObject?): String =
                 if (observation.string("mode") == "any") "Premier de $it résultats"
                 else "$it résultats"
             }
-        observation.string("type") == "job_finished" -> "Travail de fond"
+        observation.string("type") == "job_finished" ->
+            jobName(observation).ifBlank { "Travail de fond" }
         observation.string("type") == "task_finished" -> "Tâche déléguée"
         observation.string("type") == "time" -> "Heure prévue"
         else ->
@@ -720,6 +738,17 @@ internal fun WaitCard(wait: ActivityWait) {
                     it.wakeupId == wakeup.id
             }
             ?.let { waitResumeView(it, now, paused) }
+    val links =
+        githubWaitLinks(latest?.conditionJson, latest?.display?.details.orEmpty(), observation)
+    val job =
+        latest?.conditionJson.string("type") == "job_finished" ||
+            observation.string("type") == "job_finished"
+    val receipt =
+        if (job && finished && resume == null && observation?.get("jobResult") is JsonObject)
+            waitOutcome(observation).detail
+        else ""
+    val compact = pending && resume == null && (members.isNotEmpty() || links.isNotEmpty() || job)
+    var expanded by rememberSaveable(wakeup?.id) { mutableStateOf(false) }
     fun duration() =
         if (wakeup != null && wait.resumedAt != null)
             "Attente de ${waited(wait.resumedAt - wakeup.createdAt)}"
@@ -792,7 +821,7 @@ internal fun WaitCard(wait: ActivityWait) {
                             else if (wakeup.condition != null)
                                 waitTarget(latest ?: wakeup, now).short
                             else "",
-                            outcome.detail,
+                            if (receipt.isEmpty()) outcome.detail else "",
                             time,
                         )
                         .filter { it.isNotBlank() }
@@ -863,117 +892,134 @@ internal fun WaitCard(wait: ActivityWait) {
             ),
     ) {
         Column {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
-                Box {
-                    Box(
-                        Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(container),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(view.icon, null, Modifier.size(18.dp), tint = content)
-                    }
-                    if (pending)
+            if (compact && latest != null) {
+                WaitSummary(
+                    latest,
+                    members,
+                    groupMode,
+                    links,
+                    now,
+                    expanded,
+                    { expanded = !expanded },
+                    live?.takeIf { pausable },
+                )
+            } else
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+                    Box {
                         Box(
-                            Modifier.align(Alignment.TopEnd)
-                                .offset(2.dp, (-2).dp)
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
-                        )
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(view.title, style = MaterialTheme.typography.titleSmall)
-                    if (reason.isNotBlank()) WaitReason(reason)
-                    if (view.detail.isNotBlank())
-                        Text(
-                            view.detail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    val chips =
-                        if (!finished && !cancelled && !state.replaced && wakeup != null)
-                            waitTarget(latest ?: wakeup, now).details
-                        else emptyList()
-                    val retrying = pending && !latest?.lastError.isNullOrBlank()
-                    // Plugin conditions are polled: say when Cairn looks again.
-                    // Cairn checks them only once the turn has ended, and until the deadline.
-                    val polled =
-                        pending &&
-                            live?.settled == true &&
-                            latest != null &&
-                            !waitDue(latest, now) &&
-                            !retrying &&
-                            wakeup?.condition != null &&
-                            // A group times each of its conditions in its own list.
-                            wakeup.conditionJson.string("type") != "group"
-                    val next = latest?.nextCheckAt
-                    val checked =
-                        if (!polled) ""
-                        else if (next != null && next > now) "Contrôle dans ${timeLeft(next - now)}"
-                        else "Contrôle en cours…"
-                    if (chips.isNotEmpty() || retrying || checked.isNotEmpty())
-                        FlowRow(
-                            Modifier.padding(top = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            Modifier.size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(container),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            chips.forEach { WaitChip(it) }
-                            if (checked.isNotEmpty())
-                                WaitChip(
-                                    checked,
-                                    MaterialTheme.colorScheme.primaryContainer,
-                                    MaterialTheme.colorScheme.onPrimaryContainer,
-                                )
-                            if (retrying)
-                                WaitChip(
-                                    "Contrôle échoué · nouvel essai",
-                                    signal.warningSoft,
-                                    signal.warning,
+                            Icon(view.icon, null, Modifier.size(18.dp), tint = content)
+                        }
+                        if (pending)
+                            Box(
+                                Modifier.align(Alignment.TopEnd)
+                                    .offset(2.dp, (-2).dp)
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(view.title, style = MaterialTheme.typography.titleSmall)
+                        if (reason.isNotBlank()) WaitReason(reason)
+                        if (view.detail.isNotBlank())
+                            Text(
+                                view.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        if (receipt.isNotBlank()) JobDetails(receipt)
+                        val chips =
+                            if (!finished && !cancelled && !state.replaced && wakeup != null)
+                                waitTarget(latest ?: wakeup, now).details
+                            else emptyList()
+                        val retrying = pending && !latest?.lastError.isNullOrBlank()
+                        // Plugin conditions are polled: say when Cairn looks again.
+                        // Cairn checks them only once the turn has ended, and until the deadline.
+                        val polled =
+                            pending &&
+                                live?.settled == true &&
+                                latest != null &&
+                                !waitDue(latest, now) &&
+                                !retrying &&
+                                wakeup?.condition != null &&
+                                // A group times each of its conditions in its own list.
+                                wakeup.conditionJson.string("type") != "group"
+                        val next = latest?.nextCheckAt
+                        val checked =
+                            if (!polled) ""
+                            else if (next != null && next > now)
+                                "Contrôle dans ${timeLeft(next - now)}"
+                            else "Contrôle en cours…"
+                        if (chips.isNotEmpty() || retrying || checked.isNotEmpty())
+                            FlowRow(
+                                Modifier.padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                chips.forEach { WaitChip(it) }
+                                if (checked.isNotEmpty())
+                                    WaitChip(
+                                        checked,
+                                        MaterialTheme.colorScheme.primaryContainer,
+                                        MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                if (retrying)
+                                    WaitChip(
+                                        "Contrôle échoué · nouvel essai",
+                                        signal.warningSoft,
+                                        signal.warning,
+                                    )
+                            }
+                    }
+                    if (pending && wakeup != null && resume == null) {
+                        Spacer(Modifier.width(10.dp))
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                waitCountdown(wakeup, now),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            // A timer names its time in the title already.
+                            if (wakeup.condition != null)
+                                Text(
+                                    "échéance ${wakeTime(wakeup.wakeAt, now)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                         }
-                }
-                if (pending && wakeup != null && resume == null) {
-                    Spacer(Modifier.width(10.dp))
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            waitCountdown(wakeup, now),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        // A timer names its time in the title already.
-                        if (wakeup.condition != null)
+                    } else if (paused && !finished && wakeup != null) {
+                        Spacer(Modifier.width(10.dp))
+                        Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                "échéance ${wakeTime(wakeup.wakeAt, now)}",
-                                style = MaterialTheme.typography.labelSmall,
+                                "En pause",
+                                style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                    }
-                } else if (paused && !finished && wakeup != null) {
-                    Spacer(Modifier.width(10.dp))
-                    Column(horizontalAlignment = Alignment.End) {
+                            if (wakeup.condition != null)
+                                Text(
+                                    "échéance ${wakeTime(wakeup.wakeAt, now)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                        }
+                    } else if (!finished && live == null && wakeup?.condition != null) {
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            "En pause",
-                            style = MaterialTheme.typography.titleSmall,
+                            "Échéance ${wakeTime(wakeup.wakeAt, now)}",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (wakeup.condition != null)
-                            Text(
-                                "échéance ${wakeTime(wakeup.wakeAt, now)}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                     }
-                } else if (!finished && live == null && wakeup?.condition != null) {
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "Échéance ${wakeTime(wakeup.wakeAt, now)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
-            }
-            if (groupMode != null && members.isNotEmpty())
+            if (!compact) WaitLinks(links)
+            if (groupMode != null && members.isNotEmpty() && (!compact || expanded))
                 WaitMembers(
                     members,
                     groupMode,
@@ -983,8 +1029,34 @@ internal fun WaitCard(wait: ActivityWait) {
                     folded = finished && !current,
                     now = now,
                     openChat = live?.openChat,
-                    modifier = Modifier.padding(start = 58.dp, end = 12.dp, bottom = 12.dp),
+                    inlineList = compact,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                 )
+            if (compact && expanded && latest != null) {
+                Column(Modifier.padding(horizontal = 14.dp).padding(bottom = 12.dp)) {
+                    if (groupMode != null)
+                        Text(
+                            if (groupMode == "any") "Reprise au premier résultat"
+                            else "Reprise après tous les résultats",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    if (reason.isNotBlank()) WaitReason(reason)
+                    val details = waitTarget(latest, now).details
+                    if (details.isNotEmpty())
+                        Text(
+                            details.joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    latest.nextCheckAt
+                        ?.takeIf { it > now && !waitDue(latest, now) }
+                        ?.let {
+                            Text(
+                                "Contrôle dans ${timeLeft(it - now)}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                }
+            }
             val resumeWait = live?.resumeWait
             if (resume?.canResume == true && live != null && wakeup != null && resumeWait != null)
                 Button(
@@ -999,7 +1071,7 @@ internal fun WaitCard(wait: ActivityWait) {
                     Spacer(Modifier.width(6.dp))
                     Text("L’arrêter et reprendre")
                 }
-            if (pausable && live != null)
+            if (!compact && pausable && live != null)
                 TextButton(
                     onClick = live.pause,
                     enabled = !live.busy,
@@ -1009,7 +1081,7 @@ internal fun WaitCard(wait: ActivityWait) {
                     Spacer(Modifier.width(6.dp))
                     Text("Mettre en pause")
                 }
-            if (pending && wakeup != null) {
+            if (!compact && pending && wakeup != null) {
                 val total = (wakeup.wakeAt - wakeup.createdAt).coerceAtLeast(1)
                 LinearProgressIndicator(
                     progress = { ((now - wakeup.createdAt).toFloat() / total).coerceIn(0f, 1f) },
@@ -1076,6 +1148,7 @@ private fun WaitMembers(
     finished: Boolean,
     timedOut: Boolean,
     folded: Boolean,
+    inlineList: Boolean,
     now: Long,
     openChat: ((String) -> Unit)?,
     modifier: Modifier = Modifier,
@@ -1108,66 +1181,67 @@ private fun WaitMembers(
                 label = "pending",
             )
     Column(modifier.testTag("wait-members")) {
-        Row(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel =
-                        if (open) "Masquer les conditions" else "Afficher les conditions",
-                ) {
-                    open = !open
-                }
-                .padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (mode == "any") WaitChip("Un seul", signal.attentionSoft, signal.attention)
-            else
-                WaitChip(
-                    "Tous",
-                    MaterialTheme.colorScheme.primaryContainer,
-                    MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                segments.forEachIndexed { index, (tone, count) ->
-                    val color =
-                        when (tone) {
-                            WaitTone.OK -> signal.success
-                            WaitTone.ERROR -> MaterialTheme.colorScheme.error
-                            WaitTone.WARNING -> signal.warning
-                            WaitTone.NEUTRAL -> MaterialTheme.colorScheme.outline
-                            null ->
-                                if (live) MaterialTheme.colorScheme.primary.copy(alpha = pulse)
-                                else MaterialTheme.colorScheme.surfaceContainerHighest
-                        }
-                    Box(
-                        Modifier.weight(count.toFloat())
-                            .height(6.dp)
-                            .clip(CircleShape)
-                            .background(color)
-                            .then(
-                                if (members.size <= pageSize && index == first)
-                                    Modifier.border(1.dp, signal.attention, CircleShape)
-                                else Modifier
-                            )
+        if (!inlineList)
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel =
+                            if (open) "Masquer les conditions" else "Afficher les conditions",
+                    ) {
+                        open = !open
+                    }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (mode == "any") WaitChip("Un seul", signal.attentionSoft, signal.attention)
+                else
+                    WaitChip(
+                        "Tous",
+                        MaterialTheme.colorScheme.primaryContainer,
+                        MaterialTheme.colorScheme.onPrimaryContainer,
                     )
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    segments.forEachIndexed { index, (tone, count) ->
+                        val color =
+                            when (tone) {
+                                WaitTone.OK -> signal.success
+                                WaitTone.ERROR -> MaterialTheme.colorScheme.error
+                                WaitTone.WARNING -> signal.warning
+                                WaitTone.NEUTRAL -> MaterialTheme.colorScheme.outline
+                                null ->
+                                    if (live) MaterialTheme.colorScheme.primary.copy(alpha = pulse)
+                                    else MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        Box(
+                            Modifier.weight(count.toFloat())
+                                .height(6.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                                .then(
+                                    if (members.size <= pageSize && index == first)
+                                        Modifier.border(1.dp, signal.attention, CircleShape)
+                                    else Modifier
+                                )
+                        )
+                    }
                 }
+                Text(
+                    "$received/${members.size}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Icon(
+                    CairnIcons.Down,
+                    null,
+                    Modifier.size(16.dp).rotate(if (open) 180f else 0f),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            Text(
-                "$received/${members.size}",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Icon(
-                CairnIcons.Down,
-                null,
-                Modifier.size(16.dp).rotate(if (open) 180f else 0f),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        AnimatedVisibility(open) {
+        AnimatedVisibility(inlineList || open) {
             Surface(
                 Modifier.fillMaxWidth().padding(top = 4.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1233,6 +1307,7 @@ private fun WaitMemberRow(
     val outcome = member.outcome
     val status =
         when {
+            member.jobStatus != null && (live || outcome != null) -> member.jobStatus
             outcome != null ->
                 listOf(outcome.title, outcome.detail).filter { it.isNotBlank() }.joinToString(" · ")
             finished ->
@@ -1328,12 +1403,16 @@ private fun WaitMemberRow(
                     member.title,
                     Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
-                member.details.take(2).forEach { WaitChip(it) }
+                if (member.links.isEmpty()) member.details.take(2).forEach { WaitChip(it) }
                 if (first) WaitChip("Premier", signal.attentionSoft, signal.attention)
             }
+            if (member.links.isNotEmpty())
+                Text(
+                    member.details.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             Text(
                 status,
                 style = MaterialTheme.typography.bodySmall,
@@ -1341,6 +1420,9 @@ private fun WaitMemberRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (member.jobStatus != null && outcome != null && outcome.detail.isNotBlank())
+                JobDetails(outcome.detail)
+            WaitLinks(member.links)
         }
         if (openTarget != null)
             Icon(

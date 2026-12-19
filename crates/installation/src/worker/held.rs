@@ -1555,6 +1555,15 @@ pub(crate) async fn start_job_bound(
     match result {
         Event::JobStarted { job_id, .. } => {
             super::jobs::track(s, &run, &attempt, &key, &job_id).await?;
+            if let Some(context) = s
+                .worker
+                .job_contexts
+                .lock()
+                .await
+                .get_mut(text(&run, "chatId"))
+            {
+                context.names.insert(job_id.clone(), name.to_owned());
+            }
             Ok(serde_json::json!({ "jobId": job_id }))
         }
         Event::Refused { message, .. } => {
@@ -1568,7 +1577,7 @@ pub(crate) async fn start_job_bound(
 pub(crate) fn tool() -> serde_json::Value {
     serde_json::json!({
         "name": "start_job",
-        "description": "Start background work owned by this run. Use job_finished with wait_for to end this agent turn while the job keeps running. Completion includes exit status, duration and a bounded log tail.",
+        "description": "Start background work owned by this run. Give it a short, descriptive name for the wait card, without secrets or commands. Use job_finished with wait_for to end this agent turn while the job keeps running. Completion includes exit status, duration and a bounded log tail.",
         "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string", "minLength": 1, "maxLength": 256 },
             "command": { "type": "string", "minLength": 1, "maxLength": 131072 }

@@ -1230,7 +1230,12 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
   const observation = {
     state: 'completed',
     type: 'github_pr_checks',
-    pluginResult: { pluginId: 'github', conclusion: 'success' },
+    pluginResult: {
+      pluginId: 'github',
+      repository: 'fixture/repo',
+      prNumber: 7,
+      conclusion: 'success',
+    },
     display: { tone: 'ok', title: 'Required checks passed', detail: '4 checks' },
   }
   workspace.service.store.waitObservationSource(chat.id, wakeup.id, wakeup.condition, observation)
@@ -1264,6 +1269,7 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
   await expect(cards).toHaveCount(2)
   await expect(cards.first()).toContainText('Required checks passed')
   await expect(cards.first()).toContainText('PR #7 checks · 4 checks')
+  await expect(cards.first().getByRole('link', { name: 'PR #7' })).toHaveAttribute('href', 'https://github.com/fixture/repo/pull/7')
   await expect(cards.last()).toContainText('Action required')
   await expect(cards.last()).toContainText('A condition · The result was already available')
   await expect(cards.filter({ hasText: /GitHub|unreachable/ })).toHaveCount(0)

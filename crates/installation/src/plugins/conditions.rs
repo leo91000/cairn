@@ -242,13 +242,14 @@ fn short(value: &Value, max: usize) -> Option<String> {
 }
 
 /// What clients show while waiting: `{ title, short, details }`.
-fn waiting_display(raw: &Value) -> Option<Value> {
+fn waiting_display(raw: &Value, plugin: &str) -> Option<Value> {
     let title = short(&raw["title"], 200)?;
     let details = raw["details"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|detail| short(detail, 80))
+        // The GitHub plugin accepts up to 100 characters on each side of the slash.
+        .filter_map(|detail| short(detail, if plugin == "github" { 201 } else { 80 }))
         .take(4)
         .collect::<Vec<_>>();
     Some(json!({
@@ -494,7 +495,7 @@ async fn observe_with(
         return Ok((
             Observed {
                 result: None,
-                display: waiting_display(&value["display"]),
+                display: waiting_display(&value["display"], plugin),
                 check_after,
                 source: Some(observation_source),
             },
@@ -1301,14 +1302,27 @@ mod tests {
 
     #[test]
     fn displays_are_bounded_and_toned() {
-        let waiting = waiting_display(&json!({
-            "title": "Waiting for required checks on PR #4",
-            "short": "PR #4 checks",
-            "details": ["abc1234", 3, "x".repeat(81), "b", "c", "d", "e"],
-        }))
+        let waiting = waiting_display(
+            &json!({
+                "title": "Waiting for required checks on PR #4",
+                "short": "PR #4 checks",
+                "details": ["abc1234", 3, "x".repeat(81), "b", "c", "d", "e"],
+            }),
+            "fixture",
+        )
         .unwrap();
         assert_eq!(waiting["details"], json!(["abc1234", "b", "c", "d"]));
-        assert!(waiting_display(&json!({ "short": "only" })).is_none());
+        assert!(waiting_display(&json!({ "short": "only" }), "fixture").is_none());
+        let repository = format!("{}/{}", "a".repeat(100), "b".repeat(100));
+        let github = waiting_display(
+            &json!({
+                "title": "GitHub workflow",
+                "details": [repository, "x".repeat(202)],
+            }),
+            "github",
+        )
+        .unwrap();
+        assert_eq!(github["details"], json!([repository]));
         let result = result_display(&json!({ "tone": "loud", "title": "Done" })).unwrap();
         assert_eq!(result["tone"], "neutral");
         assert_eq!(result["detail"], "");
