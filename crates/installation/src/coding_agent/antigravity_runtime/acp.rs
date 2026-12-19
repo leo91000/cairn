@@ -83,7 +83,7 @@ pub(super) struct CancellationDrain {
 }
 
 pub(super) struct InterruptedPrompt {
-    pub answer: Option<(i64, String)>,
+    pub answers: Vec<(i64, String)>,
     pub cancelled_tools: Vec<Value>,
 }
 
@@ -263,7 +263,12 @@ impl WorkerStderr {
 struct Prompt {
     id: u64,
     answer: String,
-    answer_step: i64,
+    answer_step: Option<i64>,
+    answer_bytes: usize,
+    closed_answer: bool,
+    last_answer: String,
+    cancelling: bool,
+    cancelled_answers: Vec<(i64, String)>,
     tools: HashMap<String, ToolCall>,
     active_tool_bytes: usize,
     terminal_tool_bytes: usize,
@@ -272,6 +277,38 @@ struct Prompt {
 }
 
 impl Prompt {
+    fn total_answer_bytes(&self) -> usize {
+        self.answer_bytes
+            .saturating_add(self.answer.len())
+            .saturating_add(self.deferred_bytes)
+    }
+
+    fn close_answer(&mut self) -> Option<Value> {
+        if self.answer.is_empty() || !self.deferred_text.is_empty() {
+            return None;
+        }
+        let step = self.answer_step.take()?;
+        let text = std::mem::take(&mut self.answer);
+        self.answer_bytes = self.answer_bytes.saturating_add(text.len());
+        self.closed_answer = true;
+        let trimmed = text.trim_end();
+        if !trimmed.is_empty() {
+            self.last_answer = trimmed.to_owned();
+        }
+        if self.cancelling {
+            self.cancelled_answers.push((step, text));
+        }
+        Some(answer_step(step, "DONE", ""))
+    }
+
+    fn final_response(&self) -> &str {
+        if !self.answer.is_empty() {
+            &self.answer
+        } else {
+            &self.last_answer
+        }
+    }
+
     fn settle_tools(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.tools)
             .into_values()
@@ -591,11 +628,15 @@ impl Session {
     pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
         self.stderr.reset();
         let id = self.client.dispatch(prompt).await?;
-        self.next_step += 1;
         self.pending = Some(Prompt {
             id,
             answer: String::new(),
-            answer_step: self.next_step,
+            answer_step: None,
+            answer_bytes: 0,
+            closed_answer: false,
+            last_answer: String::new(),
+            cancelling: false,
+            cancelled_answers: Vec::new(),
             tools: HashMap::new(),
             active_tool_bytes: 0,
             terminal_tool_bytes: 0,
@@ -606,9 +647,10 @@ impl Session {
     }
 
     pub async fn cancel(&mut self, drain: &mut CancellationDrain) {
-        let Some(pending) = &self.pending else {
+        let Some(pending) = &mut self.pending else {
             return;
         };
+        pending.cancelling = true;
         let prompt_id = pending.id;
         let mut writable = self.client.cancel(&self.id).await.is_ok();
         // Let agy commit its interrupted session before the owner stops it.
@@ -659,9 +701,16 @@ impl Session {
             .await;
         prompt.answer.push_str(&delta);
         let cancelled_tools = prompt.settle_tools();
-        let answer = (!prompt.answer.is_empty()).then_some((prompt.answer_step, prompt.answer));
+        let mut answers = std::mem::take(&mut prompt.cancelled_answers);
+        if !prompt.answer.is_empty() {
+            let step = prompt.answer_step.unwrap_or_else(|| {
+                self.next_step += 1;
+                self.next_step
+            });
+            answers.push((step, prompt.answer));
+        }
         Some(InterruptedPrompt {
-            answer,
+            answers,
             cancelled_tools,
         })
     }
@@ -757,11 +806,7 @@ impl Session {
                         if delta.is_empty() {
                             return Ok(Vec::new());
                         }
-                        if prompt
-                            .answer
-                            .len()
-                            .saturating_add(prompt.deferred_bytes)
-                            .saturating_add(delta.len())
+                        if prompt.total_answer_bytes().saturating_add(delta.len())
                             > turn::ANSWER_LIMIT
                         {
                             return Err(Error::bad_gateway(
@@ -794,8 +839,26 @@ impl Session {
                                 Ok(vec![Event::Step(json!({ "step_type": "checkpoint" }))])
                             };
                         }
+                        // Separate replies written after tool calls without carrying
+                        // over agy's inter-step blank lines into the next bubble.
+                        let delta = if prompt.answer.is_empty() && prompt.closed_answer {
+                            let stripped = delta.trim_start_matches(['\r', '\n']);
+                            prompt.answer_bytes = prompt
+                                .answer_bytes
+                                .saturating_add(delta.len() - stripped.len());
+                            stripped
+                        } else {
+                            delta
+                        };
+                        if delta.is_empty() {
+                            return Ok(Vec::new());
+                        }
                         prompt.answer.push_str(delta);
-                        answer_step(prompt.answer_step, "ACTIVE", delta)
+                        let step = *prompt.answer_step.get_or_insert_with(|| {
+                            self.next_step += 1;
+                            self.next_step
+                        });
+                        answer_step(step, "ACTIVE", delta)
                     }
                     "tool_call" | "tool_call_update" => {
                         let id = text(&update, "toolCallId");
@@ -809,6 +872,11 @@ impl Session {
                                 "Antigravity returned too many tool calls.",
                             ));
                         }
+                        let closed_answer = if !prompt.tools.contains_key(id) {
+                            prompt.close_answer()
+                        } else {
+                            None
+                        };
                         let tool = prompt.tools.entry(id.into()).or_insert_with(|| {
                             self.next_step += 1;
                             ToolCall {
@@ -885,7 +953,9 @@ impl Session {
                                 tool.bytes = 0;
                             }
                         }
-                        return Ok(std::iter::once(step)
+                        return Ok(closed_answer
+                            .into_iter()
+                            .chain(std::iter::once(step))
                             .chain(changes)
                             .map(Event::Step)
                             .collect());
@@ -938,25 +1008,28 @@ impl Session {
                 let mut events = Vec::new();
                 if !delta.is_empty() {
                     prompt.answer.push_str(&delta);
-                    events.push(Event::Step(answer_step(
-                        prompt.answer_step,
-                        "ACTIVE",
-                        &delta,
-                    )));
+                    let step = *prompt.answer_step.get_or_insert_with(|| {
+                        self.next_step += 1;
+                        self.next_step
+                    });
+                    events.push(Event::Step(answer_step(step, "ACTIVE", &delta)));
                 }
                 let (status, error) = match &refusal {
                     Some(NativeWarning::Complete(warning)) => ("ERROR", warning.as_str()),
                     Some(NativeWarning::Incomplete) => ("ERROR", ""),
                     None => (status, error),
                 };
-                let finished = answer_step(prompt.answer_step, "DONE", "");
+                let finished = (!prompt.answer.is_empty())
+                    .then(|| prompt.answer_step.take())
+                    .flatten()
+                    .map(|step| answer_step(step, "DONE", ""));
                 let result = json!({
                     "status": status,
-                    "response": prompt.answer,
+                    "response": prompt.final_response(),
                     "error": error,
                     "resumeHistory": explicit_stop && refusal.is_none(),
                 });
-                if !prompt.answer.is_empty() {
+                if let Some(finished) = finished {
                     events.push(Event::Step(finished));
                 }
                 events.extend(prompt.settle_tools().into_iter().map(Event::Step));

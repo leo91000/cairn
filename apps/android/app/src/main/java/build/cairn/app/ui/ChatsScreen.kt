@@ -485,15 +485,7 @@ internal fun ChatPage(
     val sideChat = chat?.let { if (readOnly) it.copy(canAskSideQuestion = false) else it }
     val sideStatus = sideChat?.takeIf(::hasSideQuestionAction)?.let { SideQuestionStatus(it, side) }
     // The reply being written is the agent's sign of life: the indicator steps aside meanwhile.
-    val streaming =
-        live.entries
-            .lastOrNull {
-                it.content is build.cairn.contracts.TimelineContent.A ||
-                    it.content is build.cairn.contracts.TimelineContent.B
-            }
-            ?.let {
-                (it.content as? build.cairn.contracts.TimelineContent.B)?.state == "running"
-            } == true
+    val streaming = isStreamingReply(timeline, active, delivery.sending.isNotEmpty())
     // Count only additions at the live end. Older history can arrive during a pause.
     val baseline =
         remember(id, follow, live.epoch) { if (follow) null else live.entries.lastOrNull() }

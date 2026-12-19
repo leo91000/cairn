@@ -5304,3 +5304,126 @@ async fn native_ordinary_turns_refuse_the_native_question_tool() {
     });
     assert!(refused, "{requests:?}");
 }
+
+#[tokio::test]
+async fn acp_completes_agent_messages_across_interleaved_tool_calls() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:acp-interleaved-tools");
+
+    let (result, events) = run(&s, input.clone()).await;
+
+    result.unwrap();
+    let answers = completed(&events, "agent_message");
+    assert_eq!(answers.len(), 2, "{events:?}");
+    assert_eq!(answers[0]["text"], "Running the tests.");
+    assert_eq!(answers[1]["text"], "All checks passed. Ready to merge.");
+    assert_ne!(answers[0]["id"], answers[1]["id"]);
+
+    let first_done = events
+        .iter()
+        .position(|e| e["type"] == "item.completed" && e["item"]["id"] == answers[0]["id"])
+        .unwrap();
+    let tool_start = events
+        .iter()
+        .position(|e| e["type"] == "item.started" && e["item"]["type"] == "command_execution")
+        .unwrap();
+    let second_start = events
+        .iter()
+        .position(|e| e["type"] == "item.started" && e["item"]["id"] == answers[1]["id"])
+        .unwrap();
+    assert!(
+        first_done < tool_start && tool_start < second_start,
+        "first_done={first_done} tool_start={tool_start} second_start={second_start}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "All checks passed. Ready to merge."
+    );
+
+    // Receipt replay preserves the latest completed message ID and text.
+    let (result, replayed) = run(&s, input).await;
+    result.unwrap();
+    let replayed_answers = completed(&replayed, "agent_message");
+    assert_eq!(replayed_answers.len(), 1, "{replayed:?}");
+    assert_eq!(replayed_answers[0]["id"], answers[1]["id"]);
+    assert_eq!(
+        replayed_answers[0]["text"],
+        "All checks passed. Ready to merge."
+    );
+}
+
+#[tokio::test]
+async fn acp_preserves_last_answer_when_turn_ends_after_a_tool_call() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:acp-text-before-final-tool",
+    );
+
+    let (result, events) = run(&s, input.clone()).await;
+
+    result.unwrap();
+    let answers = completed(&events, "agent_message");
+    assert_eq!(answers.len(), 1, "{events:?}");
+    assert_eq!(answers[0]["text"], "Waiting for the background job.");
+    let first_done = events
+        .iter()
+        .position(|e| e["type"] == "item.completed" && e["item"]["id"] == answers[0]["id"])
+        .unwrap();
+    let tool_start = events
+        .iter()
+        .position(|e| e["type"] == "item.started" && e["item"]["type"] == "command_execution")
+        .unwrap();
+    assert!(first_done < tool_start);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Waiting for the background job."
+    );
+
+    let (result, replayed) = run(&s, input).await;
+    result.unwrap();
+    let replayed_answers = completed(&replayed, "agent_message");
+    assert_eq!(replayed_answers.len(), 1, "{replayed:?}");
+    assert_eq!(replayed_answers[0]["id"], answers[0]["id"]);
+    assert_eq!(
+        replayed_answers[0]["text"],
+        "Waiting for the background job."
+    );
+}
+
+#[tokio::test]
+async fn acp_cancel_drain_completes_answer_segments_split_by_a_late_tool() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:acp-interleaved-cancel",
+    );
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let ready = root.path().join("acp-interleaved-cancel-ready");
+    let trigger = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel_trigger.cancel();
+    });
+
+    let (result, events) = run_cancellable(&s, input, cancel, 256, |_| {}).await;
+    trigger.await.unwrap();
+
+    assert!(result.is_err());
+    let answers = completed(&events, "agent_message");
+    assert_eq!(answers.len(), 2, "{events:?}");
+    assert_eq!(answers[0]["text"], "First part continued");
+    assert_eq!(answers[1]["text"], "Second part");
+    assert_ne!(answers[0]["id"], answers[1]["id"]);
+}

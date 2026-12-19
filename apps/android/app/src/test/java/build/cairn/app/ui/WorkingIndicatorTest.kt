@@ -139,6 +139,85 @@ class WorkingIndicatorTest {
     }
 
     @Test
+    fun `streaming reply yields back to the working indicator when activity follows`() {
+        val runningReply =
+            TimelineEntry(
+                key = "message:1",
+                events = emptyList(),
+                message = true,
+                card =
+                    build.cairn.app.data.TimelineCard(
+                        id = "message:1",
+                        chatId = "chat",
+                        position = 1,
+                        revision = 1,
+                        source = 1,
+                        turn = 1,
+                        attempt = 0,
+                        createdAt = 1000,
+                        updatedAt = 1000,
+                        content =
+                            build.cairn.contracts.TimelineContent.B(
+                                itemId = "agy-1",
+                                text = "Lancement des tests.",
+                                state = "running",
+                            ),
+                    ),
+            )
+        val doneReply =
+            runningReply.copy(
+                card =
+                    runningReply.card!!.copy(
+                        content =
+                            build.cairn.contracts.TimelineContent.B(
+                                itemId = "agy-1",
+                                text = "Lancement des tests.",
+                                state = "done",
+                            )
+                    )
+            )
+        val activityGroup =
+            TimelineEntry(
+                key = "activity:2",
+                events = listOf(tool(2, "cargo test")),
+                message = false,
+            )
+        val artifacts =
+            TimelineEntry(
+                key = "files:message:1",
+                events = emptyList(),
+                message = false,
+                files =
+                    listOf(
+                        build.cairn.app.data.Deliverable(
+                            id = "artifact-1",
+                            chatId = "chat",
+                            key = "report.md",
+                            name = "report.md",
+                            version = 1,
+                            size = 12,
+                            mediaType = "text/markdown",
+                            kind = "file",
+                            createdAt = 1100,
+                        )
+                    ),
+            )
+
+        org.junit.Assert.assertTrue(isStreamingReply(listOf(runningReply), active = true))
+        org.junit.Assert.assertTrue(
+            isStreamingReply(listOf(runningReply, artifacts), active = true)
+        )
+        org.junit.Assert.assertFalse(
+            isStreamingReply(listOf(runningReply, activityGroup), active = true)
+        )
+        org.junit.Assert.assertFalse(
+            isStreamingReply(listOf(runningReply), active = true, hasSending = true)
+        )
+        org.junit.Assert.assertFalse(isStreamingReply(listOf(runningReply), active = false))
+        org.junit.Assert.assertFalse(isStreamingReply(listOf(doneReply), active = true))
+    }
+
+    @Test
     fun `presents the server background wait and local fallback labels`() {
         val notice =
             build.cairn.contracts.TimelineNotice(
