@@ -48,18 +48,21 @@ internal class RowArrivals(private val clock: () -> Long = SystemClock::uptimeMi
 
     /**
      * Records the rows in display order. Only the last one can arrive, and only once the
-     * conversation has opened and while nothing else, such as a first message rising, moves it.
+     * conversation has opened and while nothing else, such as a first message rising, moves it. A
+     * [notice] at the end, such as the exclusivity suspension, can arrive itself, but the row just
+     * ahead of it still counts as the end, as on the web.
      */
-    fun update(keys: List<Any>, still: Boolean) {
+    fun update(keys: List<Any>, still: Boolean, notice: Any? = null) {
         if (keys === recorded) return
         recorded = keys
 
         val now = clock()
         arrivals.values.removeAll { now - it >= ARRIVAL_MS * MAX_ANIMATION_SCALE }
 
-        val last = keys.lastOrNull()
-        val opening = now - openedAt < OPENING_GRACE_MS
-        if (last != null && !still && !opening && last !in known) arrivals[last] = now
+        if (!still && now - openedAt >= OPENING_GRACE_MS)
+            listOfNotNull(keys.lastOrNull(), keys.lastOrNull { it != notice })
+                .filterNot { it in known }
+                .forEach { arrivals[it] = now }
         known.addAll(keys)
     }
 

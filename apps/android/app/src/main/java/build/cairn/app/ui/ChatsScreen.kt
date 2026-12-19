@@ -1752,7 +1752,13 @@ internal fun ChatPage(
                                     }
 
                                 // Recorded before the list composes its rows for this frame.
-                                SideEffect { arrivals.update(rowKeys, still = id == null) }
+                                SideEffect {
+                                    arrivals.update(
+                                        rowKeys,
+                                        still = id == null,
+                                        notice = "exclusive-suspended",
+                                    )
+                                }
                                 LazyColumn(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to

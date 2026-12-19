@@ -72,6 +72,24 @@ class RowArrivalsTest {
     }
 
     @Test
+    fun aNoticeArrivesAndTheRowJoiningAheadOfItStillArrives() {
+        val arrivals = opened()
+        now += duration
+        arrivals.update(listOf("message:a", "notice"), still = false, notice = "notice")
+        assertEquals(now, arrivals.startedAt("notice", duration))
+
+        now += duration
+        // A message sent while the conversation is suspended joins ahead of the notice.
+        arrivals.update(
+            listOf("message:a", "message:sent", "notice"),
+            still = false,
+            notice = "notice",
+        )
+        assertEquals(now, arrivals.startedAt("message:sent", duration))
+        assertNull(arrivals.startedAt("notice", duration))
+    }
+
+    @Test
     fun anArrivalContinuesUnderTheSameKeyAndEndsWithItsDuration() {
         val arrivals = opened()
         val started = now

@@ -648,7 +648,8 @@ joining the end of an open conversation rises 10 px from 98.5 % of its size as i
 swipe to it or a return to the foreground), older pages, rows ahead of another row, rows
 reached later by scrolling and replaced rows neither move nor fade. A sent message keeps its
 row from send to delivery, its arrival continuing as it is delivered. The exclusivity
-suspension notice arrives the same way when it joins the end of the conversation.
+suspension notice arrives the same way when it joins the end of the conversation, and a row
+joining just ahead of it still counts as the end.
 A short conversation now starts at the top on both clients (a run's activity still sits at
 the bottom): a new conversation's first message rises from the composer to the top (520 ms)
 and the reply is written under it. Android opens a conversation it just created on the sent
