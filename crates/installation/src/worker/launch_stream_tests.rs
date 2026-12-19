@@ -1223,10 +1223,11 @@ async fn paced_text_snapshots() {
             let frame = snapshot_frame(&"x".repeat(n));
             output::read_output(frame.as_bytes(), false, sender.clone(), Vec::new()).await;
             let tick = tokio::time::sleep(Duration::from_millis(10));
-            // No next frame or EOF until this one becomes visible.
-            tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            // No next frame or EOF until this one becomes visible. The guard
+            // allows the Store's 30 s busy timeout plus a slow disk sync.
+            tokio::time::timeout(Duration::from_secs(60), changes.changed())
                 .await
-                .unwrap()
+                .expect("worker waited for more input before committing")
                 .unwrap();
             tick.await;
         }
