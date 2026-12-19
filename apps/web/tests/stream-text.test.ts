@@ -81,6 +81,18 @@ describe('provisional streaming text', () => {
     expect(streamingText('Text\n> 1')).toBe('Text\n')
   })
 
+  it('keeps parentheses in labels, holds task boxes, empty nested quotes and stray tildes', () => {
+    expect(streamingText('Voir [la doc (en anglais)](https://ex')).toBe('Voir la doc (en anglais)')
+    expect(streamingText('Voir ![Schéma (v2)](https://ex.fr/s')).toBe('Voir ')
+    expect(streamingText('Voir [Foo](https://fr.wikipedia.org/wiki/Foo_(bar)')).toBe('Voir Foo')
+    expect(streamingText('Voir [Foo](https://x.fr) et [b](https://y')).toBe('Voir [Foo](https://x.fr) et b')
+    expect(streamingText('- [ ] **')).toBe('')
+    expect(streamingText('Voici :\n\n- [ ] [Lire la doc')).toBe('Voici :\n\n')
+    expect(streamingText('Texte\n\n> >')).toBe('Texte\n\n')
+    expect(streamingText('Texte\n\n> > *')).toBe('Texte\n\n')
+    expect(streamingText('Prix (~')).toBe('Prix (')
+  })
+
   it('holds a list number until its dot arrives', () => {
     expect(streamingText('1. First\n2')).toBe('1. First\n')
     expect(streamingText('1. First\n\n2')).toBe('1. First\n\n')

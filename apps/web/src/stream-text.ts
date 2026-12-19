@@ -112,20 +112,50 @@ function maskLine(line: string) {
     index = close + run
   }
 
-  masked = masked.replace(/\]\([^)]*\)/g, link => `](${'a'.repeat(link.length - 3)})`)
+  // A complete destination, with any balanced parentheses, is neutral too.
+  for (let start = masked.indexOf(']('); start >= 0; start = masked.indexOf('](', start + 2)) {
+    let depth = 0
+    let close = start + 2
+    while (close < masked.length && (masked[close] !== ')' || depth)) {
+      depth += Number(masked[close] === '(') - Number(masked[close] === ')')
+      close++
+    }
+
+    if (close < masked.length)
+      masked = masked.slice(0, start + 2) + 'a'.repeat(close - start - 2) + masked.slice(close)
+  }
+
   return { visible, masked }
 }
 
 const opensAfter = /[\s([{"'“‘*_~]/
 const quote = /^(?: {0,3}>[ \t]?)+/
-const lonelyLine = (text: string) => lonelyMarker.test(text) || lonelyMarker.test(text.replace(quote, ''))
+
+// A quote marker alone, or followed by a lone marker, waits for the quoted text.
+function lonelyLine(text: string) {
+  const bare = text.replace(quote, '')
+  return lonelyMarker.test(text) || (bare !== text && (!bare.trim() || lonelyMarker.test(bare) || taskBox.test(bare)))
+}
+
+// A destination is still streaming until a `)` closes it; balanced pairs belong to it.
+function destinationOpen(destination: string) {
+  let depth = 0
+  for (const char of destination) {
+    if (char === '(')
+      depth++
+    else if (char === ')' && !depth--)
+      return false
+  }
+
+  return true
+}
 
 // Only the unfinished tail is provisional. Always parse the original source at rest.
 export function streamingText(source: string) {
   const end = source.lastIndexOf('\n') + 1
   const line = source.slice(end)
   const table = pendingTable(source, end, line)
-  const lonely = lonelyLine(line) || taskBox.test(line.replace(quote, ''))
+  const lonely = lonelyLine(line) || taskBox.test(line)
   if ((table < 0 && !lonely && !/[`*[~_!]/.test(line)) || line.length > 4096)
     return source
   const fence = openFence(source.slice(0, end))
@@ -154,13 +184,13 @@ export function streamingText(source: string) {
   // A list or quote marker never opens emphasis.
   const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(masked)![0].length
   const bracket = masked.lastIndexOf('[')
-  if (bracket >= marker && masked[bracket + 1] !== '^' && (bracket === 0 || /[!\s*_~(]/.test(masked[bracket - 1]!)) && !masked.slice(bracket).includes(')')) {
+  const label = masked.indexOf('](', bracket)
+  if (bracket >= marker && masked[bracket + 1] !== '^' && (bracket === 0 || /[!\s*_~(]/.test(masked[bracket - 1]!)) && (label < 0 || destinationOpen(masked.slice(label + 2)))) {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
     // An image waits for its destination: its alt text is never body text.
     const image = masked[bracket - 1] === '!'
     const start = bracket - Number(image)
-    const label = masked.indexOf('](', bracket)
     if (label >= 0 && !image)
       keep(start, [bracket + 1, label])
     else if (label >= 0 || !masked.slice(bracket).includes(']') || masked.endsWith(']'))
@@ -197,7 +227,7 @@ export function streamingText(source: string) {
     const closes = !/\s/.test(before)
     const nearest = open.findLastIndex(item => item.char === char)
     if (char === '~' && size !== 2) {
-      if (next === undefined && (!closes || nearest >= 0))
+      if (next === undefined && (!closes || nearest >= 0 || !/[\p{L}\p{N}]/u.test(before)))
         strip = index
     }
     else if (closes && nearest >= 0) {
@@ -242,5 +272,5 @@ export function streamingText(source: string) {
     visible = visible.trimEnd() + open.reverse().map(item => item.char.repeat(item.size)).join('')
 
   // Hiding a bracket or delimiter can leave only a list marker behind.
-  return source.slice(0, end) + (lonelyLine(visible) ? '' : visible)
+  return source.slice(0, end) + (lonelyLine(visible) || taskBox.test(visible) ? '' : visible)
 }

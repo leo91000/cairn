@@ -48,7 +48,7 @@ private val lonelyMarker =
     Regex("""^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$""")
 // An empty task box renders as literal brackets until its text arrives.
 private val taskBox = Regex("""^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ xX]?\]?[ \t]*$""")
-private val listItem = Regex("""^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t].*)?$""")
+private val listItem = Regex("""^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t][\s\S]*)?$""")
 private val escaped = Regex("""\\[\\`*_~\[\]()!]""")
 
 private fun indented(line: String) = line.startsWith("    ") || line.startsWith("\t")
@@ -77,8 +77,6 @@ private fun openFence(text: String): String {
     }
     return fence
 }
-
-private val linkTarget = Regex("""\]\([^)]*\)""")
 
 // The line as Markdown sees it: code spans and link destinations become neutral
 // letters, so their brackets and asterisks never count. Indices stay aligned.
@@ -115,8 +113,19 @@ private fun maskLine(line: String): Pair<String, String> {
         masked.append("a".repeat(close + run - index))
         index = close + run
     }
-    val neutral = linkTarget.replace(masked) { "](" + "a".repeat(it.value.length - 3) + ")" }
-    return visible to neutral
+    // A complete destination, with any balanced parentheses, is neutral too.
+    var start = masked.indexOf("](")
+    while (start >= 0) {
+        var depth = 0
+        var close = start + 2
+        while (close < masked.length && (masked[close] != ')' || depth > 0)) {
+            if (masked[close] == '(') depth++ else if (masked[close] == ')') depth--
+            close++
+        }
+        if (close < masked.length) for (at in start + 2 until close) masked.setCharAt(at, 'a')
+        start = masked.indexOf("](", start + 2)
+    }
+    return visible to masked.toString()
 }
 
 private class Opener(val index: Int, val end: Int, val char: Char, var size: Int)
@@ -124,15 +133,28 @@ private class Opener(val index: Int, val end: Int, val char: Char, var size: Int
 private val quote = Regex("""^(?: {0,3}>[ \t]?)+""")
 private val fenceStart = Regex("""^\s*(?:`{3,}|~{3,})""")
 
-private fun lonelyLine(text: String) =
-    lonelyMarker.matches(text) || lonelyMarker.matches(text.replaceFirst(quote, ""))
+// A quote marker alone, or followed by a lone marker, waits for the quoted text.
+private fun lonelyLine(text: String): Boolean {
+    val bare = text.replaceFirst(quote, "")
+    return lonelyMarker.matches(text) ||
+        (bare != text && (bare.isBlank() || lonelyMarker.matches(bare) || taskBox.matches(bare)))
+}
+
+// A destination is still streaming until a `)` closes it; balanced pairs belong to it.
+private fun destinationOpen(destination: String): Boolean {
+    var depth = 0
+    for (char in destination) {
+        if (char == '(') depth++ else if (char == ')' && depth-- == 0) return false
+    }
+    return true
+}
 
 // Keep the original reply for copying, history, and the final Markdown parse.
 internal fun streamingText(source: String): String {
     val end = source.lastIndexOf('\n') + 1
     val line = source.substring(end)
     val table = pendingTable(source, end, line)
-    val lonely = lonelyLine(line) || taskBox.matches(line.replaceFirst(quote, ""))
+    val lonely = lonelyLine(line) || taskBox.matches(line)
     if ((table < 0 && !lonely && line.none { it in "`*[~_!" }) || line.length > 4096) return source
     val fence = openFence(source.substring(0, end))
     if (fence.isNotEmpty()) {
@@ -157,20 +179,20 @@ internal fun streamingText(source: String): String {
     // A list or quote marker never opens emphasis.
     val prefix = listMarker.find(masked)?.value?.length ?: 0
     val bracket = masked.lastIndexOf('[')
+    val label = masked.indexOf("](", bracket)
     if (
         bracket >= prefix &&
             masked.getOrNull(bracket + 1) != '^' &&
             (bracket == 0 ||
                 masked[bracket - 1].isWhitespace() ||
                 masked[bracket - 1] in "!*_~(") &&
-            ')' !in masked.substring(bracket)
+            (label < 0 || destinationOpen(masked.substring(label + 2)))
     ) {
         // Show a link label once `](` proves it is one. Until then hold the bracketed
         // text, so a citation or task box never loses its brackets for a frame.
         // An image waits for its destination: its alt text is never body text.
         val image = masked.getOrNull(bracket - 1) == '!'
         val start = if (image) bracket - 1 else bracket
-        val label = masked.indexOf("](", bracket)
         if (label >= 0 && !image) keep(start, bracket + 1 until label)
         else if (label >= 0 || ']' !in masked.substring(bracket) || masked.endsWith("]"))
             keep(start)
@@ -199,7 +221,8 @@ internal fun streamingText(source: String): String {
         val closes = !before.isWhitespace()
         val nearest = open.indexOfLast { it.char == char }
         if (char == '~' && size != 2) {
-            if (next == null && (!closes || nearest >= 0)) strip = index
+            if (next == null && (!closes || nearest >= 0 || !before.isLetterOrDigit()))
+                strip = index
         } else if (closes && nearest >= 0) {
             if (next == null && open[nearest].size > size) strip = index
             else {
@@ -232,7 +255,7 @@ internal fun streamingText(source: String): String {
                 open.asReversed().joinToString("") { it.char.toString().repeat(it.size) }
 
     // Hiding a bracket or delimiter can leave only a list marker behind.
-    return source.take(end) + if (lonelyLine(visible)) "" else visible
+    return source.take(end) + if (lonelyLine(visible) || taskBox.matches(visible)) "" else visible
 }
 
 private fun opensAfter(char: Char) = char.isWhitespace() || char in "([{\"'“‘*_~"
