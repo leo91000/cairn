@@ -4,6 +4,7 @@ import android.provider.Settings
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -29,17 +30,26 @@ internal const val OPENING_GRACE_MS = 700L
 /**
  * Which row of an open conversation is arriving. A row arrives when its key joins the end of the
  * conversation's data, not when the list first composes it: a row reached later by scrolling, an
- * older page, a replaced row or one moved from the sending rows to the history never arrives.
+ * older page, a row ahead of another, or one moved from the sending rows to the history never
+ * arrives.
  */
-internal class RowArrivals(private val openedAt: Long) {
+internal class RowArrivals(private val clock: () -> Long = System::currentTimeMillis) {
+    private val openedAt = clock()
     private val known = HashSet<Any>()
     private val arrivals = HashMap<Any, Long>()
+    private var recorded: List<Any>? = null
+
+    fun now() = clock()
 
     /**
-     * Records the rows in display order at [now]. Only the last one can arrive, and only once the
+     * Records the rows in display order. Only the last one can arrive, and only once the
      * conversation has opened and while nothing else, such as a first message rising, moves it.
      */
-    fun update(keys: List<Any>, now: Long, still: Boolean) {
+    fun update(keys: List<Any>, still: Boolean) {
+        if (keys === recorded) return
+        recorded = keys
+
+        val now = clock()
         arrivals.values.removeAll { now - it >= ARRIVAL_MS * MAX_ANIMATION_SCALE }
 
         val last = keys.lastOrNull()
@@ -49,8 +59,12 @@ internal class RowArrivals(private val openedAt: Long) {
     }
 
     /** When the row started arriving, while its arrival of [duration] milliseconds lasts. */
-    fun startedAt(key: Any, now: Long, duration: Long): Long? =
-        arrivals[key]?.takeIf { now - it < duration }
+    fun startedAt(key: Any, duration: Long): Long? =
+        arrivals[key]?.takeIf { clock() - it < duration }
+
+    /** How far an arrival that started at [start] has run, from 0 to 1. */
+    fun progress(start: Long, duration: Long): Float =
+        ((clock() - start).toFloat() / duration).coerceIn(0f, 1f)
 
     private companion object {
         /** The longest system animator duration scale Android offers. */
@@ -61,7 +75,8 @@ internal class RowArrivals(private val openedAt: Long) {
 /**
  * An arriving row rises 10 dp from slightly smaller as it fades in, as on the web. The arrival is
  * timed from when the row joined, so a row recomposed under a new item continues it, and the system
- * animator duration scale lengthens, shortens or removes it.
+ * animator duration scale lengthens, shortens or removes it. Its frames only redraw the row's
+ * layer; the row recomposes once, when it comes to rest.
  */
 @Composable
 internal fun Modifier.arrival(key: Any, arrivals: RowArrivals): Modifier {
@@ -72,14 +87,14 @@ internal fun Modifier.arrival(key: Any, arrivals: RowArrivals): Modifier {
                 Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
             (ARRIVAL_MS * scale).toLong()
         }
-    val start =
-        remember(key, duration) { arrivals.startedAt(key, System.currentTimeMillis(), duration) }
-            ?: return this
+    val start = remember(key, duration) { arrivals.startedAt(key, duration) } ?: return this
 
-    fun elapsed() = ((System.currentTimeMillis() - start).toFloat() / duration).coerceIn(0f, 1f)
-    var progress by remember(key) { mutableFloatStateOf(elapsed()) }
-    LaunchedEffect(key) { while (progress < 1f) withFrameMillis { progress = elapsed() } }
-    if (progress >= 1f) return this
+    var progress by remember(key) { mutableFloatStateOf(arrivals.progress(start, duration)) }
+    val resting by remember(key) { derivedStateOf { progress >= 1f } }
+    LaunchedEffect(key) {
+        while (progress < 1f) withFrameMillis { progress = arrivals.progress(start, duration) }
+    }
+    if (resting) return this
 
     val rise = with(LocalDensity.current) { 10.dp.toPx() }
     return graphicsLayer {

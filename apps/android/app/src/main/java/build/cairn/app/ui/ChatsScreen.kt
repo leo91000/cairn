@@ -1706,20 +1706,31 @@ internal fun ChatPage(
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
+                                val quotaChat = chat?.takeIf {
+                                    quota != null || it.codingAgentSwitch != null
+                                }
+                                val outcome =
+                                    if (!active && delivery.sending.isEmpty() && !live.catchingUp)
+                                        chat?.let { visibleOutcome(it.execution) }
+                                    else null
                                 // Rows shown as the list appears stay still; a row joining its
                                 // end afterwards arrives. A first message rises instead.
-                                val arrivals =
-                                    remember(id) { RowArrivals(System.currentTimeMillis()) }
+                                val arrivals = remember(id) { RowArrivals() }
                                 val rowKeys =
-                                    remember(timeline, delivery.sending) {
-                                        timeline.map(::messageKey) +
-                                            delivery.sending.map { "message:${it.message.id}" }
+                                    remember(timeline, quotaChat?.id, outcome, delivery.sending) {
+                                        buildList {
+                                            timeline.mapTo(this, ::messageKey)
+                                            quotaChat?.let { add("quota:${it.id}") }
+                                            outcome?.let {
+                                                add("outcome:${it.messageId}:${it.reportedAt}")
+                                            }
+                                            delivery.sending.mapTo(this) {
+                                                "message:${it.message.id}"
+                                            }
+                                        }
                                     }
-                                arrivals.update(
-                                    rowKeys,
-                                    System.currentTimeMillis(),
-                                    still = id == null || launching,
-                                )
+                                // Recorded before the list composes its rows for this frame.
+                                SideEffect { arrivals.update(rowKeys, still = id == null) }
                                 LazyColumn(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to
@@ -1889,176 +1900,158 @@ internal fun ChatPage(
                                             }
                                         }
                                     }
-                                    chat
-                                        ?.takeIf { quota != null || it.codingAgentSwitch != null }
-                                        ?.let { currentChat ->
-                                            item(key = "quota:${currentChat.id}") {
-                                                ChatQuotaRecovery(
-                                                    vm,
-                                                    currentChat,
-                                                    quota,
-                                                    followConversation = { chooseProvider("") },
-                                                    canManage = state.isOwner,
-                                                    readOnly = readOnly,
-                                                    busy = state.busy,
-                                                    openConnections = openConnections,
-                                                    resume = {
-                                                        chat?.let { current ->
-                                                            vm.perform {
-                                                                val execution = current.execution
-                                                                if (
-                                                                    execution != null &&
-                                                                        execution.status in
-                                                                            setOf(
-                                                                                "failed",
-                                                                                "interrupted",
-                                                                                "cancelled",
-                                                                            )
-                                                                ) {
-                                                                    val savedAgent =
-                                                                        execution.snapshot?.agent
-                                                                    val selection =
-                                                                        if (
-                                                                            execution
-                                                                                .resumeAvailable &&
-                                                                                savedAgent !=
-                                                                                    null &&
-                                                                                chosenProvider ==
-                                                                                    savedAgent
-                                                                                        .provider &&
-                                                                                !execution
-                                                                                    .chatExecution
-                                                                                    ?.messageId
-                                                                                    .isNullOrBlank()
-                                                                        ) {
-                                                                            val catalog =
-                                                                                state.modelCatalog(
-                                                                                    chosenProvider
-                                                                                )
-                                                                            val selectedRow =
-                                                                                selectedModel(
-                                                                                    catalog,
-                                                                                    model,
-                                                                                    savedAgent
-                                                                                        .model,
-                                                                                    chosenProvider,
-                                                                                )
-                                                                            val selectedModelChanged =
-                                                                                model
-                                                                                    .isNotBlank() &&
-                                                                                    model !=
-                                                                                        savedAgent
-                                                                                            .model
-                                                                            val selectedReasoning =
-                                                                                resumeSelectionReasoning(
-                                                                                    currentResumeReasoningIntent,
-                                                                                    reasoning,
-                                                                                    savedAgent
-                                                                                        .reasoning,
-                                                                                    selectedModelChanged,
-                                                                                    selectedRow
-                                                                                        ?.defaultReasoningEffort
-                                                                                        .orEmpty(),
-                                                                                )
-                                                                            val selectedModelName =
-                                                                                resumeSelectionModelId(
-                                                                                    selectedRow,
-                                                                                    model,
-                                                                                    savedAgent
-                                                                                        .model,
-                                                                                )
-                                                                            val preserveModel =
-                                                                                savedAgent.model
-                                                                                    .isEmpty() &&
-                                                                                    model.isBlank()
-                                                                            val selectionModelName =
-                                                                                if (preserveModel)
-                                                                                    savedAgent.model
-                                                                                else
-                                                                                    selectedModelName
-                                                                            val selectedDisplayedSpeed =
-                                                                                pickerAppliedSpeed(
-                                                                                    chosenProvider,
-                                                                                    selectedRow,
-                                                                                    speed,
-                                                                                    savedAgent
-                                                                                        .speed,
-                                                                                )
-                                                                            val selectedSpeed =
-                                                                                resumeSelectionSpeed(
-                                                                                    chosenProvider,
-                                                                                    selectedRow,
-                                                                                    speed,
-                                                                                    savedAgent
-                                                                                        .speed,
-                                                                                )
-                                                                            if (
-                                                                                needsResumeSelection(
-                                                                                    selectionModelName,
-                                                                                    selectedReasoning,
-                                                                                    selectedDisplayedSpeed,
-                                                                                    savedAgent
-                                                                                        .model,
-                                                                                    savedAgent
-                                                                                        .reasoning,
-                                                                                    savedAgent
-                                                                                        .speed,
-                                                                                )
-                                                                            ) {
-                                                                                ResumeExecutionSelection(
-                                                                                    model =
-                                                                                        selectionModelName,
-                                                                                    reasoning =
-                                                                                        selectedReasoning,
-                                                                                    speed =
-                                                                                        selectedSpeed,
-                                                                                    preserveModel =
-                                                                                        preserveModel,
-                                                                                )
-                                                                            } else null
-                                                                        } else null
-                                                                    api.resumeChat(
-                                                                        ResumeChatInput(
-                                                                            chatId = current.id,
-                                                                            turnId =
-                                                                                execution
-                                                                                    .chatExecution
-                                                                                    ?.messageId,
-                                                                            selection = selection,
+                                    quotaChat?.let { currentChat ->
+                                        item(key = "quota:${currentChat.id}") {
+                                            ChatQuotaRecovery(
+                                                vm,
+                                                currentChat,
+                                                quota,
+                                                followConversation = { chooseProvider("") },
+                                                canManage = state.isOwner,
+                                                readOnly = readOnly,
+                                                busy = state.busy,
+                                                openConnections = openConnections,
+                                                resume = {
+                                                    chat?.let { current ->
+                                                        vm.perform {
+                                                            val execution = current.execution
+                                                            if (
+                                                                execution != null &&
+                                                                    execution.status in
+                                                                        setOf(
+                                                                            "failed",
+                                                                            "interrupted",
+                                                                            "cancelled",
                                                                         )
-                                                                    )
-                                                                    Analytics.track(
-                                                                        "conversation_run_retried",
-                                                                        mapOf(
-                                                                            "switch_engine" to
-                                                                                false,
-                                                                            "coding_agent" to
+                                                            ) {
+                                                                val savedAgent =
+                                                                    execution.snapshot?.agent
+                                                                val selection =
+                                                                    if (
+                                                                        execution.resumeAvailable &&
+                                                                            savedAgent != null &&
+                                                                            chosenProvider ==
+                                                                                savedAgent
+                                                                                    .provider &&
+                                                                            !execution.chatExecution
+                                                                                ?.messageId
+                                                                                .isNullOrBlank()
+                                                                    ) {
+                                                                        val catalog =
+                                                                            state.modelCatalog(
+                                                                                chosenProvider
+                                                                            )
+                                                                        val selectedRow =
+                                                                            selectedModel(
+                                                                                catalog,
+                                                                                model,
+                                                                                savedAgent.model,
+                                                                            )
+                                                                        val selectedModelChanged =
+                                                                            model.isNotBlank() &&
+                                                                                model !=
+                                                                                    savedAgent.model
+                                                                        val selectedReasoning =
+                                                                            resumeSelectionReasoning(
+                                                                                currentResumeReasoningIntent,
+                                                                                reasoning,
+                                                                                savedAgent
+                                                                                    .reasoning,
+                                                                                selectedModelChanged,
+                                                                                selectedRow
+                                                                                    ?.defaultReasoningEffort
+                                                                                    .orEmpty(),
+                                                                            )
+                                                                        val selectedModelName =
+                                                                            resumeSelectionModelId(
+                                                                                selectedRow,
+                                                                                model,
+                                                                                savedAgent.model,
+                                                                            )
+                                                                        val preserveModel =
+                                                                            savedAgent.model
+                                                                                .isEmpty() &&
+                                                                                model.isBlank()
+                                                                        val selectionModelName =
+                                                                            if (preserveModel)
+                                                                                savedAgent.model
+                                                                            else selectedModelName
+                                                                        val selectedDisplayedSpeed =
+                                                                            pickerAppliedSpeed(
                                                                                 chosenProvider,
-                                                                        ),
+                                                                                selectedRow,
+                                                                                speed,
+                                                                                savedAgent.speed,
+                                                                            )
+                                                                        val selectedSpeed =
+                                                                            resumeSelectionSpeed(
+                                                                                chosenProvider,
+                                                                                selectedRow,
+                                                                                speed,
+                                                                                savedAgent.speed,
+                                                                            )
+                                                                        if (
+                                                                            needsResumeSelection(
+                                                                                selectionModelName,
+                                                                                selectedReasoning,
+                                                                                selectedDisplayedSpeed,
+                                                                                savedAgent.model,
+                                                                                savedAgent
+                                                                                    .reasoning,
+                                                                                savedAgent.speed,
+                                                                            )
+                                                                        ) {
+                                                                            ResumeExecutionSelection(
+                                                                                model =
+                                                                                    selectionModelName,
+                                                                                reasoning =
+                                                                                    selectedReasoning,
+                                                                                speed =
+                                                                                    selectedSpeed,
+                                                                                preserveModel =
+                                                                                    preserveModel,
+                                                                            )
+                                                                        } else null
+                                                                    } else null
+                                                                api.resumeChat(
+                                                                    ResumeChatInput(
+                                                                        chatId = current.id,
+                                                                        turnId =
+                                                                            execution.chatExecution
+                                                                                ?.messageId,
+                                                                        selection = selection,
                                                                     )
-                                                                }
-                                                                api.request(
-                                                                    "POST",
-                                                                    "/chats/${segment(current.id)}/pause",
-                                                                    buildJsonObject {
-                                                                        put("paused", false)
-                                                                    },
+                                                                )
+                                                                Analytics.track(
+                                                                    "conversation_run_retried",
+                                                                    mapOf(
+                                                                        "switch_engine" to
+                                                                            false,
+                                                                        "coding_agent" to
+                                                                            chosenProvider,
+                                                                    ),
                                                                 )
                                                             }
+                                                            api.request(
+                                                                "POST",
+                                                                "/chats/${segment(current.id)}/pause",
+                                                                buildJsonObject {
+                                                                    put("paused", false)
+                                                                },
+                                                            )
                                                         }
-                                                    },
-                                                )
-                                            }
+                                                    }
+                                                },
+                                            )
                                         }
-                                    if (!active && delivery.sending.isEmpty() && !live.catchingUp)
+                                    }
+                                    if (outcome != null)
                                         chat?.let { current ->
-                                            visibleOutcome(current.execution)?.let { outcome ->
-                                                item(
-                                                    key =
-                                                        "outcome:${outcome.messageId}:${outcome.reportedAt}"
-                                                ) {
-                                                    AttentionOutcome(outcome, current.agentName)
-                                                }
+                                            item(
+                                                key =
+                                                    "outcome:${outcome.messageId}:${outcome.reportedAt}"
+                                            ) {
+                                                AttentionOutcome(outcome, current.agentName)
                                             }
                                         }
                                     items(
