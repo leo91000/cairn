@@ -1379,6 +1379,7 @@ impl Turn<'_> {
                 return Ok(false);
             }
             let succeeded = terminal.is_some_and(|idle| idle["outcome"] == "succeeded");
+            let legacy_v1 = recovering && self.legacy_v1_recovery;
             let unconfirmed_stop =
                 |row: &Value| row["finish"] == "stop" && !row["time"]["completed"].is_null();
             if latest_work.len() < turn.len() && (!succeeded || latest.is_none()) {
@@ -1390,7 +1391,7 @@ impl Turn<'_> {
                 return Ok(false);
             }
             let Some(latest) = latest else { continue };
-            if !self.legacy_v1_recovery && !succeeded {
+            if !legacy_v1 && !succeeded {
                 if recovering && terminal.is_none() && unconfirmed_stop(latest) {
                     return Err(Error::conflict(
                         "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
@@ -1411,7 +1412,7 @@ impl Turn<'_> {
                     "OpenCode stopped before completing the response. Check the model output limit and provider policy.",
                 ));
             }
-            if self.legacy_v1_recovery && has_tool_call(latest) {
+            if legacy_v1 && !succeeded && has_tool_call(latest) {
                 return Ok(false);
             }
             response = Some((index, turn));
@@ -1707,6 +1708,7 @@ async fn execute(
             turn.submit(initial, &message, &plan["execution"]).await?;
         }
     }
+    turn.legacy_v1_recovery = false;
     active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {

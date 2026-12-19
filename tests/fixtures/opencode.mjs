@@ -132,6 +132,15 @@ async function main() {
     const data = { sessionID: session.id, assistantMessageID: message.id, ordinal: 0 }
     if (config.fixtureMixedContent)
       message.content.unshift({ type: 'reasoning', text: 'analysis' })
+    if (config.fixtureTerminalToolStop) {
+      message.content.push({
+        type: 'tool',
+        id: id('call'),
+        name: 'shell',
+        state: { status: 'completed', output: 'ok' },
+      })
+    }
+
     emit('session.text.started', data)
     if (config.fixtureManyDeltas) {
       for (let offset = 0; offset < text.length; offset += 32)

@@ -854,21 +854,29 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
 
 #[tokio::test]
 async fn imported_v1_receipt_recovers_completed_text_and_continues_tool_stop() {
-    for (phase, expected_answer, expected_continuations) in [
-        ("unconfirmed-text", "Partial.", 0),
-        ("unconfirmed-tool", "Continued.", 1),
+    for (phase, terminal_tool_stop, expected_answer, expected_continuations) in [
+        ("unconfirmed-text", false, "Partial.", 0),
+        ("unconfirmed-tool", false, "Continued.", 1),
+        ("unconfirmed-tool", true, "Continued.", 1),
     ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         connect(&s).await;
-        let input = interrupted_turn(&root, &s, phase).await;
+        let mut input = interrupted_turn(&root, &s, phase).await;
+        if terminal_tool_stop {
+            input["opencodeConfig"] = json!({ "fixtureTerminalToolStop": true });
+        }
         let receipt_path = root.path().join("result.opencode-receipt.json");
         let mut receipt: Value =
             serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
         receipt.as_object_mut().unwrap().remove("sessionId");
         std::fs::write(&receipt_path, receipt.to_string()).unwrap();
 
-        run(&s, input).await.0.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), run(&s, input))
+            .await
+            .expect("recovered v1 turn must settle live v2 completions without hanging")
+            .0
+            .unwrap();
         let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
         assert_eq!(answer, expected_answer, "{phase}");
         let path = Provider::Opencode
@@ -882,6 +890,24 @@ async fn imported_v1_receipt_recovers_completed_text_and_continues_tool_stop() {
             expected_continuations,
             "{phase}"
         );
+        if terminal_tool_stop {
+            let saved: Value = serde_json::from_str(&history).unwrap();
+            let continuation = saved.as_object().unwrap().values().next().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|row| row["type"] == "assistant")
+                .unwrap();
+            assert!(
+                continuation["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|part| part["type"] == "tool"),
+                "expected terminal tool-bearing stop message: {continuation}"
+            );
+        }
     }
 }
 
