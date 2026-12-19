@@ -6,7 +6,9 @@ use super::{Chat, Result, Value, json, text};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-const MAX_IDS: usize = 2048;
+// Retained environments keep each admitted plan for idempotence. Bound
+// cumulative copies of prior UUIDs across a long series of turns.
+const MAX_IDS: usize = 512;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

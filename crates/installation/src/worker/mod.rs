@@ -71,7 +71,8 @@ struct Admission {
 
 impl Worker {
     /// Consume once, even if admission later fails. Only retained turns
-    /// can continue the same chain. Leave space for the wire envelope.
+    /// can continue the same chain. Leave headroom under the 2 MB environment
+    /// request limit for the wire envelope and native admission fields.
     async fn attach_codex_receipts(&self, store: &Store, id: &str, plan: &mut Value) -> Result<()> {
         let prior = self.codex_receipts.lock().await.remove(id);
         let chat = &plan["chat"];
@@ -84,7 +85,7 @@ impl Worker {
             let receipts = store.read(move |db| prior.confirm(db, &run_id)).await?;
             if let Some(receipts) = receipts {
                 plan["chat"]["codexReceipts"] = receipts;
-                if crate::validation::encoded_size(&plan)? > 7_000_000 {
+                if crate::validation::encoded_size(&plan)? > 1_900_000 {
                     plan["chat"]
                         .as_object_mut()
                         .unwrap()

@@ -3765,7 +3765,7 @@ async fn codex_receipt_hint_requires_the_exact_durable_delivery_set() {
             },
         });
         if large {
-            plan["prompt"] = "x".repeat(7_000_000).into();
+            plan["prompt"] = "x".repeat(1_985_000).into();
         }
         let service = &fixture.service;
         service
