@@ -778,12 +778,14 @@ async fn complete_identity(
                 json!({ "method": name, "native": native_client }),
             );
         }
-        service.posthog.capture(
-            headers,
-            &account_id,
-            "account_signed_in",
-            json!({ "method": name, "native": native_client }),
-        );
+        if link_account.is_none() {
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_signed_in",
+                json!({ "method": name, "native": native_client }),
+            );
+        }
     }
 
     Ok(session_response)
@@ -1089,12 +1091,14 @@ pub(super) async fn native_finish(
     service
         .posthog
         .identify(&headers, &account, &email, json!({}));
-    service.posthog.capture(
-        &headers,
-        &account,
-        "account_signed_in",
-        json!({ "method": name, "native": true }),
-    );
+    if link.is_none() {
+        service.posthog.capture(
+            &headers,
+            &account,
+            "account_signed_in",
+            json!({ "method": name, "native": true }),
+        );
+    }
     Ok(response)
 }
 

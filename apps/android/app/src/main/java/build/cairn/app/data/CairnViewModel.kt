@@ -637,6 +637,7 @@ internal constructor(
         }
 
         try {
+            Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
             val session =
                 try {
                     next.get<Session>("/account/session")

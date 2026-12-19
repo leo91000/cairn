@@ -358,30 +358,15 @@ private fun AgentPage(
                                                         createBody()
                                                     )
                                                 }
-                                            else
-                                                vm.api.createAgent(input).also {
-                                                    Analytics.track(
-                                                        "agent_created",
-                                                        mapOf("coding_agent" to it.provider),
-                                                    )
-                                                }
+                                            else vm.api.createAgent(input)
                                         } else {
                                             if (edited.provider != baseline.provider)
                                                 requireCodingAgentConnection(edited.provider)
-                                            vm.api
-                                                .replaceAgent(
-                                                    wireJson.decodeFromJsonElement<
-                                                        ReplaceAgentInput
-                                                    >(
-                                                        payload
-                                                    )
+                                            vm.api.replaceAgent(
+                                                wireJson.decodeFromJsonElement<ReplaceAgentInput>(
+                                                    payload
                                                 )
-                                                .also {
-                                                    Analytics.track(
-                                                        "agent_updated",
-                                                        mapOf("coding_agent" to it.provider),
-                                                    )
-                                                }
+                                            )
                                         }
                                     wireJson.encodeToJsonElement(saved)
                                 },
@@ -436,6 +421,12 @@ private fun AgentPage(
                 )
             baseline = saved
             draft = AgentDraft(saved)
+        }
+        if (profilePending || grantChanges) {
+            Analytics.track(
+                if (creating) "agent_created" else "agent_updated",
+                mapOf("coding_agent" to saved.provider),
+            )
         }
         try {
             vm.refresh()

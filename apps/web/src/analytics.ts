@@ -163,7 +163,7 @@ export function sanitizeAnalyticsUrl(input: string): string {
       if (uuidPattern.test(segment)) {
         normalized.push(':id')
       }
-      else if (previous && ['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules'].includes(previous)
+      else if (previous && ['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules', 'conversations', 'artifacts'].includes(previous)
         && !['new', 'callback', 'oauth'].includes(segment)) {
         normalized.push(':id')
       }
@@ -243,6 +243,7 @@ const urlPropertyKeys = [
   '$pathname',
   '$referrer',
   '$initial_current_url',
+  '$initial_pathname',
   '$initial_referrer',
   '$session_entry_url',
   '$session_entry_referrer',
@@ -253,9 +254,12 @@ const urlPropertyKeys = [
 const droppedPropertyKeys = [
   '$referring_domain',
   '$initial_referring_domain',
+  '$initial_host',
   '$session_entry_referring_domain',
+  '$session_entry_host',
   '$host',
   '$title',
+  'title',
 ] as const
 
 export function sanitizePostHogProperties(properties: Record<string, any>) {
@@ -339,6 +343,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let initializedKey = ''
   let identifiedAccountId = ''
   let pendingIdentity: { accountId: string, email: string } | null = null
+  let lastScreen: AnalyticsScreen | '' = ''
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
 
@@ -496,6 +501,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
 
   function reset() {
     pendingIdentity = null
+    lastScreen = ''
     if (!identifiedAccountId && !client)
       return
     identifiedAccountId = ''
@@ -526,6 +532,9 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   function trackScreen(screen: AnalyticsScreen, properties?: AnalyticsProperties) {
     if (!enabled.value || !config?.apiKey)
       return
+    if (screen === lastScreen)
+      return
+    lastScreen = screen
     const payload = {
       ...baseProperties(),
       ...cleanProperties(properties),
@@ -537,16 +546,17 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     })
   }
 
+  function trackRoute(route: { matched?: readonly { path: string }[], params?: Record<string, unknown> } | null | undefined) {
+    if (!route?.matched?.length)
+      return
+    trackScreen(normalizeAnalyticsScreen(route.matched, route.params))
+  }
+
   function attachRouter(router: Router) {
-    let lastScreen = ''
     return router.afterEach((to, _from, failure) => {
       if (failure)
         return
-      const screen = normalizeAnalyticsScreen(to.matched, to.params)
-      if (screen === lastScreen)
-        return
-      lastScreen = screen
-      trackScreen(screen)
+      trackRoute(to)
     })
   }
 
@@ -563,6 +573,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     setContext,
     track,
     trackScreen,
+    trackRoute,
     attachRouter,
   }
 }

@@ -424,11 +424,20 @@ pub(super) async fn proxy(
         .filter(|value| value.starts_with("application/json") || value.starts_with("text/plain"))
         .unwrap_or("application/json")
         .to_owned();
-    let payload = upstream.bytes().await.unwrap_or_default();
-    let bounded = if payload.len() <= MAX_PROXY_RESPONSE_BYTES {
-        payload
-    } else {
+    let mut upstream = upstream;
+    let mut payload = Vec::new();
+    let mut exceeded = false;
+    while let Ok(Some(chunk)) = upstream.chunk().await {
+        if payload.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
+            exceeded = true;
+            break;
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    let bounded = if exceeded {
         Bytes::from_static(br#"{"status":1}"#)
+    } else {
+        Bytes::from(payload)
     };
 
     let mut response = (status, bounded).into_response();

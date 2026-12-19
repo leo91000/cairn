@@ -366,6 +366,8 @@ async function loadSession() {
     options.value = available
     if (!account?.authenticated && !privacyPage && !claimPage && !authorizePage)
       analytics.trackScreen('sign_in')
+    else
+      analytics.trackRoute(appRouter.currentRoute?.value)
     ready.value = true
     state.ready = true
   }

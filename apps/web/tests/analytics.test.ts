@@ -37,6 +37,8 @@ describe('analytics', () => {
     expect(sanitizeAnalyticsUrl('/rules/new')).toBe('/rules/new')
     expect(sanitizeAnalyticsUrl('/rules/rule-42/edit')).toBe('/rules/:id/edit')
     expect(sanitizeAnalyticsUrl('/plugins/oauth/callback?code=secret')).toBe('/plugins/oauth/callback')
+    expect(sanitizeAnalyticsUrl('https://cairn.build/conversations/deadbeef1234567890')).toBe('/conversations/:id')
+    expect(sanitizeAnalyticsUrl('https://cairn.build/artifacts/deadbeef1234567890')).toBe('/artifacts/:id')
   })
 
   it('normalizes router templates to closed screen names', () => {
@@ -56,11 +58,18 @@ describe('analytics', () => {
       $session_entry_referrer: 'https://other-secret.cairn.build/chats/11111111-1111-1111-1111-111111111111',
       $session_entry_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
       $session_entry_referring_domain: 'other-secret.cairn.build',
+      $session_entry_host: 'acme-secret.cairn.build',
       $prev_pageview_pathname: '/agents/secret-agent-id',
+      $initial_host: 'acme-secret.cairn.build',
+      $initial_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
       $host: 'secret.cairn.build',
       $referring_domain: 'secret.cairn.build',
+      $title: 'Secret title',
+      title: 'Secret Conversation Title',
       $set_once: {
         $initial_current_url: 'https://acme-secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000',
+        $initial_host: 'acme-secret.cairn.build',
+        $initial_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
         $initial_referring_domain: 'acme-secret.cairn.build',
       },
       coding_agent: 'claude',
@@ -72,8 +81,10 @@ describe('analytics', () => {
       $session_entry_referrer: '/chats/:id',
       $session_entry_pathname: '/chats/:id',
       $prev_pageview_pathname: '/agents/:id',
+      $initial_pathname: '/chats/:id',
       $set_once: {
         $initial_current_url: '/chats/:id',
+        $initial_pathname: '/chats/:id',
       },
       coding_agent: 'claude',
     })
@@ -255,5 +266,33 @@ describe('analytics', () => {
     })
     expect(sdk.opt_in_capturing).toHaveBeenCalledWith({ captureEventName: false })
     expect(sdk.capture).toHaveBeenCalledWith('analytics_preference_changed', expect.objectContaining({ enabled: true }))
+  })
+
+  it('tracks initial route views and deduplicates repeated screen transitions', async () => {
+    const sdk = fakePostHog()
+    const runtime = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => sdk as any),
+      initialConfig: { apiKey: 'phc_test_route' },
+      readPreference: () => true,
+      writePreference: vi.fn(),
+      buildId: 'test-build',
+    })
+    const listeners: Array<(to: any, from: any, failure?: unknown) => void> = []
+    runtime.attachRouter({
+      afterEach(fn: (to: any, from: any, failure?: unknown) => void) {
+        listeners.push(fn)
+        return () => {}
+      },
+    } as any)
+
+    runtime.trackRoute({ matched: [{ path: '/chats/:id?' }], params: { id: 'c1' } })
+    listeners[0]!({ matched: [{ path: '/chats/:id?' }], params: { id: 'c1' } }, {})
+    listeners[0]!({ matched: [{ path: '/agents' }], params: {} }, {})
+
+    await vi.waitFor(() => {
+      expect(sdk.capture).toHaveBeenCalledTimes(2)
+    })
+    expect(sdk.capture).toHaveBeenNthCalledWith(1, '$pageview', expect.objectContaining({ screen: 'chat' }))
+    expect(sdk.capture).toHaveBeenNthCalledWith(2, '$pageview', expect.objectContaining({ screen: 'agents' }))
   })
 })

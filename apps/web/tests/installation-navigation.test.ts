@@ -70,6 +70,7 @@ async function navigationSetup() {
         setContext() {},
         track() {},
         trackScreen() {},
+        trackRoute() {},
       },
     },
     './api': api,
