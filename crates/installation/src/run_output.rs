@@ -546,8 +546,9 @@ pub const INTERACTIVE: &str = "This is an interactive chat. Use cairn_workspace.
     approval. Follow the latest user instructions and do not treat a question \
     as authorization to publish changes. Use cairn_workspace.pending_questions and \
     cairn_workspace.withdraw_question to retire a question that became unnecessary \
-    or was answered in ordinary chat. Withdrawal never supplies approval. Pending \
-    questions outlive the turn and keep the conversation waiting for the user.";
+    or was answered in ordinary chat. Withdrawal never supplies approval. A later \
+    turn that ends without a blocked report retires earlier questions: report blocked while you \
+    still need an answer.";
 
 pub(crate) const RESUME_PROMPT: &str = "Continue the same task from the saved conversation and current workspace. Execution was interrupted. Resume the original task from its last completed step. Preserve completed work and verify external effects before repeating any action.";
 

@@ -859,16 +859,16 @@ pub(super) fn continue_run(
         boundary["outcome"] = Value::Null;
 
         // Implicit completion retires questions asked before this turn (ADR-0099). A relaunch
-        // of the same turn keeps its start, and a blocked report it loses still protects them.
-        let relaunch = recovery && run["turnStartedAt"].is_i64();
+        // of the same turn keeps its start (none for a first turn, so it retires nothing), and a
+        // blocked report it loses still protects them.
         let blocked = run["outcome"]["status"] == "blocked";
-        boundary["turnStartedAt"] = if relaunch {
+        boundary["turnStartedAt"] = if recovery {
             run["turnStartedAt"].clone()
         } else {
             now().into()
         };
         boundary["earlierQuestionsKept"] =
-            (relaunch && (blocked || run["earlierQuestionsKept"] == true)).into();
+            (recovery && (blocked || run["earlierQuestionsKept"] == true)).into();
     }
     db.change_run(run_id, patch)?;
     Ok(())

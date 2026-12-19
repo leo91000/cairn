@@ -1056,13 +1056,14 @@ async fn planned_native_pause_does_not_bind_a_provider_handoff_to_the_old_sessio
 
 #[tokio::test]
 async fn a_turn_records_its_start_and_a_relaunch_keeps_what_its_block_protected() {
-    for recovery in [false, true] {
+    // (relaunch of the same turn, start recorded before: absent for a first turn)
+    for (recovery, started) in [(false, Some(10)), (true, Some(10)), (true, None)] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(move |db| {
             let run = db.add_run_fixture(&json!({
                 "id": "run", "taskId": "chat", "status": "succeeded",
-                "turnStartedAt": 10,
+                "turnStartedAt": started,
                 "outcome": { "status": "blocked", "reason": "CI failed", "evidence": [], "messageId": "input" },
                 "chatExecution": { "messageId": "input", "text": "Continue", "attachments": [], "recovery": recovery },
                 "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
@@ -1079,7 +1080,8 @@ async fn a_turn_records_its_start_and_a_relaunch_keeps_what_its_block_protected(
             let next = db.run("run")?.unwrap();
             assert!(next["outcome"].is_null());
             if recovery {
-                assert_eq!(next["turnStartedAt"], 10);
+                // A first turn has no start to keep, so its relaunch retires nothing.
+                assert_eq!(next["turnStartedAt"], json!(started));
                 assert_eq!(next["earlierQuestionsKept"], true);
             } else {
                 assert!(next["turnStartedAt"].as_i64().unwrap() > 10);
