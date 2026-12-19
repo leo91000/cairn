@@ -140,6 +140,14 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `a read arriving after the open page is a newer step`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val steps = agentSteps(reads, opened = 1L, readEnds = setOf(1L))
+        assertEquals(listOf(reads.first()), steps.first().items)
+        assertEquals(listOf(reads.last()), steps.last().items)
+    }
+
+    @Test
     fun `a thousand reads split into steps of at most thirty calls`() {
         val items = (1L..1001L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(items)

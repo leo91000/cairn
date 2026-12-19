@@ -58,7 +58,8 @@ const listed = computed(() => pending.value.size
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
 const readStarts = ref(new Set<string>())
-const steps = computed(() => agentSteps(listed.value, opened.value, readStarts.value))
+const readEnds = ref(new Set<string>())
+const steps = computed(() => agentSteps(listed.value, opened.value, readStarts.value, readEnds.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
@@ -107,6 +108,8 @@ function showThrough(limit: number) {
     readStarts.value.add(eventAnchor(first))
 
   const last = steps.value[end - 1]!.items.at(-1)!
+  if (last.kind === 'read')
+    readEnds.value.add(eventAnchor(last))
   pageAnchor.value = eventAnchor(last)
   pending.value = new Set(props.artifacts.slice(0, props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
 }
@@ -116,6 +119,7 @@ function toggle() {
     pageAnchor.value = null
     pending.value.clear()
     readStarts.value.clear()
+    readEnds.value.clear()
   }
   else {
     showThrough(steps.value.length)

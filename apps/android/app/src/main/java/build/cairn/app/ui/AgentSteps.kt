@@ -124,6 +124,7 @@ internal fun agentSteps(
     items: List<ActivityPresentation>,
     opened: Long? = null,
     readStarts: Set<Long> = emptySet(),
+    readEnds: Set<Long> = emptySet(),
 ): List<AgentStep> {
     val steps = mutableListOf<AgentStep>()
     var index = 0
@@ -134,6 +135,9 @@ internal fun agentSteps(
             while (
                 end - index + 1 < MAX_READS_PER_STEP &&
                     end + 1 < items.size &&
+                    // New reads cannot join the sheet the reader already opened.
+                    items[end].eventId !in readEnds &&
+                    items[end].sourceIds.none(readEnds::contains) &&
                     items[end + 1].let {
                         // Keep the first visible read and the open sheet intact on prepend.
                         it.kind == ActivityKind.READ &&
@@ -206,8 +210,11 @@ internal fun AgentActions(
         }
     val updates = shown.size - listed.size
     var readStarts by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
+    var readEnds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     val steps =
-        remember(listed, opened, readStarts) { agentSteps(listed, opened, readStarts.toSet()) }
+        remember(listed, opened, readStarts, readEnds) {
+            agentSteps(listed, opened, readStarts.toSet(), readEnds.toSet())
+        }
 
     fun showThrough(limit: Int) {
         val end = minOf(limit, steps.size)
@@ -220,6 +227,7 @@ internal fun AgentActions(
         if (first.kind == ActivityKind.READ && first.eventId !in readStarts)
             readStarts += first.eventId
         val last = steps[end - 1].items.last()
+        if (last.kind == ActivityKind.READ && last.eventId !in readEnds) readEnds += last.eventId
         pageAnchor = last.eventId
         if (hideRunning) {
             val hidden =
@@ -247,6 +255,7 @@ internal fun AgentActions(
                         pageAnchor = null
                         pending = longArrayOf()
                         readStarts = longArrayOf()
+                        readEnds = longArrayOf()
                     } else showThrough(steps.size)
                 },
                 color = Color.Transparent,

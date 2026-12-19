@@ -8,13 +8,15 @@ function settledRead(item: ActivityArtifact) {
   return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
 }
 
-function endOfStep(artifacts: ActivityArtifact[], start: number, opened: string | null = null, readStarts?: ReadonlySet<string>) {
+function endOfStep(artifacts: ActivityArtifact[], start: number, opened: string | null = null, readStarts?: ReadonlySet<string>, readEnds?: ReadonlySet<string>) {
   let end = start + 1
   if (settledRead(artifacts[start]!)) {
     while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!)) {
-      // Keep the first visible read and the open sheet intact on prepend.
+      // A prepend or new read must not change the cards in an open sheet.
       const item = artifacts[end]!
-      if ((opened !== null && matchesEvent(item, opened)) || (readStarts?.size && (item.sourceIds ?? [item.id]).some(id => readStarts.has(id))))
+      if (opened !== null && matchesEvent(item, opened))
+        break
+      if (isBoundary(item, readStarts) || isBoundary(artifacts[end - 1]!, readEnds))
         break
       end++
     }
@@ -51,6 +53,10 @@ export function eventAnchor(item: ActivityArtifact) {
   return item.sourceIds?.at(-1) ?? item.id
 }
 
+function isBoundary(item: ActivityArtifact, anchors?: ReadonlySet<string>) {
+  return anchors?.size && (item.sourceIds ?? [item.id]).some(id => anchors.has(id))
+}
+
 function matchesEvent(item: ActivityArtifact, anchor: string) {
   return item.sourceIds?.includes(anchor) ?? item.id === anchor
 }
@@ -64,7 +70,7 @@ export function stepIndex(steps: AgentStep[], anchor: string | null) {
 const fileName = (path: string) => path.split('/').at(-1) ?? path
 const isRunning = (artifact: ActivityArtifact) => artifact.status === 'running'
 
-export function agentSteps(artifacts: ActivityArtifact[], opened: string | null = null, readStarts?: ReadonlySet<string>): AgentStep[] {
+export function agentSteps(artifacts: ActivityArtifact[], opened: string | null = null, readStarts?: ReadonlySet<string>, readEnds?: ReadonlySet<string>): AgentStep[] {
   const steps: AgentStep[] = []
   const step = (items: ActivityArtifact[], title: string, detail: string): AgentStep => ({
     id: items[0]!.id,
@@ -78,7 +84,7 @@ export function agentSteps(artifacts: ActivityArtifact[], opened: string | null 
   while (index < artifacts.length) {
     const artifact = artifacts[index]!
     if (settledRead(artifact)) {
-      const end = endOfStep(artifacts, index, opened, readStarts)
+      const end = endOfStep(artifacts, index, opened, readStarts, readEnds)
       const group = artifacts.slice(index, end)
       const files = [...new Set(group.flatMap(item => item.files.map(file => fileName(file.path))))]
       steps.push(step(group, group.length > 1 ? `Read ${files.length} files` : artifact.title, files.join(' · ')))

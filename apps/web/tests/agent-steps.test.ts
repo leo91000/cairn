@@ -142,3 +142,10 @@ it('preserves every card in an open read step after a prepend', () => {
   expect(agentSteps(reads, first).at(-1)!.items).toEqual(reads.slice(1))
   expect(agentSteps(reads, null, new Set([first])).at(-1)!.items).toEqual(reads.slice(1))
 })
+
+it('keeps new reads outside the open sheet until the reader advances', () => {
+  const reads = artifacts([command('cat a.ts', 0), command('cat b.ts', 0)])
+  const first = eventAnchor(reads[0]!)
+  const steps = agentSteps(reads, first, undefined, new Set([first]))
+  expect(steps.map(step => step.items)).toEqual([[reads[0]], [reads[1]]])
+})
