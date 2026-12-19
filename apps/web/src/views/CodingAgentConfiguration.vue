@@ -15,6 +15,7 @@ import { providers } from '../../../../packages/contracts/accounts'
 import { getCodingAgentConfiguration } from '../../../../packages/contracts/generated/getCodingAgentConfiguration'
 import { previewCodingAgentConfiguration } from '../../../../packages/contracts/generated/previewCodingAgentConfiguration'
 import { saveCodingAgentConfiguration } from '../../../../packages/contracts/generated/saveCodingAgentConfiguration'
+import { analytics } from '../analytics'
 import {
   api,
   notify,
@@ -271,6 +272,10 @@ async function save() {
     replacing = false
     conflict.value = false
     inheritedResets.value.clear()
+    analytics.track('coding_agent_config_saved', {
+      provider: result.provider,
+      scope: agentId.value ? 'agent' : 'installation',
+    })
     notify('Coding agent configuration saved')
     await Promise.all([refresh(), modelCatalogs[result.provider].refresh()])
   }

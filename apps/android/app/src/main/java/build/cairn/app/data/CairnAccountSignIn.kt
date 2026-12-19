@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.analytics.PostHogOptions
 import java.io.IOException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
@@ -163,6 +164,7 @@ data class AccountOptions(
     val google: Boolean = false,
     val github: Boolean = false,
     val passkeys: Boolean = false,
+    val posthog: PostHogOptions? = null,
 )
 
 enum class AccountProvider(val label: String) {

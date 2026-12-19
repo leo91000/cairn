@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.McpEnvironment
 import build.cairn.contracts.McpInput
@@ -960,7 +961,9 @@ internal fun McpAddSheet(
 
         val created =
             try {
-                target.createMcp(original)
+                target.createMcp(original).also {
+                    Analytics.track("mcp_server_created", mapOf("transport" to it.transport))
+                }
             } catch (e: ApiException) {
                 if (
                     e.status == 409 &&

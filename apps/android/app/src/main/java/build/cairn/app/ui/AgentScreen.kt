@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AgentInput
 import build.cairn.contracts.CreateAgentInput
@@ -420,6 +421,12 @@ private fun AgentPage(
                 )
             baseline = saved
             draft = AgentDraft(saved)
+        }
+        if (profilePending || grantChanges) {
+            Analytics.track(
+                if (creating) "agent_created" else "agent_updated",
+                mapOf("coding_agent" to saved.provider),
+            )
         }
         try {
             vm.refresh()
@@ -844,6 +851,7 @@ private fun AgentPage(
         ) {
             vm.perform {
                 api.deleteAgent(AgentInput(agentId))
+                Analytics.track("agent_deleted")
                 refresh()
                 notify("Suppression effectuée")
                 deleting = false

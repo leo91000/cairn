@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -23,6 +23,9 @@ pub(super) const GRACEFUL_PROVIDER_STOP: &[u8] = b"g";
 pub(super) const PAUSE_PROVIDER: &[u8] = b"p";
 pub(super) const SUDO_FALLBACK: &str = "CAIRN_HELPER_SUDO_FALLBACK";
 const FORCE_BUDGET: Duration = Duration::from_millis(1500);
+// A process that accepted SIGKILL still releases its memory and dirty pages
+// before it becomes waitable. Large compilers under I/O pressure take seconds.
+const KILLED_EXIT_BUDGET: Duration = Duration::from_secs(30);
 // Claude allows three seconds for child termination, then drains stderr.
 // Only a planned pause gives the adapter time for that whole sequence.
 const PAUSE_WRAPPER_GRACE: Duration = Duration::from_secs(5);
@@ -636,6 +639,7 @@ fn supervise(
     let mut timed_out = false;
     let mut group_signalled = false;
     let mut force_started = None;
+    let mut killed = HashSet::new();
     loop {
         for stream in &output {
             drain(stream.as_raw_fd(), &mut tail)?;
@@ -662,11 +666,14 @@ fn supervise(
         // Reap only after acquiring descendant identities. A shell may exit
         // while a detached child is being adopted by this subreaper.
         let mut has_children = true;
+        let mut reaped = false;
         loop {
             let mut status = 0;
             let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG | libc::__WALL) };
             if pid > 0 {
+                reaped = true;
                 known.remove(&(pid as u32));
+                killed.remove(&(pid as u32));
                 if pid as u32 == root && root_status.is_none() {
                     root_status = Some(status);
                 }
@@ -739,8 +746,7 @@ fn supervise(
             // A native volume freeze can span the whole grace period. Start
             // this budget only once the forced pidfd pass can actually run.
             if !within_grace {
-                let started = force_started.get_or_insert_with(Instant::now);
-                check_force_deadline(started.elapsed(), &known)?;
+                force_started.get_or_insert_with(Instant::now);
             }
             let mut denied = Vec::new();
             for (pid, process) in &known {
@@ -750,29 +756,52 @@ fn supervise(
                     }
                     wrapper_signalled = true;
                 }
-                if let Err(error) = signal_child(process, signal) {
-                    if error.raw_os_error() == Some(libc::EPERM) {
-                        if within_grace || process.exit_is_waitable() {
-                            continue;
+                let error = match signal_child(process, signal) {
+                    Ok(()) => {
+                        if signal == libc::SIGKILL {
+                            killed.insert(*pid);
                         }
-                        if allow_sudo {
-                            denied.push((*pid, process));
-                            continue;
-                        }
+                        continue;
                     }
-                    if !process.exit_is_waitable() {
-                        return Err(unstopped(*pid));
+                    Err(error) => error,
+                };
+                // An exited child can deny a repeated signal before waitpid.
+                if killed.contains(pid) {
+                    continue;
+                }
+                if error.raw_os_error() == Some(libc::EPERM) {
+                    if within_grace || process.exit_is_waitable() {
+                        continue;
+                    }
+                    if allow_sudo {
+                        denied.push((*pid, process));
+                        continue;
                     }
                 }
+                if !process.exit_is_waitable() {
+                    return Err(unstopped(*pid));
+                }
             }
-            if !denied.is_empty()
-                && let Some(started) = force_started
-                && Process::privileged_kill(&denied, started).is_err()
-                && let Some((pid, _)) = denied
+            // Each batch has its own budget: a child under another UID may be
+            // adopted only when its killed parent finally exits.
+            if !denied.is_empty() {
+                if Process::privileged_kill(&denied, Instant::now()).is_ok() {
+                    killed.extend(denied.iter().map(|(pid, _)| *pid));
+                } else if let Some((pid, _)) = denied
                     .iter()
                     .find(|(_, process)| !process.exit_is_waitable())
+                {
+                    return Err(unstopped(*pid));
+                }
+            }
+            // Judge only after this pass: a child adopted while its killed
+            // parent was exiting must receive SIGKILL before its deadline.
+            // A reap can orphan a child this pass never inventoried. Repeated
+            // reaps cannot postpone the absolute budget.
+            if let Some(started) = force_started
+                && (!reaped || started.elapsed() >= KILLED_EXIT_BUDGET)
             {
-                return Err(unstopped(*pid));
+                check_force_deadline(started.elapsed(), &known, &killed)?;
             }
         }
         let mut poll = libc::pollfd {
@@ -805,7 +834,11 @@ impl std::fmt::Display for Unstopped {
 
 impl std::error::Error for Unstopped {}
 
-fn check_force_deadline(elapsed: Duration, known: &HashMap<u32, Process>) -> io::Result<()> {
+fn check_force_deadline(
+    elapsed: Duration,
+    known: &HashMap<u32, Process>,
+    killed: &HashSet<u32>,
+) -> io::Result<()> {
     if elapsed < FORCE_BUDGET {
         return Ok(());
     }
@@ -815,9 +848,14 @@ fn check_force_deadline(elapsed: Duration, known: &HashMap<u32, Process>) -> io:
         return Err(io::Error::other(unidentified_child()));
     }
     for (pid, process) in known {
-        if !process.exit_is_waitable() {
-            return Err(unstopped(*pid));
+        if process.exit_is_waitable() {
+            continue;
         }
+        // Only a pinned child that accepted SIGKILL is certain to exit.
+        if killed.contains(pid) && elapsed < KILLED_EXIT_BUDGET {
+            continue;
+        }
+        return Err(unstopped(*pid));
     }
     Ok(())
 }
@@ -1088,6 +1126,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated helper whose killed child exits after the forced budget"]
+    fn helper_with_slow_killed_exit() {
+        let mut slow = None;
+        run_helper(false, |process, signal| {
+            if signal != libc::SIGKILL {
+                return Ok(());
+            }
+            let pid = pinned_pid(process);
+            if slow.is_some_and(|slow| slow != pid) {
+                return process.signal(signal);
+            }
+            if slow.is_none() {
+                slow = Some(pid);
+                // A large process accepts SIGKILL but releases its memory and
+                // dirty pages for longer than the forced inventory budget.
+                let pinned = Process {
+                    descriptor: process.descriptor.try_clone()?,
+                };
+                std::thread::spawn(move || {
+                    std::thread::sleep(FORCE_BUDGET + Duration::from_secs(1));
+                    pinned.signal(libc::SIGKILL).unwrap();
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn pinned_pid(process: &Process) -> u32 {
+        let fd = process.descriptor.as_raw_fd();
+        fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Pid:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_accepted_kill_may_exit_after_the_forced_budget() {
+        let (child, control) = launch_with_helper(
+            "helper_with_slow_killed_exit",
+            "sleep 8 >/dev/null 2>&1 & exit 0",
+            8000,
+            HashMap::new(),
+        );
+        let result = receipt(child, control);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn a_child_adopted_from_a_slowly_killed_parent_is_killed_before_its_deadline() {
+        let (child, control) = launch_with_helper(
+            "helper_with_slow_killed_exit",
+            "/bin/sh -c 'sleep 8 & wait' >/dev/null 2>&1 & exit 0",
+            8000,
+            HashMap::new(),
+        );
+        let result = receipt(child, control);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.elapsed_ms < 7000);
+    }
+
+    #[test]
     fn thaw_after_grace_still_attempts_forced_termination() {
         let (child, control) = launch_with_helper(
             "helper_frozen_during_grace",
@@ -1116,9 +1221,25 @@ mod tests {
     #[test]
     fn hidden_live_children_cannot_extend_forced_shutdown() {
         let missing = HashMap::new();
-        assert!(check_force_deadline(Duration::ZERO, &missing).is_ok());
-        let error = check_force_deadline(FORCE_BUDGET, &missing).unwrap_err();
+        let killed = HashSet::new();
+        assert!(check_force_deadline(Duration::ZERO, &missing, &killed).is_ok());
+        let error = check_force_deadline(FORCE_BUDGET, &missing, &killed).unwrap_err();
         assert!(error.to_string().contains("UID"));
+    }
+
+    #[test]
+    fn an_accepted_kill_cannot_extend_the_wait_beyond_its_budget() {
+        let mut child = Command::new("/bin/sleep").arg("8").spawn().unwrap();
+        let pid = child.id();
+        let known = HashMap::from([(pid, Process::open(pid).unwrap())]);
+        let killed = HashSet::from([pid]);
+        let waiting = KILLED_EXIT_BUDGET - Duration::from_millis(1);
+        assert!(check_force_deadline(waiting, &known, &killed).is_ok());
+        let error = check_force_deadline(KILLED_EXIT_BUDGET, &known, &killed).unwrap_err();
+        assert!(error.to_string().contains("UID"));
+        assert!(check_force_deadline(FORCE_BUDGET, &known, &HashSet::new()).is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

@@ -15,6 +15,7 @@ import {
 import { useRouter } from 'vue-router'
 import { createMcp } from '../../../../packages/contracts/generated/createMcp'
 import { probeMcp } from '../../../../packages/contracts/generated/probeMcp'
+import { analytics } from '../analytics'
 import {
   api,
   ApiError,
@@ -856,7 +857,9 @@ async function createConnection(endpoint: string, input: McpInput & { creationId
     unconfirmedCreations.set(creationId, { endpoint, input })
   setMcpCreateNeedsCheck(createCheckKey, true)
   try {
-    return acknowledge(await createMcp(api, original))
+    const created = await createMcp(api, original)
+    analytics.track('mcp_server_created', { transport: created.transport })
+    return acknowledge(created)
   }
   catch (error) {
     if (error instanceof ApiError && error.status === 409

@@ -13,6 +13,7 @@ import { editSkillFiles } from '../../../../packages/contracts/generated/editSki
 import { exportSkillArchive } from '../../../../packages/contracts/generated/exportSkillArchive'
 import { readSkillBundle } from '../../../../packages/contracts/generated/readSkillBundle'
 import { readSkillFile } from '../../../../packages/contracts/generated/readSkillFile'
+import { analytics } from '../analytics'
 import {
   api,
   ApiError,
@@ -637,6 +638,10 @@ async function save() {
     const result = await editSkillFiles(api, { ...target, base: revision, changes: staged })
     const created = creating.value
     applyBundle(result, carry)
+    analytics.track(created ? 'skill_created' : 'skill_updated', {
+      scope: target.scope === 'global' ? 'global' : 'project',
+      file_count: result.files.length,
+    })
     notify(created ? 'Skill created' : 'Skill saved')
     await refresh()
   }

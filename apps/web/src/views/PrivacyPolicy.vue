@@ -98,12 +98,17 @@ const providers = [
     name: 'Scaleway',
     use: 'Hosts Beacon’s dedicated server in France.',
   },
+  {
+    name: 'PostHog',
+    use: 'Provides product analytics when configured on Beacon (EU cloud by default, proxied through Beacon’s first-party endpoint). Receives explicit usage events and screen categories linked to your Cairn account identifier and email address. Never receives conversation content, prompts, titles, repository names or secrets, and loads no third-party scripts or session recordings.',
+  },
 ]
 
 const cookies = [
   { name: 'cairn_session', use: 'Keeps you signed in.', kept: '7 days' },
   { name: 'cairn_oauth, cairn_passkey, cairn_native_confirmation', use: 'Tie a sign-in in progress to your browser.', kept: '5 minutes' },
   { name: 'cairn_performance_upload', use: 'Remembers whether this browser sends performance diagnostics, shared across Cairn installation subdomains. The same boolean preference is kept in local storage; reports are not.', kept: '1 year for the cookie; local storage until cleared' },
+  { name: 'cairn_analytics', use: 'Remembers whether this browser shares PostHog product analytics, shared across Cairn installation subdomains and read by Beacon to honor opt-out on server events. The same boolean preference is kept in local storage.', kept: '1 year for the cookie; local storage until cleared' },
 ]
 </script>
 
@@ -118,7 +123,7 @@ const cookies = [
     <article class="mx-auto mt-10 max-w-3xl break-words phone:mt-8">
       <h1>Privacy Policy</h1>
       <p class="mt-2 text-sm text-muted">
-        Last updated <time datetime="2026-12-11">December 11, 2026</time>
+        Last updated <time datetime="2026-12-19">December 19, 2026</time>
       </p>
 
       <section aria-labelledby="privacy-who" class="mt-8 grid gap-3">
@@ -152,6 +157,21 @@ const cookies = [
           API delays, failures and pending counts, JSON/Markdown timings and browser responsiveness measurements.
           They contain no conversation content, conversation or installation identifiers, URLs, email addresses, cookies, tokens, exceptions or stack traces.
           Only your own reports are available through your account; the operator can analyze them to investigate slow behavior.
+        </p>
+      </section>
+
+      <section aria-labelledby="privacy-analytics" class="mt-10 grid gap-3">
+        <h2 id="privacy-analytics">
+          Product analytics
+        </h2>
+        <p>
+          When configured on Beacon, the web app, Android app and Beacon send explicit product usage events to PostHog through Beacon’s first-party endpoint (without loading third-party scripts, autocapture or session recording).
+          Events are linked to your Cairn account identifier and email address so we can understand feature usage and improve Cairn.
+        </p>
+        <p>
+          Events record fixed screen names and structured actions (such as creating a conversation, configuring an agent or switching transport route) with non-sensitive metadata like counts, flags and provider names.
+          They never include conversation content, prompts, titles, repository names, raw URLs with conversation or installation identifiers, or secrets.
+          You can turn product analytics off at any time in your settings on web and Android; turning it off stops future client and Beacon events from that device.
         </p>
       </section>
 
@@ -214,7 +234,8 @@ const cookies = [
           </li>
         </ul>
         <p>
-          There are no advertising or analytics cookies, and the Cairn interface loads no third-party scripts.
+          There are no advertising cookies, and the Cairn interface loads no third-party scripts.
+          When product analytics are enabled, PostHog stores its device identifier in your browser’s local storage rather than a cookie and sends events only through Beacon’s first-party endpoint.
           The interface also keeps preferences, such as your appearance choice and the last installation you opened, and some cached data in your browser’s storage on your device.
         </p>
       </section>

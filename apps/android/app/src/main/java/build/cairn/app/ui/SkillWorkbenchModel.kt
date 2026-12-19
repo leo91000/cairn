@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.SkillInput
 import build.cairn.contracts.deleteSkill
@@ -174,6 +175,10 @@ internal class SkillWorkbenchModel : ViewModel() {
         val session = editorSession
         vm.perform {
             api.deleteSkill(SkillInput(scope = opened.scope, name = opened.name))
+            Analytics.track(
+                "skill_deleted",
+                mapOf("scope" to if (opened.scope == "global") "global" else "project"),
+            )
             if (editorSession == session) deleted()
         }
     }

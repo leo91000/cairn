@@ -94,10 +94,23 @@ async fn revoke(
     }
     transaction.commit().await?;
 
+    let revoked_count = removed.len();
     let mut revoked_current = false;
     for (revoked,) in removed {
         service.relay.revoke_session(&revoked);
         revoked_current |= revoked == current;
+    }
+
+    if revoked_count > 0 {
+        service.posthog.capture(
+            headers,
+            &account,
+            "account_sessions_revoked",
+            json!({
+                "scope": if target.is_some() { "single" } else { "others" },
+                "count": revoked_count,
+            }),
+        );
     }
 
     if revoked_current {
@@ -151,6 +164,10 @@ pub(super) async fn delete(
             relay::refresh_task_authors(&service, &installation).await;
         }
     }
+
+    service
+        .posthog
+        .capture(&headers, &account, "account_deleted", json!({}));
 
     Ok(clear_session_cookie(&service))
 }

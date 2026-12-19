@@ -251,7 +251,8 @@ const implementable = computed(() => {
   const sourceId = proposedPlanApproval(props.events, props.timeline)
   return sourceId ? activity.value.findLast(entry => entry.kind === 'proposal' && entry.sourceId === sourceId)?.id : null
 })
-const visibleOutcome = computed(() => !props.active && !props.sending?.length && !props.loading ? props.outcome : null)
+// Completion is implicit: only a report that needs attention appears beneath the reply.
+const visibleOutcome = computed(() => !props.active && !props.sending?.length && !props.loading && props.outcome?.status !== 'completed' ? props.outcome : null)
 const outcomeEntryId = computed(() => {
   const items = entries.value
   let index = items.findLastIndex(entry => entry.kind === 'message')

@@ -5,6 +5,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.text.input.KeyboardType
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.contracts.ConversationRetention
 import build.cairn.contracts.GetConversationRetentionInput
@@ -17,7 +18,11 @@ import kotlinx.coroutines.launch
 internal fun ConversationRetentionSettings(vm: CairnViewModel) {
     ConversationRetentionSettings(
         load = { vm.api.getConversationRetention(GetConversationRetentionInput()) },
-        save = { vm.api.setConversationRetention(it) },
+        save = {
+            vm.api.setConversationRetention(it).also {
+                Analytics.track("installation_settings_saved", mapOf("section" to "retention"))
+            }
+        },
     )
 }
 

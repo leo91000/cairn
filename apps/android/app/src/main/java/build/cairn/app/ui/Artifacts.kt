@@ -56,6 +56,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.DeleteChatArtifactsInput
 import java.io.File
@@ -397,6 +398,9 @@ internal fun ArtifactGallery(
     close: () -> Unit,
 ) {
     key(initial.id) {
+        LaunchedEffect(initial.id) {
+            Analytics.track("artifact_opened", mapOf("kind" to initial.kind))
+        }
         val pages = remember {
             (if (artifacts.any { it.id == initial.id }) artifacts else artifacts + initial)
                 .distinctBy { it.id }

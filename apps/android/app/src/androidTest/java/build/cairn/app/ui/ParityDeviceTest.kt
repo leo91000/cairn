@@ -33,8 +33,8 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
     private val timestamp = System.currentTimeMillis()
     private val outcome =
         TaskOutcome(
-            "completed",
-            "Les modifications ont été vérifiées.",
+            "blocked",
+            "Les modifications ont été vérifiées ; la publication attend votre accord.",
             listOf(
                 "Tests de navigation et de conversation réussis.",
                 "Compte rendu disponible dans les fichiers.",
@@ -385,9 +385,9 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 capture("conversation-list-dark")
                 compose.onNodeWithText(chat.title).performClick()
                 compose.waitUntil(30000) {
-                    compose.onAllNodesWithText("Tâche terminée").fetchSemanticsNodes().isNotEmpty()
+                    compose.onAllNodesWithText("Tâche bloquée").fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithText("Tâche terminée").performScrollTo()
+                compose.onNodeWithText("Tâche bloquée").performScrollTo()
                 compose.onNodeWithText("Détails").performClick()
                 capture("chat-evidence-dark")
                 compose
@@ -420,7 +420,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                             .fetchSemanticsNodes()
                             .isNotEmpty() &&
                         compose
-                            .onAllNodesWithText("Tâche terminée")
+                            .onAllNodesWithText("Tâche bloquée")
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                 }

@@ -20,6 +20,7 @@ import { refreshCodingAgentAccounts } from '../../../packages/contracts/generate
 import { replaceCodingAgentAccount } from '../../../packages/contracts/generated/replaceCodingAgentAccount'
 import { replaceCodingAgentAccountKey } from '../../../packages/contracts/generated/replaceCodingAgentAccountKey'
 import { submitCodingAgentAccountCode } from '../../../packages/contracts/generated/submitCodingAgentAccountCode'
+import { analytics } from './analytics'
 import { api, notify } from './api'
 import {
   BrandClaude,
@@ -272,8 +273,11 @@ export function useAccounts() {
         modelProvider: null,
         apiKey: null,
       })
-      if (result.kind === 'signIn')
+      if (result.kind === 'signIn') {
+        analytics.track('coding_agent_account_added', { provider, auth_kind: 'oauth' })
         return result.signIn
+      }
+
       throw new Error(result.kind === 'connected' ? 'Connect this account in Connections with an owner session.' : result.message)
     }),
     connectKey: (provider: Provider, name: string, modelProvider: string, apiKey: string, id?: string) => action(async () => {
@@ -285,8 +289,12 @@ export function useAccounts() {
             modelProvider,
             apiKey,
           })
-      if (result.kind === 'connected')
+      if (result.kind === 'connected') {
+        if (!id)
+          analytics.track('coding_agent_account_added', { provider, auth_kind: 'api_key' })
         return result.account
+      }
+
       throw new Error(result.kind === 'signIn' ? 'Connect this account in Connections with an owner session.' : result.message)
     }),
     reconnect: (id: string) => action(async () => {
@@ -300,11 +308,11 @@ export function useAccounts() {
       return true
     }),
     cancel: () => action(async () => requireCompleted(await cancelCodingAgentAccountSignIn(api, {}))),
-    update: (id: string, patch: Partial<Pick<Account, 'name' | 'enabled' | 'maxConcurrentRuns'>>) => action(() => {
+    update: (id: string, patch: Partial<Pick<Account, 'name' | 'enabled' | 'maxConcurrentRuns'>>) => action(async () => {
       const account = accounts.value.find(account => account.id === id)
       if (!account)
         throw new Error('Reload the account and try again.')
-      return replaceCodingAgentAccount(api, {
+      const updated = await replaceCodingAgentAccount(api, {
         accountId: id,
         revision: account.revision,
         settings: {
@@ -314,6 +322,9 @@ export function useAccounts() {
           ...patch,
         },
       })
+      if (patch.enabled !== undefined)
+        analytics.track('coding_agent_account_toggled', { provider: account.provider, paused: !patch.enabled })
+      return updated
     }),
     reorder: (provider: Provider, ids: string[]) => action(async () => {
       const result = await orderCodingAgentAccounts(api, { provider, ids })
@@ -322,7 +333,9 @@ export function useAccounts() {
       apply(result.overview)
     }),
     remove: (id: string) => action(async () => {
+      const provider = accounts.value.find(account => account.id === id)?.provider
       requireCompleted(await deleteCodingAgentAccount(api, { accountId: id }))
+      analytics.track('coding_agent_account_deleted', provider ? { provider } : undefined)
       return true
     }),
   }

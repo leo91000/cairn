@@ -22,6 +22,7 @@ import {
   useRouter,
 } from 'vue-router'
 import { useAgentPortraits } from './agent-avatars'
+import { analytics } from './analytics'
 import {
   notify,
   ownerPage,
@@ -121,6 +122,19 @@ useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
+watch(paletteOpen, (open) => {
+  if (open)
+    analytics.track('command_palette_opened')
+})
+watch(
+  () => !state.installationId ? 'none' : state.connectionLost || state.installationOnline === false ? 'offline' : state.transportRoute === 'direct' ? 'direct' : 'relay',
+  (route, previous) => {
+    analytics.setContext({ transportRoute: route })
+    if (previous && previous !== 'none' && route !== 'none' && route !== previous)
+      analytics.track('transport_route_changed', { route })
+  },
+  { immediate: true },
+)
 const shortcutsOpen = ref(false)
 const dialogRow = ref<string>()
 

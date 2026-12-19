@@ -11,6 +11,7 @@ import {
 } from 'vue'
 import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
+import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
 import {
@@ -284,6 +285,8 @@ function shortcut(event: KeyboardEvent) {
 onMounted(() => {
   dialog.value?.showModal()
   revealCurrent()
+  const initialItem = props.items.find(item => item.key === props.initial) ?? props.items[0]
+  analytics.track('artifact_opened', initialItem ? { kind: initialItem.kind } : undefined)
 })
 onBeforeUnmount(() => {
   dialog.value?.close()

@@ -45,6 +45,7 @@ import {
   defaultAgent,
   readOnlyNotice,
 } from '../agent-use'
+import { analytics } from '../analytics'
 import {
   api,
   ApiError,
@@ -346,6 +347,7 @@ async function createFork() {
   forkError.value = ''
   try {
     const fork = await forkChat(api, { chatId, eventId: forkPoint.value, requestId: forkRequest.value })
+    analytics.track('conversation_forked')
     if (detail.value?.id === chatId) {
       if (proposal)
         saveForkDraft(fork, proposal.text)
@@ -1051,6 +1053,19 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   error.value = ''
   try {
     const chat = target ?? await createChat(api, { agentId: targetAgent, projectId: targetProject })
+    if (!target) {
+      analytics.track('conversation_created', {
+        coding_agent: selectedProvider,
+        has_model: Boolean(selectedModel),
+        has_reasoning: Boolean(selectedReasoning),
+        has_speed: Boolean(selectedSpeed),
+        plan_mode: requestedPlan,
+        attachment_count: selectedAttachments.length,
+        project_count: targetProject ? 1 : 0,
+        source: 'composer',
+      })
+    }
+
     if (!currentComposition())
       return
     createdChat = chat
@@ -1092,10 +1107,20 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       }
     }
 
-    if (editingMessage)
+    if (editingMessage) {
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
-    else
+    }
+    else {
       await sendChatMessage(api, { chatId: chat.id, message: submission.message })
+      analytics.track('conversation_message_sent', {
+        coding_agent: selectedProvider,
+        mode: direct && mode !== 'steer' ? 'send' : mode,
+        plan_mode: requestedPlan,
+        attachment_count: selectedAttachments.length,
+        plan_approval: Boolean(planApproval),
+      })
+    }
+
     acceptDraftSend()
     rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 
@@ -1411,12 +1436,19 @@ async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: bool
   error.value = ''
   try {
     const chatId = detail.value.id
-    if (name === 'pause')
-      await setChatPaused(api, { chatId, paused: body?.paused ?? false })
-    else if (name === 'stop')
+    if (name === 'pause') {
+      const paused = body?.paused ?? false
+      await setChatPaused(api, { chatId, paused })
+      analytics.track('conversation_queue_toggled', { paused })
+    }
+    else if (name === 'stop') {
       await stopChat(api, { chatId })
-    else
+      analytics.track('conversation_run_stopped')
+    }
+    else {
       await compactChat(api, { chatId })
+    }
+
     return true
   }
   catch (e) {
@@ -1434,6 +1466,7 @@ async function resumeWait(wakeupId: string) {
   error.value = ''
   try {
     await resumeChatWait(api, { chatId: detail.value.id, wakeupId })
+    analytics.track('conversation_wait_resumed')
   }
   catch (e) {
     error.value = (e as Error).message
@@ -1524,6 +1557,10 @@ async function resumeQuota() {
         chatId: chat.id,
         turnId,
         selection,
+      })
+      analytics.track('conversation_run_retried', {
+        switch_engine: false,
+        coding_agent: diagnosticProvider,
       })
       reportResumeDiagnostic({ stage: 'resume-returned' })
     }

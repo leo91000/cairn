@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.analytics.PostHogOptions
 import build.cairn.contracts.AccountSignInMethod
 import build.cairn.contracts.ConversationSnoozeAction
 import build.cairn.contracts.GetInstallationOverviewInput
@@ -201,6 +203,7 @@ internal constructor(
     val notifications = NotificationPreferences(application)
 
     override fun onCleared() {
+        Analytics.flushAsync()
         connection?.closeStreams()
         accountConnection?.closeStreams()
     }
@@ -208,11 +211,37 @@ internal constructor(
     private val preferences = Preferences(application)
     val theme = preferences.theme
     val telemetryEnabled = preferences.telemetryEnabled
+    val analyticsEnabled = preferences.analyticsEnabled
+
+    private suspend fun configureAnalytics(
+        origin: okhttp3.HttpUrl,
+        options: PostHogOptions?,
+        http: okhttp3.OkHttpClient,
+    ) {
+        if (options?.apiKey?.isNotBlank() != true) {
+            Analytics.client.close()
+            return
+        }
+        Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
+        Analytics.configure(origin, options, http)
+    }
 
     fun setTelemetryEnabled(enabled: Boolean) {
         viewModelScope.launch {
             try {
                 preferences.setTelemetryEnabled(enabled)
+                Analytics.track("performance_diagnostics_toggled", mapOf("enabled" to enabled))
+            } catch (e: Exception) {
+                report(e)
+            }
+        }
+    }
+
+    fun setAnalyticsEnabled(enabled: Boolean) {
+        Analytics.setEnabled(enabled, recordChange = true)
+        viewModelScope.launch {
+            try {
+                preferences.setAnalyticsEnabled(enabled)
             } catch (e: Exception) {
                 report(e)
             }
@@ -234,6 +263,7 @@ internal constructor(
         viewModelScope.launch {
             try {
                 preferences.setTheme(value)
+                Analytics.track("theme_changed", mapOf("theme" to value))
             } catch (e: Exception) {
                 report(e)
             }
@@ -275,6 +305,7 @@ internal constructor(
         }
 
     private var routeCollection: kotlinx.coroutines.Job? = null
+    private var lastTrackedTransportRoute: String? = null
     private var accountConnection: CairnApi? = null
     private var emailChallenge: String? = null
     val api: CairnApi
@@ -429,6 +460,9 @@ internal constructor(
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
+            lastTrackedTransportRoute = null
+            Analytics.setContext(installationRole = "none", transportRoute = "none")
+            Analytics.reset()
             connection?.clearSession()
             accountConnection?.clearSession()
             withContext(Dispatchers.IO) { ruleDrafts.clear() }
@@ -472,8 +506,11 @@ internal constructor(
                 if (generation != readsGeneration || connection !== target) return@launch
                 if (change is ConversationSnoozeAction.B) {
                     localReads.remove("chat:$chatId")
+                    Analytics.track("conversation_unsnoozed")
                 } else if (saved.snoozedUntil == null) {
                     notify("La conversation a changé. Reportez sa dernière activité.")
+                } else {
+                    Analytics.track("conversation_snoozed")
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -522,6 +559,29 @@ internal constructor(
         }
     }
 
+    private fun analyticsTransportRoute(workspace: Workspace = state.value): String =
+        when {
+            !workspace.session.authenticated || workspace.installation == null -> "none"
+            !workspace.installation.online || workspace.connectionLost -> "offline"
+            workspace.transportRoute == "direct" -> "direct"
+            else -> "relay"
+        }
+
+    private fun updateAnalyticsTransportContext(workspace: Workspace = state.value) {
+        val route = analyticsTransportRoute(workspace)
+        Analytics.setContext(
+            installationRole =
+                if (workspace.session.authenticated) workspace.installation?.role?.value ?: "none"
+                else "none",
+            transportRoute = route,
+        )
+        val previous = lastTrackedTransportRoute
+        if (previous != null && previous != "none" && route != "none" && route != previous) {
+            Analytics.track("transport_route_changed", mapOf("route" to route))
+        }
+        lastTrackedTransportRoute = if (route == "none") null else route
+    }
+
     /**
      * Shows the connection as lost instead of an error, and probes the installation with growing
      * delays. The first answer clears the notice and reloads the workspace.
@@ -529,6 +589,7 @@ internal constructor(
     private fun connectionLost() {
         val target = connection ?: return
         mutable.update { it.copy(connectionLost = true) }
+        updateAnalyticsTransportContext()
         if (recovery?.isActive == true) return
         recovery = viewModelScope.launch {
             var wait = 1_000L
@@ -551,6 +612,7 @@ internal constructor(
 
             if (connection !== target || !state.value.session.authenticated) return@launch
             mutable.update { it.copy(connectionLost = false) }
+            updateAnalyticsTransportContext()
             if (failure != null) {
                 recovery = null
                 report(failure)
@@ -563,7 +625,10 @@ internal constructor(
             recovery = null
             perform(userAction = false) {
                 refresh()
-                if (connection === target) mutable.update { it.copy(connectionLost = false) }
+                if (connection === target) {
+                    mutable.update { it.copy(connectionLost = false) }
+                    updateAnalyticsTransportContext()
+                }
             }
         }
     }
@@ -607,6 +672,7 @@ internal constructor(
         }
 
         try {
+            Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
             val session =
                 try {
                     next.get<Session>("/account/session")
@@ -626,8 +692,10 @@ internal constructor(
                     } else throw error
                 }
             next.csrf = session.csrf.orEmpty()
+            configureAnalytics(next.origin, session.posthog, next.http)
             if (session.authenticated) openAccount(session)
             else {
+                Analytics.setContext(installationRole = "none", transportRoute = "none")
                 transitionScope(forgetSession = true, scheduleNotifications = false)
                 connection = null
                 mutable.update {
@@ -645,8 +713,12 @@ internal constructor(
 
     private var signInJob: kotlinx.coroutines.Job? = null
 
-    suspend fun accountOptions(): AccountOptions =
-        checkNotNull(accountConnection).get("/account/options")
+    suspend fun accountOptions(): AccountOptions {
+        val account = checkNotNull(accountConnection)
+        val options = account.get<AccountOptions>("/account/options")
+        configureAnalytics(account.origin, options.posthog, account.http)
+        return options
+    }
 
     suspend fun accountMethods(): List<AccountSignInMethod> =
         checkNotNull(accountConnection).listAccountMethods().methods
@@ -655,6 +727,13 @@ internal constructor(
         val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         signInJob = job
         mutable.update { it.copy(signingIn = true) }
+        val method =
+            when (provider) {
+                AccountProvider.Google -> "google"
+                AccountProvider.GitHub -> "github"
+                AccountProvider.Passkey -> "passkey"
+            }
+        Analytics.track("sign_in_started", mapOf("method" to method))
         try {
             val signIn = CairnAccountSignIn(checkNotNull(accountConnection), credentials)
             val session =
@@ -754,6 +833,7 @@ internal constructor(
     suspend fun setNativeNotifications(enabled: Boolean) {
         val registrar = NativeDeviceRegistrar(getApplication(), vault, beaconOrigin)
         if (enabled) registrar.enable() else registrar.disable()
+        Analytics.track("notifications_toggled", mapOf("enabled" to enabled))
     }
 
     suspend fun openNotification(cacheScope: String, accountId: String): Boolean {
@@ -775,6 +855,7 @@ internal constructor(
     suspend fun requestEmailCode(email: String) {
         val target = checkNotNull(accountConnection) { "Beacon n’est pas configuré." }
         val normalizedEmail = email.trim().lowercase(java.util.Locale.ROOT)
+        Analytics.track("sign_in_started", mapOf("method" to "email"))
         val request =
             target.send<EmailChallenge>(
                 "POST",
@@ -808,6 +889,8 @@ internal constructor(
         }
         val account = checkNotNull(accountConnection)
         account.csrf = session.csrf.orEmpty()
+        configureAnalytics(account.origin, session.posthog, account.http)
+        Analytics.identify(session.account.id, session.account.email)
         emailChallenge = null
         val saved = preferences.lastInstallation(state.value.origin, session.account.id)
         val installation =
@@ -818,6 +901,8 @@ internal constructor(
                 notificationScope = "",
                 scheduleNotifications = notifications.enabled.first(),
             )
+            lastTrackedTransportRoute = null
+            Analytics.setContext(installationRole = "none", transportRoute = "none")
             connection = null
             mutable.update {
                 Workspace(ready = true, busy = it.busy, origin = it.origin, session = session)
@@ -829,6 +914,10 @@ internal constructor(
         val current = state.value
         val installation = current.session.installations.first { it.id == id }
         if (current.installation == installation) return
+        Analytics.track(
+            "installation_switched",
+            mapOf("role" to installation.role.value, "online" to installation.online),
+        )
         openInstallation(current.session, installation)
     }
 
@@ -849,18 +938,7 @@ internal constructor(
                     createApi(account.origin, installation.id).also { it.csrf = account.csrf }
                 }
             connection = next
-            routeCollection = viewModelScope.launch {
-                launch {
-                    next.transport.route.collect { route ->
-                        if (connection === next) mutable.update { it.copy(transportRoute = route) }
-                    }
-                }
-                launch {
-                    next.transport.protocolError.collect { error ->
-                        if (connection === next) mutable.update { it.copy(protocolError = error) }
-                    }
-                }
-            }
+            lastTrackedTransportRoute = null
             mutable.update {
                 Workspace(
                     ready = true,
@@ -869,6 +947,22 @@ internal constructor(
                     installation = installation,
                     busy = true,
                 )
+            }
+            updateAnalyticsTransportContext()
+            routeCollection = viewModelScope.launch {
+                launch {
+                    next.transport.route.collect { route ->
+                        if (connection === next) {
+                            mutable.update { it.copy(transportRoute = route) }
+                            updateAnalyticsTransportContext()
+                        }
+                    }
+                }
+                launch {
+                    next.transport.protocolError.collect { error ->
+                        if (connection === next) mutable.update { it.copy(protocolError = error) }
+                    }
+                }
             }
 
             if (installation.online) {
@@ -932,6 +1026,7 @@ internal constructor(
             selected == null || selected.role != previous?.role -> openAccount(state.value.session)
             else -> {
                 mutable.update { it.copy(installation = selected) }
+                updateAnalyticsTransportContext()
                 if (selected.online && !previous.online) {
                     refresh()
                     if (connection === currentConnection) connection?.startDirect(getApplication())
@@ -964,6 +1059,8 @@ internal constructor(
                     /* Local logout wins over unavailable credential providers. */
                 }
                 transitionScope(clearStorage = false, forgetSession = true)
+                Analytics.setContext(installationRole = "none", transportRoute = "none")
+                Analytics.reset()
                 connection = null
                 mutable.update { Workspace(ready = true, origin = it.origin, busy = it.busy) }
             }

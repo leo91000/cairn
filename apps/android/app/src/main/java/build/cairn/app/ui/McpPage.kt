@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.McpIdInput
 import build.cairn.contracts.UpdateMcpInput
@@ -254,6 +255,7 @@ private fun McpPage(
                 target.updateMcp(
                     UpdateMcpInput(id = base.id, revision = base.revision, connection = payload)
                 )
+            Analytics.track("mcp_server_updated")
             if (!isCurrentMcpTarget(target)) return@perform
             if (this.state.value.mcps.none { it.id == saved.id }) return@perform
             rememberMcpView(target, saved)
@@ -460,6 +462,7 @@ private fun McpPage(
                 if (!isCurrentMcpTarget(target)) return@perform
                 if (deleting) {
                     target.deleteMcp(McpIdInput(connection.id))
+                    Analytics.track("mcp_server_deleted")
                     if (!isCurrentMcpTarget(target)) return@perform
                     forgetDeletedMcp(target, connection.id)
                     clearMcpSignIn(connection.id)

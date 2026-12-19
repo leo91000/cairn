@@ -27,6 +27,13 @@ class Preferences(private val context: Context) {
         context.dataStore.edit { it[telemetryKey] = enabled }
     }
 
+    private val analyticsKey = booleanPreferencesKey("product_analytics")
+    val analyticsEnabled = context.dataStore.data.map { it[analyticsKey] ?: true }
+
+    suspend fun setAnalyticsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[analyticsKey] = enabled }
+    }
+
     private val themeKey = stringPreferencesKey("theme")
     val theme = context.dataStore.data.map { it[themeKey] ?: "system" }
 

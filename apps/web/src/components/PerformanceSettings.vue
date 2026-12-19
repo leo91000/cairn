@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { ClientPerformanceRuntime } from '../client-performance-runtime'
 import { computed, ref } from 'vue'
+import { analytics } from '../analytics'
 import UiButton from './UiButton.vue'
 import UiSwitch from './UiSwitch.vue'
 
@@ -8,6 +9,7 @@ const props = defineProps<{ performance: ClientPerformanceRuntime }>()
 const report = ref(props.performance.snapshot())
 const status = ref('')
 const enabled = computed({ get: () => props.performance.enabled.value, set: value => props.performance.setEnabled(value) })
+const analyticsEnabled = computed({ get: () => analytics.enabled.value, set: value => analytics.setEnabled(value) })
 const serialized = computed(() => JSON.stringify(report.value, null, 2))
 const canShare = typeof navigator.share === 'function'
 
@@ -86,6 +88,21 @@ async function share() {
     </details>
     <p v-else class="text-sm text-muted">
       Performance reporting is unavailable in this browser context.
+    </p>
+  </section>
+
+  <section aria-label="Product analytics" class="mt-8 border-t border-line pt-6">
+    <h2 class="mb-4">
+      Product analytics
+    </h2>
+    <div class="flex items-center gap-3">
+      <UiSwitch v-model="analyticsEnabled" label="Share product analytics" />
+      <span>Share product analytics</span>
+    </div>
+    <p class="mt-3 text-sm text-muted">
+      Help improve Cairn by sharing product usage events through PostHog via Beacon’s first-party endpoint.
+      Events are linked to your Cairn account and email address and record actions such as opening screens or creating conversations.
+      They never include conversation content, prompts, titles, repository names or secrets.
     </p>
   </section>
 </template>

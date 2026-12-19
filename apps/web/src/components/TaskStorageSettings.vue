@@ -3,6 +3,7 @@ import type { TaskStorageLimits } from '../../../../packages/contracts/generated
 import { computed, onMounted, ref } from 'vue'
 import { getTaskStorageLimits } from '../../../../packages/contracts/generated/getTaskStorageLimits'
 import { saveTaskStorageLimits } from '../../../../packages/contracts/generated/saveTaskStorageLimits'
+import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
@@ -38,6 +39,7 @@ async function save() {
   try {
     current.value = await saveTaskStorageLimits(api, { ...current.value, maxDiskGiB: number.value })
     maximum.value = current.value.maxDiskGiB
+    analytics.track('installation_settings_saved', { section: 'storage' })
     notify('Task storage limit saved')
   }
   catch (cause) {

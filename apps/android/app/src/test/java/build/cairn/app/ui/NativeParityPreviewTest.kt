@@ -87,8 +87,8 @@ class NativeParityPreviewTest {
             val project = Project("46d045dd-9bce-51e3-8a99-65aa9384efc9", "Cairn")
             val outcome =
                 TaskOutcome(
-                    "completed",
-                    "Les changements sont prêts.",
+                    "blocked",
+                    "Les changements sont prêts ; la publication attend votre accord.",
                     listOf(
                         "Vérifications réussies et compte rendu préparé.",
                         "La navigation et les messages longs ont été vérifiés.",
@@ -295,10 +295,10 @@ class NativeParityPreviewTest {
                 waitText(chat.title)
                 if (!wide) {
                     compose.onNodeWithText(chat.title).performClick()
-                    waitText("Tâche terminée")
+                    waitText("Tâche bloquée")
                     compose
                         .onNodeWithTag("conversation-history")
-                        .performScrollToNode(hasText("Tâche terminée"))
+                        .performScrollToNode(hasText("Tâche bloquée"))
                     awaitMarkdown(activity, "La nouvelle interface")
                     if (compact) {
                         val composer = compose.onNodeWithTag("conversation-composer")
