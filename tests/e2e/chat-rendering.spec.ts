@@ -1418,6 +1418,19 @@ test('a completed link keeps the label the reader already saw at full opacity', 
   expect(await page.locator('body').getAttribute('data-faded')).toBeNull()
 })
 
+test('closing emphasis fades only the words that were not on screen yet', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const fading = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('Say the')
+    await window.chatRendering.streamReply('Say *the docs*')
+    const em = document.querySelector('.activity-message .markdown em')!
+    const starts = [...CSS.highlights.values()].flatMap(highlight => [...highlight]).filter(range => range.startContainer.parentElement === em).map(range => range.startOffset)
+    return { starts, animated: em.getAnimations().length }
+  })
+  expect(fading).toEqual({ starts: [3], animated: 0 })
+})
+
 test('a wide first column scrolls away instead of covering the table', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 })
   const label = 'A very long first column label'

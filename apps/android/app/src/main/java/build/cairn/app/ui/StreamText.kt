@@ -46,6 +46,8 @@ private fun pendingTable(source: String, end: Int, line: String): Int {
 // A bare number may be the start of the next list item, before its dot arrives.
 private val lonelyMarker =
     Regex("""^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$""")
+// An empty task box renders as literal brackets until its text arrives.
+private val taskBox = Regex("""^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ xX]?\]?[ \t]*$""")
 private val listItem = Regex("""^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t].*)?$""")
 private val escaped = Regex("""\\[\\`*_~\[\]()!]""")
 
@@ -62,7 +64,7 @@ private fun indentedCode(source: String, end: Int): Boolean {
     return index < 0 || !listItem.matches(lines[index])
 }
 
-private fun openFence(text: String): Boolean {
+private fun openFence(text: String): String {
     var fence = ""
     for (part in text.lineSequence()) {
         val body = part.replaceFirst(containerPrefix, "").trimStart()
@@ -73,65 +75,142 @@ private fun openFence(text: String): Boolean {
         if (fence.isEmpty()) fence = marker
         else if (marker.startsWith(fence) && body.trimEnd() == marker) fence = ""
     }
-    return fence.isNotEmpty()
+    return fence
 }
+
+private val linkTarget = Regex("""\]\([^)]*\)""")
+
+// The line as Markdown sees it: code spans and link destinations become neutral
+// letters, so their brackets and asterisks never count. Indices stay aligned.
+// An unclosed code span is closed with its own run, or dropped while empty.
+private fun maskLine(line: String): Pair<String, String> {
+    var visible = line
+    val masked = StringBuilder()
+    var index = 0
+    while (index < line.length) {
+        if (line[index] != '`') {
+            masked.append(line[index++])
+            continue
+        }
+        var after = index
+        while (line.getOrNull(after) == '`') after++
+        val run = after - index
+        var close = after
+        while (close < line.length) {
+            var next = close
+            while (line.getOrNull(next) == '`') next++
+            if (next - close == run) break
+            close = if (next > close) next else close + 1
+        }
+        if (close >= line.length) {
+            val empty = line.substring(after).isBlank()
+            visible = if (empty) line.take(index) else line + line.substring(index, after)
+            if (!empty) masked.append("a".repeat(visible.length - index))
+            break
+        }
+        masked.append("a".repeat(close + run - index))
+        index = close + run
+    }
+    val neutral = linkTarget.replace(masked) { "](" + "a".repeat(it.value.length - 3) + ")" }
+    return visible to neutral
+}
+
+private class Opener(val index: Int, val run: String)
 
 // Keep the original reply for copying, history, and the final Markdown parse.
 internal fun streamingText(source: String): String {
     val end = source.lastIndexOf('\n') + 1
     val line = source.substring(end)
     val table = pendingTable(source, end, line)
-    val lonely = lonelyMarker.matches(line)
-    if ((table < 0 && !lonely && line.none { it in "`*[~_" }) || line.length > 4096) return source
-    if (
-        openFence(source.substring(0, end)) ||
-            line.trimStart().startsWith("```") ||
-            line.trimStart().startsWith("~~~")
-    )
-        return source
+    val lonely = lonelyMarker.matches(line) || taskBox.matches(line)
+    if ((table < 0 && !lonely && line.none { it in "`*[~_!" }) || line.length > 4096) return source
+    val fence = openFence(source.substring(0, end))
+    if (fence.isNotEmpty()) {
+        // A closing fence split across chunks would add a line of backticks to the code.
+        val partial = line.replaceFirst(containerPrefix, "").trim()
+        val closing =
+            partial.isNotEmpty() && partial.all { it == fence[0] } && partial.length < fence.length
+        return if (closing) source.substring(0, end) else source
+    }
+    if (line.trimStart().startsWith("```") || line.trimStart().startsWith("~~~")) return source
     if (table >= 0) return source.substring(0, table)
     if (lonely) return source.substring(0, end)
-
     if ((indented(line) && indentedCode(source, end)) || escaped.containsMatchIn(line))
         return source
-    if ("``" in line) return source
-    if (line.count { it == '`' } % 2 == 1)
-        return if (line.endsWith('`')) source.dropLast(1) else "$source`"
-    // Code spans and a list or quote marker never open emphasis.
-    val prefix = listMarker.find(line)?.value?.length ?: 0
-    val codeEnd = maxOf(line.lastIndexOf('`') + 1, prefix)
-    var visible = line
-    val bracket = line.lastIndexOf('[')
+
+    var (visible, masked) = maskLine(line)
+    fun keep(start: Int, vararg parts: IntRange) {
+        visible = visible.take(start) + parts.joinToString("") { visible.substring(it) }
+        masked = masked.take(start) + parts.joinToString("") { masked.substring(it) }
+    }
+
+    // A list or quote marker never opens emphasis.
+    val prefix = listMarker.find(masked)?.value?.length ?: 0
+    val bracket = masked.lastIndexOf('[')
     if (
-        bracket >= codeEnd &&
-            line.getOrNull(bracket + 1) != '^' &&
-            (bracket == 0 || line[bracket - 1].isWhitespace() || line[bracket - 1] in "!*_~(") &&
-            ')' !in line.substring(bracket) &&
-            line.getOrNull(bracket - 1) != '\\'
+        bracket >= prefix &&
+            masked.getOrNull(bracket + 1) != '^' &&
+            (bracket == 0 ||
+                masked[bracket - 1].isWhitespace() ||
+                masked[bracket - 1] in "!*_~(") &&
+            ')' !in masked.substring(bracket)
     ) {
         // Show a link label once `](` proves it is one. Until then hold the bracketed
         // text, so a citation or task box never loses its brackets for a frame.
-        val tail = line.substring(bracket + 1)
-        val start = if (line.getOrNull(bracket - 1) == '!') bracket - 1 else bracket
-        if ("](" in tail) visible = line.take(start) + tail.substringBefore(']')
-        else if (']' !in tail || tail.endsWith("]")) visible = line.take(start)
+        // An image waits for its destination: its alt text is never body text.
+        val image = masked.getOrNull(bracket - 1) == '!'
+        val start = if (image) bracket - 1 else bracket
+        val label = masked.indexOf("](", bracket)
+        if (label >= 0 && !image) keep(start, bracket + 1 until label)
+        else if (label >= 0 || ']' !in masked.substring(bracket) || masked.endsWith("]"))
+            keep(start)
     }
-    // Underscores inside a word never open emphasis; the preceding-space rule skips them.
-    for (marker in listOf("***", "**", "__", "~~", "*", "_")) {
-        val start = visible.lastIndexOf(marker)
-        if (start < codeEnd || visible.substring(codeEnd).split(marker).size % 2 != 0) continue
-        if (start > 0 && !visible[start - 1].isWhitespace()) continue
-        val body = visible.substring(start + marker.length)
-        if (body.isEmpty()) visible = visible.take(start)
-        else if (!body.first().isWhitespace()) {
-            val value = if (marker.length > 1) visible.trimEnd(marker[0]) else visible
-            visible = value.trimEnd() + marker
+    // A lone `!` may be the start of an image.
+    if (masked.endsWith("!") && (masked.length == 1 || masked[masked.length - 2].isWhitespace()))
+        keep(masked.length - 1)
+
+    // Close every open emphasis in reverse order, so nested italics stay inside bold.
+    // A run at the very end that opens nothing yet, or begins a longer closer, waits.
+    val open = mutableListOf<Opener>()
+    var strip = -1
+    var index = prefix
+    while (index < masked.length) {
+        val char = masked[index]
+        if (char != '*' && char != '_' && char != '~') {
+            index++
+            continue
         }
-        break
+        var after = index
+        while (masked.getOrNull(after) == char) after++
+        val run = masked.substring(index, after)
+        val before = masked.getOrNull(index - 1) ?: ' '
+        val next = masked.getOrNull(after)
+        val closes = !before.isWhitespace()
+        if (char != '~' || run.length == 2) {
+            val match = if (closes) open.indexOfLast { it.run == run } else -1
+            val top = open.lastOrNull()
+            if (match >= 0) open.subList(match, open.size).clear()
+            else if (next != null && !next.isWhitespace() && opensAfter(before))
+                open.add(Opener(index, run))
+            else if (
+                next == null &&
+                    (!closes || (top != null && top.run[0] == char && top.run.length > run.length))
+            )
+                strip = index
+        } else if (next == null && (!closes || open.lastOrNull()?.run == "~~")) {
+            strip = index
+        }
+        index = after
     }
+    if (strip >= 0) keep(strip)
+    if (open.isNotEmpty())
+        visible = visible.trimEnd() + open.asReversed().joinToString("") { it.run }
+
     // Hiding a bracket or delimiter can leave only a list marker behind.
     return source.take(end) + if (lonelyMarker.matches(visible)) "" else visible
 }
+
+private fun opensAfter(char: Char) = char.isWhitespace() || char in "([{\"'“‘*_~"
 
 internal fun highlightSnippet(block: MarkdownBlock, syntax: RuleSyntax): MarkdownBlock {
     val language = block.codeLanguage?.lowercase() ?: return block

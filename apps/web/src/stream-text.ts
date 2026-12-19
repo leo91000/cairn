@@ -38,6 +38,9 @@ function pendingTable(source: string, end: number, line: string) {
 // A bare number may be the start of the next list item, before its dot arrives.
 const lonelyMarker = /^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$/
 const listItem = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/
+// An empty task box renders as literal brackets until its text arrives.
+const taskBox = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ x]?\]?[ \t]*$/i
+const containerPrefix = /^\s*(?:(?:[>\-*+]|\d+[.)])\s*)+/
 
 // Four spaces open a code block only after a blank line and outside a list item;
 // otherwise they nest a list or continue a paragraph.
@@ -56,7 +59,7 @@ function indentedCode(source: string, end: number) {
 function openFence(text: string) {
   let fence = ''
   for (const part of text.split('\n')) {
-    const body = part.replace(/^\s*(?:(?:[>\-*+]|\d+[.)])\s*)+/, '')
+    const body = part.replace(containerPrefix, '')
     const marker = /^\s*(`{3,}|~{3,})/.exec(body)?.[1]
     if (!marker)
       continue
@@ -69,62 +72,140 @@ function openFence(text: string) {
   return fence
 }
 
+// The line as Markdown sees it: code spans and link destinations become neutral
+// letters, so their brackets and asterisks never count. Indices stay aligned.
+// An unclosed code span is closed with its own run, or dropped while empty.
+function maskLine(line: string) {
+  let visible = line
+  let masked = ''
+  let index = 0
+  while (index < line.length) {
+    if (line[index] !== '`') {
+      masked += line[index++]
+      continue
+    }
+
+    let after = index
+    while (line[after] === '`')
+      after++
+    const run = after - index
+    let close = after
+    while (close < line.length) {
+      let next = close
+      while (line[next] === '`')
+        next++
+      if (next - close === run)
+        break
+      close = next > close ? next : close + 1
+    }
+
+    if (close >= line.length) {
+      const empty = !line.slice(after).trim()
+      visible = empty ? line.slice(0, index) : line + line.slice(index, after)
+      masked += empty ? '' : 'a'.repeat(visible.length - index)
+      break
+    }
+
+    masked += 'a'.repeat(close + run - index)
+    index = close + run
+  }
+
+  masked = masked.replace(/\]\([^)]*\)/g, link => `](${'a'.repeat(link.length - 3)})`)
+  return { visible, masked }
+}
+
+const opensAfter = /[\s([{"'“‘*_~]/
+
 // Only the unfinished tail is provisional. Always parse the original source at rest.
 export function streamingText(source: string) {
   const end = source.lastIndexOf('\n') + 1
   const line = source.slice(end)
   const table = pendingTable(source, end, line)
-  const lonely = lonelyMarker.test(line)
-  if ((table < 0 && !lonely && !/[`*[~_]/.test(line)) || line.length > 4096)
+  const lonely = lonelyMarker.test(line) || taskBox.test(line)
+  if ((table < 0 && !lonely && !/[`*[~_!]/.test(line)) || line.length > 4096)
     return source
-  if (openFence(source.slice(0, end)) || /^ {0,3}(?:`{3,}|~{3,})/.test(line))
+  const fence = openFence(source.slice(0, end))
+  if (fence) {
+    // A closing fence split across chunks would add a line of backticks to the code.
+    const partial = line.replace(containerPrefix, '').trim()
+    const closing = partial && [...partial].every(char => char === fence[0]) && partial.length < fence.length
+    return closing ? source.slice(0, end) : source
+  }
+
+  if (/^ {0,3}(?:`{3,}|~{3,})/.test(line))
     return source
   if (table >= 0)
     return source.slice(0, table)
   if (lonely)
     return source.slice(0, end)
-
   if ((/^(?: {4}|\t)/.test(line) && indentedCode(source, end)) || /\\[\\`*_~[\]()!]/.test(line))
     return source
-  // Skip complete code spans and never interpret their brackets or asterisks.
-  if (line.includes('``'))
-    return source
-  if ((line.match(/`/g)?.length ?? 0) % 2)
-    return line.endsWith('`') ? source.slice(0, -1) : `${source}\``
 
-  // Code spans and a list or quote marker never open emphasis.
-  const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(line)![0].length
-  const codeEnd = Math.max(line.lastIndexOf('`') + 1, marker)
-  let visible = line
-  const bracket = line.lastIndexOf('[')
-  if (bracket >= codeEnd && line[bracket + 1] !== '^' && (bracket === 0 || /[!\s*_~(]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
+  let { visible, masked } = maskLine(line)
+  const keep = (start: number, ...parts: [number, number][]) => {
+    visible = visible.slice(0, start) + parts.map(([from, to]) => visible.slice(from, to)).join('')
+    masked = masked.slice(0, start) + parts.map(([from, to]) => masked.slice(from, to)).join('')
+  }
+
+  // A list or quote marker never opens emphasis.
+  const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(masked)![0].length
+  const bracket = masked.lastIndexOf('[')
+  if (bracket >= marker && masked[bracket + 1] !== '^' && (bracket === 0 || /[!\s*_~(]/.test(masked[bracket - 1]!)) && !masked.slice(bracket).includes(')')) {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
-    const tail = line.slice(bracket + 1)
-    const start = bracket - Number(line[bracket - 1] === '!')
-    if (/\]\([^)]*$/.test(tail))
-      visible = line.slice(0, start) + tail.split(']')[0]
-    else if (!tail.includes(']') || tail.endsWith(']'))
-      visible = line.slice(0, start)
+    // An image waits for its destination: its alt text is never body text.
+    const image = masked[bracket - 1] === '!'
+    const start = bracket - Number(image)
+    const label = masked.indexOf('](', bracket)
+    if (label >= 0 && !image)
+      keep(start, [bracket + 1, label])
+    else if (label >= 0 || !masked.slice(bracket).includes(']') || masked.endsWith(']'))
+      keep(start)
   }
 
-  // Underscores inside a word never open emphasis; the preceding-space rule skips them.
-  for (const delimiter of ['***', '**', '__', '~~', '*', '_']) {
-    const start = visible.lastIndexOf(delimiter)
-    if (start < codeEnd || visible.slice(codeEnd).split(delimiter).length % 2 !== 0 || (start > 0 && !/\s/.test(visible[start - 1]!)))
+  // A lone `!` may be the start of an image.
+  if (/(?:^|\s)!$/.test(masked))
+    keep(masked.length - 1)
+
+  // Close every open emphasis in reverse order, so nested italics stay inside bold.
+  // A run at the very end that opens nothing yet, or begins a longer closer, waits.
+  const open: { index: number, run: string }[] = []
+  let strip = -1
+  for (let index = marker; index < masked.length;) {
+    const char = masked[index]!
+    if (char !== '*' && char !== '_' && char !== '~') {
+      index++
       continue
-    const body = visible.slice(start + delimiter.length)
-    if (!body) {
-      visible = visible.slice(0, start)
-    }
-    else if (!/^\s/.test(body)) {
-      while (delimiter.length > 1 && visible.endsWith(delimiter[0]!))
-        visible = visible.slice(0, -1)
-      visible = visible.trimEnd() + delimiter
     }
 
-    break
+    let after = index
+    while (masked[after] === char)
+      after++
+    const run = masked.slice(index, after)
+    const before = masked[index - 1] ?? ' '
+    const next = masked[after]
+    const closes = !/\s/.test(before)
+    if (char !== '~' || run.length === 2) {
+      const match = closes ? open.findLastIndex(item => item.run === run) : -1
+      const top = open.at(-1)
+      if (match >= 0)
+        open.length = match
+      else if (next !== undefined && !/\s/.test(next) && opensAfter.test(before))
+        open.push({ index, run })
+      else if (next === undefined && (!closes || (top?.run[0] === char && top.run.length > run.length)))
+        strip = index
+    }
+    else if (next === undefined && (!closes || open.at(-1)?.run === '~~')) {
+      strip = index
+    }
+
+    index = after
   }
+
+  if (strip >= 0)
+    keep(strip)
+  if (open.length)
+    visible = visible.trimEnd() + open.reverse().map(item => item.run).join('')
 
   // Hiding a bracket or delimiter can leave only a list marker behind.
   return source.slice(0, end) + (lonelyMarker.test(visible) ? '' : visible)

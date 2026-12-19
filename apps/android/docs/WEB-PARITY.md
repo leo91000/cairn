@@ -12,7 +12,8 @@ système. L’historique chargé s’affiche directement.
 Les tableaux des réponses gardent leurs en-têtes et leur première colonne
 pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
 Une première colonne qui occuperait 60 % ou plus de la largeur visible défile
-avec les autres, sur les deux plateformes.
+avec les autres, sur les deux plateformes. Quand elle reste fixe, le web la
+détache d’une ombre et Android d’un dégradé qui commence après elle.
 Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
 complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
 Les lignes suivantes apparaissent une fois terminées, jamais à moitié remplies.
@@ -22,8 +23,12 @@ tel qu’il arrive, comme avant. Un marqueur de bloc seul en fin de flux (`-`, `
 `=`, `>`, ou un numéro avant son point) attend la suite de sa ligne, et un texte
 entre crochets n’apparaît qu’une fois qu’on sait s’il s’agit d’un lien, y compris
 dans du gras ou une liste imbriquée. Les emphases ouvertes (`*`, `_`, `**`, `__`,
-`***`, `~~`) sont fermées provisoirement ; un caractère échappé laisse la ligne
-telle quelle.
+`***`, `~~`) sont fermées provisoirement, dans l’ordre inverse de leur ouverture,
+y compris autour de code inline ; un caractère échappé laisse la ligne telle
+quelle. Un mot qui commence par `_` ou `*` en fin de flux (`_config.yml`) passe
+donc en italique jusqu’à la fin de sa ligne. Une image attend son adresse
+complète, une case à cocher vide son texte, et une clôture de bloc de code
+coupée entre deux fragments n’ajoute pas de ligne au code.
 Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
 ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
 La largeur de départ tient compte des titres et de la première ligne, comme après

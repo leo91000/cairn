@@ -67,6 +67,18 @@ class MarkdownBlocksTest {
                 "1. First\n2" to "1. First\n",
                 "1. First\n\n2" to "1. First\n\n",
                 "1. First\n2. Sec" to "1. First\n2. Sec",
+                "**Run `npm" to "**Run `npm`**",
+                "- **`--force`" to "- **`--force`**",
+                "Use the [`Vec`](https://doc.r" to "Use the `Vec`",
+                "**Note: *v" to "**Note: *v***",
+                "```js\nlet a = 1\n`" to "```js\nlet a = 1\n",
+                "```js\nlet a = 1\n``" to "```js\nlet a = 1\n",
+                "See ![arch](https://x.y/a.p" to "See ",
+                "See !" to "See ",
+                "Tasks:\n- [ ] " to "Tasks:\n",
+                "~~strike~" to "~~strike~~",
+                "Utilise `a*b` et **fin" to "Utilise `a*b` et **fin**",
+                "Run ``a ` b`` then **go" to "Run ``a ` b`` then **go**",
             )
         for ((source, shown) in cases) assertEquals(source, shown, streamingText(source))
     }

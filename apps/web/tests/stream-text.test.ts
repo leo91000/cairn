@@ -47,6 +47,21 @@ describe('provisional streaming text', () => {
     expect(streamingText('Keep \\**raw')).toBe('Keep \\**raw')
   })
 
+  it('closes code spans, nested emphasis and partial fences without raw markers', () => {
+    expect(streamingText('**Run `npm')).toBe('**Run `npm`**')
+    expect(streamingText('- **`--force`')).toBe('- **`--force`**')
+    expect(streamingText('Use the [`Vec`](https://doc.r')).toBe('Use the `Vec`')
+    expect(streamingText('**Note: *v')).toBe('**Note: *v***')
+    expect(streamingText('```js\nlet a = 1\n`')).toBe('```js\nlet a = 1\n')
+    expect(streamingText('```js\nlet a = 1\n``')).toBe('```js\nlet a = 1\n')
+    expect(streamingText('See ![arch](https://x.y/a.p')).toBe('See ')
+    expect(streamingText('See !')).toBe('See ')
+    expect(streamingText('Tasks:\n- [ ] ')).toBe('Tasks:\n')
+    expect(streamingText('~~strike~')).toBe('~~strike~~')
+    expect(streamingText('Utilise `a*b` et **fin')).toBe('Utilise `a*b` et **fin**')
+    expect(streamingText('Run ``a ` b`` then **go')).toBe('Run ``a ` b`` then **go**')
+  })
+
   it('holds a list number until its dot arrives', () => {
     expect(streamingText('1. First\n2')).toBe('1. First\n')
     expect(streamingText('1. First\n\n2')).toBe('1. First\n\n')
