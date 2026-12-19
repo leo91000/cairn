@@ -134,8 +134,11 @@ The v2 server keeps the full native session in `cairn-v2*.db`. Cairn registers
 each new session in the v1 database before announcing its ID, so a rollback
 can resume it even after an interrupted first turn. Each completed turn adds
 user and final assistant text under that ID for OpenCode 1.19.6.
-The rollback copy omits v2 tool activity, reasoning, images and incomplete
-turns. If a rolled-back installation adds sessions or messages, the next
+Before acknowledging a follow-up, Cairn also saves the delivered request
+and follow-up text for rollback. The follow-up carries a reminder that its
+instructions still apply if v1 automatically repeats the initial request.
+The rollback copy omits v2 tool activity, reasoning, images and unfinished
+answers. If a rolled-back installation adds sessions or messages, the next
 upgrade imports them into another v2 database and keeps the previous database.
 Budget space for these copies. Only the migration qualification test needs
 both CLI releases.

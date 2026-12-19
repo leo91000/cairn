@@ -453,12 +453,53 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
+    // A v1 worker retries the initial prompt on recovery. Preserve the
+    // delivered follow-up and its precedence before Cairn removes it from
+    // the inbox, even if a quota refusal prevents a completed answer.
+    async fn project_steering(&self, id: &str) -> Result<()> {
+        let messages = self.messages(&self.parked).await?;
+        let mut users = Vec::new();
+        let mut confirmed = false;
+        for mut row in messages {
+            if row["type"] != "user" {
+                continue;
+            }
+            let Some((source, _)) = self
+                .receipt
+                .submissions
+                .iter()
+                .find(|(_, wire)| row["id"] == wire.as_str())
+            else {
+                continue;
+            };
+            if source == id {
+                confirmed = true;
+                row["text"] = format!(
+                    "Cairn follow-up. If automatic recovery repeats the earlier request, this instruction still applies.\n{}",
+                    text(&row, "text")
+                ).into();
+            } else if source != &self.receipt.message_id {
+                continue;
+            }
+            users.push(row);
+        }
+        if !confirmed {
+            return Err(Error::conflict(
+                "OpenCode could not confirm the follow-up in the saved history.",
+            ));
+        }
+        history::project(&self.home, &self.session, self.plan, users).await
+    }
+
     async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
         let first = self.receipt.delivered.insert(id.into());
         if first {
+            if id != self.receipt.message_id {
+                self.project_steering(id).await?;
+            }
             self.receipt.save(&self.receipt_path).await?;
         }
         if first || resumed {
@@ -611,7 +652,7 @@ impl Turn<'_> {
         {
             Vec::new()
         } else {
-            self.messages().await?
+            self.messages(&queued).await?
         };
         let mut received = HashSet::new();
         for row in messages.iter().filter(|row| row["type"] == "user") {
@@ -1080,7 +1121,14 @@ impl Turn<'_> {
 
     // V2 returns a newest-first transcript without parent IDs. Pair the
     // latest answer with the user immediately preceding it in transcript order.
-    async fn messages(&self) -> Result<Vec<Value>> {
+    async fn messages(&self, queued: &HashSet<String>) -> Result<Vec<Value>> {
+        let mut remaining = self
+            .receipt
+            .submissions
+            .iter()
+            .map(|(_, wire)| wire.as_str())
+            .filter(|wire| !queued.contains(*wire))
+            .collect::<HashSet<_>>();
         let mut limit = 32;
         let mut after = String::new();
         let mut rows = Vec::new();
@@ -1105,20 +1153,21 @@ impl Turn<'_> {
             let messages = page["data"]
                 .as_array_mut()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
-            // The first POST may never have reached OpenCode. Transcript
-            // order is newest first, so stop once we reach earlier input.
-            let reached_start = messages.iter().any(|row| {
-                self.receipt
-                    .submissions
-                    .first()
-                    .is_some_and(|(_, wire)| row["id"] == wire.as_str())
-                    || (row["type"] == "user"
-                        && self
-                            .receipt
-                            .submitted_at
-                            .zip(row["time"]["created"].as_i64())
-                            .is_some_and(|(submitted, created)| created < submitted))
-            });
+            // Overlapping prompts can be promoted in reverse order. Stop
+            // only after every submitted user row or a historical boundary
+            // (a POST recorded in the receipt might never have arrived).
+            let mut historical = false;
+            for row in messages.iter().filter(|row| row["type"] == "user") {
+                if !remaining.remove(text(row, "id"))
+                    && self
+                        .receipt
+                        .submitted_at
+                        .zip(row["time"]["created"].as_i64())
+                        .is_some_and(|(submitted, created)| created < submitted)
+                {
+                    historical = true;
+                }
+            }
             let empty = messages.is_empty();
             for row in messages.iter_mut() {
                 if let Some(fields) = row.as_object_mut() {
@@ -1129,7 +1178,7 @@ impl Turn<'_> {
             let Some(cursor) = page["cursor"]["next"].as_str() else {
                 break;
             };
-            if reached_start || empty {
+            if remaining.is_empty() || historical || empty {
                 break;
             }
             if rows.len() >= 2000 {
@@ -1146,7 +1195,7 @@ impl Turn<'_> {
     }
 
     async fn settle(&mut self, recovering: bool) -> Result<bool> {
-        let messages = self.messages().await?;
+        let messages = self.messages(&self.parked).await?;
         for message in messages.iter().filter(|row| row["type"] == "user") {
             self.observe_user(message)?;
         }

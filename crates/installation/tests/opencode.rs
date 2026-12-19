@@ -270,7 +270,12 @@ async fn later_submissions_settle_when_their_assistant_response_was_created_firs
     .await
     .unwrap();
     let mut input = plan(&root, "Build the status panel");
-    input["opencodeConfig"] = json!({ "fixtureReversePromptCompletion": true });
+    // Inline images force a single-row retry. The later prompt precedes
+    // the initial one on a different page of the native transcript.
+    input["opencodeConfig"] = json!({
+        "fixtureReversePromptCompletion": true,
+        "fixtureHistoricalMedia": true,
+    });
     for _ in 0..2 {
         let (result, events) = run(&s, input.clone()).await;
         result.unwrap();
@@ -2192,6 +2197,32 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
         )
         .await
         .unwrap();
+
+        // The v1 adapter resubmits the initial request after a refusal.
+        // Verify the real downgraded model input also includes the restriction
+        // already acknowledged by v2, even if the manager cleared its inbox.
+        let blocked = TempDir::new().unwrap();
+        let service = service(&blocked).await;
+        let (_, steered) = blocked_steered_turn(&blocked, &service).await;
+        let home = Provider::Opencode.driver().home(&service, "protocol-test");
+        std::fs::remove_file(blocked.path().join("inbox/messages.json")).unwrap();
+        let start = requests.lock().unwrap().len();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            legacy_turn(
+                binary,
+                &home,
+                &input,
+                Some(steered.as_str().unwrap()),
+                "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\nImplement the change",
+            ),
+        )
+        .await
+        .unwrap();
+        let recorded = requests.lock().unwrap();
+        let messages = recorded[start]["messages"].to_string();
+        assert!(messages.contains("Continue the interrupted request."));
+        assert_eq!(messages.matches("Inspect only").count(), 1);
     }
     server.abort();
 }
@@ -2231,6 +2262,7 @@ async fn native_questions_are_rejected_without_creating_a_cairn_question() {
     }).await.unwrap();
     task.await.unwrap().unwrap();
     assert!(completed);
+    assert!(lease.home.join("data/opencode/form-rejected").is_file());
     assert_eq!(
         tokio::fs::read_to_string(root.path().join("result.md"))
             .await

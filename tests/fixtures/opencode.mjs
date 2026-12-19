@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  readFile,
+  rename,
+  writeFile,
+} from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
@@ -36,7 +41,18 @@ async function main() {
     return `${prefix}_${timestamp.toString(16).padStart(12, '0')}${randomUUID().replaceAll('-', '').slice(0, 14)}`
   }
 
-  const persist = () => writeFile(file, JSON.stringify(sessions))
+  // Prompt promotion can overlap a second POST, and the adapter can stop
+  // the server immediately after that POST. Publish whole snapshots in order.
+  let pendingWrite = Promise.resolve()
+  const persist = () => {
+    const snapshot = JSON.stringify(sessions)
+    pendingWrite = pendingWrite.then(async () => {
+      const temporary = `${file}.${process.pid}.tmp`
+      await writeFile(temporary, snapshot)
+      await rename(temporary, file)
+    })
+    return pendingWrite
+  }
 
   function emit(type, data, eventId = id('evt')) {
     for (const stream of streams)
@@ -379,6 +395,7 @@ async function main() {
       }
 
       questions.delete(question[2])
+      await writeFile(path.join(root, 'form-rejected'), question[2])
       json(204)
       await finishAnswer(pending, 'Native question tools are disabled. Use cairn_workspace.ask_questions to ask the user.')
       return
