@@ -48,8 +48,9 @@ fun normalizeAndroidScreen(route: String?): String {
         clean == "agents" -> "agents"
         clean.startsWith("agents/") && clean.contains("/configuration/") -> "coding_agent_config"
         clean.startsWith("agents/") -> "agent_detail"
-        clean.startsWith("coding-agents/") || clean.startsWith("settings/coding-agents/") ->
-            "coding_agent_config"
+        clean.startsWith("coding-agents/") ||
+            clean.startsWith("coding-agent-configuration/") ||
+            clean.startsWith("settings/coding-agents/") -> "coding_agent_config"
         clean == "projects" -> "projects"
         clean == "skills" || clean.startsWith("skills/") -> "skills"
         clean == "connections" -> "connections"
@@ -62,7 +63,10 @@ fun normalizeAndroidScreen(route: String?): String {
         clean.startsWith("rules/") -> "rule_editor"
         clean == "account" || clean == "settings/account" -> "settings_account"
         clean == "installation" || clean == "settings/installation" -> "settings_installation"
-        clean == "diagnostics" || clean == "settings" || clean == "atelier" -> "settings"
+        clean == "diagnostics" ||
+            clean == "settings" ||
+            clean.startsWith("settings/") ||
+            clean == "atelier" -> "settings"
         clean == "search" -> "other"
         clean == "authorize" -> "authorize"
         clean == "sign_in" -> "sign_in"
@@ -82,6 +86,7 @@ class PostHogClient(
     private var httpClient: OkHttpClient? = null
     private var anonymousId: String = UUID.randomUUID().toString()
     private var identifiedAccountId: String? = null
+    private var pendingIdentity: Pair<String, String>? = null
     private var context = AnalyticsContext()
     private var lastScreen: String? = null
     private val queue = ArrayDeque<JsonObject>()
@@ -114,18 +119,22 @@ class PostHogClient(
             }
 
         synchronized(lock) {
-            val changed = apiKey != key || endpoint != target
             apiKey = key
             endpoint = target
             originHeader = origin.toString().removeSuffix("/")
             httpClient = client
-            if (changed && flushLoop == null) {
-                flushLoop = scope.launch {
-                    while (isActive) {
-                        delay(FLUSH_INTERVAL_MS)
-                        flushNow()
-                    }
-                }
+            if (enabled && flushLoop == null) {
+                startFlushLoopLocked()
+            }
+        }
+        enqueuePendingIdentityIfReady()
+    }
+
+    private fun startFlushLoopLocked() {
+        flushLoop = scope.launch {
+            while (isActive) {
+                delay(FLUSH_INTERVAL_MS)
+                flushNow()
             }
         }
     }
@@ -134,6 +143,13 @@ class PostHogClient(
         val previous = enabledFlag.getAndSet(next)
         if (previous == next) return
         if (!next) {
+            val jobToCancel: Job?
+            synchronized(lock) {
+                jobToCancel = flushLoop
+                flushLoop = null
+                queue.clear()
+            }
+            jobToCancel?.cancel()
             if (recordChange && isConfigured) {
                 enqueueEvent(
                     "analytics_preference_changed",
@@ -141,11 +157,18 @@ class PostHogClient(
                     bypassEnabled = true,
                 )
                 scope.launch { flushNow() }
-            } else {
-                synchronized(lock) { queue.clear() }
             }
-        } else if (recordChange && isConfigured) {
-            track("analytics_preference_changed", mapOf("enabled" to true))
+            synchronized(lock) { identifiedAccountId = null }
+        } else {
+            synchronized(lock) {
+                if (apiKey.isNotEmpty() && endpoint != null && flushLoop == null) {
+                    startFlushLoopLocked()
+                }
+            }
+            enqueuePendingIdentityIfReady()
+            if (recordChange && isConfigured) {
+                track("analytics_preference_changed", mapOf("enabled" to true))
+            }
         }
     }
 
@@ -160,10 +183,22 @@ class PostHogClient(
     }
 
     fun identify(accountId: String, email: String) {
-        if (accountId.isBlank() || !enabled) return
+        if (accountId.isBlank()) return
+        synchronized(lock) { pendingIdentity = accountId to email }
+        enqueuePendingIdentityIfReady()
+    }
+
+    private fun enqueuePendingIdentityIfReady() {
+        if (!enabled) return
+        val accountId: String
+        val email: String
         val previousAnon: String
         synchronized(lock) {
-            if (identifiedAccountId == accountId) return
+            if (apiKey.isEmpty() || endpoint == null) return
+            val target = pendingIdentity ?: return
+            if (identifiedAccountId == target.first) return
+            accountId = target.first
+            email = target.second
             previousAnon = anonymousId
             identifiedAccountId = accountId
         }
@@ -188,6 +223,7 @@ class PostHogClient(
     fun reset() {
         synchronized(lock) {
             identifiedAccountId = null
+            pendingIdentity = null
             anonymousId = UUID.randomUUID().toString()
             lastScreen = null
             queue.clear()

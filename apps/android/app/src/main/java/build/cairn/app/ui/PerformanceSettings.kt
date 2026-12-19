@@ -7,6 +7,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.diagnostics.Performance
 import build.cairn.app.diagnostics.PerformanceSnapshot
@@ -17,7 +18,8 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun PerformanceSettings(vm: CairnViewModel) {
     val enabled by vm.telemetryEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val analyticsEnabled by vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = false)
+    val analyticsEnabled by
+        vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = Analytics.enabled)
     PerformanceSettings(
         telemetryEnabled = enabled,
         setTelemetryEnabled = vm::setTelemetryEnabled,

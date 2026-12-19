@@ -8,17 +8,23 @@ import {
   createAnalyticsRuntime,
   normalizeAnalyticsScreen,
   sanitizeAnalyticsUrl,
+  sanitizePostHogEvent,
   sanitizePostHogProperties,
+  writeStoredAnalyticsPreference,
 } from '../src/analytics'
 
 function fakePostHog() {
+  let optedOut = false
   return {
-    init: vi.fn(),
+    init: vi.fn((_key: string, config?: { opt_out_capturing_by_default?: boolean }) => {
+      optedOut = Boolean(config?.opt_out_capturing_by_default)
+    }),
     capture: vi.fn(),
     identify: vi.fn(),
     reset: vi.fn(),
-    opt_in_capturing: vi.fn(),
-    opt_out_capturing: vi.fn(),
+    has_opted_out_capturing: vi.fn(() => optedOut),
+    opt_in_capturing: vi.fn(() => { optedOut = false }),
+    opt_out_capturing: vi.fn(() => { optedOut = true }),
   }
 }
 
@@ -42,19 +48,76 @@ describe('analytics', () => {
     expect(normalizeAnalyticsScreen([{ path: '/rules/:id/edit' }], { id: 'r1' })).toBe('rule_editor')
   })
 
-  it('sanitizes PostHog built-in URL and host properties', () => {
+  it('sanitizes PostHog built-in URL, session entry, set/set_once, and host properties', () => {
     const cleaned = sanitizePostHogProperties({
       $current_url: 'https://secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000?token=xyz',
       $pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
+      $session_entry_url: 'https://acme-secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000?token=secret#frag',
+      $session_entry_referrer: 'https://other-secret.cairn.build/chats/11111111-1111-1111-1111-111111111111',
+      $session_entry_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
+      $session_entry_referring_domain: 'other-secret.cairn.build',
+      $prev_pageview_pathname: '/agents/secret-agent-id',
       $host: 'secret.cairn.build',
       $referring_domain: 'secret.cairn.build',
+      $set_once: {
+        $initial_current_url: 'https://acme-secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000',
+        $initial_referring_domain: 'acme-secret.cairn.build',
+      },
       coding_agent: 'claude',
     })
     expect(cleaned).toEqual({
       $current_url: '/chats/:id',
       $pathname: '/chats/:id',
+      $session_entry_url: '/chats/:id',
+      $session_entry_referrer: '/chats/:id',
+      $session_entry_pathname: '/chats/:id',
+      $prev_pageview_pathname: '/agents/:id',
+      $set_once: {
+        $initial_current_url: '/chats/:id',
+      },
       coding_agent: 'claude',
     })
+
+    const event = sanitizePostHogEvent({
+      event: '$pageview',
+      properties: {
+        $session_entry_url: 'https://acme.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000?secret=1',
+        $host: 'acme.cairn.build',
+      },
+      $set: {
+        $current_url: 'https://acme.cairn.build/rules/rule-9/edit',
+        email: 'dev@example.test',
+      },
+    })
+    expect(event).toEqual({
+      event: '$pageview',
+      properties: {
+        $session_entry_url: '/chats/:id',
+      },
+      $set: {
+        $current_url: '/rules/:id/edit',
+        email: 'dev@example.test',
+      },
+    })
+  })
+
+  it('writes a host-only cairn_analytics cookie on single-origin deployments', () => {
+    const cookies: string[] = []
+    const originalDocument = globalThis.document
+    const originalWindow = globalThis.window
+    vi.stubGlobal('document', {
+      get cookie() { return cookies.join('; ') },
+      set cookie(value: string) { cookies.push(value) },
+    })
+    vi.stubGlobal('window', { location: { protocol: 'https:' } })
+    try {
+      writeStoredAnalyticsPreference(false)
+      expect(cookies.some(entry => entry.startsWith('cairn_analytics=false; Path=/; SameSite=Lax; Max-Age=31536000; Secure'))).toBe(true)
+    }
+    finally {
+      vi.stubGlobal('document', originalDocument)
+      vi.stubGlobal('window', originalWindow)
+    }
   })
 
   it('stays completely inert when no PostHog key is configured', async () => {
@@ -101,9 +164,16 @@ describe('analytics', () => {
       autocapture: false,
       capture_pageview: false,
       disable_session_recording: true,
+      disable_surveys: true,
       disable_external_dependency_loading: true,
+      advanced_disable_flags: true,
+      save_campaign_params: false,
+      save_referrer: false,
       persistence: 'localStorage',
+      before_send: sanitizePostHogEvent,
     }))
+    // Normal opted-in startup must not emit an unsolicited $opt_in event.
+    expect(sdk.opt_in_capturing).not.toHaveBeenCalled()
     expect(sdk.identify).toHaveBeenCalledWith('acc-1', { email: 'dev@example.test' })
     expect(sdk.capture).toHaveBeenCalledWith('conversation_created', expect.objectContaining({
       platform: 'web',
@@ -118,19 +188,72 @@ describe('analytics', () => {
       $current_url: '/chat',
     }))
 
-    // Opt-out captures the toggle event, calls opt_out_capturing, and suppresses further events.
+    // Opt-out sends instantly BEFORE persisting opt-out, calls opt_out_capturing, and suppresses further events.
+    const order: string[] = []
+    sdk.capture.mockImplementationOnce(() => {
+      order.push('capture')
+    })
+    sdk.opt_out_capturing.mockImplementationOnce(() => {
+      order.push('opt_out')
+    })
+    const runtimeWithOrder = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => sdk as any),
+      initialConfig: { apiKey: 'phc_test_123' },
+      readPreference: () => true,
+      writePreference: (value) => {
+        order.push(`write:${value}`)
+        stored = value
+      },
+      buildId: 'test-build',
+    })
+    await vi.waitFor(() => {
+      expect(sdk.init).toHaveBeenCalledTimes(2)
+    })
     sdk.capture.mockClear()
-    runtime.setEnabled(false)
+    sdk.opt_out_capturing.mockClear()
+    order.length = 0
+    runtimeWithOrder.setEnabled(false)
     expect(stored).toBe(false)
-    expect(sdk.capture).toHaveBeenCalledWith('analytics_preference_changed', expect.objectContaining({ enabled: false }))
-    expect(sdk.opt_out_capturing).toHaveBeenCalledTimes(1)
+    expect(sdk.capture).toHaveBeenCalledWith(
+      'analytics_preference_changed',
+      expect.objectContaining({ enabled: false }),
+      { send_instantly: true },
+    )
+    expect(order).toEqual(['capture', 'opt_out', 'write:false'])
 
     sdk.capture.mockClear()
-    runtime.track('agent_created', { coding_agent: 'claude' })
+    runtimeWithOrder.track('agent_created', { coding_agent: 'claude' })
     expect(sdk.capture).not.toHaveBeenCalled()
 
     // Reset clears identified user on sign-out.
-    runtime.reset()
+    runtimeWithOrder.reset()
     expect(sdk.reset).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves pending identity across identify-before-configure and opt-out to opt-in transitions', async () => {
+    const sdk = fakePostHog()
+    const loadSdk = vi.fn(async () => sdk as any)
+    let stored = false
+    const runtime = createAnalyticsRuntime({
+      loadSdk,
+      initialConfig: null,
+      readPreference: () => stored,
+      writePreference: (value) => { stored = value },
+      buildId: 'test-build',
+    })
+
+    // Identify arrives before configure and while opted out.
+    runtime.identify('acc-42', 'reoptin@example.test')
+    runtime.configure({ apiKey: 'phc_test_reoptin' })
+    await Promise.resolve()
+    expect(loadSdk).not.toHaveBeenCalled()
+
+    // Opting back in silently opts PostHog in, identifies the signed-in user, and records the toggle.
+    runtime.setEnabled(true)
+    await vi.waitFor(() => {
+      expect(sdk.identify).toHaveBeenCalledWith('acc-42', { email: 'reoptin@example.test' })
+    })
+    expect(sdk.opt_in_capturing).toHaveBeenCalledWith({ captureEventName: false })
+    expect(sdk.capture).toHaveBeenCalledWith('analytics_preference_changed', expect.objectContaining({ enabled: true }))
   })
 })

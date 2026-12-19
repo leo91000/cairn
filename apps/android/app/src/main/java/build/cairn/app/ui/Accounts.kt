@@ -546,6 +546,7 @@ internal fun AccountSheet(
     }
     fun update(vararg fields: Pair<String, JsonPrimitive>) = vm.perform {
         val changes = fields.toMap()
+        val nextEnabled = changes["enabled"]?.content?.toBooleanStrict()
         api.replaceCodingAgentAccount(
             ReplaceAccountInput(
                 accountId = account.id,
@@ -553,13 +554,19 @@ internal fun AccountSheet(
                 settings =
                     AccountSettings(
                         name = changes["name"]?.content ?: account.name,
-                        enabled = changes["enabled"]?.content?.toBooleanStrict() ?: account.enabled,
+                        enabled = nextEnabled ?: account.enabled,
                         maxConcurrentRuns =
                             changes["maxConcurrentRuns"]?.content?.toLong()
                                 ?: account.maxConcurrentRuns,
                     ),
             )
         )
+        if (nextEnabled != null) {
+            Analytics.track(
+                "coding_agent_account_toggled",
+                mapOf("provider" to account.provider, "paused" to !nextEnabled),
+            )
+        }
         changed()
     }
     val quota = account.antigravityQuota

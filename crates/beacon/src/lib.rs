@@ -872,7 +872,7 @@ async fn verify_email(
         headers,
         &account_id,
         "account_signed_in",
-        json!({ "method": "email", "native": false }),
+        json!({ "method": "email" }),
     );
     Ok(response)
 }

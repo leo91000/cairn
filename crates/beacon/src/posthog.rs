@@ -211,15 +211,23 @@ impl PostHog {
 }
 
 pub(crate) fn analytics_allowed(headers: &HeaderMap) -> bool {
-    if cookie_token(headers, "cairn_analytics") == "false" {
-        return false;
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(cookie_header) = raw.to_str() else {
+            continue;
+        };
+        for pair in cookie_header.split(';') {
+            if let Some((name, value)) = pair.trim().split_once('=')
+                && name.trim() == "cairn_analytics"
+                && value.trim() == "false"
+            {
+                return false;
+            }
+        }
     }
-    if headers
-        .get("x-cairn-analytics-opt-out")
-        .and_then(|value| value.to_str().ok())
-        == Some("1")
-    {
-        return false;
+    for value in headers.get_all("x-cairn-analytics-opt-out") {
+        if value.to_str().ok().map(str::trim) == Some("1") {
+            return false;
+        }
     }
     true
 }
@@ -333,7 +341,10 @@ pub(super) async fn proxy(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let Some(inner) = &service.posthog.inner else {
-        return Ok(StatusCode::NO_CONTENT.into_response());
+        return Err(ApiError::Http(
+            StatusCode::NOT_FOUND,
+            "Analytics endpoint not found",
+        ));
     };
     if !analytics_allowed(&headers) {
         return Ok(StatusCode::NO_CONTENT.into_response());

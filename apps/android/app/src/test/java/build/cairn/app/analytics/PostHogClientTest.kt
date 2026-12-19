@@ -25,9 +25,21 @@ class PostHogClientTest {
         assertEquals("chats", normalizeAndroidScreen("new-chat"))
         assertEquals("agent_detail", normalizeAndroidScreen("agents/secret-agent-id"))
         assertEquals("coding_agent_config", normalizeAndroidScreen("agents/a1/configuration/codex"))
+        assertEquals(
+            "coding_agent_config",
+            normalizeAndroidScreen("coding-agent-configuration/codex"),
+        )
         assertEquals("rule_editor", normalizeAndroidScreen("rules/r1/edit"))
         assertEquals("settings_account", normalizeAndroidScreen("account"))
+        assertEquals("settings_account", normalizeAndroidScreen("settings/account"))
         assertEquals("settings_installation", normalizeAndroidScreen("installation"))
+        assertEquals("settings_installation", normalizeAndroidScreen("settings/installation"))
+        assertEquals("settings", normalizeAndroidScreen("settings/access"))
+        assertEquals("settings", normalizeAndroidScreen("settings/app"))
+        assertEquals("settings", normalizeAndroidScreen("settings/notifications"))
+        assertEquals("settings", normalizeAndroidScreen("settings/appearance"))
+        assertEquals("settings", normalizeAndroidScreen("settings/search"))
+        assertEquals("sign_in", normalizeAndroidScreen("sign_in"))
         assertEquals("other", normalizeAndroidScreen(null))
     }
 
@@ -136,6 +148,76 @@ class PostHogClientTest {
             assertEquals(1, resetBatch.size)
             assertFalse(resetBatch[0].jsonObject["distinct_id"]!!.jsonPrimitive.content == "acc-42")
             assertNull(resetBatch[0].jsonObject["properties"]!!.jsonObject["email"])
+        } finally {
+            client.close()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun preservesIdentityAcrossOptOutAndClearsBufferedEventsOnOptOut() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
+        server.start()
+        val http = OkHttpClient()
+        val client =
+            PostHogClient(
+                deviceProperties = { emptyMap() },
+                nowIso = { "2026-12-19T19:00:00Z" },
+            )
+        try {
+            // Start opted out, identify before configure, then configure and re-enable.
+            client.setEnabled(false, recordChange = false)
+            client.identify("acc-99", "reopt@example.test")
+            client.configure(
+                server.url("/"),
+                PostHogOptions(apiKey = "phc_reopt", host = "/api/account/analytics/posthog"),
+                http,
+            )
+            client.flushNow()
+            assertEquals(0, server.requestCount)
+
+            client.setEnabled(true, recordChange = true)
+            client.flushNow()
+            val reoptRequest = server.takeRequest()
+            val reoptBatch =
+                Json.parseToJsonElement(reoptRequest.body.readUtf8())
+                    .jsonObject["batch"]!!
+                    .jsonArray
+            assertEquals(2, reoptBatch.size)
+            assertEquals("\$identify", reoptBatch[0].jsonObject["event"]!!.jsonPrimitive.content)
+            assertEquals("acc-99", reoptBatch[0].jsonObject["distinct_id"]!!.jsonPrimitive.content)
+            assertEquals(
+                "analytics_preference_changed",
+                reoptBatch[1].jsonObject["event"]!!.jsonPrimitive.content,
+            )
+            assertEquals("acc-99", reoptBatch[1].jsonObject["distinct_id"]!!.jsonPrimitive.content)
+
+            // Buffer events, then opt out with recordChange=true: buffered events must be cleared.
+            client.track("theme_changed", mapOf("theme" to "dark"))
+            client.track("theme_changed", mapOf("theme" to "light"))
+            client.setEnabled(false, recordChange = true)
+            val optOutRequest = server.takeRequest()
+            val optOutBatch =
+                Json.parseToJsonElement(optOutRequest.body.readUtf8())
+                    .jsonObject["batch"]!!
+                    .jsonArray
+            assertEquals(1, optOutBatch.size)
+            assertEquals(
+                "analytics_preference_changed",
+                optOutBatch[0].jsonObject["event"]!!.jsonPrimitive.content,
+            )
+            assertEquals("acc-99", optOutBatch[0].jsonObject["distinct_id"]!!.jsonPrimitive.content)
+            assertFalse(
+                optOutBatch[0]
+                    .jsonObject["properties"]!!
+                    .jsonObject["enabled"]!!
+                    .jsonPrimitive
+                    .boolean
+            )
         } finally {
             client.close()
             http.dispatcher.executorService.shutdown()

@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AgentAccount
 import build.cairn.contracts.AgentAccountInput
@@ -79,6 +80,7 @@ internal class AgentPeople {
             val input = AgentAccountInput(accountId = accountId, agentId = agentId)
             val output =
                 if (allow) vm.api.grantAgentAccount(input) else vm.api.revokeAgentAccount(input)
+            Analytics.track("agent_member_access_updated", mapOf("granted" to allow))
             allowed = withAccess(allowed, accountId, output.accounts)
         } catch (e: Exception) {
             if (e is CancellationException) throw e

@@ -797,6 +797,7 @@ internal constructor(
     suspend fun setNativeNotifications(enabled: Boolean) {
         val registrar = NativeDeviceRegistrar(getApplication(), vault, beaconOrigin)
         if (enabled) registrar.enable() else registrar.disable()
+        Analytics.track("notifications_toggled", mapOf("enabled" to enabled))
     }
 
     suspend fun openNotification(cacheScope: String, accountId: String): Boolean {

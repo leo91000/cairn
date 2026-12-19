@@ -1,7 +1,11 @@
 import type { PostHog } from 'posthog-js/no-external'
 import type { Router } from 'vue-router'
 import { ref } from 'vue'
-import { rememberPreference, sharedPreference } from './beacon-location'
+import {
+  installationSubdomains,
+  rememberPreference,
+  sharedPreference,
+} from './beacon-location'
 import { performancePreference } from './client-performance-preference'
 
 declare const __CAIRN_WEB_BUILD_ID__: string
@@ -67,14 +71,12 @@ export type AnalyticsEventName
     | 'conversation_side_question_asked'
     | 'conversation_snoozed'
     | 'conversation_unsnoozed'
-    | 'conversation_read_toggled'
     | 'conversation_node_changed'
     | 'conversation_share_link_created'
     | 'conversation_share_link_revoked'
     | 'conversation_wait_resumed'
     | 'artifact_opened'
     | 'artifact_visibility_changed'
-    | 'attachment_added'
     | 'agent_created'
     | 'agent_updated'
     | 'agent_deleted'
@@ -128,15 +130,21 @@ function readStoredPreference(): boolean | undefined {
   return value === 'true' ? true : value === 'false' ? false : undefined
 }
 
-function writeStoredPreference(value: boolean) {
+export function writeStoredAnalyticsPreference(value: boolean) {
   const serialized = value ? 'true' : 'false'
   try {
     localStorage.setItem(preferenceKey, serialized)
   }
-  catch { /* Shared cookie still updates independently. */ }
+  catch { /* Cookie still updates independently. */ }
 
   try {
-    rememberPreference(preferenceKey, serialized)
+    if (installationSubdomains) {
+      rememberPreference(preferenceKey, serialized)
+    }
+    else if (typeof document !== 'undefined') {
+      const secure = typeof window !== 'undefined' && window.location?.protocol === 'https:' ? '; Secure' : ''
+      document.cookie = `${encodeURIComponent(preferenceKey)}=${serialized}; Path=/; SameSite=Lax; Max-Age=31536000${secure}`
+    }
   }
   catch { /* Local storage already recorded the choice. */ }
 }
@@ -230,16 +238,56 @@ export function normalizeAnalyticsScreen(
   return 'other'
 }
 
+const urlPropertyKeys = [
+  '$current_url',
+  '$pathname',
+  '$referrer',
+  '$initial_current_url',
+  '$initial_referrer',
+  '$session_entry_url',
+  '$session_entry_referrer',
+  '$session_entry_pathname',
+  '$prev_pageview_pathname',
+] as const
+
+const droppedPropertyKeys = [
+  '$referring_domain',
+  '$initial_referring_domain',
+  '$session_entry_referring_domain',
+  '$host',
+  '$title',
+] as const
+
 export function sanitizePostHogProperties(properties: Record<string, any>) {
   const sanitized: Record<string, any> = { ...properties }
-  for (const key of ['$current_url', '$pathname', '$referrer', '$initial_current_url', '$initial_referrer']) {
-    if (typeof sanitized[key] === 'string' && sanitized[key])
+  for (const key of urlPropertyKeys) {
+    if (typeof sanitized[key] === 'string' && sanitized[key] && sanitized[key] !== '$direct')
       sanitized[key] = sanitizeAnalyticsUrl(sanitized[key])
   }
 
-  delete sanitized.$referring_domain
-  delete sanitized.$initial_referring_domain
-  delete sanitized.$host
+  for (const key of droppedPropertyKeys)
+    delete sanitized[key]
+
+  if (sanitized.$set && typeof sanitized.$set === 'object' && !Array.isArray(sanitized.$set))
+    sanitized.$set = sanitizePostHogProperties(sanitized.$set)
+  if (sanitized.$set_once && typeof sanitized.$set_once === 'object' && !Array.isArray(sanitized.$set_once))
+    sanitized.$set_once = sanitizePostHogProperties(sanitized.$set_once)
+
+  return sanitized
+}
+
+export function sanitizePostHogEvent<T extends { properties?: Record<string, any>, $set?: Record<string, any>, $set_once?: Record<string, any> }>(
+  event: T | null,
+): T | null {
+  if (!event)
+    return null
+  const sanitized = { ...event }
+  if (sanitized.properties && typeof sanitized.properties === 'object')
+    sanitized.properties = sanitizePostHogProperties(sanitized.properties)
+  if (sanitized.$set && typeof sanitized.$set === 'object' && !Array.isArray(sanitized.$set))
+    sanitized.$set = sanitizePostHogProperties(sanitized.$set)
+  if (sanitized.$set_once && typeof sanitized.$set_once === 'object' && !Array.isArray(sanitized.$set_once))
+    sanitized.$set_once = sanitizePostHogProperties(sanitized.$set_once)
   return sanitized
 }
 
@@ -277,7 +325,7 @@ export interface AnalyticsRuntimeOptions {
 export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   const preference = performancePreference({
     read: options.readPreference ?? readStoredPreference,
-    write: options.writePreference ?? writeStoredPreference,
+    write: options.writePreference ?? writeStoredAnalyticsPreference,
   })
   const enabled = ref(preference.refresh())
   const configured = ref(false)
@@ -290,6 +338,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let loading: Promise<void> | null = null
   let initializedKey = ''
   let identifiedAccountId = ''
+  let pendingIdentity: { accountId: string, email: string } | null = null
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
 
@@ -316,6 +365,18 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     void ensureLoaded()
   }
 
+  function flushIdentity() {
+    if (!pendingIdentity || !enabled.value || !config?.apiKey)
+      return
+    if (identifiedAccountId === pendingIdentity.accountId)
+      return
+    const target = pendingIdentity
+    identifiedAccountId = target.accountId
+    enqueue((sdk) => {
+      sdk.identify(target.accountId, target.email ? { email: target.email } : undefined)
+    })
+  }
+
   async function ensureLoaded() {
     if (!config?.apiKey || !enabled.value)
       return
@@ -339,18 +400,24 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
           capture_pageleave: true,
           disable_session_recording: true,
           disable_surveys: true,
+          disable_conversations: true,
+          disable_product_tours: true,
           disable_external_dependency_loading: true,
+          advanced_disable_flags: true,
           advanced_disable_feature_flags: true,
           advanced_disable_feature_flags_on_first_load: true,
+          save_campaign_params: false,
+          save_referrer: false,
           persistence: 'localStorage',
           person_profiles: 'identified_only',
-          sanitize_properties: sanitizePostHogProperties,
+          before_send: sanitizePostHogEvent,
           opt_out_capturing_by_default: !enabled.value,
         })
         initializedKey = target.apiKey
         client = sdk
         if (enabled.value) {
-          sdk.opt_in_capturing()
+          if (sdk.has_opted_out_capturing?.())
+            sdk.opt_in_capturing({ captureEventName: false })
           const operations = pending.splice(0, pending.length)
           for (const operation of operations)
             operation(sdk)
@@ -375,12 +442,17 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     const apiKey = next?.apiKey?.trim() || ''
     if (!apiKey)
       return
-    if (config?.apiKey === apiKey && (config.host || defaultProxyHost) === (next?.host || defaultProxyHost))
+    if (config?.apiKey === apiKey && (config.host || defaultProxyHost) === (next?.host || defaultProxyHost)) {
+      flushIdentity()
       return
+    }
+
     config = { apiKey, host: next?.host || defaultProxyHost }
     configured.value = true
-    if (enabled.value)
+    if (enabled.value) {
+      flushIdentity()
       void ensureLoaded()
+    }
   }
 
   function setEnabled(next: boolean) {
@@ -388,14 +460,17 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     if (previous === next)
       return
     if (!next) {
-      if (config?.apiKey) {
-        if (client) {
-          client.capture('analytics_preference_changed', { ...baseProperties(), enabled: false })
-          client.opt_out_capturing()
-        }
+      if (config?.apiKey && client) {
+        client.capture(
+          'analytics_preference_changed',
+          { ...baseProperties(), enabled: false },
+          { send_instantly: true },
+        )
+        client.opt_out_capturing()
       }
 
       pending.length = 0
+      identifiedAccountId = ''
       enabled.value = preference.set(false)
       return
     }
@@ -403,24 +478,24 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     enabled.value = preference.set(true)
     if (config?.apiKey) {
       enqueue((sdk) => {
-        sdk.opt_in_capturing()
+        sdk.opt_in_capturing({ captureEventName: false })
+      })
+      flushIdentity()
+      enqueue((sdk) => {
         sdk.capture('analytics_preference_changed', { ...baseProperties(), enabled: true })
       })
     }
   }
 
   function identify(accountId: string, email: string) {
-    if (!accountId || !enabled.value || !config?.apiKey)
+    if (!accountId)
       return
-    if (identifiedAccountId === accountId)
-      return
-    identifiedAccountId = accountId
-    enqueue((sdk) => {
-      sdk.identify(accountId, email ? { email } : undefined)
-    })
+    pendingIdentity = { accountId, email }
+    flushIdentity()
   }
 
   function reset() {
+    pendingIdentity = null
     if (!identifiedAccountId && !client)
       return
     identifiedAccountId = ''

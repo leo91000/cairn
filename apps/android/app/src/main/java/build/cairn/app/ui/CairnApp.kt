@@ -826,6 +826,7 @@ private fun WorkspaceApp(
 
 @Composable
 private fun LoginScreen(vm: CairnViewModel, state: Workspace) {
+    LaunchedEffect(Unit) { Analytics.trackScreen("sign_in") }
     var email by rememberSaveable(state.origin) { mutableStateOf("") }
     // Verification codes never enter saved instance state.
     var code by remember(state.emailForCode) { mutableStateOf("") }

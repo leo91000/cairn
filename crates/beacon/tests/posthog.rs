@@ -254,6 +254,24 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     client
+        .post(format!("{origin}/api/account/analytics/posthog/i/v0/e/"))
+        .header("origin", &origin)
+        .header(
+            "cookie",
+            format!("{cookie}; cairn_analytics=true; cairn_analytics=false"),
+        )
+        .json(&json!({ "event": "should_not_forward_duplicate_cookie" }))
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    client
+        .post(format!("{origin}/api/account/analytics/posthog/i/v0/e/"))
+        .header("origin", &origin)
+        .header("cookie", format!("{cookie}; cairn_analytics=true"))
+        .header("cookie", "cairn_analytics=false")
+        .json(&json!({ "event": "should_not_forward_second_header" }))
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    client
         .post(format!("{origin}/api/account/analytics/posthog/batch/"))
         .header("origin", &origin)
         .header("x-cairn-analytics-opt-out", "1")
@@ -274,6 +292,54 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
         .await;
     posthog.flush().await;
     assert_eq!(captured.batches.lock().unwrap().len(), before_batches);
+
+    // 6. Disabled PostHog omits config and rejects proxy requests with 404.
+    let disabled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let disabled_addr = disabled_listener.local_addr().unwrap();
+    let disabled_origin = format!("http://localhost:{}", disabled_addr.port());
+    let disabled_hosts = InstallationHosts::new(&disabled_origin, false).unwrap();
+    let (disabled_app, disabled_push_pool) = cairn_beacon::router_and_push_pool_with_posthog(
+        pool.clone(),
+        mail.clone(),
+        disabled_hosts,
+        OAuthProviders::default(),
+        Relay::default(),
+        TrustedProxies::default(),
+        None,
+        PostHog::disabled(),
+    )
+    .await
+    .unwrap();
+    let disabled_server = tokio::spawn(async move {
+        axum::serve(
+            disabled_listener,
+            disabled_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let disabled_client = Client::builder()
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::new(disabled_addr.ip(), 0),
+        )
+        .build()
+        .unwrap();
+    let disabled_options: Value = disabled_client
+        .get(format!("{disabled_origin}/api/account/options"))
+        .response_json()
+        .await;
+    assert!(disabled_options.get("posthog").is_none());
+    disabled_client
+        .post(format!(
+            "{disabled_origin}/api/account/analytics/posthog/i/v0/e/"
+        ))
+        .header("origin", &disabled_origin)
+        .json(&json!({ "event": "disabled" }))
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    disabled_server.abort();
+    disabled_push_pool.close().await;
 
     server.abort();
     posthog_server.abort();

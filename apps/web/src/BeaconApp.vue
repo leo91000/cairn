@@ -361,9 +361,9 @@ async function loadSession() {
       return current
     })
     const [account, available] = await Promise.all([request, read('options')])
+    analytics.configure(available?.posthog)
     session.value = account
     options.value = available
-    analytics.configure(available?.posthog)
     if (!account?.authenticated && !privacyPage && !claimPage && !authorizePage)
       analytics.trackScreen('sign_in')
     ready.value = true

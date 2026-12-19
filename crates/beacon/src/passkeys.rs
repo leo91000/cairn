@@ -455,7 +455,7 @@ async fn complete_login(
                 headers,
                 &account_id,
                 "account_signed_in",
-                json!({ "method": "passkey", "native": false }),
+                json!({ "method": "passkey" }),
             );
         }
     }
