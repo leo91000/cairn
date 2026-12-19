@@ -1129,6 +1129,346 @@ async fn omitted_engine_choices_are_recorded_before_the_task_starts() {
 }
 
 #[tokio::test]
+async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
+    let f = Fixture::new(true).await;
+    f.s.agent_fixture(
+        json!({
+            "name": "Main agent",
+            "provider": "codex",
+            "model": "gpt-5.5",
+            "reasoning": "high",
+            "access": { "delegation": true },
+        }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+    let other_agent =
+        f.s.agent_fixture(
+            json!({
+                "name": "Other agent",
+                "provider": "codex",
+                "model": "gpt-5.4-mini",
+                "reasoning": "low",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Start the caller conversation on a different coding agent and model from the agent profile.
+    let chat =
+        f.s.chat_create(json!({ "agentId": MAIN_AGENT_ID }))
+            .await
+            .unwrap();
+    let chat_id = text(&chat, "id").to_owned();
+    f.s.chat_send(
+        &chat_id,
+        json!({
+            "id": id(),
+            "text": "Coordinate the review",
+            "provider": "claude",
+            "model": "claude-opus-4-6",
+            "reasoning": "max",
+        }),
+    )
+    .await
+    .unwrap();
+    let turn = f.running(&chat_id).await;
+
+    // Omitting provider/model/reasoning inherits the caller's active engine, not the profile default.
+    let inherited = f
+        .delegate(
+            &turn,
+            json!({ "task": "Inspect the auth layer", "maxConcurrentTasks": 10 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inherited["provider"], "claude");
+    assert_eq!(inherited["model"], "claude-opus-4-6");
+    let inherited_turn = f.running(text(&inherited, "chatId")).await;
+    let inherited_run = f.s.store.run(&inherited_turn.run).await.unwrap();
+    assert_eq!(inherited_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        inherited_run["snapshot"]["agent"]["model"],
+        "claude-opus-4-6"
+    );
+    assert_eq!(inherited_run["snapshot"]["agent"]["reasoning"], "max");
+
+    // Passing the same agentId explicitly still inherits the caller's active engine.
+    let same_agent = f
+        .delegate(
+            &turn,
+            json!({ "task": "Inspect the database layer", "agentId": MAIN_AGENT_ID }),
+        )
+        .await
+        .unwrap();
+    let same_agent_turn = f.running(text(&same_agent, "chatId")).await;
+    let same_agent_run = f.s.store.run(&same_agent_turn.run).await.unwrap();
+    assert_eq!(same_agent_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        same_agent_run["snapshot"]["agent"]["model"],
+        "claude-opus-4-6"
+    );
+    assert_eq!(same_agent_run["snapshot"]["agent"]["reasoning"], "max");
+
+    // Overriding only the model keeps the caller's provider and clears the previous reasoning.
+    let other_model = f
+        .delegate(
+            &turn,
+            json!({ "task": "Check the docs", "model": "claude-sonnet-5" }),
+        )
+        .await
+        .unwrap();
+    let other_model_turn = f.running(text(&other_model, "chatId")).await;
+    let other_model_run = f.s.store.run(&other_model_turn.run).await.unwrap();
+    assert_eq!(other_model_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        other_model_run["snapshot"]["agent"]["model"],
+        "claude-sonnet-5"
+    );
+    assert_eq!(other_model_run["snapshot"]["agent"]["reasoning"], "");
+
+    // Overriding only reasoning keeps the caller's provider and model.
+    let lower_effort = f
+        .delegate(
+            &turn,
+            json!({ "task": "Check formatting", "reasoning": "medium" }),
+        )
+        .await
+        .unwrap();
+    let lower_effort_turn = f.running(text(&lower_effort, "chatId")).await;
+    let lower_effort_run = f.s.store.run(&lower_effort_turn.run).await.unwrap();
+    assert_eq!(lower_effort_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        lower_effort_run["snapshot"]["agent"]["model"],
+        "claude-opus-4-6"
+    );
+    assert_eq!(lower_effort_run["snapshot"]["agent"]["reasoning"], "medium");
+
+    // Naming the caller's own provider keeps its active model and reasoning.
+    let same_provider = f
+        .delegate(
+            &turn,
+            json!({ "task": "Verify migrations", "provider": "claude" }),
+        )
+        .await
+        .unwrap();
+    let same_provider_turn = f.running(text(&same_provider, "chatId")).await;
+    let same_provider_run = f.s.store.run(&same_provider_turn.run).await.unwrap();
+    assert_eq!(same_provider_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        same_provider_run["snapshot"]["agent"]["model"],
+        "claude-opus-4-6"
+    );
+    assert_eq!(same_provider_run["snapshot"]["agent"]["reasoning"], "max");
+
+    // Switching to another provider resolves the agent's defaults for that provider.
+    let switched_provider = f
+        .delegate(
+            &turn,
+            json!({ "task": "Run a second opinion", "provider": "codex" }),
+        )
+        .await
+        .unwrap();
+    let switched_turn = f.running(text(&switched_provider, "chatId")).await;
+    let switched_run = f.s.store.run(&switched_turn.run).await.unwrap();
+    assert_eq!(switched_run["snapshot"]["agent"]["provider"], "codex");
+    assert_eq!(switched_run["snapshot"]["agent"]["model"], "gpt-5.5");
+    assert_eq!(switched_run["snapshot"]["agent"]["reasoning"], "high");
+
+    // Targeting another agent uses that agent's defaults unless overridden.
+    let delegated_other = f
+        .delegate(
+            &turn,
+            json!({ "task": "Delegate to helper", "agentId": other_agent["id"] }),
+        )
+        .await
+        .unwrap();
+    let delegated_other_turn = f.running(text(&delegated_other, "chatId")).await;
+    let delegated_other_run = f.s.store.run(&delegated_other_turn.run).await.unwrap();
+    assert_eq!(
+        delegated_other_run["snapshot"]["agent"]["provider"],
+        "codex"
+    );
+    assert_eq!(
+        delegated_other_run["snapshot"]["agent"]["model"],
+        "gpt-5.4-mini"
+    );
+    assert_eq!(delegated_other_run["snapshot"]["agent"]["reasoning"], "low");
+
+    // Nested delegation inherits the child's active engine, not the root's.
+    let grandchild = f
+        .delegate(
+            &other_model_turn,
+            json!({ "task": "Check a specific link" }),
+        )
+        .await
+        .unwrap();
+    let grandchild_turn = f.running(text(&grandchild, "chatId")).await;
+    let grandchild_run = f.s.store.run(&grandchild_turn.run).await.unwrap();
+    assert_eq!(grandchild_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        grandchild_run["snapshot"]["agent"]["model"],
+        "claude-sonnet-5"
+    );
+    assert_eq!(grandchild_run["snapshot"]["agent"]["reasoning"], "");
+}
+
+#[tokio::test]
+async fn delegation_preserves_callers_codex_speed_and_survives_later_profile_edits() {
+    let f = Fixture::new(true).await;
+    f.s.agent_fixture(
+        json!({
+            "name": "Main agent",
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "reasoning": "medium",
+            "access": { "delegation": true },
+        }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+
+    // Fast caller preserves priority speed and clears it when switching away from Codex.
+    let fast_chat =
+        f.s.chat_create(json!({ "agentId": MAIN_AGENT_ID }))
+            .await
+            .unwrap();
+    let fast_chat_id = text(&fast_chat, "id").to_owned();
+    f.s.chat_send(
+        &fast_chat_id,
+        json!({
+            "id": id(),
+            "text": "Work quickly",
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "reasoning": "xhigh",
+            "speed": "priority",
+        }),
+    )
+    .await
+    .unwrap();
+    let fast_turn = f.running(&fast_chat_id).await;
+
+    // Updating the profile afterwards must not change what the live caller delegates by default.
+    f.s.agent_fixture(
+        json!({
+            "name": "Main agent",
+            "provider": "codex",
+            "model": "gpt-5.5",
+            "reasoning": "low",
+            "access": { "delegation": true },
+        }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+
+    let fast_child = f
+        .delegate(&fast_turn, json!({ "task": "Run fast check" }))
+        .await
+        .unwrap();
+    let fast_child_turn = f.running(text(&fast_child, "chatId")).await;
+    let fast_child_run = f.s.store.run(&fast_child_turn.run).await.unwrap();
+    assert_eq!(fast_child_run["snapshot"]["agent"]["provider"], "codex");
+    assert_eq!(fast_child_run["snapshot"]["agent"]["model"], "gpt-5.4");
+    assert_eq!(fast_child_run["snapshot"]["agent"]["reasoning"], "xhigh");
+    assert_eq!(fast_child_run["snapshot"]["agent"]["speed"], "priority");
+
+    let claude_child = f
+        .delegate(
+            &fast_turn,
+            json!({ "task": "Review with Claude", "provider": "claude", "model": "claude-sonnet-5" }),
+        )
+        .await
+        .unwrap();
+    let claude_child_turn = f.running(text(&claude_child, "chatId")).await;
+    let claude_child_run = f.s.store.run(&claude_child_turn.run).await.unwrap();
+    assert_eq!(claude_child_run["snapshot"]["agent"]["provider"], "claude");
+    assert_eq!(
+        claude_child_run["snapshot"]["agent"]["model"],
+        "claude-sonnet-5"
+    );
+    assert_eq!(text(&claude_child_run["snapshot"]["agent"], "speed"), "");
+
+    // Standard-speed caller keeps standard speed even if Codex native config later turns on priority.
+    let standard_chat =
+        f.s.chat_create(json!({ "agentId": MAIN_AGENT_ID }))
+            .await
+            .unwrap();
+    let standard_chat_id = text(&standard_chat, "id").to_owned();
+    f.s.chat_send(
+        &standard_chat_id,
+        json!({
+            "id": id(),
+            "text": "Work normally",
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "reasoning": "",
+        }),
+    )
+    .await
+    .unwrap();
+    let standard_turn = f.running(&standard_chat_id).await;
+    common::save_native_configuration(
+        &f.s,
+        "codex",
+        Some(MAIN_AGENT_ID),
+        "model = \"gpt-5.5\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"priority\"\n",
+    )
+    .await;
+
+    let standard_child = f
+        .delegate(&standard_turn, json!({ "task": "Run standard check" }))
+        .await
+        .unwrap();
+    let standard_child_turn = f.running(text(&standard_child, "chatId")).await;
+    let standard_child_run = f.s.store.run(&standard_child_turn.run).await.unwrap();
+    assert_eq!(standard_child_run["snapshot"]["agent"]["provider"], "codex");
+    assert_eq!(standard_child_run["snapshot"]["agent"]["model"], "gpt-5.4");
+    assert_eq!(standard_child_run["snapshot"]["agent"]["reasoning"], "");
+    assert_eq!(standard_child_run["snapshot"]["agent"]["speed"], "standard");
+}
+
+#[tokio::test]
+async fn delegation_inherits_caller_models_with_extended_route_characters() {
+    let f = Fixture::new(true).await;
+    f.s.agent_fixture(
+        json!({
+            "name": "Main agent",
+            "provider": "codex",
+            "model": "openrouter/model@revision+vision",
+            "reasoning": "high",
+            "access": { "delegation": true },
+        }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+    let turn = f.conversation(MAIN_AGENT_ID).await;
+
+    let delegated = f
+        .delegate(
+            &turn,
+            json!({ "task": "Review with inherited route model" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delegated["provider"], "codex");
+    assert_eq!(delegated["model"], "openrouter/model@revision+vision");
+    let child_turn = f.running(text(&delegated, "chatId")).await;
+    let child_run = f.s.store.run(&child_turn.run).await.unwrap();
+    assert_eq!(child_run["snapshot"]["agent"]["provider"], "codex");
+    assert_eq!(
+        child_run["snapshot"]["agent"]["model"],
+        "openrouter/model@revision+vision"
+    );
+    assert_eq!(child_run["snapshot"]["agent"]["reasoning"], "high");
+}
+
+#[tokio::test]
 async fn deleted_tasks_are_finished_in_status_and_waits() {
     let f = Fixture::new(true).await;
     let turn = f.conversation(MAIN_AGENT_ID).await;

@@ -22,8 +22,11 @@ in Elevated rights and reviewed like it. It gives a conversation turn three
 
 - `delegate_task` creates an ordinary conversation, records
   `requestedBy { runId, chatId, requestId }` on it and queues the task as its
-  first message on the chosen coding agent, model and reasoning. The engine is
-  validated when the task is delegated, so a bad choice fails the call.
+  first message on the chosen coding agent, model and reasoning (defaulting to
+  the requester's current coding agent, model, reasoning and Codex speed when
+  delegating as the same agent, or the chosen agent's defaults when targeting
+  another agent). The engine is validated when the task is delegated, so a bad
+  choice fails the call.
 - `task_status` reads the requester's tasks: state, outcome, pending questions
   and the final report (bounded; the conversation keeps the whole reply).
 - `task_cancel` stops a task as Stop does.
