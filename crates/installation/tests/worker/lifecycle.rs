@@ -72,6 +72,24 @@ fn fixture_clock_requires_the_backend_launcher() {
 }
 
 #[tokio::test]
+async fn quiescence_polling_stays_within_one_frozen_health_window() {
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    fixture.start().await;
+
+    // Exercise the real endpoint for a full wait without sleeping between probes.
+    let probes = WORKER_FIXTURE_TIMEOUT
+        .as_millis()
+        .div_ceil(WORKER_HEALTH_POLL_INTERVAL.as_millis());
+    for probe in 1..=probes {
+        assert_eq!(fixture.worker_active_runs().await, Some(0), "probe {probe}");
+    }
+    assert_eq!(fixture.worker_active_runs().await, Some(0));
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
 async fn worker_readiness_waits_for_output_and_reports_blocked_or_exited_children() {
     let mut delayed = Command::new("sh")
         .args(["-c", "sleep 0.1; echo 'Listening on http://127.0.0.1:1234'"])
