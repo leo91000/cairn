@@ -97,6 +97,7 @@ import LiveSessions from '../components/LiveSessions.vue'
 import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
+import MotionCollapse from '../components/MotionCollapse.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
@@ -146,6 +147,7 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { provideLiveMoments } from '../live-moments'
 import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
 import { questionAnswerText } from '../question-answer'
@@ -242,6 +244,8 @@ const {
   catchingUp,
 } = live
 const deliverables = computed(() => live.snapshot.value?.artifacts ?? [])
+// Questions, recoveries, outcomes and deliverables the conversation opens with are already there.
+provideLiveMoments(() => streamPath.value, () => catchingUp.value)
 const draft = ref('')
 const model = ref('')
 const reasoning = ref('')
@@ -2436,14 +2440,16 @@ function key(event: KeyboardEvent) {
                 </button>
               </template>
             </UiNotice>
-            <RecoveryNotice
-              v-if="recovery && !quota"
-              :recovery="recovery"
-              :busy="busy"
-              @cancel="action('stop')"
-            />
+            <MotionCollapse>
+              <RecoveryNotice
+                v-if="recovery && !quota"
+                :recovery="recovery"
+                :busy="busy"
+                @cancel="action('stop')"
+              />
+            </MotionCollapse>
             <UiNotice
-              v-else-if="waitNotice && !quota"
+              v-if="waitNotice && !quota && !recovery"
               role="status"
               class="mb-3"
               :tone="waitNotice.account ? 'warning' : 'info'"

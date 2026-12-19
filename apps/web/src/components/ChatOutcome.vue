@@ -1,3 +1,6 @@
+<script lang="ts">
+</script>
+
 <script setup lang="ts">
 import type { TaskOutcome } from '../../../../packages/contracts/contracts'
 import { ref, useId } from 'vue'
@@ -7,21 +10,31 @@ import {
   FileText,
   Info,
 } from '../icons'
+import { useLiveMoments } from '../live-moments'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
+import MotionCollapse from './MotionCollapse.vue'
 
 // Only work that needs attention reports an outcome here; completion is implicit.
 // Reformat the reported time without remounting an expanded evidence panel.
-defineProps<{ outcome: TaskOutcome, agent: string, timeContext: string }>()
+const props = defineProps<{ outcome: TaskOutcome, agent: string, timeContext: string }>()
+
+const markedOutcomes = new Set<string>()
+
 const expanded = ref(false)
 const evidenceId = useId()
+// A card that appears while the conversation is open marks its warning once; one it opens with is
+// already there, and a card moving next to the message that reported it does not mark it again.
+const outcomeKey = `${props.outcome.messageId}:${props.outcome.reportedAt}`
+const appearing = useLiveMoments()() && !markedOutcomes.has(outcomeKey)
+markedOutcomes.add(outcomeKey)
 </script>
 
 <template>
   <section class="chat-outcome mt-4 min-w-0 rounded-xl border border-warning/30 bg-warning-surface p-4 text-xs" aria-label="Task outcome">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span class="inline-flex items-center gap-1.5 font-medium text-warning">
-        <Icon :name="CircleAlert" :size="14" />{{ outcome.status === 'blocked' ? 'Blocked' : 'Needs your input' }}
+        <span class="inline-flex" :class="{ 'outcome-mark': appearing }"><Icon :name="CircleAlert" :size="14" /></span>{{ outcome.status === 'blocked' ? 'Blocked' : 'Needs your input' }}
       </span>
       <span class="text-subtle" aria-hidden="true">·</span>
       <button
@@ -31,31 +44,38 @@ const evidenceId = useId()
         @click="expanded = !expanded"
       >
         {{ expanded ? 'Hide' : 'View' }} {{ outcome.evidence.length ? 'evidence' : 'details' }}
-        <Icon :name="ChevronDown" :size="13" :class="expanded ? 'rotate-180' : ''" />
+        <Icon
+          :name="ChevronDown"
+          :size="13"
+          class="transition-transform duration-(--duration-base) ease-(--ease-settle) motion-reduce:transition-none"
+          :class="expanded ? 'rotate-180' : ''"
+        />
       </button>
     </div>
     <div class="outcome-content mt-2 text-ink">
       <Markdown :content="outcome.reason" />
     </div>
     <slot />
-    <div
-      v-if="expanded"
-      :id="evidenceId"
-      class="mt-3 max-w-prose border-l-2 border-warning/40 pl-4"
-    >
-      <ul v-if="outcome.evidence.length" class="divide-y divide-line/70">
-        <li v-for="(entry, index) in outcome.evidence" :key="index" class="flex min-w-0 items-start gap-3 py-3 first:pt-0">
-          <Icon :name="FileText" :size="15" class="mt-0.5 shrink-0 text-subtle" />
-          <div class="outcome-content min-w-0 flex-1 text-ink">
-            <Markdown :content="entry" compact-links />
-          </div>
-        </li>
-      </ul>
-      <p class="mt-3 flex flex-wrap items-center gap-1.5 text-3xs text-muted">
-        <Icon :name="Info" :size="12" />Reported by {{ agent }}
-        <time :datetime="new Date(outcome.reportedAt).toISOString()" :title="new Date(outcome.reportedAt).toLocaleString()">at {{ new Date(outcome.reportedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }}</time>
-      </p>
-    </div>
+    <MotionCollapse toggled>
+      <div
+        v-if="expanded"
+        :id="evidenceId"
+        class="mt-3 max-w-prose border-l-2 border-warning/40 pl-4"
+      >
+        <ul v-if="outcome.evidence.length" class="divide-y divide-line/70">
+          <li v-for="(entry, index) in outcome.evidence" :key="index" class="flex min-w-0 items-start gap-3 py-3 first:pt-0">
+            <Icon :name="FileText" :size="15" class="mt-0.5 shrink-0 text-subtle" />
+            <div class="outcome-content min-w-0 flex-1 text-ink">
+              <Markdown :content="entry" compact-links />
+            </div>
+          </li>
+        </ul>
+        <p class="mt-3 flex flex-wrap items-center gap-1.5 text-3xs text-muted">
+          <Icon :name="Info" :size="12" />Reported by {{ agent }}
+          <time :datetime="new Date(outcome.reportedAt).toISOString()" :title="new Date(outcome.reportedAt).toLocaleString()">at {{ new Date(outcome.reportedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }}</time>
+        </p>
+      </div>
+    </MotionCollapse>
   </section>
 </template>
 
@@ -66,5 +86,20 @@ const evidenceId = useId()
 }
 .outcome-content :deep(.markdown > :last-child) {
   margin-bottom: 0;
+}
+/* The warning settles with a spring, from smaller and slightly turned. */
+.outcome-mark {
+  animation: outcome-mark var(--duration-slow) var(--ease-spring) both;
+}
+@keyframes outcome-mark {
+  from {
+    opacity: 0;
+    transform: scale(0.6) rotate(-14deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .outcome-mark {
+    animation: none;
+  }
 }
 </style>

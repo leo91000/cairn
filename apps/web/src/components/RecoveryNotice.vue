@@ -49,7 +49,7 @@ const countdown = computed(() => {
           <span
             v-for="step in recovery.limit"
             :key="step"
-            class="h-1.5 flex-1 rounded-full"
+            class="h-1.5 flex-1 rounded-full transition-colors duration-(--duration-base) ease-(--ease-settle) motion-reduce:transition-none"
             :class="step < recovery.attempt ? 'bg-accent/40' : step === recovery.attempt ? 'bg-accent' : 'bg-soft'"
           />
         </div>

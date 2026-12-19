@@ -14,10 +14,12 @@ import { analytics } from '../analytics'
 import { api, ApiError, state } from '../api'
 import { ChevronDown, MessageCircleQuestion, Send } from '../icons'
 import { countReplyEvent } from '../interactive-reply'
+import { useLiveMoments } from '../live-moments'
 import { replyDestination } from '../reply-decision'
 import { exclusiveSuspensionLabel } from '../run-status'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import MotionCollapse from './MotionCollapse.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
@@ -37,6 +39,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ answered: [], close: [], receipt: [status: string] }>()
 const pending = computed(() => props.questions.filter(question => question.status === 'pending'))
+const live = useLiveMoments()
 const open = ref(!!props.review)
 watch(open, (value) => {
   if (!value)
@@ -220,22 +223,25 @@ async function withdraw() {
 </script>
 
 <template>
-  <div v-if="question && !review" class="mb-3 flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/8 px-3 py-3" role="status">
-    <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-on-brand"><Icon :name="MessageCircleQuestion" :size="16" /></span>
-    <div v-if="readOnly" class="min-w-0 flex-1">
-      <span class="mb-0.5 block text-[10px] font-semibold text-accent">{{ pending.length > 1 ? `${pending.length} questions` : 'Question' }} · Waiting for someone with access to this agent</span>
-      <span class="block truncate text-xs font-medium">{{ question.fields[0]?.title }}</span>
-    </div>
-    <template v-else>
-      <button class="min-w-0 flex-1 text-left" aria-label="Answer pending questions" @click="open = true">
-        <span class="mb-0.5 block text-[10px] font-semibold text-accent">{{ pending.length > 1 ? `${pending.length} questions` : 'Your input' }} · {{ suspended ? exclusiveSuspensionLabel : question.blocking && active ? 'Waiting for you' : 'Answer when ready' }}</span>
+  <!-- The banner opens when a question arrives and closes once none is left; its count crossfades. -->
+  <MotionCollapse>
+    <div v-if="question && !review" class="mb-3 flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/8 px-3 py-3" role="status">
+      <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-on-brand"><Icon :name="MessageCircleQuestion" :size="16" /></span>
+      <div v-if="readOnly" class="min-w-0 flex-1">
+        <span class="mb-0.5 block text-[10px] font-semibold text-accent"><Transition name="question-count" mode="out-in" :css="live()"><span :key="pending.length" class="inline-block">{{ pending.length > 1 ? `${pending.length} questions` : 'Question' }}</span></Transition> · Waiting for someone with access to this agent</span>
         <span class="block truncate text-xs font-medium">{{ question.fields[0]?.title }}</span>
-      </button>
-      <UiButton size="small" @click="open = true">
-        Answer
-      </UiButton>
-    </template>
-  </div>
+      </div>
+      <template v-else>
+        <button class="min-w-0 flex-1 text-left" aria-label="Answer pending questions" @click="open = true">
+          <span class="mb-0.5 block text-[10px] font-semibold text-accent"><Transition name="question-count" mode="out-in" :css="live()"><span :key="pending.length" class="inline-block">{{ pending.length > 1 ? `${pending.length} questions` : 'Your input' }}</span></Transition> · {{ suspended ? exclusiveSuspensionLabel : question.blocking && active ? 'Waiting for you' : 'Answer when ready' }}</span>
+          <span class="block truncate text-xs font-medium">{{ question.fields[0]?.title }}</span>
+        </button>
+        <UiButton size="small" @click="open = true">
+          Answer
+        </UiButton>
+      </template>
+    </div>
+  </MotionCollapse>
   <Modal v-if="open && question && !readOnly" title="Your input" @close="open = false">
     <form class="space-y-5 p-6 phone:p-4" @submit.prevent="send">
       <p v-if="review" class="text-sm">
@@ -348,3 +354,20 @@ async function withdraw() {
     </form>
   </Modal>
 </template>
+
+<style scoped>
+.question-count-enter-active,
+.question-count-leave-active {
+  transition: opacity var(--duration-quick) var(--ease-settle);
+}
+.question-count-enter-from,
+.question-count-leave-to {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .question-count-enter-active,
+  .question-count-leave-active {
+    transition: none;
+  }
+}
+</style>
