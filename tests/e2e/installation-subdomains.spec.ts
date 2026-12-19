@@ -1,5 +1,6 @@
 import type {
   Browser,
+  Locator,
   Page,
   TestInfo,
 } from '@playwright/test'
@@ -93,6 +94,12 @@ for (const storage of ['session', 'quota'] as const) {
   test(`subdomain Account returns a member's provisional Plan draft (${storage})`, async ({ page, browser }, testInfo) => {
     await runInstallationSubdomainJourney(page, browser, testInfo, `provisional-${storage}`)
   })
+}
+
+async function returnFromAccountWithKeyboard(back: Locator) {
+  // Profile renders while sign-in methods still disable navigation. press() does not wait for enablement.
+  await expect(back).toBeEnabled()
+  await back.press('Enter')
 }
 
 async function runInstallationSubdomainJourney(
@@ -935,7 +942,7 @@ async function runInstallationSubdomainJourney(
             const back = layout === 'phone'
               ? page.getByRole('button', { name: 'Back to installation', exact: true })
               : page.getByRole('link', { name: 'Back to Cairn', exact: true })
-            await back.press('Enter')
+            await returnFromAccountWithKeyboard(back)
             await expect(page).toHaveURL(`${hostedOrigin}/`)
             const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
             await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
@@ -1030,7 +1037,7 @@ async function runInstallationSubdomainJourney(
           const back = layout === 'phone'
             ? page.getByRole('button', { name: 'Back to installation', exact: true })
             : page.getByRole('link', { name: 'Back to Cairn', exact: true })
-          await back.press('Enter')
+          await returnFromAccountWithKeyboard(back)
           await expect(page).toHaveURL(`${hostedOrigin}/`)
           const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
           await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
@@ -1133,7 +1140,7 @@ async function runInstallationSubdomainJourney(
       chatId: chat.id,
       draft: accountDraft,
     })
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
+    await returnFromAccountWithKeyboard(page.getByRole('link', { name: 'Back to Cairn', exact: true }))
     await expect(page).toHaveURL(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     const openRow = page.getByRole('complementary', { name: 'Sidebar' })
@@ -1165,7 +1172,7 @@ async function runInstallationSubdomainJourney(
     }
 
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
+    await returnFromAccountWithKeyboard(page.getByRole('link', { name: 'Back to Cairn', exact: true }))
     await expect(page).toHaveURL(`${hostedOrigin}/chats`)
     await expect(composer).toHaveValue(unsent)
     await composer.fill('')
@@ -1294,7 +1301,7 @@ async function runInstallationSubdomainJourney(
     expect(new URL(page.url()).origin).toBe(origin)
     await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
     await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
+    await returnFromAccountWithKeyboard(page.getByRole('link', { name: 'Back to Cairn', exact: true }))
     await expect(page).toHaveURL(rulesUrl)
     await expect(rulesHeading).toBeFocused()
 
@@ -1329,7 +1336,7 @@ async function runInstallationSubdomainJourney(
       await route.continue()
     })
     try {
-      await page.getByRole('button', { name: 'Back to installation', exact: true }).press('Enter')
+      await returnFromAccountWithKeyboard(page.getByRole('button', { name: 'Back to installation', exact: true }))
       await expect(page).toHaveURL(phoneConversationUrl)
       await expect.poll(() => detailRequested).toBe(true)
       await expect(page.getByRole('heading', { name: 'New conversation', level: 1, exact: true })).toBeAttached()
@@ -1359,7 +1366,7 @@ async function runInstallationSubdomainJourney(
     await account.press('Enter')
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     await expect(page).toHaveURL(url => url.origin === origin)
-    await page.getByRole('button', { name: 'Back to settings', exact: true }).press('Enter')
+    await returnFromAccountWithKeyboard(page.getByRole('button', { name: 'Back to settings', exact: true }))
     await expect(page).toHaveURL(`${hostedOrigin}/settings`)
     await expect(account).toBeFocused()
 
