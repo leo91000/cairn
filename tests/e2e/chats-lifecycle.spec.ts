@@ -2,6 +2,7 @@ import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   signIn as authenticateWorkspace,
   closeChatDetails,
@@ -10,6 +11,7 @@ import {
   expectSingleScroll,
   headerStatus,
   initializeRepository,
+  isolatedWorkspaceTest,
   openChatDetails,
   test,
   useRelayForHttpMocks,
@@ -1575,19 +1577,20 @@ test('returning from Account reconciles a provisional slug draft and reload keep
   }
 })
 
-test('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
-  test.setTimeout(60000)
+// Both source turns need a free worker, independent of earlier interrupted conversations.
+isolatedWorkspaceTest('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   const first = 'Compare two release strategies'
   const later = 'Choose the second strategy'
-  for (const text of [first, later]) {
-    const id = randomUUID()
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text })
-    await expect.poll(() => {
-      const { execution } = workspace.service.chats.detail(chat.id)
-      return execution?.status === 'succeeded' && execution.chatExecution?.messageId === id
-    }).toBe(true)
-  }
+  await sendMessageAndWaitForSuccess(workspace, chat.id, first)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, later)
+
+  const source = workspace.service.chats.detail(chat.id)
+  expect(source.messages.map(({ text, status }) => ({ text, status }))).toEqual([
+    { text: first, status: 'delivered' },
+    { text: later, status: 'delivered' },
+  ])
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
