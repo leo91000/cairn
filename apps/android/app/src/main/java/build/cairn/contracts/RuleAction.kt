@@ -53,6 +53,8 @@ sealed interface RuleAction {
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val projectId: String? = null,
         val prompt: RuleValue,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val unlessRuleWorking: Boolean? = null,
     ) : RuleAction {
         init {
             java.util.UUID.fromString(agentId)

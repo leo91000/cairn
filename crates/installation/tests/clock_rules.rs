@@ -629,15 +629,36 @@ async fn run_now_records_a_capacity_refusal() {
 
 #[tokio::test]
 async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
-    check_clock_overlap(false).await;
+    check_clock_overlap(None).await;
 }
 
 #[tokio::test]
 async fn handler_clock_rule_skips_working_conversations_and_replays_its_guard() {
-    check_clock_overlap(true).await;
+    check_clock_overlap(Some(
+        r#"
+        if (await cairn.ruleConversationWorking()) return
+        await cairn.startAgent({prompt: 'Check inbox and summarize.'})
+        if (!await cairn.ruleConversationWorking()) throw new Error('Missing turn')
+        await cairn.storeValue('started', true)
+    "#,
+    ))
+    .await;
 }
 
-async fn check_clock_overlap(handler: bool) {
+#[tokio::test]
+async fn handler_clock_rule_skips_working_conversations_in_the_launch() {
+    // A skipped launch returns a result, and the handler continues.
+    check_clock_overlap(Some(
+        r#"
+        const launch = await cairn.startAgent({prompt: 'Check inbox and summarize.', unlessRuleWorking: true})
+        if (launch.skipped !== true && !await cairn.ruleConversationWorking()) throw new Error('Missing turn')
+        await cairn.storeValue('started', launch.skipped !== true)
+    "#,
+    ))
+    .await;
+}
+
+async fn check_clock_overlap(handler: Option<&str>) {
     let app = App::new().await;
 
     // 1. Preview schedule validates cron + timezone.
@@ -667,20 +688,13 @@ async fn check_clock_overlap(handler: bool) {
         "Morning triage",
         &json!({ "type": "clock", "cron": "*/5 * * * *", "timezone": "UTC" }),
     );
-    if handler {
+    if let Some(code) = handler {
         app.service
             .code_mode
             .use_worker(env!("CARGO_BIN_EXE_cairn").into());
         def["handler"] = json!({ "tools": [] });
         def["steps"] = json!([]);
-        def["code"] = json!(
-            r#"
-            if (await cairn.ruleConversationWorking()) return
-            await cairn.startAgent({prompt: 'Check inbox and summarize.'})
-            if (!await cairn.ruleConversationWorking()) throw new Error('Missing turn')
-            await cairn.storeValue('started', true)
-        "#
-        );
+        def["code"] = json!(code);
     }
     let (status, created) = app
         .request(
@@ -712,7 +726,7 @@ async fn check_clock_overlap(handler: bool) {
 
     // Tick the rules engine: should emit exactly ONE catch-up triggering and start 1 conversation.
     app.wait_for_clock_admission(&rule_id, missed).await;
-    if handler {
+    if handler.is_some() {
         let rule = rule_id.clone();
         let started: bool = app.service.store.read(move |db| {
             Ok(db.0.query_row(
@@ -808,6 +822,22 @@ async fn check_clock_overlap(handler: bool) {
     // A pause holds queued input, so the overlap guard still sees the first chat.
     app.service.chat_pause(&first_chat_id, true).await.unwrap();
     assert_eq!(run_now_and_count().await, 1);
+    if handler.is_some_and(|code| code.contains("unlessRuleWorking")) {
+        let rule = rule_id.clone();
+        let started: String = app
+            .service
+            .store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT value FROM hook_rule_values WHERE rule_id=? AND name='started'",
+                    [rule],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(started, "false", "the skipped launch continues the handler");
+    }
 
     // 6. Once the first conversation finishes its turn — even with an unanswered pending
     //    question — RuleConversationWorking is false, so run_now starts a second chat!

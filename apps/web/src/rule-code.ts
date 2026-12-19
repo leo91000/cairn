@@ -169,7 +169,7 @@ export function handlerRequest(fields: ReturnType<typeof handlerFields>, code: s
 }
 
 export const handlerSignatures = [
-  'await cairn.startAgent({ prompt, key?, author?, ifBound?, deduplicationKey? })',
+  'await cairn.startAgent({ prompt, key?, author?, ifBound?, deduplicationKey?, unlessRuleWorking? })',
   'await cairn.callTool(instanceId, tool, input)',
   'await cairn.storeValue(name, value, key?)',
   'await cairn.ruleConversationWorking()',

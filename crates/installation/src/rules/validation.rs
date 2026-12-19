@@ -89,6 +89,7 @@ pub(crate) fn targets(definition: &HookRuleDefinition) -> std::borrow::Cow<'_, [
             if_bound: Some(StartAgentIfBound::Steer),
             author: None,
             deduplication_key: None,
+            unless_rule_working: false,
         },
     }];
     for (index, tool) in handler.tools.iter().enumerate() {
