@@ -718,6 +718,54 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
 }
 
 #[tokio::test]
+async fn github_wait_targets_reach_both_chat_readers() {
+    use axum::{body::Body, http::StatusCode};
+
+    let f = Fixture::new().await;
+    f.github.state(&json!({
+        "response": {
+            "id": 42,
+            "head_sha": SHA,
+            "status": "in_progress",
+            "repository": { "id": 3 },
+            "pull_requests": [{ "number": 7, "base": { "repo": { "id": 3 } } }],
+        },
+    }));
+    let wait = f.schedule(f.github_condition()).await;
+    let details = &wait["wakeup"]["display"]["details"];
+    assert_eq!(details[2], "fixture/repo");
+    assert_eq!(details[3], "PR #7");
+
+    let public = common::relay_fixture::grant(&f.s, &["read"]).await;
+    let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
+    for (endpoint, token) in [
+        ("/mcp", public.as_str()),
+        ("/mcp-installation", f.token.as_str()),
+    ] {
+        let request = common::request("POST", endpoint)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": common::mcp_arguments("get_chat", &json!({ "chatId": f.chat })),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = common::read_json(response).await;
+        let output = &response["result"]["structuredContent"]["result"];
+        let wakeup = &output["chat"]["execution"]["wakeup"];
+        assert_eq!(&wakeup["display"]["details"], details, "{endpoint}");
+        assert_eq!(wakeup["condition"]["input"]["runId"], 42);
+    }
+}
+
+#[tokio::test]
 async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_llm() {
     let f = Fixture::new().await;
     let wait = f.schedule(f.github_condition()).await;
@@ -752,6 +800,7 @@ async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_l
         assert_eq!(call["token"], "fixture-shared-token");
     }
     assert_eq!(wait["wakeup"]["display"]["short"], "GitHub workflow");
+    assert_eq!(wait["wakeup"]["display"]["details"][2], "fixture/repo");
     assert_eq!(result["display"]["tone"], "warning");
     assert_eq!(result["pluginResult"]["pluginId"], "github");
 }
