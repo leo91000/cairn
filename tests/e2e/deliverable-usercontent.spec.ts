@@ -69,3 +69,57 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
     executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
   }
 })
+
+test('the loader serves installation subdomains and refuses other parents', async ({ page }) => {
+  test.setTimeout(60_000)
+  const port = test.info().project.name.includes('webkit') ? 4496 : 4495
+  const usercontent = `http://127.0.0.1:${port}`
+  const fixture = await beaconRelayFixture(port, '127.0.0.1', undefined, 'cairn.localhost')
+  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
+  const schema = `usercontent_${crypto.randomUUID().replaceAll('-', '')}`
+  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+  const isolated = new URL(database)
+  isolated.searchParams.set('options', `-c search_path=${schema}`)
+  const beacon = fixture.beacon(isolated.toString(), {
+    CAIRN_BEACON_INSTALLATION_SUBDOMAINS: 'true',
+    CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent,
+  })
+  try {
+    await fixture.waitForBeacon(beacon)
+    // Stand-in parent documents; the loader and its policy come from Beacon, fetched
+    // outside the browser because Chromium's local network checks block it from them.
+    await page.route(`${usercontent}/`, async route => route.fulfill({ response: await route.fetch() }))
+    const parent = '<!doctype html><title>Parent</title>'
+    await page.route(`http://leo.cairn.localhost:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
+    await page.route(`http://evil.test:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
+
+    const render = (origin: string) => page.evaluate(async (origin) => {
+      const frame = document.createElement('iframe')
+      frame.title = 'Deliverable'
+      frame.setAttribute('sandbox', 'allow-scripts allow-forms')
+      frame.src = `${origin}/`
+      const announced = new Promise<boolean>((resolve) => {
+        window.addEventListener('message', (event) => {
+          if (event.source !== frame.contentWindow || event.data?.type !== 'cairn:deliverable-ready')
+            return
+          frame.contentWindow!.postMessage({ type: 'cairn:deliverable-render', html: '<h1>Subdomain page</h1>' }, '*')
+          resolve(true)
+        })
+        setTimeout(resolve, 5000, false)
+      })
+      document.body.append(frame)
+      return announced
+    }, origin)
+
+    await page.goto(`http://leo.cairn.localhost:${port}/parent`)
+    expect(await render(usercontent)).toBe(true)
+    await expect(page.frameLocator('iframe[title="Deliverable"]').getByRole('heading', { name: 'Subdomain page' })).toBeVisible()
+
+    await page.goto(`http://evil.test:${port}/parent`)
+    expect(await render(usercontent)).toBe(false)
+  }
+  finally {
+    await fixture.close()
+    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+  }
+})

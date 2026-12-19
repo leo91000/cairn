@@ -81,6 +81,12 @@ sends that host to Beacon and obtains its certificate with the HTTP challenge
 resolver. The Compose derives `CAIRN_BEACON_USERCONTENT_ORIGIN` from
 `CAIRN_USERCONTENT_HOST` (default `cairnusercontent.com`), so the router and
 Beacon always name the same host. Create the DNS record before deploying.
+Releases only update the image values of the Coolify service, so apply this
+Compose change to the stored Beacon service once, by hand (Coolify keeps container
+label escaping off), then restart it. Verify that `https://cairnusercontent.com/`
+returns the loader with `frame-ancestors https://cairn.build https://*.cairn.build`
+once a release containing it is deployed, and that the shell carries
+`data-usercontent-origin`.
 Beacon rejects only its own host and parent or child hosts: never pick a sibling
 such as `files.example.com` for `app.example.com`, which shares the same site.
 Beacon serves only the loader page and `robots.txt` on

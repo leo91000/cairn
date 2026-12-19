@@ -223,14 +223,33 @@ internal fun htmlSourceChunks(text: String): List<String> = buildList {
     }
 }
 
-/** Renders untrusted HTML without JavaScript, network, file or content access. */
+// Same policy as the web's user content loader: HTTPS resources only, no nested
+// frames, form submissions or base URL changes.
+private const val INTERACTIVE_PAGE_POLICY =
+    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; " +
+        "style-src 'unsafe-inline' https: data:; font-src https: data:; " +
+        "img-src https: data: blob:; media-src https: data: blob:; " +
+        "connect-src https: data: blob:; worker-src blob:; frame-src 'none'; " +
+        "object-src 'none'; form-action 'none'; base-uri 'none'"
+
+/** Places the interactive page policy before the document's own content. */
+internal fun interactiveDocument(html: String): String {
+    val doctype = Regex("^\\s*<!doctype[^>]*>", RegexOption.IGNORE_CASE).find(html)?.value ?: ""
+    val policy =
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"$INTERACTIVE_PAGE_POLICY\">"
+    return doctype + policy + html.substring(doctype.length)
+}
+
+/**
+ * Renders untrusted HTML without network, file or content access. With [interactive], scripts run
+ * and HTTPS resources load under [interactiveDocument]'s policy, in an opaque origin without
+ * JavaScript bridge, storage or top-level navigation.
+ */
 @Composable
 internal fun InertWebPage(
     html: String,
     description: String,
     onInterrupted: () -> Unit = {},
-    // HTML deliverables run their scripts in an opaque origin: no JavaScript bridge,
-    // cookies, storage, files, navigation or plain-HTTP requests.
     interactive: Boolean = false,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
@@ -288,14 +307,24 @@ internal fun InertWebPage(
                                         view: WebView,
                                         request: WebResourceRequest,
                                     ): WebResourceResponse? =
+                                        // A POST form skips shouldOverrideUrlLoading: never let a
+                                        // page load anything else as the main frame.
                                         if (
                                             request.url.scheme == "data" ||
-                                                (interactive && request.url.scheme == "https")
+                                                (interactive &&
+                                                    !request.isForMainFrame &&
+                                                    request.url.scheme == "https")
                                         )
                                             null
                                         else WebResourceResponse("text/plain", "utf-8", null)
                                 }
-                            loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                            loadDataWithBaseURL(
+                                null,
+                                if (interactive) interactiveDocument(html) else html,
+                                "text/html",
+                                "utf-8",
+                                null,
+                            )
                         }
                     },
                     onRelease = { it.destroy() },

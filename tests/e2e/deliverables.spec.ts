@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
+import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -238,62 +239,76 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
 test('HTML pages run with scripts and forms on the user content origin when Beacon names one', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
-  const usercontent = 'http://usercontent.test'
-  await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
-    '<!doctype html><html><head><style>',
-    '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
-    'h1 { color: rgb(0, 128, 0) }',
-    '</style></head><body><h1>Interactive</h1>',
-    '<form onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
-    '<button onclick="location.reload()">Restart</button>',
-    '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
-    '</body></html>',
-  ].join('')))
-  // Stand-in for Beacon's loader (covered by deliverable-usercontent.spec.ts):
-  // only the viewer's framing and feeding run here.
-  await page.context().route(`${usercontent}/`, route => route.fulfill({
-    contentType: 'text/html',
-    body: `<!doctype html><script>
-      addEventListener('message', (event) => {
-        if (event.source !== parent || event.data?.type !== 'cairn:deliverable-render') return
-        document.open(); document.write(event.data.html); document.close()
-      })
-      parent.postMessage({ type: 'cairn:deliverable-ready' }, '*')
-    </script>`,
-  }))
-  await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
-    if (route.request().resourceType() !== 'document')
-      return route.fallback()
-    const response = await route.fetch()
-    const body = (await response.text()).replace('id="app"', `id="app" data-usercontent-origin="${usercontent}"`)
-    await route.fulfill({ response, body })
+  // A second Beacon whose origin is this workspace serves the real loader.
+  const port = test.info().project.name.includes('webkit') ? 4472 : 4471
+  const usercontent = `http://127.0.0.1:${port}`
+  const fixture = await beaconRelayFixture(port)
+  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
+  const schema = `usercontent_${randomUUID().replaceAll('-', '')}`
+  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+  const isolated = new URL(database)
+  isolated.searchParams.set('options', `-c search_path=${schema}`)
+  const beacon = fixture.beacon(isolated.toString(), {
+    CAIRN_BEACON_ORIGIN: new URL(workspace.url).origin,
+    CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent,
   })
+  try {
+    await fixture.waitForBeacon(beacon)
+    await htmlPageJourney()
+  }
+  finally {
+    await fixture.close()
+    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+  }
 
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
-  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
-  const iframe = viewer.locator('iframe[title="Interactive page"]')
-  await expect(iframe).toHaveAttribute('src', `${usercontent}/`)
-  await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
-  const frame = viewer.frameLocator('iframe[title="Interactive page"]')
-  await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
-  await expect(frame.locator('body')).toHaveAttribute('data-runs', '1')
-  await frame.getByRole('button', { name: 'Submit answer' }).click()
-  await expect(frame.locator('body')).toHaveAttribute('data-submitted', 'yes')
-  await frame.getByRole('button', { name: 'Restart' }).click()
-  await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
-  await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
+  async function htmlPageJourney() {
+  // Chromium's local network checks block a loopback frame from this page; fetch the
+  // real loader, with its headers, outside the browser instead.
+    await page.context().route(`${usercontent}/`, async route => route.fulfill({ response: await route.fetch() }))
+    await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
+      '<!doctype html><html><head><style>',
+      '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
+      'h1 { color: rgb(0, 128, 0) }',
+      '</style></head><body><h1>Interactive</h1>',
+      '<form onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
+      '<button onclick="location.reload()">Restart</button>',
+      '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
+      '</body></html>',
+    ].join('')))
+    await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
+      if (route.request().resourceType() !== 'document')
+        return route.fallback()
+      const response = await route.fetch()
+      const body = (await response.text()).replace('id="app"', `id="app" data-usercontent-origin="${usercontent}"`)
+      await route.fulfill({ response, body })
+    })
 
-  // An unreachable user content domain falls back to the script-less preview.
-  await page.context().unroute(`${usercontent}/`)
-  await page.context().route(`${usercontent}/`, route => route.abort())
-  await viewer.getByRole('button', { name: 'Source', exact: true }).click()
-  await viewer.getByRole('button', { name: 'Source', exact: true }).click()
-  await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
-  await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
-  await expect(frame.locator('body')).not.toHaveAttribute('data-runs')
+    await page.goto(workspacePath('/'))
+    await authenticateWorkspace(page)
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
+    const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+    const iframe = viewer.locator('iframe[title="Interactive page"]')
+    await expect(iframe).toHaveAttribute('src', `${usercontent}/`)
+    await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
+    const frame = viewer.frameLocator('iframe[title="Interactive page"]')
+    await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+    await expect(frame.locator('body')).toHaveAttribute('data-runs', '1')
+    await frame.getByRole('button', { name: 'Submit answer' }).click()
+    await expect(frame.locator('body')).toHaveAttribute('data-submitted', 'yes')
+    await frame.getByRole('button', { name: 'Restart' }).click()
+    await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
+    await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
+
+    // An unreachable user content domain falls back to the script-less preview.
+    await page.context().unroute(`${usercontent}/`)
+    await page.context().route(`${usercontent}/`, route => route.abort())
+    await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
+    await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+    await expect(frame.locator('body')).not.toHaveAttribute('data-runs')
+  }
 })
 
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {

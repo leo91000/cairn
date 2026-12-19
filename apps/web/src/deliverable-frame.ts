@@ -1,6 +1,11 @@
+import { ref } from 'vue'
+
 // Set by Beacon when HTML deliverables can run on their own registrable domain.
 const root = typeof document !== 'undefined' ? document.getElementById('app') : null
 export const usercontentOrigin = root?.getAttribute?.('data-usercontent-origin') || ''
+
+/** Set once the loader failed to answer: later pages use the inert preview for this session. */
+export const usercontentUnavailable = ref(false)
 
 export interface DeliverableFrameOptions {
   host?: Window
@@ -11,8 +16,8 @@ export interface DeliverableFrameOptions {
 
 /**
  * Sends `html` to the user content loader in `frame` each time it announces itself,
- * so a page that reloads its frame (`location.reload()`, a relative link) renders
- * again. The frame only ever receives its own deliverable.
+ * so a page that reloads itself (`location.reload()`, a link to `/`) renders again.
+ * Other paths on that host are 404. The frame only ever receives its own deliverable.
  * The loader runs sandboxed without `allow-same-origin`, so its messages come from
  * the opaque origin `null`; anything else is not the frame Cairn created.
  */

@@ -2,9 +2,11 @@ package build.cairn.app.ui
 
 import android.app.Application
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
@@ -174,7 +176,45 @@ class ArtifactPreviewsTest {
         assertFalse(web.settings.domStorageEnabled)
         assertFalse(web.settings.allowFileAccess)
         assertFalse(web.settings.allowContentAccess)
-        assertEquals(null, shadowOf(web).lastLoadDataWithBaseURL.baseUrl)
+        val loaded = shadowOf(web).lastLoadDataWithBaseURL
+        assertEquals(null, loaded.baseUrl)
+        assertTrue(loaded.data.startsWith("<meta http-equiv=\"Content-Security-Policy\""))
+        assertTrue(loaded.data.contains("form-action 'none'"))
+        assertTrue(loaded.data.endsWith("<script>document.title = 'ran'</script>"))
+
+        val client = shadowOf(web).webViewClient
+        fun request(url: String, mainFrame: Boolean = false) =
+            object : WebResourceRequest {
+                override fun getUrl() = Uri.parse(url)
+
+                override fun isForMainFrame() = mainFrame
+
+                override fun isRedirect() = false
+
+                override fun hasGesture() = false
+
+                override fun getMethod() = "GET"
+
+                override fun getRequestHeaders() = emptyMap<String, String>()
+            }
+        assertEquals(
+            null,
+            client.shouldInterceptRequest(web, request("https://cdn.example/app.js")),
+        )
+        assertTrue(client.shouldInterceptRequest(web, request("http://cdn.example/app.js")) != null)
+        assertTrue(
+            client.shouldInterceptRequest(web, request("https://attacker.example", true)) != null
+        )
+        assertTrue(client.shouldOverrideUrlLoading(web, request("https://attacker.example", true)))
+    }
+
+    @Test
+    fun interactivePolicyFollowsTheDoctype() {
+        val document = interactiveDocument("<!DOCTYPE html><html><body>Page</body></html>")
+        assertTrue(
+            document.startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\"")
+        )
+        assertTrue(document.endsWith("<html><body>Page</body></html>"))
     }
 
     @Test
