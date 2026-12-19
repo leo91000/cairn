@@ -939,11 +939,19 @@ async fn store_event(
     if completed {
         let run = s.store.run(&checkpoint.id).await?;
         let outcome = &run["outcome"];
+        let message_id = crate::waits::execution_id(&run);
         if outcome["status"] == "completed"
             && outcome["messageId"].is_string()
-            && outcome["messageId"] == *crate::waits::execution_id(&run)
+            && outcome["messageId"] == *message_id
         {
             s.question_complete(&checkpoint.id).await?;
+        } else if outcome.is_null()
+            && !crate::chats::planning(&run)
+            && let Some(message_id) = message_id.as_str()
+        {
+            // Plan turns cannot report blocked, so they keep earlier questions.
+            s.question_complete_earlier(&checkpoint.id, message_id)
+                .await?;
         }
     }
     Ok(())

@@ -107,6 +107,32 @@ pub(crate) fn close_open(db: &Db<'_>, chat_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Implicit completion (ADR-0099): a turn that ends without a blocked report no longer waits on
+/// questions asked before its message. Its own questions stay, and a scheduled wait keeps them all.
+fn close_earlier(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
+    let Some(chat) = chat_for_run(db, run_id)? else {
+        return Ok(());
+    };
+    if !chat["wakeup"].is_null() {
+        return Ok(());
+    }
+
+    let chat_id = text(&chat, "id");
+    let Some(message) = find_message(db, chat_id, message_id)? else {
+        return Ok(());
+    };
+    let turn_start = message.content.created_at;
+    for mut question in questions(db, chat_id)? {
+        let earlier = question.created_at.is_some_and(|at| at < turn_start);
+        if earlier && question.status == QuestionStatus::Pending {
+            question.status = QuestionStatus::Cancelled;
+            question.blocking = false;
+            save_question(db, &question)?;
+        }
+    }
+    Ok(())
+}
+
 fn cancel(db: &Db<'_>, chat_id: &str, id: &str) -> Result<Question> {
     let chat = chat(db, chat_id)?;
     crate::conversation_lifecycle::require_active(&chat)?;
@@ -388,6 +414,14 @@ impl Service {
         let run_id = run_id.to_owned();
         self.store
             .transaction(move |db| close_open(db, &run_id))
+            .await
+    }
+
+    pub async fn question_complete_earlier(&self, run_id: &str, message_id: &str) -> Result<()> {
+        let run_id = run_id.to_owned();
+        let message_id = message_id.to_owned();
+        self.store
+            .transaction(move |db| close_earlier(db, &run_id, &message_id))
             .await
     }
 

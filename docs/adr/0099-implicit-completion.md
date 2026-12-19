@@ -23,7 +23,13 @@ tâche est coincée.
   lorsque le travail est bloqué.
 - `report_outcome` accepte toujours `completed`, pour lever un `blocked` déclaré
   plus tôt dans le même tour. Ce résultat explicite retire encore les
-  questionnaires en attente ; une simple fin de tour les conserve, comme avant.
+  questionnaires en attente.
+- Un tour qui finit sans résultat ni attente programmée retire les questionnaires
+  posés avant son message, comme le faisait le `completed` obligatoire ; ceux du
+  tour lui-même restent en attente. Un tour de plan, qui ne peut pas déclarer de
+  blocage, conserve tout.
+- Une tâche déléguée terminée sans résultat mais avec une question en attente
+  apparaît à l'agent demandeur comme `needs_input`, pas comme terminée.
 - Les applications web et Android n'affichent plus de résultat `completed` sous
   la réponse. Un résultat bloqué garde sa raison visible et ses preuves dépliables.
 - Les résultats `completed` déjà enregistrés restent lisibles par les outils et
@@ -35,7 +41,7 @@ tâche est coincée.
   que dans un panneau séparé.
 - Un agent qui finit son tour en attendant la réponse à une question déclare
   aussi `blocked`, pour que l'agent demandeur d'une tâche déléguée la voie
-  bloquée. Il retire lui-même une question devenue inutile avec
+  bloquée. Il retire lui-même une question du tour devenue inutile avec
   `withdraw_question`.
 - Un agent qui oublie de déclarer un blocage laisse une conversation considérée
   comme terminée : l'instruction du prompt et la description de l'outil insistent

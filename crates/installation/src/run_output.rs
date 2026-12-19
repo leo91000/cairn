@@ -571,7 +571,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             (![description](artifact:<id>)) in your reply. Never embed GitHub \
             user-attachments or private URLs. For other files include the returned \
             durable URL in your reply. When the request ends blocked, call \
-            cairn_workspace.report_outcome with blocked before your final response, unless \
+            cairn_workspace.report_outcome with blocked before your final response, including \
+            when an authorized push, CI check or release did not succeed, unless \
             ending a confirmed deferred wait with cairn_workspace.wait_for. A turn without a \
             blocked report counts as completed: report completed only to clear an earlier \
             blocked report of this turn. Never include credentials in evidence. Do not \

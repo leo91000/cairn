@@ -725,6 +725,20 @@ pub(crate) fn ready_task_result(
     } else {
         chats::conversation_status(db, chat, run)?.as_str()
     };
+
+    // Completion is implicit (ADR-0099): a finished turn still asking the user is not done.
+    let reported = run
+        .and_then(|run| run["outcome"]["status"].as_str())
+        .map(str::to_owned);
+    let asking = || -> Result<bool> {
+        let view = chats::view(db, serde_json::to_value(chat)?)?;
+        Ok(view["pendingQuestions"].as_u64().unwrap_or(0) > 0)
+    };
+    let outcome_status = match reported {
+        Some(reported) => Some(reported),
+        None if status == "succeeded" && asking()? => Some("needs_input".to_owned()),
+        None => None,
+    };
     Ok(WaitObservation {
         state: "completed".into(),
         kind: Some("task_finished".into()),
@@ -732,9 +746,7 @@ pub(crate) fn ready_task_result(
         status: Some(status.into()),
         paused: Some(chat.paused),
         error: task_error(db, chat, run)?,
-        outcome_status: run
-            .and_then(|run| run["outcome"]["status"].as_str())
-            .map(str::to_owned),
+        outcome_status,
         waiting_on: run
             .and_then(|run| run["outcome"]["waitingOn"].as_str())
             .map(str::to_owned),

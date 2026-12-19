@@ -2332,6 +2332,78 @@ async fn a_completed_outcome_retires_questions_but_blocked_and_old_reports_do_no
 }
 
 #[tokio::test]
+async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
+    for (outcome, plan, pending) in [
+        (Value::Null, false, 1),
+        (
+            json!({ "status": "blocked", "messageId": "current" }),
+            false,
+            2,
+        ),
+        (Value::Null, true, 2),
+    ] {
+        let mut fixture = Fixture::new().await;
+        let chat = fixture.chat_id.clone();
+        let earlier = "a".repeat(64);
+        let current = "b".repeat(64);
+        fixture
+            .service
+            .question_receive(
+                &fixture.id,
+                question_event(&earlier, false)["question"].clone(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let message = crate::config::id();
+        fixture
+            .service
+            .chat_send(&chat, json!({ "id": message, "text": "Next turn" }))
+            .await
+            .unwrap();
+        fixture
+            .service
+            .store
+            .update_run_boundary(
+                &fixture.id,
+                json!({
+                    "chatExecution": { "messageId": message, "plan": plan },
+                    "outcome": outcome,
+                }),
+            )
+            .await
+            .unwrap();
+        fixture
+            .service
+            .question_receive(
+                &fixture.id,
+                question_event(&current, false)["question"].clone(),
+            )
+            .await
+            .unwrap();
+        fixture.event(json!({ "type": "turn.completed" })).await;
+
+        let detail = fixture.service.chat_detail(&chat).await.unwrap();
+        assert_eq!(detail["pendingQuestions"], pending);
+        let status = |id: &str| {
+            detail["questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|question| question["id"] == id)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(status(&current), "pending");
+        assert_eq!(
+            status(&earlier),
+            if pending == 1 { "cancelled" } else { "pending" }
+        );
+    }
+}
+
+#[tokio::test]
 async fn releasing_a_session_preserves_common_questions_and_answers_in_delivery() {
     let mut fixture = Fixture::new().await;
     let chat = fixture.chat_id.clone();

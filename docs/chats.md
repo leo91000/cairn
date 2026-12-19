@@ -156,8 +156,9 @@ Every question needs a response before the group is submitted in one operation.
 
 Questionnaires survive navigation, restarts, turn completion and coding-agent
 changes. An explicit `completed` outcome, which an agent reports only to clear
-an earlier blocked report, retires unanswered questionnaires; `blocked` and a
-plain turn end keep them. Manual withdrawal supplies neither an answer nor approval. Answers
+an earlier blocked report, retires unanswered questionnaires. A turn that ends
+without an outcome or scheduled wait retires those asked before its message and
+keeps its own; `blocked` and plan turns keep them all. Manual withdrawal supplies neither an answer nor approval. Answers
 steer an active turn or start a continuation, including when the ordinary queue
 is paused. Selected option IDs and labels remain separate from the comment in
 the message the agent receives. Submitted answers are immutable; corrections use
