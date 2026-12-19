@@ -3715,3 +3715,75 @@ async fn normal_native_certificate_framing_does_not_report_lost_output() {
     assert!(saved.progress.as_ref().unwrap().complete);
     assert!(saved.progress.as_ref().unwrap().finalized_at.is_some());
 }
+
+#[tokio::test]
+async fn codex_receipt_hint_requires_the_exact_durable_delivery_set() {
+    let mut fixture = Fixture::new().await;
+    let chat = fixture.id.clone();
+    let ids = ["first", "steered"];
+    let digest = blake3::hash(&serde_json::to_vec(&ids).unwrap())
+        .to_hex()
+        .to_string();
+    let hint = json!({
+        "type": "chat.codex.receipts",
+        "receipts": {
+            "threadId": "thread",
+            "turnsDigest": "turns",
+            "revision": "revision",
+            "digest": digest,
+        },
+    });
+    for (status, large, usable) in [
+        ("sending", false, false),
+        ("delivered", true, false),
+        ("delivered", false, true),
+    ] {
+        fixture.event(hint.clone()).await;
+        let id = chat.clone();
+        fixture
+            .service
+            .store
+            .transaction(move |db| {
+                for message in ids {
+                    db.put_message(&json!({
+                        "id": message,
+                        "chatId": id,
+                        "text": "test",
+                        "status": if message == "first" { "delivered" } else { status },
+                        "createdAt": 1,
+                    }))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut plan = json!({
+            "chat": {
+                "provider": "codex",
+                "sessionId": "thread",
+                "execution": { "recovery": false },
+            },
+        });
+        if large {
+            plan["prompt"] = "x".repeat(7_000_000).into();
+        }
+        let service = &fixture.service;
+        service
+            .worker
+            .attach_codex_receipts(&service.store, &chat, &mut plan)
+            .await
+            .unwrap();
+        assert_eq!(plan["chat"]["codexReceipts"].is_object(), usable);
+        assert!(
+            !service
+                .worker
+                .codex_receipts
+                .lock()
+                .await
+                .contains_key(&chat)
+        );
+        if usable {
+            assert_eq!(plan["chat"]["codexReceipts"]["ids"], json!(ids));
+        }
+    }
+}

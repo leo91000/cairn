@@ -216,6 +216,11 @@ impl Execution<'_> {
         } else if let Some(fields) = plan.as_object_mut() {
             fields.remove("waitInputAuthorization");
         }
+
+        self.s
+            .worker
+            .attach_codex_receipts(&self.s.store, &self.id, &mut plan)
+            .await?;
         atomic_write(&plan_path, &serde_json::to_vec(&plan)?).await?;
         if let Some(fields) = plan.as_object_mut() {
             fields.remove("waitInputAuthorization");
@@ -742,6 +747,11 @@ impl Execution<'_> {
         {
             chat["codexRequireSavedInput"] = true.into();
         }
+
+        if !self.retained {
+            s.worker.codex_receipts.lock().await.remove(&self.id);
+        }
+
         if self.provider == Provider::Antigravity {
             self.checkpoint
                 .read(|saved| saved.authorize_antigravity_input(&mut chat, resume.is_some()))

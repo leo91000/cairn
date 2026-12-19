@@ -58,6 +58,8 @@ export function chatFixture() {
     writeFileSync(file, JSON.stringify(thread))
   }
 
+  const itemsRevision = () => `${thread.fixtureGeneration}-${thread.turns.length}`
+
   const finish = () => {
     if (!active)
       return
@@ -234,7 +236,7 @@ export function chatFixture() {
       thread.fixtureConfig = params.config
       thread.fixtureInstructions = params.developerInstructions || ''
       counter = thread.turns.length
-      emit({ id: request.id, result: { ...threadModelResult(params), thread: { ...thread, turns: [] } } })
+      emit({ id: request.id, result: { ...threadModelResult(params), thread: { ...thread, turns: [] }, itemsRevision: itemsRevision() } })
     }
 
     if (method === 'thread/turns/list' || method === 'thread/items/list') {
@@ -247,7 +249,7 @@ export function chatFixture() {
         data = data.toReversed()
       const start = Number(params.cursor || 0)
       const end = start + (params.limit || 50)
-      emit({ id: request.id, result: { data: data.slice(start, end), nextCursor: end < data.length ? `${end}` : null } })
+      emit({ id: request.id, result: { data: data.slice(start, end), nextCursor: end < data.length ? `${end}` : null, itemsRevision: thread.fixtureHeaderRevision || itemsRevision() } })
     }
 
     if (method === 'turn/start' || method === 'turn/steer') {

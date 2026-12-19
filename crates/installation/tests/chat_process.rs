@@ -2422,3 +2422,106 @@ fn position(events: &[Value], kind: &str) -> usize {
         .position(|event| event["type"] == kind)
         .unwrap_or_else(|| panic!("missing {kind}"))
 }
+
+async fn receipt_turn(root: &TempDir, home: &Path, plan: Value) -> Vec<Value> {
+    let (tx, mut rx) = mpsc::channel(64);
+    chat_process::run(&config(root), home, plan, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn only_a_fresh_input_on_the_same_verified_history_skips_item_pages() {
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let mut first = plan(&root, "fixture:hang");
+    first["runId"] = "run".into();
+    deliver(&root, &json!([{ "id": "steer", "text": "finish now" }])).await;
+    let events = receipt_turn(&root, &home, first).await;
+    let snapshot = events
+        .iter()
+        .find(|event| event["type"] == "chat.codex.receipts")
+        .unwrap();
+    let mut next = plan(&root, "fixture:hang");
+    next["sessionId"] = "fixture-chat".into();
+    next["execution"]["messageId"] = "fresh".into();
+    next["runId"] = "run".into();
+    next["codexReceipts"] = json!({
+        "snapshot": snapshot["receipts"],
+        "ids": ["original-message", "steer"],
+    });
+    let file = home.join("fixture-conversation.json");
+    let pages = home.join("fixture-item-pages.jsonl");
+    let saved = conversation(&home);
+
+    // Every uncertainty goes back through the provider, even when recovery is false.
+    for case in [
+        "replay", "restart", "recovery", "revision", "header", "turns", "digest", "paused",
+    ] {
+        let mut attempt = next.clone();
+        attempt["execution"]["text"] = "finish now".into();
+        let mut history = saved.clone();
+        match case {
+            "replay" => attempt["execution"]["messageId"] = "steer".into(),
+            "restart" => attempt["codexReceipts"] = Value::Null,
+            "recovery" => attempt["execution"]["recovery"] = true.into(),
+            "revision" => attempt["codexReceipts"]["snapshot"]["revision"] = "old".into(),
+            "turns" => history["turns"][0]["id"] = "changed".into(),
+            "header" => history["fixtureHeaderRevision"] = "changed".into(),
+            "digest" => attempt["codexReceipts"]["ids"] = json!(["original-message"]),
+            "paused" => {
+                attempt["codexRequireSavedInput"] = true.into();
+                attempt["execution"]["messageId"] = "steer".into();
+                attempt["execution"]["recovery"] = true.into();
+                attempt["backend"] = "native".into();
+            }
+            _ => unreachable!(),
+        }
+        std::fs::write(&file, history.to_string()).unwrap();
+        let events = receipt_turn(&root, &home, attempt).await;
+        assert!(pages.exists(), "{case}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["type"] == "chat.codex.receipts"),
+            "{case}"
+        );
+        std::fs::remove_file(&pages).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
+        );
+        if matches!(case, "replay" | "paused") {
+            assert_eq!(conversation(&home)["turns"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    std::fs::write(&file, saved.to_string()).unwrap();
+    deliver(
+        &root,
+        &json!([
+            { "id": "steer", "text": "stale steering" },
+            { "id": "another", "text": "finish now" },
+        ]),
+    )
+    .await;
+    let events = receipt_turn(&root, &home, next).await;
+    assert!(!pages.exists());
+    let delivered: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "chat.delivered")
+        .map(|e| text(e, "messageId"))
+        .collect();
+    assert_eq!(delivered, ["fresh", "another"]);
+    assert!(
+        !conversation(&home)["turns"][1]
+            .to_string()
+            .contains("stale steering")
+    );
+}
