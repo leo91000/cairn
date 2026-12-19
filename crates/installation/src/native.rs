@@ -6,6 +6,7 @@ mod bases_warmer;
 mod bootstrap;
 mod capacity;
 mod cleanup;
+mod dedupe;
 pub(crate) mod directory;
 pub(crate) mod disk;
 pub(crate) mod disk_recovery;

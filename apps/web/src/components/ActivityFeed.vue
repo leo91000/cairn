@@ -47,6 +47,7 @@ import { iconButton } from '../ui'
 import ActivityContent from './ActivityContent.vue'
 import ActivityRows from './ActivityRows.vue'
 import AgentActions from './AgentActions.vue'
+import AgentAnswer from './AgentAnswer.vue'
 import ArtifactRail from './ArtifactRail.vue'
 import ArtifactViewer from './ArtifactViewer.vue'
 import ChatNotice from './ChatNotice.vue'
@@ -101,6 +102,7 @@ const props = defineProps<{
   canAsk?: boolean
   /** How many side questions were asked about each agent message. */
   sideQuestions?: Record<string, number>
+  canDraftResults?: boolean
   /** The composer can send an implementation request now. */
   canImplement?: boolean
   /** A message is on its way to an agent that will answer it: the agent is already thinking. */
@@ -111,6 +113,7 @@ const props = defineProps<{
   workingAction?: boolean
 }>()
 const emit = defineEmits<{
+  draftResults: [summary: string]
   load: []
   fork: [source: number]
   position: [value: ReadingPosition, key?: string]
@@ -459,6 +462,14 @@ function stick(ease = false) {
 
   cancelAnimationFrame(motion)
   measureScrollExtent(el)
+  // Streaming the next paragraph must not pull the field being edited away.
+  if (follow.value && el.scrollHeight - el.clientHeight > el.scrollTop + 1
+    && el.contains(document.activeElement) && document.activeElement?.closest('[data-interactive-reply]')) {
+    follow.value = false
+    void retainReadingPosition('pause')
+    return
+  }
+
   if (follow.value) {
     const growth = el.scrollHeight - el.clientHeight - el.scrollTop
     if (ease && streaming.value && growth > 2 && growth < 160 && !matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -795,6 +806,9 @@ function selectedPassage() {
   const start = reply(current.anchorNode)
   if (!start || start !== reply(current.focusNode) || !conversation.value?.contains(start))
     return null
+  // Derived results and personal edits cannot be quoted as original reply text.
+  if (Array.from(start.querySelectorAll('[data-interactive-reply]')).some(block => current.getRangeAt(0).intersectsNode(block)))
+    return null
   // Cut by code point, as the server counts, never inside an emoji.
   const quote = Array.from(current.toString().trim()).slice(0, 4000).join('')
   const rect = current.getRangeAt(0).getBoundingClientRect()
@@ -1107,16 +1121,28 @@ async function enterFullscreen() {
   stick()
 }
 
-async function exitFullscreen() {
+async function exitFullscreen(restoreFocus = true) {
   fullscreen.value = false
   await nextTick()
   viewer.value?.close()
   // WebKit releases the dialog's inert state on the next rendering frame.
   await new Promise(requestAnimationFrame)
+  if (!restoreFocus)
+    return
   if (fullscreenButton.value?.getClientRects().length)
     fullscreenButton.value.focus()
   else
     fullscreenReturnFocus?.focus()
+}
+
+async function draftResults(summary: string) {
+  // The composer is inert behind the fullscreen dialog. Close it before
+  // handing off, and never append to a different chat during that transition.
+  const destination = props.chatId
+  if (fullscreen.value)
+    await exitFullscreen(false)
+  if (props.canDraftResults && props.chatId === destination)
+    emit('draftResults', summary)
 }
 
 /** Brings a reply into view, as when following a side question back to it. */
@@ -1184,7 +1210,7 @@ defineExpose({
         ref="viewer"
         class="activity-fullscreen fixed [inset:0] w-full max-w-none h-dvh max-h-none border-0 bg-raised text-ink p-0 m-0"
         aria-label="Fullscreen activity"
-        @cancel.prevent="exitFullscreen"
+        @cancel.prevent="exitFullscreen()"
       >
         <div ref="fullscreenHost" class="activity-fullscreen-host h-full rounded-[0]" />
       </dialog>
@@ -1325,14 +1351,18 @@ defineExpose({
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                       </span>
                     </p>
-                    <ActivityContent
+                    <AgentAnswer
+                      :key="chatId"
                       :content="entry.text"
-                      reply
-                      :streaming="entry.streaming"
+                      :streaming="active && entry.streaming"
                       :resolve-artifact="resolveArtifact"
+                      :can-draft="canDraftResults"
+                      :fork-source="forkSources?.get(entry.id)"
+                      @draft="draftResults"
                     />
                     <MessageActions
                       v-if="chat && !entry.delivery"
+                      agent-reply
                       :text="entry.text"
                       :source="forkSources?.get(entry.id)"
                       @fork="emit('fork', $event)"

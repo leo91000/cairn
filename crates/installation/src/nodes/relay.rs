@@ -218,6 +218,8 @@ fn route(method: &str, path: &str) -> Result<()> {
                         | crate::runner::CODEX_CLOSE_WAIT_QUERY
                 ) => {}
             ("GET", ["runs", _, "turn", _]) if query == crate::runner::CODEX_RECEIPT_QUERY => {}
+            ("GET", ["runs", _, "turn", _, "start"])
+                if query == crate::runner::NATIVE_CURSOR_QUERY => {}
             _ => return Err(Error::bad("Unsupported execution query.")),
         }
     }
@@ -507,6 +509,18 @@ async fn call_controller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_wait_is_scoped_to_the_exact_start_read() {
+        let path = format!("/runs/{}/turn/{}", crate::config::id(), crate::config::id());
+        let query = crate::runner::NATIVE_CURSOR_QUERY;
+        let start = format!("{path}/start?{query}");
+        route("GET", &start).unwrap();
+        assert!(route("POST", &start).is_err());
+        assert!(route("GET", &format!("{start}&extra=1")).is_err());
+        assert!(route("GET", &format!("{path}?{query}")).is_err());
+        assert!(route("GET", &format!("/runs/invalid/turn/invalid/start?{query}")).is_err());
+    }
 
     #[test]
     fn archive_plan_capacity_refusal_keeps_its_proof_through_the_native_relay() {

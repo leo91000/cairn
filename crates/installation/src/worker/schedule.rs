@@ -334,7 +334,7 @@ impl Worker {
                 active.remove(&run_id);
             }
             worker.held.lock().await.remove(&run_id);
-            worker.job_redactions.lock().await.remove(&run_id);
+            worker.job_contexts.lock().await.remove(&run_id);
             worker.notify();
             worker.notify_retirement();
         });

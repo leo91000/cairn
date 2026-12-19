@@ -94,6 +94,36 @@ async fn preparation_pins_are_attempt_scoped_and_recovered_after_fencing() {
 }
 
 #[tokio::test]
+async fn elastic_grants_reuse_a_fitting_catalogue_base() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = [archive];
+    let stop = CancellationToken::new();
+    bases
+        .warm(&archives, 32768, 64 * 1024 * 1024 * 1024, &policy, &stop)
+        .await
+        .unwrap();
+    let mut ready = bases.lookup(&archives, 32768).await.unwrap().unwrap();
+    for size in [4096, 8192, 16384] {
+        assert_eq!(
+            bases.lookup(&archives, size).await.unwrap().unwrap().key,
+            ready.key
+        );
+    }
+    ready.metadata_bytes = 4097 * disk::MIB;
+    std::fs::write(
+        bases
+            .state
+            .join("native-bases")
+            .join(&ready.key)
+            .join("ready.json"),
+        serde_json::to_vec(&ready).unwrap(),
+    )
+    .unwrap();
+    assert!(bases.lookup(&archives, 4096).await.unwrap().is_none());
+    assert!(bases.lookup(&archives, 8192).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn prepared_directory_base_is_verified_and_private_copies_survive_cache_reclamation() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = vec![archive.clone()];

@@ -58,6 +58,14 @@ pub(crate) struct Cursor {
     /// The authors quota conditions examined, to whom the triggering counts once it acts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
+    /// Actions that were launches skipped by `unlessRuleWorking`. A triggering whose
+    /// actions were all skipped had no effect and is not kept, like a guarded schedule.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// What Cairn predicates read: the conversations bound to the creator's keys and the
@@ -105,6 +113,7 @@ impl Default for Cursor {
             steps: Map::new(),
             count: 0,
             authors: Vec::new(),
+            skipped: 0,
         }
     }
 }

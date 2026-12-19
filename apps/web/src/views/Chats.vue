@@ -9,6 +9,7 @@ import type { ResumeExecutionSelection } from '../../../../packages/contracts/ge
 import type { LiveWait } from '../chat-wait'
 import type { CachedHistory } from '../history-cache'
 import type { IconName } from '../icons'
+import type { ForkProposal } from '../reply-decision'
 import type { ResumeReasoningIntent } from '../speeds'
 import {
   computed,
@@ -147,6 +148,7 @@ import { connectionTone, installationKey, routeLabel } from '../installation-con
 import { modelCatalogs } from '../models'
 import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
+import { decisionChat, decisionComposer, decisionFork } from '../reply-decision'
 import { useRetryState } from '../run-retry'
 import {
   canStopRun,
@@ -312,7 +314,14 @@ const forkPoints = computed(() => timeline.value.flatMap(({ id, source, content 
   return []
 }).reverse())
 
-function openFork(source: number | null) {
+const forkProposal = shallowRef<ForkProposal>()
+watch(forking, (open) => {
+  if (!open)
+    forkProposal.value = undefined
+})
+
+function openFork(source: number | null, proposal?: ForkProposal) {
+  forkProposal.value = proposal
   forkError.value = ''
   forkPoint.value = source
   forkRequest.value = crypto.randomUUID()
@@ -325,6 +334,12 @@ watch(forkPoint, () => {
 
 async function createFork() {
   const chatId = detail.value?.id
+  const proposal = forkProposal.value
+  if (proposal && !proposal.current()) {
+    forkError.value = 'The reply changed. Close this dialog and review the current reply.'
+    return
+  }
+
   if (!chatId || forkBusy.value)
     return
   forkBusy.value = true
@@ -332,6 +347,8 @@ async function createFork() {
   try {
     const fork = await forkChat(api, { chatId, eventId: forkPoint.value, requestId: forkRequest.value })
     if (detail.value?.id === chatId) {
+      if (proposal)
+        saveForkDraft(fork, proposal.text)
       forking.value = false
       await router.push(chatPath(fork))
     }
@@ -763,6 +780,30 @@ function slugDraftKey() {
 function persistDraft(key: string, text: string | null, plan: string | null, options?: { sent?: boolean }) {
   saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
   rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+}
+
+function saveForkDraft(fork: Chat, text: string) {
+  const key = workspaceDraftKey(draftScope, fork.id, fork.agentId, fork.projectId ?? '')
+  const saved = readWorkspaceDraft(key)
+  if (!saved.text && saved.plan !== 'true')
+    persistDraft(key, text, 'false')
+}
+
+provide(decisionChat, () => detail.value)
+provide(decisionComposer, () => ({ provider: chosenProvider.value, resumes: resumesOnSend.value, steers: steers.value }))
+provide(decisionFork, openFork)
+
+function appendResults(summary: string) {
+  if (readOnly.value || editing.value || busy.value || inactive.value || noAgent.value)
+    return
+  const combined = [draft.value, summary].filter(Boolean).join('\n\n')
+  if (combined.length > 50000) {
+    error.value = 'Shorten your draft or copy part of the results. Messages are limited to 50,000 characters.'
+    return
+  }
+
+  draft.value = combined
+  textarea.value?.focus()
 }
 
 function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
@@ -1760,13 +1801,17 @@ function key(event: KeyboardEvent) {
     <form class="grid min-w-0 gap-4 p-6 phone:p-5" @submit.prevent="createFork">
       <p>Copy delivered messages and finished replies into a new conversation with the same agent and project. It starts with a fresh session, workspace and agent defaults. Files and pending work stay here.</p>
       <label class="min-w-0">Copy through
-        <select v-model="forkPoint" class="w-full min-w-0" :disabled="forkBusy">
+        <select v-model="forkPoint" class="w-full min-w-0" :disabled="forkBusy || !!forkProposal">
           <option :value="null">Latest message</option>
           <option v-for="point in forkPoints" :key="point.source" :value="point.source">
             {{ point.label }}
           </option>
         </select>
       </label>
+      <template v-if="forkProposal">
+        <p>Prepare this draft for {{ detail.agentName }} in the new conversation. Review it there before sending.</p>
+        <pre class="max-h-52 overflow-auto whitespace-pre-wrap text-sm">{{ forkProposal.text }}</pre>
+      </template>
       <p v-if="forkError" role="alert" class="text-sm text-danger">
         {{ forkError }}
       </p>
@@ -2184,7 +2229,9 @@ function key(event: KeyboardEvent) {
             :side-questions="sideQuestionCounts"
             compact-toolbar
             chat
+            :can-draft-results="!readOnly && !editing && !busy && !inactive && !noAgent"
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            @draft-results="appendResults"
             @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"

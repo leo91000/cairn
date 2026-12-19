@@ -696,6 +696,103 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
 }
 
 #[tokio::test]
+async fn failed_job_with_legacy_disk_hint_needs_confirmed_capacity_pressure() {
+    use crate::background_jobs::Outcome;
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&attempt, &crate::config::id(), 32 << 30);
+    for disk_error in [None, Some(true), Some(false)] {
+        let job = crate::config::id();
+        let outcome = Outcome::Finished {
+            receipt: super::super::disk_recovery::failed_receipt(),
+            disk_error,
+            disk_recovery: None,
+        };
+        assert!(
+            controller
+                .check_failed_job_capacity(&attempt, &job, &outcome)
+                .await
+                .is_none()
+        );
+        let mut capacity = controller.capacity.lock().await;
+        assert!(capacity.job_probe(&attempt, &job).unwrap().1.initialized());
+        assert!(!capacity.disk_recovery_pending(&attempt));
+        assert!(capacity.disk_failure_job(&attempt, &job).is_none());
+    }
+}
+
+#[tokio::test]
+async fn concurrent_job_observers_share_a_retry_and_keep_the_first_capacity_decision() {
+    use super::super::disk_recovery::{Pressure, failed_receipt};
+    use crate::background_jobs::{DiskRecovery, Outcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_root, controller) = fixture().await;
+    controller
+        .capacity
+        .lock()
+        .await
+        .register("attempt", "run", 32 << 30);
+    let mut receipt = failed_receipt();
+    receipt.log_tail.clear();
+    let outcome = Outcome::Finished {
+        receipt,
+        disk_error: Some(false),
+        disk_recovery: None,
+    };
+    for (job, pressure, full) in [
+        (
+            "room",
+            Pressure::Available {
+                quota_reached: false,
+            },
+            false,
+        ),
+        (
+            "full",
+            Pressure::Available {
+                quota_reached: true,
+            },
+            true,
+        ),
+        ("pool", Pressure::PoolFull, true),
+    ] {
+        let probes = AtomicUsize::new(0);
+        let measure = |_| async {
+            match probes.fetch_add(1, Ordering::SeqCst) {
+                0 => None,
+                1 => Some(super::super::disk_recovery::Observation {
+                    pressure,
+                    quota_bytes: Some(32 << 30),
+                    sampled_at: std::time::Instant::now(),
+                }),
+                _ => panic!("a settled job was probed again"),
+            }
+        };
+        let check = || controller.check_job_with("attempt", job, &outcome, measure);
+        let (first, second) = tokio::join!(check(), check());
+        for result in [first, second, check().await] {
+            if full {
+                assert!(matches!(
+                    result,
+                    Some(Outcome::Finished {
+                        disk_recovery: Some(DiskRecovery::Pending),
+                        ..
+                    })
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
 async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() {
     use crate::background_jobs::{
         DiskRecovery, Outcome,
@@ -719,8 +816,10 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
         .register(&attempt, &run, 32 << 30);
     let receipt = super::super::disk_recovery::failed_receipt();
     controller
-        .observe_disk_failure(&attempt, Some((&job, &receipt)))
-        .await;
+        .capacity
+        .lock()
+        .await
+        .record_disk_failure(&attempt, Some((&job, &receipt)), None);
 
     let status = async |path: &str| {
         let response = tokio::time::timeout(
@@ -802,7 +901,11 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
         .lock()
         .await
         .register(&attempt, &crate::config::id(), 32 << 30);
-    controller.observe_disk_failure(&attempt, None).await;
+    controller
+        .capacity
+        .lock()
+        .await
+        .record_disk_failure(&attempt, None, None);
 
     let activity = async || {
         let response = handler(

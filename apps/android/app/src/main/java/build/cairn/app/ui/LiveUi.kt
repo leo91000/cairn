@@ -345,6 +345,7 @@ internal fun TimelineRow(
     /** Queues the implementation of this proposed plan, when it is the latest one. */
     implement: (() -> Unit)? = null,
     canImplement: Boolean = false,
+    appendResults: ((String) -> Unit)? = null,
 ) {
     if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files)
     else if (entry.agents.isNotEmpty()) SubagentTeam(entry.agents, active, identity = entry.key)
@@ -364,7 +365,9 @@ internal fun TimelineRow(
                 itemId = (card.content as? TimelineContent.B)?.itemId.orEmpty(),
                 firstEvent = card.position,
                 lastEvent = card.source,
+                replyKey = card.chatId to card.id,
                 streaming = (card.content as? TimelineContent.B)?.state == "running",
+                appendResults = appendResults,
             )
         }
     else if (entry.proposal) ProposedPlanCard(entry.events.single(), implement, canImplement)
@@ -409,7 +412,9 @@ fun MessageRow(
     firstEvent: Long = 0,
     lastEvent: Long = firstEvent,
     receivedBy: String? = null,
+    replyKey: Pair<String, String>? = null,
     streaming: Boolean = false,
+    appendResults: ((String) -> Unit)? = null,
 ) {
     run {
         val time =
@@ -536,7 +541,19 @@ fun MessageRow(
                                                 { quote -> actions.ask(itemId, quote, firstEvent) }
                                             }
                                 ) {
-                                    Markdown(content, streaming, reply = true)
+                                    if (
+                                        replyKey != null &&
+                                            content.length <= 500000 &&
+                                            content.contains("```cairn-ui")
+                                    )
+                                        AgentReply(
+                                            content,
+                                            streaming,
+                                            replyKey,
+                                            vm.replyDrafts,
+                                            appendResults,
+                                        )
+                                    else Markdown(content, streaming, reply = true)
                                 }
                             if (user)
                                 Text(

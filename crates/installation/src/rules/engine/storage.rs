@@ -121,7 +121,7 @@ impl Db<'_> {
         error: Option<&str>,
     ) -> Result<()> {
         let terminal = matches!(status, "completed" | "failed" | "stopped");
-        if terminal && t.actions == 0 {
+        if terminal && t.actions == t.cursor.skipped {
             let removed = self
                 .0
                 .execute("DELETE FROM hook_rule_triggerings WHERE id=?", [&t.id])?;

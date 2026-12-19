@@ -1167,3 +1167,40 @@ pub struct SetChatShareInput {
 fn default_share_hours() -> u32 {
     24
 }
+
+/// JSON object whose keys and value types depend on the interactive reply schema.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(transparent)]
+#[schemars(with = "BTreeMap<String, serde_json::Value>", extend("x-cairn-json-object" = true))]
+#[ts(type = "Record<string, unknown>")]
+pub struct InteractiveReplyData(pub BTreeMap<String, serde_json::Value>);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewInteractiveReplyInput {
+    /// JSON document without Markdown fences. Omit for the authoring guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<String>,
+    /// Optional simulated edits by component ID. Never included in the Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub values: Option<InteractiveReplyData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewInteractiveReplyOutput {
+    /// Supported document version, components, functions, actions and limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guide: Option<String>,
+    /// Computed view and draft, field errors or a document diagnostic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preview: Option<InteractiveReplyData>,
+    /// Ready-to-embed block using the authored defaults. Absent for document errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub markdown: Option<String>,
+}

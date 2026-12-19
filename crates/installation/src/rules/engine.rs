@@ -242,9 +242,11 @@ fn stop_triggerings(db: &Db<'_>, rule: &str, version: Option<u32>, reason: &str)
         params![rule, version],
     )?;
 
+    // Launches skipped by unlessRuleWorking had no effect either (see save_hook_triggering).
     let quiet = db.0.execute(
         "DELETE FROM hook_rule_triggerings WHERE rule_id=?1 AND (?2 IS NULL OR version=?2) \
-         AND status IN ('running','waiting','retrying') AND actions=0",
+         AND status IN ('running','waiting','retrying') \
+         AND actions=coalesce(json_extract(cursor,'$.skipped'),0)",
         params![rule, version],
     )?;
     if quiet > 0 {

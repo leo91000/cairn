@@ -1037,6 +1037,13 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
     let meters = conversations::meters(&action);
     let guard_working = matches!(action, RuleAction::StartAgent { .. })
         && guarded_clock_launch(&version.definition);
+    let skip_working = matches!(
+        action,
+        RuleAction::StartAgent {
+            unless_rule_working: true,
+            ..
+        }
+    );
     let effect = action.clone();
     let (step, result) = s
         .store
@@ -1049,6 +1056,26 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             if guard_working && conversations::rule_has_working_conversation(db, &row.id)? {
                 db.save_hook_triggering(&triggering, "completed", None, None)?;
                 return Ok((Step::Done, None));
+            }
+
+            // An explicit request continues the rule with a result instead. Like the
+            // quick schedule's guard, a skipped launch uses neither hourly cap.
+            if skip_working && conversations::rule_has_working_conversation(db, &row.id)? {
+                let mut acting = triggering.clone();
+                acting.cursor = cursor;
+                acting.actions += 1;
+                acting.cursor.skipped += 1;
+                let result = json!({ "started": false, "skipped": true });
+                let skipped = StepRecord {
+                    status: "completed",
+                    input: Some(&input),
+                    result: Some(&result),
+                    error: None,
+                };
+                db.record_step(&acting.id, position, &node, 1, skipped)?;
+                acting.cursor.steps.insert(node.id().to_owned(), result);
+                db.save_hook_triggering(&acting, "running", None, None)?;
+                return Ok((Step::Continue, None));
             }
             let mut acting = triggering.clone();
             acting.cursor = cursor;
@@ -1385,6 +1412,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_guarded_clock_launch_skips_work_queued_after_planning() {
+        launch_after_work_queued_after_planning(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_unless_rule_working_launch_skips_work_queued_after_planning() {
+        launch_after_work_queued_after_planning(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_rule_stopped_after_a_skipped_launch_keeps_no_triggering() {
+        launch_after_work_queued_after_planning(true, true).await;
+    }
+
+    /// The quick schedule's guard finishes the triggering. `unlessRuleWorking`
+    /// continues it with a skipped result. Neither uses an hourly cap.
+    async fn launch_after_work_queued_after_planning(unless_rule_working: bool, stop: bool) {
         use crate::run_fixture::DbRunFixture;
 
         let root = tempfile::tempdir().unwrap();
@@ -1393,36 +1436,43 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let (acting, earlier_run) = service.store.transaction(|db| {
+        let (acting, earlier_run) = service.store.transaction(move |db| {
             let rule = id();
             db.0.execute(
                 "INSERT INTO hook_rules(id,creator_account_id,creator_owner,revision,version,created_at,updated_at)
                  VALUES(?1,'owner',1,'revision',1,1,1)",
                 [&rule],
             )?;
+            let start = json!({
+                "type": "action", "id": "start",
+                "action": {
+                    "type": "startAgent", "agentId": crate::config::MAIN_AGENT_ID,
+                    "prompt": { "type": "literal", "value": "Check in." },
+                    "unlessRuleWorking": unless_rule_working,
+                },
+            });
+            let steps = if unless_rule_working {
+                json!([start])
+            } else {
+                json!([{
+                    "type": "if", "id": "guard",
+                    "condition": { "type": "not", "condition": { "type": "ruleConversationWorking" } },
+                    "then": [start],
+                    "otherwise": [],
+                }])
+            };
             let definition: cairn_contracts::HookRuleDefinition = serde_json::from_value(json!({
                 "name": "Guarded schedule",
                 "description": "",
                 "executionAgentId": crate::config::MAIN_AGENT_ID,
                 "trigger": { "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" },
                 "limits": cairn_contracts::HookRuleLimits::default(),
-                "steps": [{
-                    "type": "if", "id": "guard",
-                    "condition": { "type": "not", "condition": { "type": "ruleConversationWorking" } },
-                    "then": [{
-                        "type": "action", "id": "start",
-                        "action": {
-                            "type": "startAgent", "agentId": crate::config::MAIN_AGENT_ID,
-                            "prompt": { "type": "literal", "value": "Check in." },
-                        },
-                    }],
-                    "otherwise": [],
-                }],
+                "steps": steps,
             }))?;
-            let RuleNode::If { then, .. } = &definition.steps[0] else {
-                unreachable!()
+            let node = match &definition.steps[0] {
+                RuleNode::If { then, .. } => then[0].clone(),
+                node => node.clone(),
             };
-            let node = then[0].clone();
             let version = VersionRow {
                 rule_id: rule.clone(),
                 version: 1,
@@ -1484,8 +1534,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(act(&service, acting).await.unwrap(), Step::Done));
-        service
+        let step = act(&service, acting).await.unwrap();
+        assert_eq!(matches!(step, Step::Continue), unless_rule_working);
+        let (rule, triggering) = service
             .store
             .read(move |db| {
                 let origins: i64 = db.0.query_row(
@@ -1494,17 +1545,68 @@ mod tests {
                     |row| row.get(0),
                 )?;
                 assert_eq!(origins, 1);
-                assert!(db.hook_triggering(&triggering)?.is_none());
                 let counted: i64 = db.0.query_row(
                     "SELECT count(*) FROM hook_rule_conversation_counts WHERE rule_id=?",
                     [&rule],
                     |row| row.get(0),
                 )?;
                 assert_eq!(counted, 0);
-                Ok(())
+                let receipts: i64 = db.0.query_row(
+                    "SELECT count(*) FROM hook_rule_receipts WHERE rule_id=? AND counted_at IS NOT NULL",
+                    [&rule],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(receipts, 0);
+
+                let current = db.hook_triggering(&triggering)?;
+                if !unless_rule_working {
+                    assert!(current.is_none());
+                    return Ok((rule, None));
+                }
+                let current = current.unwrap();
+                assert_eq!(current.status, "running");
+                assert_eq!((current.actions, current.cursor.skipped), (1, 1));
+                assert!(current.counted_at.is_none());
+                let result: String = db.0.query_row(
+                    "SELECT result FROM hook_rule_steps WHERE triggering_id=? AND status='completed'",
+                    [&triggering],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(result, r#"{"skipped":true,"started":false}"#);
+                Ok((rule, Some(current)))
             })
             .await
             .unwrap();
+
+        // A triggering whose only action was a skipped launch had no effect,
+        // whether it finishes or its rule stops it.
+        if let Some(current) = triggering {
+            let id = current.id.clone();
+            if stop {
+                let rule = rule.clone();
+                service
+                    .store
+                    .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
+                    .await
+                    .unwrap();
+            } else {
+                finish(&service, current, "completed", None).await.unwrap();
+            }
+            service
+                .store
+                .read(move |db| {
+                    assert!(db.hook_triggering(&id)?.is_none());
+                    let quiet: i64 = db.0.query_row(
+                        "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=?",
+                        [&rule],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(quiet, 1);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
         service.shutdown.cancel();
     }
 

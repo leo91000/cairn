@@ -81,9 +81,121 @@ commentaires et chaînes du langage indiqué (`#` en Python ou shell, `--` en SQ
 Le fondu d’arrivée part de la couleur propre du texte (lien, citation, code).
 Les diagrammes et les aperçus de données structurées conservent leurs
 commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
+Le texte placé autour des blocs `cairn-ui` utilise ce même lecteur ; seule sa
+dernière partie est traitée comme en cours d’écriture.
 Les agents autorisés retrouvent le Markdown de la réponse avec
 `read_chat_timeline` et, en cas de troncature, `read_chat_content` dans
 le MCP public et dans `cairn_installation`. Les droits restent inchangés.
+
+## Attente compacte
+
+Sur le web et Android, les attentes groupées indiquent le nombre de résultats reçus,
+la dernière tâche attendue ou une erreur, et l’heure limite. Toucher le résumé
+ouvre la liste, le motif et les détails des commandes. Le bouton de pause reste
+indépendant. Un nom de travail indisponible est remplacé par un identifiant court.
+
+Les liens GitHub ouvrent la PR ou l’exécution Actions suivie dans un nouvel onglet
+sur le web et dans l’application choisie par Android. Pour un workflow, une PR
+associée apparaît si GitHub en indique une seule dans le dépôt. Les deux outils
+MCP lisent les mêmes libellés, identifiants et dépôts autorisés dans
+`get_chat` (`chat.execution.wakeup`), sans nouvelle autorisation.
+
+## Lecteur des fichiers de conversation
+
+Une image, une vidéo, un enregistrement audio, un PDF, une page HTML, un
+tableau, un document Markdown, du code ou un fichier à télécharger s’ouvre
+au centre de l’écran. La grille permet de retrouver un fichier et le bandeau
+inférieur de changer de fichier sans retourner dans la conversation. La grille
+Android du lecteur suit la sélection et l’ordre du panneau de départ. Le web
+regroupe les dernières versions et garde le sélecteur de versions dans le lecteur.
+
+Sur une image, pincer ou toucher deux fois agrandit la zone visée. Un doigt
+déplace ensuite l’image. À l’échelle initiale, le balayage horizontal change de
+fichier et le balayage vers le bas ferme le lecteur. Un toucher masque ou
+rétablit les commandes. Le web propose aussi la molette, les flèches du clavier,
++ et −, et la touche 0 pour ajuster. Android utilise les mêmes gestes de zoom
+pour la page PDF. Le web garde les commandes de zoom de PDF.js.
+
+Les aperçus HTML restent sans script ni accès au réseau. Sur Android, si le
+processus de rendu est arrêté, le lecteur propose de réessayer et laisse
+la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
+sur Android ou de 512 Ko sur le web se téléchargent pour une lecture complète.
+La vue source HTML permet de copier le texte original. Sur Android, au-delà
+de 320 000 unités UTF-16, le lecteur propose d’enregistrer le fichier pour
+éviter de dépasser les limites du presse-papiers.
+
+Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
+déjà les versions et les octets via `list_chat_artifacts` et
+`read_chat_artifact`. Le partage et la suppression conservent leurs droits.
+
+## Réponses interactives
+
+Dans une réponse d’agent, les blocs `cairn-ui` utilisent le même évaluateur
+borné sur Android, le web et les outils MCP. Android dessine les contrôles
+en Compose et les graphiques sur un Canvas accompagné d’un tableau lisible.
+Seul le programme empaqueté avec l’application tourne dans QuickJS. Les
+messages, les données et les choix lui parviennent comme des valeurs JSON.
+Les fichiers, les citations et les liens gardent les lecteurs Markdown
+existants. La rédaction d’un suivi ne déclenche aucun envoi.
+
+Un bloc ouvert pendant la diffusion attend sa fermeture. Une nouvelle
+révision de la carte conserve les modifications locales compatibles grâce
+aux identifiants de carte, de bloc et de champ. Si le nouveau document les
+refuse, l’application signale leur réinitialisation. Un nouveau message
+commence avec ses propres valeurs. Sur Android le modèle de vue garde en
+mémoire les 32 derniers brouillons interactifs, y compris après rotation
+ou recyclage de la ligne. Un changement d’installation ou de compte efface
+ce cache. Le Web conserve les choix tant que le bloc reste monté.
+Le mode texte seul s’applique à toutes les réponses sur l’appareil.
+L’interaction ou la prise de focus d’un contrôle suspend le suivi automatique
+des nouvelles lignes. « Copier le message » copie le texte d’origine avec les
+résumés des blocs, sans inclure les choix ou les valeurs saisis localement.
+« Voir la source » conserve le document d’origine.
+
+Le tableau mobile fait défiler ses colonnes et ouvre les détails de la ligne
+dans la largeur du téléphone. Une pression sur un en-tête change le tri.
+« Ajouter au brouillon » ajoute un résumé modifiable au texte déjà saisi.
+Le bouton disparaît en lecture seule ou pendant la modification d’un
+message en attente. Un format inconnu conserve le résumé et la source.
+
+`InteractiveReplyDeviceTest` rejoue les exemples communs et vérifie le
+rendu à 320 dp, les modifications pendant la diffusion et la sélection
+de lignes. `ReplyDraftsTest` vérifie la séparation des brouillons.
+
+### Décisions et exploration de données
+
+Les deux applications conservent les valeurs locales quand une réponse est
+agrandie, ouverte dans un dialogue ou réduite. On peut annuler, rétablir,
+comparer trois scénarios et reprendre une copie. Les champs répétables, les
+étapes conditionnelles, le classement et les galeries utilisent le même document
+que le MCP. Android utilise des champs avec indications et suggestions, le web
+ajoute les sélecteurs du navigateur pour les dates, les heures et les couleurs.
+Les fuseaux sont des décalages UTC fixes. La révision désigne le contenu
+présenté et ne donne aucun droit.
+
+Les tableaux, graphiques et diagrammes proposent une sélection par ligne,
+une plage et des contrôles accessibles. Le web dessine en SVG et Android
+sur Canvas. Le détail reste lisible dans le tableau. La validation d’une
+grille reste locale. La revue de correctifs, les journaux, les régions d’image,
+les pages et les extraits temporels préparent une question. Une région
+annote le fichier original et ne masque pas les autres pixels. Seul un geste
+explicite ajoute une pièce jointe au brouillon.
+
+Les choix de ressources et les données CSV ou JSON proviennent d’un
+instantané construit par l’installation après contrôle des droits. Le texte de
+l’agent est séparé du statut de la conversation et des reçus. Un questionnaire
+actif s’ouvre dans le formulaire Cairn avec son commentaire proposé. Il faut
+toujours vérifier et envoyer la réponse. Les actions de brouillon, de fork et
+d’envoi conservent leurs contrôles habituels. Les outils utilisent
+`preview_interactive_reply`, les lectures autorisées et les commandes de
+question et de conversation existantes.
+
+Les exports CSV et JSON et la copie Markdown restent locaux. Android écrit
+le PDF dans le document choisi, le web utilise la boîte de dialogue
+d’impression. Le banc d’essai du dépôt est un outil de développement web.
+Le corpus, les tests Compose sur appareil et les parcours Playwright couvrent
+les mêmes calculs et les principaux gestes.
+
 
 ## Fork de conversation
 
@@ -641,7 +753,8 @@ Both editors default to an event handler with separate name, execution agent,
 trigger JSON and advanced settings (limits, description and allowed targets).
 Android accepts the execution agent ID from the reference, web offers a selector.
 Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls,
-including `ruleConversationWorking()` and `valueEquals(name, expected)`. Both
+including `ruleConversationWorking()`, `valueEquals(name, expected)` and the
+`unlessRuleWorking` option of `startAgent`. Both
 editors retain the legacy builder option and show source and saved settings or steps
 for each saved version. Both highlight JavaScript in the editor and saved versions
 and color the compiled JSON. Web uses Highlight.js and a native textarea. Android
@@ -1074,6 +1187,9 @@ generated `access.backend` and `nodePriorities` through agent create/replace.
 
 Native disk capacity: web and Android show the same `list_nodes` disk-accounting
 breakdown of local usage, unused disk allocations and host free space.
+Both show cumulative bytes newly deduplicated since controller startup on supported
+pools and an estimate of free slots covered by 8 GiB allowances before staging.
+Public and installation MCP expose both optional values through list_nodes.
 Android uses French Material text; web uses an English capacity section.
 Both explain overlapping figures. VM nodes omit the breakdown.
 In queued conversations both clients display the manager's `accountWaitReason`
@@ -1152,9 +1268,9 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Plugin setup assistant | Instance creation and editing follow the setup the installation resolves (`setup` on each catalog package and version). Each step shows « Étape N sur M », its title and description, the choice to reuse a shared step (« Réutiliser la configuration de … » with the short client ID in monospace, preselected for a new instance; « En configurer une nouvelle ») sending `sharedFrom` to the form, sign-in and save without the secret reaching the app, the checklist (ticks, link buttons that tick their task, the callback URL with a copy button), the warning, the step's fields with presets as radio cards (« Permissions personnalisées, réglées ci-dessous. » and an « Affiner » section open while no preset matches) and « Risque faible / moyen / élevé » pills on switches, the credential (token, or sign-in labelled with the step title, « Se reconnecter » when editing, « Se connecter avec un autre compte » once signed in; « Connecté. » or, on the last step, « Connecté. Enregistrez pour garder ce … »), the package's form view where the web shows it, the delegation (every agent can be chosen: « Accès large » / “Broad access” on agents that can manage the installation or open several projects, and for « Tout le monde » also write, use MCP connections or plugins, with a warning naming what the chosen agent lets these people do, including grants to the edited instance and draft grants on the agents step; an agent with one project answers in it, a broader one outside projects) and, for a new instance, the agents to grant (`agentIds` only when ticked; an agent holding another instance of a package with `files`/`git` run credentials is disabled with « Utilise … »; editing stays read-only with « Gérer sur les fiches agents › »). Name and « Active » come on the last step (every step when editing); `nameFrom` names a new instance after the verified value unless the owner typed a name. The footer says what the step still needs, with « Annuler »/« Retour », « Suivant » (editing) and « Continuer »/« Enregistrer »; steps after the first incomplete one can't be opened for a new instance. A package with no step gets one « Détails » step. The plugin page without instances shows the summary, effort pill, numbered steps (« Une fois » for shared ones) and « Commencer la configuration »; the catalogue shows the effort pill (« Se connecter », « Coller un jeton », « Votre propre app » in the warning tone) until the first instance exists. Platform differences: steps are a horizontal rail under the top bar and the actions a bottom bar; system Back goes to the previous step before closing; host-written step titles are shown in French (« Réglages », « Se connecter avec … », « Qui peut lui parler », « Détails ») while titles, checklists and presets written by a package stay in its language; the save button reads « Enregistrer » without the instance noun. | `PluginSetupTest` on the shared `tests/fixtures/plugin-setup.json` corpus (resolved steps, presets, sources); `PluginDelegationTest` and web `plugin-delegation` unit tests on the warning; shared `PluginsCases` (Gmail reuse/presets/sign-in/naming/grants, 1Password checklist and grants, GitHub-style one account per agent, Discord, OAuth and device sign-in through the steps) on JVM and device; web `plugin-setup` unit tests and browser plugin journeys; backend `gmail_plugin` shared-setup test |
 | Plugin projects | Project creation offers the server folder or each plugin project source (`projectSources` of active packages with an enabled instance), then an instance when there are several, then a picker (`GET /plugins/{id}/projects`) with badges, default branch, update date, client-side search loading further pages, imported rows disabled, and `POST /projects/import`. Platform difference: Android picks the source and instance from native dropdowns. | `PluginProjectPickerTest`, `ResourceSaveCases`; web picker unit tests and project import journey; backend `github_plugin` import test |
 | Plugin skill sources | Skill import offers Archive or a plugin skill source: source (and instance when there are several), the source's fields drawn with the plugin settings renderer, optional folder, candidate folders. Sources show label, folder, short version and a link when the plugin gives one; status lists the latest version, message and date; update sends `{ version, base }`. Platform difference: Android chooses the source from a dropdown, the web from segments. | `SkillBundlesTest`, `SkillWorkbenchCases`; web skill unit tests and skill journey; backend skills tests |
-| Plugin waits | Waits on plugin conditions (GitHub workflow and PR checks) use the plugin's `wakeup.display` while waiting and `observation.display` for results, with generic fallbacks (timed out, unavailable, run finished, conclusion, neutral); no client code is specific to GitHub. French wording on Android. | `ChatWaitTest`, `BackgroundWaitCases`; web wait unit tests; backend `wait_for` tests |
+| Plugin waits | Both clients use the plugin’s waiting and result displays, with generic fallbacks. For GitHub, a validated repository and target also enable direct PR and Actions links. Android uses French interface text and the system link handler. | `ChatWaitTest`, `BackgroundWaitCases`, web wait tests and backend `wait_for` tests |
 | Notices | Errors, waits and account requests beside the work share one notice: a quiet card whose tinted icon carries the tone (info, warning, danger), with the text in the regular text color rather than filled in red or yellow. Web's `UiNotice` backs `UiAlert` (danger, `role=alert`), activity notices and the conversation and run wait notices; Android's `Notice` backs `ErrorNotice`, the conversation wait notice and the run's failure and wait notices, clamping long text until tapped. | Web unit and browser journeys asserting the alerts' text and roles; Android suites asserting « Masquer l’erreur » and the wait reasons |
-| Grouped waits | `wait_for` groups any number of distinct external conditions with `all` or `any`. The wait card shows the mode (web “All” / “Any”, Android « Tous » / « Un seul »), a segmented meter with the results received (aggregated by outcome beyond ten conditions), and ten conditions per page with previous/next navigation (English on web, French on Android). Every condition keeps its row: its result, its next plugin check or a retry, and a link that opens a waited run or delegated conversation. Delegated tasks show their short conversation ID and their success, failure, cancellation or deletion. Results appear as Cairn records them; an `any` result marks the first one, unneeded conditions dim, and a deadline lists those without a result. Once the conversation resumed, the list folds behind its meter. Titles and outcomes count results (“All 3 results in · 1 failed” / « Les 3 résultats sont arrivés · 1 en échec »). | Web `chat-wait.test.ts`, `chat-wait-card.test.ts`; `ChatWaitTest`, Robolectric `WaitGroupViewsTest`; backend `wait_for::groups` |
+| Grouped waits | Active waits show a compact result count, pending work or a problem, and the deadline. Expand to see the `all` or `any` rule, the reason and ten conditions per page. Each row shows its status and any job details, delegated conversation or GitHub links. The first result for `any` is marked and unneeded rows dim. Paused and historical groups retain the mode chip and segmented meter. The list folds after resumption. | Web `chat-wait.test.ts`, `chat-wait-card.test.ts`, `ChatWaitTest`, `WaitGroupViewsTest`, `BackgroundWaitCases` and backend `wait_for::groups` |
 | Time waits | The single `wait_for` tool supports durations and dates; both apps show timer countdowns and distinguish a completed time (`Scheduled time reached` / `Échéance atteinte`) from an external condition timeout. Historical `sleep` events remain readable. | `ChatWaitTest`, `BackgroundWaitCases`; web wait unit tests and scheduled-wait browser journeys |
 | Artifacts | Authenticated previews, versions, groups, images/PDF/Markdown, save/share and deep links from replies | Chat journey; artifact and link gesture regressions |
 | Reading | Wrapped long text/URLs, selectable native Markdown, history pagination, stable reading anchors during drag/streaming, jump to latest. Android measures and restores the initial position before exposing its lazy history, then positions followed snapshots during the same layout to avoid replaying older positions. Web keeps its existing scroll anchoring. | Markdown/history suite; `HistoryFollowCases` on JVM/device; `ScrollResumeTest` checks initial and cached openings frame by frame |

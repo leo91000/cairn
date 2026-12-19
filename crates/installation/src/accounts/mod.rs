@@ -152,6 +152,16 @@ pub trait Driver: Send + Sync {
 }
 
 impl Provider {
+    /// Claude Code runs its default alias when the CLI receives no --model.
+    /// Empty model names in account summaries still mean global windows only.
+    fn run_model(self, model: &str) -> &str {
+        if self == Provider::Claude && model.is_empty() {
+            "default"
+        } else {
+            model
+        }
+    }
+
     pub fn driver(self) -> &'static dyn Driver {
         match self {
             Provider::Codex => &codex::Codex,
@@ -236,7 +246,8 @@ pub(crate) fn replenish(account: &mut Account, driver: &dyn Driver) {
         .and_then(|u| u.checked_at)
         .is_some_and(|checked| checked > at);
     let current = account.usage();
-    let model = &*driver.usage_model(&current, &exhausted.model);
+    let run_model = account.provider.run_model(&exhausted.model);
+    let model = &*driver.usage_model(&current, run_model);
     let retry_unknown_capacity = !driver.requires_usage()
         && (!read_since || current.uses_balance())
         && now() - at >= driver.fresh_for();
@@ -523,6 +534,7 @@ impl Accounts {
             timing.finish();
             return Ok(None);
         }
+        let model = provider.run_model(model);
         timing.next("availability");
         driver.warm(s, model).await?;
         let available = {

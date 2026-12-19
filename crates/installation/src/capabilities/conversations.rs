@@ -42,7 +42,7 @@ crate::capabilities::operations! {
     "list_chats", "read", ListChatsInput => ListChatsOutput,
         "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
     "get_chat", "read", GetChatInput => GetChatOutput,
-        "Read conversation metadata and a bounded page of user/queued messages in chronological order, plus the retained history token when execution history exists. Use read_chat_timeline or read_chat_history for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
+        "Read conversation metadata and a bounded page of user/queued messages in chronological order, plus the retained history token when execution history exists. Read current wait labels in chat.execution.wakeup.display or members[].display. For GitHub waits, display.details includes owner/repo for the condition input prNumber (/pull/N) or runId (/actions/runs/N) on github.com. Use read_chat_timeline or read_chat_history for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
     "fork_chat", "manage", ForkChatInput => Chat,
         "Create an independent conversation with the same agent and project. Copy delivered user text and finished replies through eventId (a timeline card's source, inclusive), defaulting to the latest. Supply a stable UUID requestId for retries. Fresh session, workspace and agent defaults. No files, access grants, queues or scheduled work. Send separately to continue.";
     "create_chat", "manage", CreateChatInput => Chat,
@@ -73,6 +73,8 @@ crate::capabilities::operations! {
         "Read a bounded older window of raw conversation events backwards from before, bound to the retained history token returned by get_chat or read_chat_timeline. Continue with before: oldest while hasOlder is true. Use read_chat_content with eventId for truncated events.";
     "read_chat_activity", "read", ReadChatActivityInput => ChatActivityPage,
         "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_chat_content.";
+    "preview_interactive_reply", "read", PreviewInteractiveReplyInput => PreviewInteractiveReplyOutput,
+        "Call with {} for the cairn-ui format and limits. Supply a JSON document as source (optional bind references resolve to authorized snapshots) plus optional sample values by component ID to validate, calculate and get Markdown to include in a reply. This preview cannot send messages or perform actions. Never include secrets.";
     "read_chat_timeline", "read", ReadChatTimelineInput => ChatTimelineOutput,
         "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use userMessage cards as question bookmarks and compare updated agentMessage text for new lines. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
     "read_chat_content", "read", ReadChatContentInput => ChatContentOutput,
@@ -115,6 +117,7 @@ impl ChatOperation {
         let mcp_send =
             self.name == "send_chat_message" && !matches!(context, ResumeContext::Human(_));
         let reader = super::personal::listing_reader(&context);
+        let preview_context = context.clone();
         let (bearer, origin) = match context {
             ResumeContext::Human(account) => (None, crate::native::policy::Origin::Human(account)),
             ResumeContext::Public(scopes, _) => {
@@ -136,6 +139,11 @@ impl ChatOperation {
                 )
             }
         };
+        if self.name == "preview_interactive_reply" {
+            let access =
+                crate::interactive_reply::Access::Management(s, preview_context, member_account);
+            return crate::interactive_reply::authorized(input, access).await;
+        }
         if self.name == "upload_chat_attachment" {
             use base64::Engine;
             let input: UploadChatAttachmentInput = decode(input)?;

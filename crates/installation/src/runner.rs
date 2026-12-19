@@ -18,6 +18,8 @@ pub(crate) use client::{
 pub use client::{TerminalReason, client};
 pub(crate) use client::{native_cleanup_failure, native_start_refusal};
 
+pub(crate) const NATIVE_CURSOR_QUERY: &str = "waitForCursor=1";
+
 pub(crate) const CODEX_RECEIPT_QUERY: &str = "observe=codex-receipt";
 
 pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =
@@ -38,6 +40,10 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub const CONTROLLER_INTERRUPTED: i32 = 75;
+
+/// Shared by the native environment's initial dispatch and the runner's cursor observation.
+pub(crate) const TURN_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 pub(crate) const START_LEASE_EXPIRED: &str = "execution_start_lease_expired";
 /// The controller itself failed while running the attempt (EX_SOFTWARE). The
 /// disk is kept; the manager retries a bounded number of times, even on remote

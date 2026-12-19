@@ -211,6 +211,10 @@ fn require_fixture_hooks(fixtures: Option<&std::ffi::OsStr>) {
 // admission, controller observation, and graceful shutdown.
 const WORKER_FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
+// A frozen fixture clock also freezes the 300-request /health window.
+// Leave room for setup and direct checks even if retirement takes a minute.
+const WORKER_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 async fn wait_for_worker_ready(child: &mut Child, limit: Duration) -> Result<String, String> {
     let stdout = child
         .stdout
@@ -406,8 +410,8 @@ impl Fixture {
     /// Waits for the live worker to remove every execution from its active set.
     async fn until_worker_quiescent(&self) -> u64 {
         eventually(
-            Duration::from_secs(60),
-            Duration::from_millis(30),
+            WORKER_FIXTURE_TIMEOUT,
+            WORKER_HEALTH_POLL_INTERVAL,
             async || {
                 let active_runs = self.worker_active_runs().await?;
                 if active_runs > 0 {

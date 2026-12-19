@@ -10,8 +10,10 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -81,6 +83,55 @@ class ArtifactPreviewsTest {
         val document = imageDocument(bytes, "image/gif")
         val data = document.substringAfter("data:image/gif;base64,").substringBefore('"')
         assertArrayEquals(bytes, Base64.decode(data, Base64.DEFAULT))
+    }
+
+    @Test
+    fun copyUsesTheOriginalHtmlAcrossUnicodeChunkBoundaries() {
+        val text = "x".repeat(4095) + "🌄" + "y".repeat(4096)
+        val chunks = htmlSourceChunks(text)
+        assertTrue(chunks.none { it.first().isLowSurrogate() || it.last().isHighSurrogate() })
+        assertEquals(text, chunks.joinToString(""))
+        val file = File.createTempFile("source", ".html")
+        try {
+            file.writeText(text)
+            compose.setContent {
+                FileContent(file, file.name, "text/html", "code", true, {})
+            }
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Source").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Source").performClick()
+            compose.onNodeWithText("Copier la source").performClick()
+            val clipboard =
+                compose.activity.getSystemService(android.content.ClipboardManager::class.java)
+            assertEquals(text, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun embeddedImageGeometryMatchesThePreview() {
+        val bytes = javaClass.getResourceAsStream("/animated.gif")!!.use { it.readBytes() }
+        val gif = embeddedImage(bytes, "image/gif")
+        assertEquals(64f, gif.cssWidth)
+        assertEquals(1f, gif.aspect)
+        fun vector(root: String) = embeddedImage(root.toByteArray(), "image/svg+xml").aspect
+        assertEquals(2f, vector("""<svg width="320px" height="160"/>"""))
+        assertEquals(10f, vector("""<svg width="100mm" height="10mm"/>""")!!, 0.0001f)
+        for (inch in listOf("1in", "2.54cm", "25.4mm", "101.6Q", "72pt", "6pc")) {
+            assertEquals(inch, 2f, vector("""<svg width="$inch" height="48px"/>""")!!, 0.0001f)
+        }
+        assertEquals(0.5f, vector("""<svg viewBox="0, 0, 100, 200"/>"""))
+        assertNull(vector("""<svg viewBox="0 0 400 100" preserveAspectRatio="none"/>"""))
+        assertEquals(
+            2f,
+            vector(
+                """<svg width="320" height="160" viewBox="0 0 400 100" preserveAspectRatio="none"/>"""
+            ),
+        )
+        assertNull(vector("""<svg viewBox="0 0 0 0"/>"""))
+        assertNull(vector("unreadable"))
     }
 
     @Test

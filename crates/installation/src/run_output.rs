@@ -20,6 +20,19 @@ pub fn conversation_item(event: &Value) -> bool {
 }
 
 pub const NATIVE_DISK_FAILURE_HINT: &[u8] = b"{\"type\":\"runtime.disk_failure_hint\"}\n";
+pub const NATIVE_COMMAND_FAILED: &[u8] = b"{\"type\":\"runtime.command_failed\"}\n";
+
+pub(crate) const NATIVE_CAPACITY_EXHAUSTED: &[u8] =
+    b"{\"type\":\"runtime.disk_failure_hint\",\"measured\":true}\n";
+
+pub fn failed_command(event: &Value) -> bool {
+    let item = &event["item"];
+    matches!(
+        event["type"].as_str(),
+        Some("item.completed" | "item.updated")
+    ) && item["type"] == "command_execution"
+        && (item["status"] == "failed" || item["exit_code"].as_i64().is_some_and(|code| code != 0))
+}
 
 pub fn native_disk_failure_hint(event: &Value) -> bool {
     crate::native::disk_recovery::reported_failure(event)
@@ -68,7 +81,7 @@ pub(crate) fn reports_disk_error(output: &str, start: bool, end: bool) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct DiskErrorScan {
+struct DiskErrorScan {
     // Keep at most one read and the longest possible overlap between reads.
     sample: Vec<u8>,
     clipped: bool,
@@ -76,7 +89,7 @@ pub(crate) struct DiskErrorScan {
 }
 
 impl DiskErrorScan {
-    pub(crate) fn push(&mut self, data: &[u8]) {
+    fn push(&mut self, data: &[u8]) {
         if self.reported {
             return;
         }
@@ -92,7 +105,7 @@ impl DiskErrorScan {
         }
     }
 
-    pub(crate) fn reported(&self) -> bool {
+    fn reported(&self) -> bool {
         self.reported
             || crate::run_output::reports_disk_error(
                 &String::from_utf8_lossy(&self.sample),
@@ -626,7 +639,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n\nRun this task to completion within \
             its stated scope. Preserve unrelated files. Do not expose credentials. \
-            {interaction}\n{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
+            {interaction}\n{interactive_replies}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
             PRs or releasing must follow their checks. Use .agents/skills for skills. \
             Summarize actual changes, validation, external links and remaining blockers \
             at the end.",
@@ -636,6 +649,15 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             "No projects assigned; use the task workspace."
         } else {
             &projects
+        },
+        interactive_replies = if run["isolated"] == true && !crate::chats::planning(run) {
+            "Use prose for facts and simple tables for short comparisons. When readers can explore \
+                assumptions, data or choices, call cairn_workspace.preview_interactive_reply with {} \
+                for the format, validate the document and place its returned Markdown in your reply. \
+                Include a readable conclusion and assumptions. Respect requests for text alone. \
+                Never use interactive blocks for credentials or approvals.\n"
+        } else {
+            ""
         },
         requested = if run["requestedBy"].is_object() && run["isolated"] == true {
             " Another agent's work started this run. When the steps left belong to that work, \
@@ -820,6 +842,18 @@ pub(crate) fn native_privileges(mode: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_disk_diagnostics_can_span_read_boundaries() {
+        let mut scan = super::DiskErrorScan::default();
+        scan.push(b"prefix: ENO");
+        scan.push(b"SPC");
+        assert!(scan.reported());
+        scan.push(b"_PENDING");
+        assert!(!scan.reported());
+        scan.push(b"\nDisk quota");
+        scan.push(b" exceeded");
+        assert!(scan.reported());
+    }
 
     #[test]
     fn delegated_tasks_always_allow_native_subagents_and_follow_the_cairn_grant() {
