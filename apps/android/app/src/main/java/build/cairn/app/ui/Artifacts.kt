@@ -749,7 +749,7 @@ private fun FilePreviewPage(
                         active,
                         zoomChanged,
                         ImageActions(immersive, { immersive = !immersive }, close),
-                        runPages = true,
+                        runPages = artifact != null,
                     )
                 }
                     ?: if (error == null)

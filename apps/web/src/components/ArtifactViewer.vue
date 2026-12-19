@@ -146,14 +146,19 @@ const rendering = computed(() => {
   return undefined
 })
 const table = computed(() => rendering.value === 'table' ? parseDelimited(content.value, extension.value === 'tsv' ? '\t' : ',') : undefined)
+// Own instance, so its hook never reaches the app's other sanitizers.
+const pagePurifier = DOMPurify(window)
+pagePurifier.addHook('uponSanitizeElement', (node, data) => {
+  // DOMPurify's XML heuristic drops a whole <style> whose CSS contains `<`, as in
+  // `syntax: '<number>'`. The CSS escape `\3c ` is the same character to CSS.
+  if (data.tagName === 'style' && node instanceof HTMLStyleElement && node.textContent?.includes('<'))
+    node.textContent = node.textContent.replaceAll('<', '\\3c ')
+})
 const pageDocument = computed(() => {
-  const sanitized = DOMPurify.sanitize(content.value, {
+  const sanitized = pagePurifier.sanitize(content.value, {
     WHOLE_DOCUMENT: true,
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base', 'meta', 'form'],
     FORBID_ATTR: ['href', 'xlink:href', 'action', 'formaction', 'target', 'ping'],
-    // The XML heuristic drops whole <style> blocks containing `<number>`-like CSS
-    // syntax. This document never runs scripts, so keep authored styles intact.
-    SAFE_FOR_XML: false,
   })
   // DOMPurify removes doctypes. Keep CSS layout in standards mode after sanitizing.
   return inertDocument(`<!doctype html>${sanitized}`)

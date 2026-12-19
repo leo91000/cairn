@@ -219,6 +219,33 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun htmlOpenedOutsideTheDeliverableViewerStaysInert() {
+        val file = File(compose.activity.cacheDir, "loose.html")
+        file.writeText("<script>document.title = 'ran'</script>")
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val vm =
+            ViewModelProvider(
+                compose.activity,
+                viewModelFactory {
+                    initializer { CairnViewModel(application, MemoryVault(), beaconOrigin = "") }
+                },
+            )[CairnViewModel::class.java]
+        try {
+            compose.setContent {
+                CairnTheme { FilePreview(vm, "", "loose.html", "text/html", "code", file.path) {} }
+            }
+            fun dialogWebView() =
+                org.robolectric.shadows.ShadowDialog.getLatestDialog()?.window?.decorView?.let {
+                    findWebView(it)
+                }
+            compose.waitUntil(15000) { dialogWebView() != null }
+            assertFalse(dialogWebView()!!.settings.javaScriptEnabled)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun onlyDeliverablesRunHtmlScripts() {
         val file = File.createTempFile("page", ".html")
         file.writeText("<script>document.title = 'ran'</script>")
