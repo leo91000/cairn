@@ -116,7 +116,17 @@ rétablit les commandes. Le web propose aussi la molette, les flèches du clavie
 + et −, et la touche 0 pour ajuster. Android utilise les mêmes gestes de zoom
 pour la page PDF. Le web garde les commandes de zoom de PDF.js.
 
-Les aperçus HTML restent sans script ni accès au réseau. Sur Android, si le
+Les pages HTML publiées s’exécutent avec leurs scripts. Le web les isole sur le
+domaine `CAIRN_BEACON_USERCONTENT_ORIGIN` (voir
+[pages HTML](../../../docs/DELIVERABLES.md#html-pages)) ; sans ce réglage, il les
+affiche sans script ni réseau. Android n’a pas besoin de ce domaine : la WebView
+sert la page elle-même avec la politique de contenu du chargeur web en en-tête
+(origine opaque, ressources HTTPS, ni cadre chargeant une autre adresse ni envoi de formulaire),
+sans pont JavaScript, cookies, stockage, fichiers ni navigation de la page
+principale ; un rechargement la sert à nouveau. Android exécute ces pages même
+sans le réglage Beacon, uniquement dans le lecteur de livrables et pour la page
+ouverte : les pièces jointes HTML restent sans script. Les images SVG restent sans
+script ni réseau sur les deux plateformes. Sur Android, si le
 processus de rendu est arrêté, le lecteur propose de réessayer et laisse
 la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
 sur Android ou de 512 Ko sur le web se téléchargent pour une lecture complète.

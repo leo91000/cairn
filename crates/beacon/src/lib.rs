@@ -26,6 +26,7 @@ mod relay;
 mod sharing;
 pub mod stun;
 mod telemetry;
+mod usercontent;
 
 pub use client_performance_ingress::observe_performance_uploads;
 pub use fcm::{AccountPushSender, FcmPushSender};
@@ -34,6 +35,7 @@ pub use network::TrustedProxies;
 pub use notifications::{PushError, PushSender, PushSubscription, WebPushSender};
 pub use oauth::{OAuthProvider, OAuthProviders};
 pub use relay::Relay;
+pub use usercontent::UserContent;
 
 use async_trait::async_trait;
 use axum::{

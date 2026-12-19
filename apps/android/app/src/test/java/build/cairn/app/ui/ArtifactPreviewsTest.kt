@@ -2,11 +2,17 @@ package build.cairn.app.ui
 
 import android.app.Application
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -160,6 +166,91 @@ class ArtifactPreviewsTest {
         assertFalse(web.settings.allowContentAccess)
         assertEquals("launch.html", web.contentDescription)
         assertEquals("<h1>Launch ready</h1>", shadowOf(web).lastLoadDataWithBaseURL.data)
+    }
+
+    @Test
+    fun htmlDeliverablesRunScriptsInAnIsolatedPage() {
+        compose.setContent {
+            InertWebPage("<script>document.title = 'ran'</script>", "page.html", interactive = true)
+        }
+        compose.waitForIdle()
+        val web = findWebView(compose.activity.window.decorView)!!
+        assertTrue(web.settings.javaScriptEnabled)
+        assertFalse(web.settings.blockNetworkLoads)
+        assertFalse(web.settings.domStorageEnabled)
+        assertFalse(web.settings.allowFileAccess)
+        assertFalse(web.settings.allowContentAccess)
+        assertEquals(INTERACTIVE_PAGE_URL, shadowOf(web).lastLoadedUrl)
+
+        val client = shadowOf(web).webViewClient
+        fun request(url: String, mainFrame: Boolean = false) =
+            object : WebResourceRequest {
+                override fun getUrl() = Uri.parse(url)
+
+                override fun isForMainFrame() = mainFrame
+
+                override fun isRedirect() = false
+
+                override fun hasGesture() = false
+
+                override fun getMethod() = "GET"
+
+                override fun getRequestHeaders() = emptyMap<String, String>()
+            }
+        // The page arrives with its policy as a header, before any of its own markup runs.
+        val page = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
+        assertEquals(INTERACTIVE_PAGE_POLICY, page.responseHeaders["Content-Security-Policy"])
+        assertTrue(INTERACTIVE_PAGE_POLICY.startsWith("sandbox allow-scripts allow-forms;"))
+        assertTrue(INTERACTIVE_PAGE_POLICY.contains("form-action 'none'"))
+        assertEquals(
+            "<script>document.title = 'ran'</script>",
+            page.data.bufferedReader().readText(),
+        )
+        assertEquals(
+            null,
+            client.shouldInterceptRequest(web, request("https://cdn.example/app.js")),
+        )
+        assertTrue(client.shouldInterceptRequest(web, request("http://cdn.example/app.js")) != null)
+        assertTrue(
+            client.shouldInterceptRequest(web, request("https://attacker.example", true)) != null
+        )
+        assertTrue(client.shouldOverrideUrlLoading(web, request("https://attacker.example", true)))
+        assertFalse(client.shouldOverrideUrlLoading(web, request(INTERACTIVE_PAGE_URL, true)))
+    }
+
+    @Test
+    fun onlyDeliverablesRunHtmlScripts() {
+        val file = File.createTempFile("page", ".html")
+        file.writeText("<script>document.title = 'ran'</script>")
+        var runPages by mutableStateOf(true)
+        var active by mutableStateOf(false)
+        compose.setContent {
+            key(runPages, active) {
+                FileContent(file, "page.html", "text/html", "code", active, {}, runPages = runPages)
+                // A preloaded neighbour in the pager has no page at all until it is opened.
+                if (!active) FileContent(file, "page.txt", "text/plain", "code", true, {})
+            }
+        }
+        // The plain text sibling shows once the file has been read, so the page had its chance.
+        compose.waitUntil(5000) {
+            compose
+                .onAllNodesWithText("<script>", substring = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.waitForIdle()
+        assertEquals(null, findWebView(compose.activity.window.decorView))
+
+        runPages = false
+        active = true
+        compose.waitUntil(5000) { findWebView(compose.activity.window.decorView) != null }
+        assertFalse(findWebView(compose.activity.window.decorView)!!.settings.javaScriptEnabled)
+
+        runPages = true
+        compose.waitUntil(5000) {
+            findWebView(compose.activity.window.decorView)?.settings?.javaScriptEnabled == true
+        }
+        file.delete()
     }
 
     @Test
