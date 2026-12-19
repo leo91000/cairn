@@ -948,7 +948,7 @@ async fn store_event(
             && run["earlierQuestionsKept"] != true
             // Plan turns cannot report blocked, so they keep earlier questions.
             && !crate::chats::planning(&run)
-            && run["chatExecution"]["operation"] != crate::chats::COMPACT
+            && !crate::chats::is_compaction(&run)
             && let Some(turn_started_at) = run["turnStartedAt"].as_i64()
         {
             s.question_complete_earlier(&checkpoint.id, turn_started_at)

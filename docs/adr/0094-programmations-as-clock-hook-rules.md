@@ -1,4 +1,4 @@
-> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour les résultats : la fin d’un tour vaut achèvement et `completed` ne sert plus qu’à lever un blocage du même tour.
+> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour les résultats : la fin d’un tour vaut achèvement, `completed` ne sert plus qu’à lever un blocage du même tour, et `needs_input` revient seulement comme état dérivé d’une tâche déléguée qui attend une réponse.
 
 # Les programmations sont des règles de hook déclenchées par l’Horloge
 

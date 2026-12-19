@@ -2335,12 +2335,15 @@ async fn a_completed_outcome_retires_questions_but_blocked_and_old_reports_do_no
 async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
     let none = Value::Null;
     let blocked = json!({ "status": "blocked", "messageId": "current" });
-    // (outcome, plan turn, a relaunch kept the earlier questions, pending afterwards)
-    for (outcome, plan, kept, pending) in [
-        (&none, false, false, 1),
-        (&blocked, false, false, 2),
-        (&none, true, false, 2),
-        (&none, false, true, 2),
+    // (outcome, plan turn, a relaunch kept the earlier questions, scheduled wait, compaction,
+    // pending afterwards)
+    for (outcome, plan, kept, wait, compaction, pending) in [
+        (&none, false, false, false, false, 1),
+        (&blocked, false, false, false, false, 2),
+        (&none, true, false, false, false, 2),
+        (&none, false, true, false, false, 2),
+        (&none, false, false, true, false, 2),
+        (&none, false, false, false, true, 2),
     ] {
         let mut fixture = Fixture::new().await;
         let chat = fixture.chat_id.clone();
@@ -2363,7 +2366,11 @@ async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
             .update_run_boundary(
                 &fixture.id,
                 json!({
-                    "chatExecution": { "messageId": "current", "plan": plan },
+                    "chatExecution": {
+                        "messageId": "current",
+                        "plan": plan,
+                        "operation": compaction.then_some(crate::chats::COMPACT),
+                    },
                     "turnStartedAt": crate::config::now(),
                     "earlierQuestionsKept": kept,
                     "outcome": outcome,
@@ -2379,6 +2386,31 @@ async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
             )
             .await
             .unwrap();
+        if wait {
+            let owner = chat.clone();
+            fixture
+                .service
+                .store
+                .write(move |db| {
+                    db.save_wakeup(
+                        &owner,
+                        Some(&serde_json::from_value(json!({
+                            "id": "wake",
+                            "messageId": "current",
+                            "reason": "CI",
+                            "seconds": 60,
+                            "createdAt": crate::config::now(),
+                            "wakeAt": crate::config::now() + 60_000,
+                            "condition": {
+                                "type": "job_finished",
+                                "jobId": "77d595dc-97b7-4c13-923d-e163baf49ea8",
+                            },
+                        }))?),
+                    )
+                })
+                .await
+                .unwrap();
+        }
         fixture.event(json!({ "type": "turn.completed" })).await;
 
         let detail = fixture.service.chat_detail(&chat).await.unwrap();

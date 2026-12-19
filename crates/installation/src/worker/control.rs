@@ -1276,6 +1276,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resuming_a_blocked_turn_keeps_the_earlier_questions_it_protected() {
+        for (outcome, kept) in [("blocked", true), ("completed", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(root.path()).unwrap();
+            store
+                .transaction(move |db| {
+                    db.add_run_fixture(&json!({
+                        "id": "run", "taskId": "chat", "status": "failed",
+                        "sessionId": "saved-session", "resumeAvailable": true,
+                        "turnStartedAt": 10,
+                        "outcome": { "status": outcome, "reason": "CI failed", "evidence": [], "messageId": "turn" },
+                        "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
+                        "snapshot": { "agent": { "provider": "codex" } },
+                    }))?;
+                    db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                    db.save_checkpoint_boundary(
+                        "run",
+                        &json!({ "launched": true, "prepared": { "cwd": "/workspace" } }),
+                    )?;
+
+                    let resumed = requeue(db, "run", Some("turn"), None, None, None)?;
+
+                    assert!(resumed["outcome"].is_null());
+                    assert_eq!(resumed["turnStartedAt"], 10);
+                    assert_eq!(resumed["earlierQuestionsKept"], kept);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn manual_resume_retries_only_a_confirmed_antigravity_cli_start_failure() {
         let unavailable = crate::antigravity::CLI_UNAVAILABLE;
         let redacted_probe = "The Antigravity CLI is not [redacted].";

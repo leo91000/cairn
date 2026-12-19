@@ -1,4 +1,4 @@
-> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour les résultats : la fin d’un tour vaut achèvement et `completed` ne sert plus qu’à lever un blocage du même tour.
+> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour la fin de tour : un tour qui finit sans résultat ni attente programmée retire les questionnaires des tours précédents, et `completed` ne sert plus qu’à lever un blocage du même tour.
 
 # Un outil Cairn commun pour les questions des agents
 
