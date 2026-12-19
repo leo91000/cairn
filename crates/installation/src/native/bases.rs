@@ -239,6 +239,22 @@ impl Bases {
         archives: &[Archive],
         disk_mib: u64,
     ) -> Result<Option<(PathBuf, std::fs::Metadata, Ready)>> {
+        let exact = self.stored_exact(archives, disk_mib).await?;
+        if exact.is_some() || !matches!(disk_mib, 4096 | 8192 | 16384) {
+            return Ok(exact);
+        }
+        // The catalogue prewarms at 32 GiB. Keep an existing exact pin first,
+        // then allow that verified template if its full copy fits. After any
+        // spare claim quota::prepare applies the actual byte and inode grant.
+        let catalog = self.stored_exact(archives, 32768).await?;
+        Ok(catalog.filter(|(_, _, ready)| ready.metadata_bytes <= disk_mib * disk::MIB))
+    }
+
+    async fn stored_exact(
+        &self,
+        archives: &[Archive],
+        disk_mib: u64,
+    ) -> Result<Option<(PathBuf, std::fs::Metadata, Ready)>> {
         if !Self::eligible(archives, disk_mib) {
             return Ok(None);
         }

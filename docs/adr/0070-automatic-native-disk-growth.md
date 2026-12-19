@@ -42,8 +42,12 @@ silently discard existing promises. A lost grant reply returns the already recor
 allowance rather than adding another increment. The grant is persisted on the
 attempt and run before the reply; an expired lease alone never frees the promise.
 
-New native conversations retain a 32 GiB default. On smaller pools their initial
-allowance leaves a 128 MiB journal preparation margin. This
+Measured initial native grants use 4, 8, 16 or 32 GiB depending on payload and
+inode demand. Unmeasured starts retain the previous 32 GiB default. Smaller
+pools still leave a 128 MiB preparation margin. At 4 or 8 GiB the node requests
+growth with 2 GiB left. Inode usage at 75% also triggers growth. Below 32 GiB
+the manager can grant a smaller increment, and the controller can apply it in
+4 MiB increments if local writes temporarily prevent full reconciliation. This
 partially supersedes [shared node budgets](0012-shared-node-budgets.md): CPU and RAM
 remain pooled; negotiated native disk admission now protects unused allowances.
 It reduces overcommit in exchange for fewer admitted simultaneous conversations.
@@ -207,8 +211,10 @@ Node inventory exposes fresh local usage, unused grants, host free space and
 reserves, and last-reported unpublished journal bytes through the existing UI
 and agent interfaces. The scheduler uses a conservative lower bound of
 reclaimable acknowledged backing to decide whether it can retire environments.
-For negotiated native pools, reported free space accounts for
+Host free space is the physical reading. Admission separately deducts
 in-flight preparation writes and the filesystem's 1 MiB preparation margin.
+See [conversation retention](../CONVERSATION-RETENTION.md) for start estimates
+and the cumulative counter for bytes deduplicated during this controller run.
 Web and Android explain that these measurements overlap. Stale
 capacity observations omit the breakdown rather than presenting old headroom as current.
 

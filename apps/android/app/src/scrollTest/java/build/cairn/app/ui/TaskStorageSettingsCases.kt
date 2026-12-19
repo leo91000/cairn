@@ -30,6 +30,7 @@ abstract class TaskStorageSettingsCases {
                 }
             }
         }
+        compose.onNodeWithText("4 ou 8 Gio", substring = true).assertExists()
         compose.onNodeWithText(field).performScrollTo().assertTextContains("75")
         compose.onNodeWithText(button).assertIsNotEnabled()
         compose.onNodeWithText(field).performTextReplacement("150")
