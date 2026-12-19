@@ -1264,7 +1264,7 @@
         },
         "outcome": {
           "additionalProperties": true,
-          "description": "Reported outcome of the conversation's latest turn; absent after a successful turn means\nimplicit completion (ADR-0099), `completed` only clears an earlier `blocked` report.",
+          "description": "Reported outcome of the conversation's latest turn. Since ADR-0099 agents report only\n`blocked`; a successful turn without one is complete, and `completed` clears a block.",
           "type": [
             "object",
             "null"

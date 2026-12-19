@@ -2004,8 +2004,7 @@ internal fun ChatPage(
                                         }
                                     if (!active && delivery.sending.isEmpty() && !live.catchingUp)
                                         chat?.let { current ->
-                                            visibleOutcome(current.execution?.outcome)?.let {
-                                                outcome ->
+                                            visibleOutcome(current.execution)?.let { outcome ->
                                                 item(
                                                     key =
                                                         "outcome:${outcome.messageId}:${outcome.reportedAt}"

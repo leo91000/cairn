@@ -65,8 +65,8 @@ export interface Chat {
    */
   personParticipated: boolean
   /**
-   * Reported outcome of the conversation's latest turn; absent after a successful turn means
-   * implicit completion (ADR-0099), `completed` only clears an earlier `blocked` report.
+   * Reported outcome of the conversation's latest turn. Since ADR-0099 agents report only
+   * `blocked`; a successful turn without one is complete, and `completed` clears a block.
    */
   outcome?: import('../../contracts').TaskOutcome | null
   /**

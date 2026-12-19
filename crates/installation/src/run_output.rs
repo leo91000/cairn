@@ -571,15 +571,10 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             (![description](artifact:<id>)) in your reply. Never embed GitHub \
             user-attachments or private URLs. For other files include the returned \
             durable URL in your reply. When the request ends blocked, call \
-            cairn_workspace.report_outcome with blocked, a concrete reason and evidence \
-            before your final response, unless ending a confirmed deferred wait with \
-            cairn_workspace.wait_for. Do not report completed work: a turn that ends \
-            without a blocked report counts as completed. A successful process or local \
-            commit is not a completed request when an authorized push, CI check, or \
-            release remains blocked. Use waitingOn external only for work already \
-            underway that can finish without intervention. Missing credentials, \
-            permissions or broken run access require repair by the user or requester; \
-            they are not outside checks. Never include credentials in evidence. Do not \
+            cairn_workspace.report_outcome with blocked before your final response, unless \
+            ending a confirmed deferred wait with cairn_workspace.wait_for. A turn without a \
+            blocked report counts as completed: report completed only to clear an earlier \
+            blocked report of this turn. Never include credentials in evidence. Do not \
             present VM-local paths as downloadable links."
     } else {
         ""

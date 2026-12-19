@@ -361,8 +361,8 @@ pub struct Chat {
     /// True once any person has written in this conversation.
     #[serde(default)]
     pub person_participated: bool,
-    /// Reported outcome of the conversation's latest turn; absent after a successful turn means
-    /// implicit completion (ADR-0099), `completed` only clears an earlier `blocked` report.
+    /// Reported outcome of the conversation's latest turn. Since ADR-0099 agents report only
+    /// `blocked`; a successful turn without one is complete, and `completed` clears a block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<std::collections::BTreeMap<String, serde_json::Value>>", extend("x-kotlin-type" = "TaskOutcome"))]
     #[ts(optional = nullable)]

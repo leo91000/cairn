@@ -270,8 +270,12 @@ internal fun outcomeLabel(outcome: TaskOutcome) =
         else -> "Votre réponse est nécessaire"
     }
 
-/** Completion is implicit: only an outcome that needs attention appears beneath the reply. */
-internal fun visibleOutcome(outcome: TaskOutcome?) = outcome?.takeIf { it.status != "completed" }
+/**
+ * Completion is implicit: only a succeeded turn's outcome that needs attention appears beneath the
+ * reply.
+ */
+internal fun visibleOutcome(execution: ConversationExecution?) =
+    execution?.takeIf { it.status == "succeeded" }?.outcome?.takeIf { it.status != "completed" }
 
 @Composable
 internal fun AttentionOutcome(

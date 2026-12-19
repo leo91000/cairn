@@ -10,20 +10,15 @@ use serde_json::{Value, json};
 pub fn tool() -> Value {
     json!({
         "name": "report_outcome",
-        "description": "Report only work that ends blocked; a turn that ends without a blocked \
-            report counts as completed. Call it before your final response with blocked, a precise \
-            reason and concrete evidence when the user's current request cannot be delivered. A \
-            successful process or local commit is not a delivered request when an authorized push, \
-            CI check or release remains blocked. When clarification from the user is needed, call \
-            cairn_workspace.ask_questions instead: pending questions already wait for the user. \
-            waitingOn says who must act next: user (the person using Cairn, the default), \
-            requester (the agent conversation that delegated this task, when it kept the remaining \
-            steps for itself), or external (a CI run, a reviewer or another system that finishes on \
-            its own). Use external only for work already underway that can finish without \
-            intervention. Missing credentials, permissions or broken run access require repair by \
-            the user or requester; they are not outside checks. If the work gets unblocked in the \
-            same turn, report completed to clear the earlier blocked report; completed also \
-            retires pending questions.",
+        "description": "Report blocked work: a turn without a blocked report counts as completed. \
+            Work is blocked when the request cannot be delivered, including an authorized push, \
+            CI check or release that did not succeed. Give a precise reason and concrete evidence. \
+            Ask the user with cairn_workspace.ask_questions instead of reporting a need for input. \
+            waitingOn names who acts next: user (default), requester (the delegating conversation \
+            kept the remaining steps) or external (a check or reviewer already underway that \
+            finishes on its own). Missing credentials, permissions or run access need the user or \
+            requester. Report completed only to clear a blocked report made earlier in this turn; \
+            it also retires pending questions.",
         "inputSchema": {
             "type": "object",
             "properties": {

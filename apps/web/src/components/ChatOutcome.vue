@@ -21,7 +21,7 @@ const evidenceId = useId()
   <section class="chat-outcome mt-4 min-w-0 rounded-xl border border-warning/30 bg-warning-surface p-4 text-xs" aria-label="Task outcome">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span class="inline-flex items-center gap-1.5 font-medium text-warning">
-        <Icon :name="CircleAlert" :size="14" />Blocked
+        <Icon :name="CircleAlert" :size="14" />{{ outcome.status === 'blocked' ? 'Blocked' : 'Needs your input' }}
       </span>
       <span class="text-subtle" aria-hidden="true">·</span>
       <button

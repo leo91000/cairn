@@ -7,13 +7,47 @@ import org.junit.Test
 
 class ConversationPresentationTest {
     @Test
-    fun `completion is implicit so only an outcome needing attention is shown`() {
-        assertNull(visibleOutcome(null))
-        assertNull(visibleOutcome(TaskOutcome(status = "completed", reason = "Terminé")))
+    fun `completion is implicit so only a succeeded turn needing attention shows its outcome`() {
         val blocked = TaskOutcome(status = "blocked", reason = "Vérifier la CI")
-        assertSame(blocked, visibleOutcome(blocked))
+        assertNull(visibleOutcome(null))
+        assertNull(visibleOutcome(execution("succeeded", null)))
+        assertNull(visibleOutcome(execution("succeeded", TaskOutcome(status = "completed"))))
+        // Like web, a failed or interrupted turn shows its failure rather than a stale report.
+        assertNull(visibleOutcome(execution("failed", blocked)))
+        assertSame(blocked, visibleOutcome(execution("succeeded", blocked)))
         assertEquals("Tâche bloquée", outcomeLabel(blocked))
     }
+
+    private fun execution(status: String, outcome: TaskOutcome?) =
+        ConversationExecution(
+            chatId = "chat",
+            status = status,
+            outcome = outcome,
+            snapshot =
+                Snapshot(
+                    agent =
+                        Agent(
+                            exclusiveNodes = emptyList(),
+                            plugins = emptyList(),
+                            id = "00000000-0000-4000-8000-000000000000",
+                            name = "",
+                            revision = "",
+                            createdAt = 0,
+                            access =
+                                AccessPolicy(
+                                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                                    projects = null,
+                                    skills = null,
+                                    mcps = null,
+                                ),
+                            provider = "codex",
+                        ),
+                    task =
+                        build.cairn.contracts.ConversationTaskSnapshot(
+                            id = "00000000-0000-4000-8000-000000000003"
+                        ),
+                ),
+        )
 
     @Test
     fun `later admission waits do not borrow a recovered quota message or reset`() {
