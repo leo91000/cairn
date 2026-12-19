@@ -255,6 +255,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
         refreshes: Arc::new(AtomicU64::new(0)),
         before_canonical: Arc::new(AtomicU64::new(u64::MAX)),
         history: Some(history.clone()),
+        rotate: false,
     };
     let capture = Capture::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));

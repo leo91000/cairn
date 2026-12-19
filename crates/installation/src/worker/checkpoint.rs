@@ -2176,6 +2176,14 @@ impl RunCheckpoint {
     }
 }
 
+/// A canonical agent message update has no terminal, retry or run effects.
+pub(super) struct TextSnapshot {
+    pub kind: cairn_contracts::EventKind,
+    pub payload: Value,
+    pub progress_complete: bool,
+    pub last_message: Option<String>,
+}
+
 /// Effects of one redacted engine frame. A streamed message changes only its
 /// last-message field; it never clones the prepared workspace per token.
 pub struct EventChanges {
@@ -2405,6 +2413,56 @@ impl Checkpoint {
         Ok(value)
     }
 
+    /// Keep the same progress publication points as individual writes, including
+    /// unchanged replays. Only the last published value is visible at commit.
+    pub(super) async fn record_text_snapshots(
+        &self,
+        mut snapshots: Vec<TextSnapshot>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let mut progress = state.progress.clone();
+        let mut published = None;
+        let mut last_message = None;
+        for snapshot in &mut snapshots {
+            if let Some(next) = &mut progress
+                && next.observe_frame(&snapshot.payload, false, snapshot.progress_complete)
+            {
+                published = Some(next.clone());
+            }
+            if snapshot.last_message.is_some() {
+                last_message = snapshot.last_message.take();
+            }
+        }
+
+        let id = self.id.clone();
+        let expected = state.progress.clone();
+        self.store
+            .transaction(move |db| {
+                if let Some(expected) = expected
+                    && !expected.bound_in(db, &id)?
+                {
+                    return Err(crate::error::Error::conflict(
+                        "Execution changed while recording progress.",
+                    ));
+                }
+                if let Some(progress) = published {
+                    progress.store_in(db, &id)?;
+                }
+                for snapshot in snapshots {
+                    let text = crate::validation::text(&snapshot.payload["item"], "text");
+                    db.event(&id, &snapshot.kind, text, Some(&snapshot.payload))?;
+                }
+                Ok(())
+            })
+            .await?;
+
+        state.progress = progress;
+        if let Some(message) = last_message {
+            state.last_message = Some(message);
+        }
+        Ok(())
+    }
+
     /// Publishes engine state, its checkpoint and the event in one commit. A
     /// streamed text snapshot only changes memory; it does not rewrite the
     /// checkpoint per token. Memory advances only after successful publication.
@@ -2430,30 +2488,9 @@ impl Checkpoint {
             && failure.as_ref().is_some_and(|(_, _, provider)| *provider)
             && (refusal_id.is_none() || refusal_id != state.antigravity_account_refusal);
         let mut progress = state.progress.clone();
-        let progress_changed = progress.as_mut().is_some_and(|progress| {
-            // This terminal evidence came from the original adapter frame. A
-            // redacted journal must not hide that the worker is finalizing.
-            let finalizing = changes.finalizing && progress.mark_finalizing(now());
-            if !changes.progress_complete {
-                return progress.mark_incomplete() || finalizing;
-            }
-            progress.observe(&payload, now()) || finalizing
+        let publish_progress = progress.as_mut().is_some_and(|progress| {
+            progress.observe_frame(&payload, changes.finalizing, changes.progress_complete)
         });
-        let publish_progress = progress_changed
-            && progress.as_ref().is_some_and(|next| {
-                state.progress.as_ref().is_none_or(|old| {
-                    next.phase != old.phase
-                        || next.complete != old.complete
-                        || next.finalized_at != old.finalized_at
-                        || now().saturating_sub(old.persisted_at) >= 1000
-                })
-            });
-        // Streamed snapshots retain bounded digests in memory. Publish the small
-        // progress row at most once a second (phase/coverage immediately), without
-        // cloning or serializing the prepared workspace for every token.
-        if publish_progress && let Some(progress) = &mut progress {
-            progress.persisted_at = now();
-        }
         let persist = changes.completed || failure.is_some();
         let paid_turn = state.antigravity_paid_turn.is_some()
             && state.antigravity_paid_turn == state.launched_turn;
