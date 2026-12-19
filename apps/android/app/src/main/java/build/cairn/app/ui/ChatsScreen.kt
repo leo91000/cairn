@@ -765,7 +765,9 @@ internal fun ChatPage(
             require(!plan || (planAllowed && planAvailable)) {
                 "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
             }
-            val creatingChat = id == null && createdId == null
+            val responding = active || delivery.sending.isNotEmpty()
+            val direct =
+                editing == null && !held && (mode == "steer" || (!responding && pending.isEmpty()))
             val chatId =
                 id
                     ?: createdId
@@ -879,7 +881,7 @@ internal fun ChatPage(
                         "conversation_message_sent",
                         mapOf(
                             "coding_agent" to chosenProvider,
-                            "mode" to if (creatingChat && mode != "steer") "send" else mode,
+                            "mode" to if (direct && mode != "steer") "send" else mode,
                             "plan_mode" to plan,
                             "attachment_count" to attachments.size,
                             "plan_approval" to (planApproval != null),

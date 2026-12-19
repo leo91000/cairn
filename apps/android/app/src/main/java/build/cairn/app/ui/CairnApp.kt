@@ -107,10 +107,9 @@ private fun CairnAppContent(
     targetAccount: String,
 ) {
     PerformanceUpload(vm, state)
-    val analyticsEnabled by
-        vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = Analytics.enabled)
+    val analyticsEnabled by vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = null)
     LaunchedEffect(analyticsEnabled) {
-        Analytics.setEnabled(analyticsEnabled, recordChange = false)
+        analyticsEnabled?.let { Analytics.setEnabled(it, recordChange = false) }
     }
     SideEffect {
         Performance.connection =

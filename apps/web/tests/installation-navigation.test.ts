@@ -67,6 +67,7 @@ async function navigationSetup() {
         configure() {},
         identify() {},
         reset() {},
+        resetIfIdentified() {},
         setContext() {},
         track() {},
         trackScreen() {},

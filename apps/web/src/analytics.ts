@@ -240,39 +240,76 @@ export function normalizeAnalyticsScreen(
   return 'other'
 }
 
-const urlPropertyKeys = [
+const urlPropertyKeys = new Set([
   '$current_url',
   '$pathname',
-  '$referrer',
   '$initial_current_url',
   '$initial_pathname',
-  '$initial_referrer',
   '$session_entry_url',
-  '$session_entry_referrer',
   '$session_entry_pathname',
   '$prev_pageview_pathname',
-] as const
+])
 
-const droppedPropertyKeys = [
-  '$referring_domain',
-  '$initial_referring_domain',
-  '$initial_host',
-  '$session_entry_referring_domain',
-  '$session_entry_host',
-  '$host',
-  '$title',
+const droppedBasePropertyKeys = new Set([
+  'referrer',
+  'referring_domain',
+  'host',
   'title',
-] as const
+  'search_engine',
+  'ph_keyword',
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+  'gad_source',
+  'mc_cid',
+  'gclid',
+  'gclsrc',
+  'dclid',
+  'gbraid',
+  'wbraid',
+  'fbclid',
+  'msclkid',
+  'twclid',
+  'li_fat_id',
+  'igshid',
+  'ttclid',
+  'rdt_cid',
+  'epik',
+  'qclid',
+  'sccid',
+  'sscid',
+  'oppref',
+  'bfcid',
+  'irclid',
+  '_kx',
+  '_gl',
+  'kclid',
+])
+
+function shouldDropPostHogProperty(key: string): boolean {
+  const normalized = key
+    .replace(/^\$session_entry_/, '')
+    .replace(/^\$initial_/, '')
+    .replace(/^\$/, '')
+    .toLowerCase()
+  return droppedBasePropertyKeys.has(normalized)
+    || normalized.startsWith('utm_')
+    || normalized.endsWith('clid')
+}
 
 export function sanitizePostHogProperties(properties: Record<string, any>) {
   const sanitized: Record<string, any> = { ...properties }
-  for (const key of urlPropertyKeys) {
-    if (typeof sanitized[key] === 'string' && sanitized[key] && sanitized[key] !== '$direct')
+  for (const key of Object.keys(sanitized)) {
+    if (shouldDropPostHogProperty(key)) {
+      delete sanitized[key]
+      continue
+    }
+
+    if (urlPropertyKeys.has(key) && typeof sanitized[key] === 'string' && sanitized[key] && sanitized[key] !== '$direct')
       sanitized[key] = sanitizeAnalyticsUrl(sanitized[key])
   }
-
-  for (const key of droppedPropertyKeys)
-    delete sanitized[key]
 
   if (sanitized.$set && typeof sanitized.$set === 'object' && !Array.isArray(sanitized.$set))
     sanitized.$set = sanitizePostHogProperties(sanitized.$set)
@@ -318,6 +355,16 @@ function readDomPostHogConfig(): AnalyticsConfig | null {
   return { apiKey, host: defaultProxyHost }
 }
 
+function isSdkIdentified(sdk: PostHog): boolean {
+  const internal = sdk as PostHog & {
+    _isIdentified?: () => boolean
+    get_property?: (key: string) => unknown
+  }
+  if (typeof internal._isIdentified === 'function')
+    return Boolean(internal._isIdentified())
+  return internal.get_property?.('$user_state') === 'identified'
+}
+
 type PendingOperation = (client: PostHog) => void
 
 export interface AnalyticsRuntimeOptions {
@@ -345,6 +392,8 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let initializedKey = ''
   let identifiedAccountId = ''
   let pendingIdentity: { accountId: string, email: string } | null = null
+  let pendingReset = false
+  let pendingResetIfIdentified = false
   let lastScreen: AnalyticsScreen | '' = ''
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
@@ -380,6 +429,8 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     const target = pendingIdentity
     identifiedAccountId = target.accountId
     enqueue((sdk) => {
+      if (isSdkIdentified(sdk) && sdk.get_distinct_id?.() !== target.accountId)
+        sdk.reset()
       sdk.identify(target.accountId, target.email ? { email: target.email } : undefined)
     })
   }
@@ -425,6 +476,17 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
         if (enabled.value) {
           if (sdk.has_opted_out_capturing?.())
             sdk.opt_in_capturing({ captureEventName: false })
+          if (pendingReset) {
+            pendingReset = false
+            pendingResetIfIdentified = false
+            sdk.reset()
+          }
+          else if (pendingResetIfIdentified) {
+            pendingResetIfIdentified = false
+            if (isSdkIdentified(sdk))
+              sdk.reset()
+          }
+
           const operations = pending.splice(0, pending.length)
           for (const operation of operations)
             operation(sdk)
@@ -497,19 +559,42 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   function identify(accountId: string, email: string) {
     if (!accountId)
       return
+    pendingResetIfIdentified = false
     pendingIdentity = { accountId, email }
     flushIdentity()
   }
 
   function reset() {
     pendingIdentity = null
-    lastScreen = ''
-    if (!identifiedAccountId && !client)
-      return
     identifiedAccountId = ''
+    lastScreen = ''
     pending.length = 0
-    if (client)
+    if (client) {
+      pendingReset = false
+      pendingResetIfIdentified = false
       client.reset()
+      return
+    }
+
+    pendingReset = true
+    pendingResetIfIdentified = false
+    if (enabled.value && config?.apiKey)
+      void ensureLoaded()
+  }
+
+  function resetIfIdentified() {
+    pendingIdentity = null
+    identifiedAccountId = ''
+    lastScreen = ''
+    if (client) {
+      if (isSdkIdentified(client))
+        client.reset()
+      return
+    }
+
+    pendingResetIfIdentified = true
+    if (enabled.value && config?.apiKey)
+      void ensureLoaded()
   }
 
   function setContext(next: AnalyticsContext) {
@@ -572,6 +657,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     setEnabled,
     identify,
     reset,
+    resetIfIdentified,
     setContext,
     track,
     trackScreen,

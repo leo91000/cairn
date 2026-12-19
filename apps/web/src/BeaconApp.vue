@@ -224,6 +224,8 @@ watch(session, (value) => {
     analytics.setContext({ installationRole: 'none', transportRoute: 'none' })
     if (previousAccount)
       analytics.reset()
+    else
+      analytics.resetIfIdentified()
     if (installationHost && !state.signingOut && !state.redirecting) {
       const login = new URL('/', beaconOrigin)
       login.searchParams.set('return_to', sanitizeWorkspaceReturnUrl(new URL(window.location.href)).href)

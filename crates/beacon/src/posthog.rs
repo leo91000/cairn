@@ -427,12 +427,23 @@ pub(super) async fn proxy(
     let mut upstream = upstream;
     let mut payload = Vec::new();
     let mut exceeded = false;
-    while let Ok(Some(chunk)) = upstream.chunk().await {
-        if payload.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
-            exceeded = true;
-            break;
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if payload.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
+                    exceeded = true;
+                    break;
+                }
+                payload.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(ApiError::Http(
+                    StatusCode::BAD_GATEWAY,
+                    "Analytics upstream error",
+                ));
+            }
         }
-        payload.extend_from_slice(&chunk);
     }
     let bounded = if exceeded {
         Bytes::from_static(br#"{"status":1}"#)

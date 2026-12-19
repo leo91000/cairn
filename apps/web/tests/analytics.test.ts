@@ -13,15 +13,26 @@ import {
   writeStoredAnalyticsPreference,
 } from '../src/analytics'
 
-function fakePostHog() {
+function fakePostHog(options?: { distinctId?: string, identified?: boolean }) {
   let optedOut = false
+  let distinctId = options?.distinctId ?? 'anon-initial'
+  let identified = options?.identified ?? false
   return {
     init: vi.fn((_key: string, config?: { opt_out_capturing_by_default?: boolean }) => {
       optedOut = Boolean(config?.opt_out_capturing_by_default)
     }),
     capture: vi.fn(),
-    identify: vi.fn(),
-    reset: vi.fn(),
+    identify: vi.fn((nextId: string) => {
+      distinctId = nextId
+      identified = true
+    }),
+    reset: vi.fn(() => {
+      distinctId = `anon-reset-${Math.random()}`
+      identified = false
+    }),
+    get_distinct_id: vi.fn(() => distinctId),
+    get_property: vi.fn((key: string) => (key === '$user_state' ? (identified ? 'identified' : 'anonymous') : undefined)),
+    _isIdentified: vi.fn(() => identified),
     has_opted_out_capturing: vi.fn(() => optedOut),
     opt_in_capturing: vi.fn(() => { optedOut = false }),
     opt_out_capturing: vi.fn(() => { optedOut = true }),
@@ -50,18 +61,32 @@ describe('analytics', () => {
     expect(normalizeAnalyticsScreen([{ path: '/rules/:id/edit' }], { id: 'r1' })).toBe('rule_editor')
   })
 
-  it('sanitizes PostHog built-in URL, session entry, set/set_once, and host properties', () => {
+  it('sanitizes PostHog built-in URL, session entry, referrer, search, campaign, and host properties', () => {
     const cleaned = sanitizePostHogProperties({
       $current_url: 'https://secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000?token=xyz',
       $pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
+      $referrer: 'https://github.com/acme-corp/private-repo/pull/99',
       $session_entry_url: 'https://acme-secret.cairn.build/chats/550e8400-e29b-41d4-a716-446655440000?token=secret#frag',
-      $session_entry_referrer: 'https://other-secret.cairn.build/chats/11111111-1111-1111-1111-111111111111',
+      $session_entry_referrer: 'https://github.com/acme-corp/private-repo/pull/99',
       $session_entry_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
-      $session_entry_referring_domain: 'other-secret.cairn.build',
+      $session_entry_referring_domain: 'github.com',
       $session_entry_host: 'acme-secret.cairn.build',
+      $session_entry_search_engine: 'google',
+      $session_entry_ph_keyword: 'secret internal search',
+      $session_entry_utm_source: 'secret-campaign',
+      $session_entry_gclid: 'secret-click-id',
       $prev_pageview_pathname: '/agents/secret-agent-id',
       $initial_host: 'acme-secret.cairn.build',
       $initial_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
+      $initial_referrer: 'https://github.com/acme-corp/private-repo/pull/99',
+      $search_engine: 'google',
+      ph_keyword: 'secret internal search',
+      utm_source: 'secret-campaign',
+      utm_custom_tag: 'secret-custom-utm',
+      gclid: 'secret-click-id',
+      fbclid: 'secret-fb',
+      gad_source: '1',
+      _kx: 'secret-kx',
       $host: 'secret.cairn.build',
       $referring_domain: 'secret.cairn.build',
       $title: 'Secret title',
@@ -71,6 +96,11 @@ describe('analytics', () => {
         $initial_host: 'acme-secret.cairn.build',
         $initial_pathname: '/chats/550e8400-e29b-41d4-a716-446655440000',
         $initial_referring_domain: 'acme-secret.cairn.build',
+        $referrer: 'https://github.com/acme-corp/private-repo/pull/99',
+        $search_engine: 'google',
+        ph_keyword: 'secret internal search',
+        utm_source: 'secret-campaign',
+        gclid: 'secret-click-id',
       },
       coding_agent: 'claude',
     })
@@ -78,7 +108,6 @@ describe('analytics', () => {
       $current_url: '/chats/:id',
       $pathname: '/chats/:id',
       $session_entry_url: '/chats/:id',
-      $session_entry_referrer: '/chats/:id',
       $session_entry_pathname: '/chats/:id',
       $prev_pageview_pathname: '/agents/:id',
       $initial_pathname: '/chats/:id',
@@ -294,5 +323,79 @@ describe('analytics', () => {
     })
     expect(sdk.capture).toHaveBeenNthCalledWith(1, '$pageview', expect.objectContaining({ screen: 'chat' }))
     expect(sdk.capture).toHaveBeenNthCalledWith(2, '$pageview', expect.objectContaining({ screen: 'agents' }))
+  })
+
+  it('resets stale persisted PostHog identity on account switch or unauthenticated load without churning anonymous visitors', async () => {
+    const staleSwitchSdk = fakePostHog({ distinctId: 'acc-1', identified: true })
+    const switchOrder: string[] = []
+    staleSwitchSdk.reset.mockImplementation(() => {
+      switchOrder.push('reset')
+    })
+    staleSwitchSdk.identify.mockImplementation((id: string) => {
+      switchOrder.push(`identify:${id}`)
+    })
+    const switchRuntime = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => staleSwitchSdk as any),
+      initialConfig: { apiKey: 'phc_test_switch' },
+      readPreference: () => true,
+      writePreference: vi.fn(),
+    })
+    switchRuntime.identify('acc-2', 'two@example.test')
+    await vi.waitFor(() => {
+      expect(staleSwitchSdk.identify).toHaveBeenCalledWith('acc-2', { email: 'two@example.test' })
+    })
+    expect(switchOrder).toEqual(['reset', 'identify:acc-2'])
+
+    // Reloading as the same already-identified account must NOT call reset.
+    const sameAccountSdk = fakePostHog({ distinctId: 'acc-1', identified: true })
+    const sameRuntime = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => sameAccountSdk as any),
+      initialConfig: { apiKey: 'phc_test_same' },
+      readPreference: () => true,
+      writePreference: vi.fn(),
+    })
+    sameRuntime.identify('acc-1', 'one@example.test')
+    await vi.waitFor(() => {
+      expect(sameAccountSdk.identify).toHaveBeenCalledWith('acc-1', { email: 'one@example.test' })
+    })
+    expect(sameAccountSdk.reset).not.toHaveBeenCalled()
+
+    // Unauthenticated load with stale identified localStorage resets BEFORE sign_in pageview.
+    const staleUnauthSdk = fakePostHog({ distinctId: 'acc-1', identified: true })
+    const unauthOrder: string[] = []
+    staleUnauthSdk.reset.mockImplementation(() => {
+      unauthOrder.push('reset')
+    })
+    staleUnauthSdk.capture.mockImplementation((event: string) => {
+      unauthOrder.push(`capture:${event}`)
+    })
+    const unauthRuntime = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => staleUnauthSdk as any),
+      initialConfig: null,
+      readPreference: () => true,
+      writePreference: vi.fn(),
+    })
+    unauthRuntime.resetIfIdentified()
+    unauthRuntime.configure({ apiKey: 'phc_test_unauth' })
+    unauthRuntime.trackScreen('sign_in')
+    await vi.waitFor(() => {
+      expect(staleUnauthSdk.capture).toHaveBeenCalledWith('$pageview', expect.objectContaining({ screen: 'sign_in' }))
+    })
+    expect(unauthOrder).toEqual(['reset', 'capture:$pageview'])
+
+    // Fresh anonymous visitor keeps their anonymous distinct_id across sign_in.
+    const anonSdk = fakePostHog({ distinctId: 'anon-1', identified: false })
+    const anonRuntime = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => anonSdk as any),
+      initialConfig: { apiKey: 'phc_test_anon' },
+      readPreference: () => true,
+      writePreference: vi.fn(),
+    })
+    anonRuntime.resetIfIdentified()
+    anonRuntime.trackScreen('sign_in')
+    await vi.waitFor(() => {
+      expect(anonSdk.capture).toHaveBeenCalledWith('$pageview', expect.objectContaining({ screen: 'sign_in' }))
+    })
+    expect(anonSdk.reset).not.toHaveBeenCalled()
   })
 })

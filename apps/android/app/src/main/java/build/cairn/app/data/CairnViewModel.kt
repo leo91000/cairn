@@ -305,6 +305,7 @@ internal constructor(
         }
 
     private var routeCollection: kotlinx.coroutines.Job? = null
+    private var lastTrackedTransportRoute: String? = null
     private var accountConnection: CairnApi? = null
     private var emailChallenge: String? = null
     val api: CairnApi
@@ -459,6 +460,7 @@ internal constructor(
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
+            lastTrackedTransportRoute = null
             Analytics.setContext(installationRole = "none", transportRoute = "none")
             Analytics.reset()
             connection?.clearSession()
@@ -557,6 +559,29 @@ internal constructor(
         }
     }
 
+    private fun analyticsTransportRoute(workspace: Workspace = state.value): String =
+        when {
+            !workspace.session.authenticated || workspace.installation == null -> "none"
+            !workspace.installation.online || workspace.connectionLost -> "offline"
+            workspace.transportRoute == "direct" -> "direct"
+            else -> "relay"
+        }
+
+    private fun updateAnalyticsTransportContext(workspace: Workspace = state.value) {
+        val route = analyticsTransportRoute(workspace)
+        Analytics.setContext(
+            installationRole =
+                if (workspace.session.authenticated) workspace.installation?.role?.value ?: "none"
+                else "none",
+            transportRoute = route,
+        )
+        val previous = lastTrackedTransportRoute
+        if (previous != null && previous != "none" && route != "none" && route != previous) {
+            Analytics.track("transport_route_changed", mapOf("route" to route))
+        }
+        lastTrackedTransportRoute = if (route == "none") null else route
+    }
+
     /**
      * Shows the connection as lost instead of an error, and probes the installation with growing
      * delays. The first answer clears the notice and reloads the workspace.
@@ -564,6 +589,7 @@ internal constructor(
     private fun connectionLost() {
         val target = connection ?: return
         mutable.update { it.copy(connectionLost = true) }
+        updateAnalyticsTransportContext()
         if (recovery?.isActive == true) return
         recovery = viewModelScope.launch {
             var wait = 1_000L
@@ -586,6 +612,7 @@ internal constructor(
 
             if (connection !== target || !state.value.session.authenticated) return@launch
             mutable.update { it.copy(connectionLost = false) }
+            updateAnalyticsTransportContext()
             if (failure != null) {
                 recovery = null
                 report(failure)
@@ -598,7 +625,10 @@ internal constructor(
             recovery = null
             perform(userAction = false) {
                 refresh()
-                if (connection === target) mutable.update { it.copy(connectionLost = false) }
+                if (connection === target) {
+                    mutable.update { it.copy(connectionLost = false) }
+                    updateAnalyticsTransportContext()
+                }
             }
         }
     }
@@ -871,6 +901,8 @@ internal constructor(
                 notificationScope = "",
                 scheduleNotifications = notifications.enabled.first(),
             )
+            lastTrackedTransportRoute = null
+            Analytics.setContext(installationRole = "none", transportRoute = "none")
             connection = null
             mutable.update {
                 Workspace(ready = true, busy = it.busy, origin = it.origin, session = session)
@@ -906,31 +938,7 @@ internal constructor(
                     createApi(account.origin, installation.id).also { it.csrf = account.csrf }
                 }
             connection = next
-            Analytics.setContext(installationRole = installation.role.value)
-            routeCollection = viewModelScope.launch {
-                launch {
-                    var lastTrackedRoute: String? = null
-                    next.transport.route.collect { route ->
-                        if (connection === next) {
-                            mutable.update { it.copy(transportRoute = route) }
-                            val name = if (route == "direct") "direct" else "relay"
-                            Analytics.setContext(transportRoute = name)
-                            if (lastTrackedRoute != null && lastTrackedRoute != name) {
-                                Analytics.track(
-                                    "transport_route_changed",
-                                    mapOf("route" to name),
-                                )
-                            }
-                            lastTrackedRoute = name
-                        }
-                    }
-                }
-                launch {
-                    next.transport.protocolError.collect { error ->
-                        if (connection === next) mutable.update { it.copy(protocolError = error) }
-                    }
-                }
-            }
+            lastTrackedTransportRoute = null
             mutable.update {
                 Workspace(
                     ready = true,
@@ -939,6 +947,22 @@ internal constructor(
                     installation = installation,
                     busy = true,
                 )
+            }
+            updateAnalyticsTransportContext()
+            routeCollection = viewModelScope.launch {
+                launch {
+                    next.transport.route.collect { route ->
+                        if (connection === next) {
+                            mutable.update { it.copy(transportRoute = route) }
+                            updateAnalyticsTransportContext()
+                        }
+                    }
+                }
+                launch {
+                    next.transport.protocolError.collect { error ->
+                        if (connection === next) mutable.update { it.copy(protocolError = error) }
+                    }
+                }
             }
 
             if (installation.online) {
@@ -1002,6 +1026,7 @@ internal constructor(
             selected == null || selected.role != previous?.role -> openAccount(state.value.session)
             else -> {
                 mutable.update { it.copy(installation = selected) }
+                updateAnalyticsTransportContext()
                 if (selected.online && !previous.online) {
                     refresh()
                     if (connection === currentConnection) connection?.startDirect(getApplication())

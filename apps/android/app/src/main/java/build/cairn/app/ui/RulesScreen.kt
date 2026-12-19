@@ -458,6 +458,14 @@ internal fun RuleDetailPanel(
                         "/hook-rules/${segment(id)}/$path",
                         body.patch("ruleId" to JsonPrimitive(id)),
                     )
+                if (path == "enabled") {
+                    Analytics.track(
+                        "rule_toggled",
+                        mapOf(
+                            "enabled" to (body["enabled"]?.jsonPrimitive?.booleanOrNull ?: false)
+                        ),
+                    )
+                }
                 if (path == "duplicate") duplicateId = java.util.UUID.randomUUID().toString()
                 changed(saved)
             } catch (e: Exception) {
