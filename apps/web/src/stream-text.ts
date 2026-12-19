@@ -7,12 +7,13 @@ export function streamingText(source: string) {
 
   let fence = ''
   for (const part of source.slice(0, end).split('\n')) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(part)?.[1]
+    const body = part.replace(/^\s*(?:(?:[>\-*+]|\d+[.)])\s*)+/, '')
+    const marker = /^\s*(`{3,}|~{3,})/.exec(body)?.[1]
     if (!marker)
       continue
     if (!fence)
       fence = marker
-    else if (marker.startsWith(fence) && part.trim() === marker)
+    else if (marker.startsWith(fence) && body.trim() === marker)
       fence = ''
   }
 
@@ -21,15 +22,16 @@ export function streamingText(source: string) {
 
   if (/^(?: {4}|\t)/.test(line) || line.includes('\\'))
     return source
-  if (line.includes('`')) {
-    if ((line.match(/`/g)?.length ?? 0) % 2 === 0 || line.includes('``'))
-      return source
+  // Skip complete code spans and never interpret their brackets or asterisks.
+  if (line.includes('``'))
+    return source
+  if ((line.match(/`/g)?.length ?? 0) % 2)
     return line.endsWith('`') ? source.slice(0, -1) : `${source}\``
-  }
 
+  const codeEnd = line.lastIndexOf('`') + 1
   let visible = line
   const bracket = line.lastIndexOf('[')
-  if (bracket >= 0 && (bracket === 0 || /[!\s]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
+  if (bracket >= codeEnd && (bracket === 0 || /[!\s]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
     const tail = line.slice(bracket + 1)
     if (!tail.includes(']') || /\](?:\([^)]*)?$/.test(tail))
       visible = line.slice(0, bracket - Number(line[bracket - 1] === '!')) + tail.split(']')[0]
@@ -37,7 +39,7 @@ export function streamingText(source: string) {
 
   for (const marker of ['**', '~~', '*']) {
     const start = visible.lastIndexOf(marker)
-    if (start < 0 || visible.split(marker).length % 2 !== 0 || (start > 0 && !/\s/.test(visible[start - 1]!)))
+    if (start < codeEnd || visible.slice(codeEnd).split(marker).length % 2 !== 0 || (start > 0 && !/\s/.test(visible[start - 1]!)))
       continue
     const body = visible.slice(start + marker.length)
     if (!body) {

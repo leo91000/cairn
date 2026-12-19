@@ -6,6 +6,8 @@ import android.text.style.ForegroundColorSpan
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.AnnotatedString
 
+private val containerPrefix = Regex("""^\s*(?:(?:>|[-*+]|\d+[.)])\s*)+""")
+
 // Keep the original reply for copying, history, and the final Markdown parse.
 internal fun streamingText(source: String): String {
     val end = source.lastIndexOf('\n') + 1
@@ -14,8 +16,7 @@ internal fun streamingText(source: String): String {
 
     var fence = ""
     for (part in source.substring(0, end).lineSequence()) {
-        val body = part.trimStart(' ')
-        if (part.length - body.length > 3) continue
+        val body = part.replaceFirst(containerPrefix, "").trimStart()
         val ch = body.firstOrNull() ?: continue
         if (ch != '`' && ch != '~') continue
         val marker = body.takeWhile { it == ch }
@@ -31,14 +32,14 @@ internal fun streamingText(source: String): String {
         return source
 
     if (line.startsWith("    ") || line.startsWith("\t") || '\\' in line) return source
-    if ('`' in line) {
-        if (line.count { it == '`' } % 2 == 0 || "``" in line) return source
+    if ("``" in line) return source
+    if (line.count { it == '`' } % 2 == 1)
         return if (line.endsWith('`')) source.dropLast(1) else "$source`"
-    }
+    val codeEnd = line.lastIndexOf('`') + 1
     var visible = line
     val bracket = line.lastIndexOf('[')
     if (
-        bracket >= 0 &&
+        bracket >= codeEnd &&
             (bracket == 0 || line[bracket - 1].isWhitespace() || line[bracket - 1] == '!') &&
             ')' !in line.substring(bracket) &&
             line.getOrNull(bracket - 1) != '\\'
@@ -51,7 +52,7 @@ internal fun streamingText(source: String): String {
     }
     for (marker in listOf("**", "~~", "*")) {
         val start = visible.lastIndexOf(marker)
-        if (start < 0 || visible.split(marker).size % 2 != 0) continue
+        if (start < codeEnd || visible.substring(codeEnd).split(marker).size % 2 != 0) continue
         if (start > 0 && !visible[start - 1].isWhitespace()) continue
         val body = visible.substring(start + marker.length)
         if (body.isEmpty()) visible = visible.take(start)

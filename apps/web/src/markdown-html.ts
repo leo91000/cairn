@@ -118,7 +118,7 @@ export const markdownHtml: ObjectDirective<HTMLElement, HTMLElement> = {
       element.append(value.firstChild)
   },
   mounted(element) {
-    const reader = new ReplyTables()
+    const reader = new ReplyTables(updateHtml)
     tables.set(element, reader)
     reader.refresh(element)
   },

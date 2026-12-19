@@ -1307,8 +1307,15 @@ test('a live wide table pins both axes, retains a selection and exports the late
   const modal = page.getByRole('dialog', { name: 'Expanded table' })
   await expect(modal).toBeVisible()
   await modal.locator('.markdown-table').evaluate(el => el.scrollLeft = 120)
+  await modal.locator('tbody td').first().evaluate((el) => {
+    const range = new Range()
+    range.selectNodeContents(el)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+  })
   await page.evaluate(text => window.chatRendering.streamReply(text), `${source}\n| T28 | 12:00 | 13:30 | Lyon | 12 | =1 |`)
   await expect(modal.locator('tbody tr')).toHaveCount(29)
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe('T0')
   expect(await modal.locator('.markdown-table').evaluate(el => el.scrollLeft)).toBe(120)
   await modal.getByRole('button', { name: 'Copy CSV' }).click()
   expect(await page.locator('body').getAttribute('data-clip')).toContain('"T28","12:00","13:30","Lyon","12","\'=1"')
@@ -1327,6 +1334,13 @@ test('incomplete markup is provisional, without changing code or the final sourc
   await expect(reply).toHaveText('See the docs')
   await page.evaluate(() => window.chatRendering.streamReply('```js\nconst ids = [42'))
   await expect(reply.locator('code')).toHaveText('const ids = [42')
+  for (const prefix of ['> ```js\n> ', '1. ```js\n   ']) {
+    await page.evaluate(text => window.chatRendering.streamReply(text), `${prefix}let a = [123`)
+    await expect(reply.locator('code')).toHaveText('let a = [123')
+  }
+
+  await page.evaluate(() => window.chatRendering.streamReply('See `docs` and [link](https://exam'))
+  await expect(reply).toHaveText('See docs and link')
   await page.evaluate(() => window.chatRendering.streamReply('See **bold', true))
   await expect(reply).toHaveText('See **bold')
 })

@@ -20,7 +20,10 @@ export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
     return `<span ${marker}="${index}"></span>`
   }
 
-  return (container: HTMLElement, resolve?: ArtifactResolver) => {
+  return (container: HTMLElement, resolve: ArtifactResolver | undefined, beforePreviews: () => void) => {
+    for (const placeholder of container.querySelectorAll(`span[${marker}]`))
+      placeholder.textContent = references[Number(placeholder.getAttribute(marker))]!.alt
+    beforePreviews()
     prepareImages(container, failedPreviews, resolve)
     if (!references.length)
       return

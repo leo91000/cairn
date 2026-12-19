@@ -25,11 +25,22 @@ function button(label: string, icon: string) {
 // Register controls after sanitization. Raw HTML cannot opt into clipboard actions.
 const grids = new WeakSet<Element>()
 
-export function prepareReplyTables(container: HTMLElement) {
+export function prepareReplyTables(container: HTMLElement, marker: string) {
   for (const scroll of container.querySelectorAll('.markdown-table')) {
     const table = scroll.firstElementChild
-    if (!(table instanceof HTMLTableElement) || !table.tHead?.rows[0]?.cells.length)
+    if (!(table instanceof HTMLTableElement) || !table.hasAttribute(marker) || !table.tHead?.rows[0]?.cells.length)
       continue
+    table.removeAttribute(marker)
+    // Keep an image label even if its preview subsequently fails or becomes a video.
+    for (const cell of table.querySelectorAll('td,th')) {
+      if (!cell.querySelector('img,span'))
+        continue
+      const copy = cell.cloneNode(true) as HTMLElement
+      for (const img of copy.querySelectorAll('img'))
+        img.replaceWith(img.alt)
+      cell.setAttribute('data-export', copy.textContent)
+    }
+
     const grid = document.createElement('div')
     grid.className = 'reply-grid'
     const tools = document.createElement('div')
@@ -53,6 +64,7 @@ function widths(table: HTMLTableElement) {
 }
 
 export class ReplyTables {
+  constructor(private reconcile: (element: HTMLElement, next: HTMLElement, animate: boolean) => void) {}
   private panels = new Map<HTMLElement, () => void>()
   private sizes = new WeakMap<HTMLTableElement, string[]>()
   private picked = new WeakMap<HTMLTableElement, number>()
@@ -67,6 +79,11 @@ export class ReplyTables {
       panel.classList.toggle('more-left', scrollLeft > 1)
       panel.classList.toggle('more-right', scrollWidth - clientWidth - scrollLeft > 1)
       const table = area.firstElementChild as HTMLTableElement
+      const weights = this.sizes.get(table)!
+      // Fit a whole number of compact columns on phones, including at the far edge.
+      const slots = Math.max(1, Math.floor(clientWidth / 84))
+      const target = Math.ceil(clientWidth / slots * weights.length)
+      table.style.minWidth = `${target}px`
       const head = table.tHead
       if (!head || panel === this.modal?.grid)
         continue
@@ -106,10 +123,12 @@ export class ReplyTables {
         const expanded = this.modal.grid
         const pane = expanded.lastElementChild!
         const original = grid.lastElementChild!.firstElementChild as HTMLTableElement
-        const copy = original.cloneNode(true) as HTMLTableElement
+        const next = document.createElement('div')
+        next.append(original.cloneNode(true))
+        this.reconcile(pane as HTMLElement, next, root.hasAttribute('data-streaming') && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+        const copy = pane.firstElementChild as HTMLTableElement
         this.picked.set(copy, this.picked.get(original) ?? -1)
         this.sizes.set(copy, this.sizes.get(original) ?? widths(original))
-        pane.replaceChildren(copy)
         this.attach(expanded, original)
       }
 
@@ -125,7 +144,7 @@ export class ReplyTables {
     const table = area.firstElementChild as HTMLTableElement
     const head = table.tHead!
     const cells = [...head.rows[0]!.cells]
-    const styles = [head, ...cells].map(el => [el, el.getAttribute('style')] as const)
+    const styles = [table, head, ...cells].map(el => [el, el.getAttribute('style')] as const)
     const sizes = this.sizes.get(table) ?? widths(table)
     this.sizes.set(table, sizes)
     const controller = new AbortController()
@@ -159,7 +178,7 @@ export class ReplyTables {
       }
     }, { signal })
     controls.firstElementChild!.addEventListener('click', async () => {
-      const csv = tableCsv([...table.rows].map(row => [...row.cells].map(cell => cell.textContent)))
+      const csv = tableCsv([...table.rows].map(row => [...row.cells].map(cell => cell.getAttribute('data-export') ?? cell.textContent)))
       try {
         await navigator.clipboard.writeText(csv)
         notify('Table copied as CSV')

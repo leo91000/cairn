@@ -26,6 +26,16 @@ class MarkdownBlocksTest {
             .build()
 
     @Test
+    fun `nested fences keep raw code while prose following inline code remains provisional`() {
+        for (prefix in listOf("> ```js\n> ", "1. ```js\n   ")) {
+            val text = prefix + "let a = [123"
+            assertEquals(text, streamingText(text))
+        }
+        assertEquals("See `docs` and link", streamingText("See `docs` and [link](https://exam"))
+        assertEquals("See `docs` and **bold**", streamingText("See `docs` and **bold"))
+    }
+
+    @Test
     fun `reply cards preserve code and only promote short standalone web links`() {
         val renderer = MarkdownBlocks(markwon, reply = true)
         val prefix = "[Référence](https://example.com/doc)\n\n"

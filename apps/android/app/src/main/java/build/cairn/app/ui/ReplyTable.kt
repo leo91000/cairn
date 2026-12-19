@@ -79,7 +79,8 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                                     ) + 2)
                                     .coerceIn(9, 24)
                             }
-                        val minimum = with(density) { 80.sp.toDp() }
+                        val minColumn = with(density) { 84.sp.toDp() }
+                        val minimum = maxWidth / (maxWidth / minColumn).toInt().coerceAtLeast(1)
                         val spare = (maxWidth - minimum * count).coerceAtLeast(0.dp)
                         val sum = weights.sum()
                         weights.map {
@@ -233,22 +234,23 @@ private fun GridText(
                 }
             }
         }
-    var previous by remember { mutableStateOf(if (arriving && streaming) "" else raw) }
+    val previous = remember { arrayOf(if (arriving && streaming) "" else raw) }
+    val prefix = remember(raw) { previous[0] }
+    SideEffect { previous[0] = raw }
     val opacity = remember { Animatable(if (arriving && streaming) 0.35f else 1f) }
     LaunchedEffect(raw) {
-        if (streaming && raw.startsWith(previous) && raw.length > previous.length) {
+        if (streaming && raw.startsWith(prefix) && raw.length > prefix.length) {
             opacity.snapTo(0.35f)
             opacity.animateTo(1f, tween(150))
         } else opacity.snapTo(1f)
-        previous = raw
     }
     Text(
-        if (opacity.value < 1f && raw.startsWith(previous) && raw.length > previous.length)
+        if (opacity.value < 1f && raw.startsWith(prefix) && raw.length > prefix.length)
             buildAnnotatedString {
                 append(shown)
                 addStyle(
                     SpanStyle(color = ink.copy(alpha = opacity.value)),
-                    previous.length,
+                    prefix.length,
                     raw.length,
                 )
             }

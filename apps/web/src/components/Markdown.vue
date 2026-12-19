@@ -154,6 +154,10 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
   const renderMedia = markdownMedia(codeRenderer, failedPreviews)
+  const tableAttribute = `data-table-${crypto.randomUUID()}`
+  const renderTable = codeRenderer.table.bind(codeRenderer)
+  if (props.reply)
+    codeRenderer.table = token => renderTable(token).replace('<table>', `<table ${tableAttribute}>`)
   const snippetAttribute = `data-snippet-${crypto.randomUUID()}`
   const closedFenceAttribute = `data-diagram-${crypto.randomUUID()}`
   let hasDiagrams = false
@@ -348,9 +352,10 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     }
   }
 
-  if (props.reply)
-    prepareReplyTables(container)
-  renderMedia(container, props.resolveArtifact)
+  renderMedia(container, props.resolveArtifact, () => {
+    if (props.reply)
+      prepareReplyTables(container, tableAttribute)
+  })
   return container
 }))
 </script>

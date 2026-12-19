@@ -506,6 +506,7 @@ internal fun ChatPage(
                     .sumOf { card ->
                         val text =
                             (card.content as? build.cairn.contracts.TimelineContent.B)
+                                ?.takeUnless { it.echo == true }
                                 ?.text
                                 .orEmpty()
                         val before =

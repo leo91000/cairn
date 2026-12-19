@@ -382,7 +382,7 @@ const unseen = computed(() => {
     const card = props.timeline[i]!
     if (card.position < marker.position)
       break
-    if (card.content.kind === 'agentMessage') {
+    if (card.content.kind === 'agentMessage' && !card.content.echo) {
       count += card.content.text.split('\n').filter(line => line.trim()).length
       if (card.id === marker.id && marker.content.kind === 'agentMessage')
         count -= marker.content.text.split('\n').filter(line => line.trim()).length

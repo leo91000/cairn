@@ -84,8 +84,8 @@ internal fun BoxScope.PromptNavigator(
     val prompts =
         remember(timeline) {
             timeline.asReversed().mapNotNull { item ->
-                val prompt = item.card?.content as? build.cairn.contracts.TimelineContent.A
-                prompt?.let { item.key to it.text.trim().take(160).ifEmpty { "Pièce jointe" } }
+                val card = item.card?.takeIf { it.userMessage } ?: return@mapNotNull null
+                item.key to card.messageText().trim().take(160).ifEmpty { "Pièce jointe" }
             }
         }
     if (!more && prompts.size < 2) return
