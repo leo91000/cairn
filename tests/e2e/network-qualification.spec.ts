@@ -8,6 +8,7 @@ import { createConnection } from 'node:net'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { chromium, expect, test } from '@playwright/test'
+import { closeNetworkFixture, networkPhaseDiagnostics } from '../../scripts/ci/network-phase-diagnostics.mjs'
 import { beaconRelayFixture } from './beacon-relay-fixture'
 import { captureNetworkTransport, networkTransportDiagnostics } from './network-transport-diagnostics'
 
@@ -99,6 +100,10 @@ function requireRecoveryProof(proof: Proof) {
 
 test('bounded DATA loss delivers directly and precise starvation recovers safely', async () => {
   test.setTimeout(240000)
+  const output = process.env.CAIRN_NETWORK_OUTPUT!
+  const phases = networkPhaseDiagnostics(output)
+
+  phases.enter('fixture-start')
   const fixture = await beaconRelayFixture(4398, '198.18.103.1', process.env.CAIRN_NETWORK_FIXTURE_DIRECTORY)
   const started = performance.now()
   const evidence: object[] = []
@@ -119,6 +124,11 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       headers: { 'origin': fixture.url, 'x-csrf-token': csrf },
       data: body,
     })
+  }
+
+  function watchPage(page: Page) {
+    page.on('close', () => phases.event('page-closed'))
+    page.on('crash', () => phases.event('page-crashed'))
   }
 
   async function document() {
@@ -193,6 +203,11 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
 
   async function rust(requestLoss = false) {
     const child = spawn(process.env.CAIRN_NETWORK_DIRECT_CLIENT!, [fixture.url, installationId, `/api/chats/${chatId}${requestLoss ? `?ci4Padding=${'a'.repeat(4096)}` : ''}`, seedText, ...(requestLoss ? ['--bounded-request-loss'] : [])], { stdio: ['pipe', 'pipe', 'ignore'] })
+    child.once('spawn', () => phases.event('rust-spawned'))
+    child.stdout.once('data', () => phases.event('rust-output'))
+    child.once('exit', () => phases.event('rust-exited'))
+    child.once('close', () => phases.event('rust-closed'))
+
     let output = ''
     child.stdout.on('data', chunk => output += chunk)
     const exited = once(child, 'close')
@@ -220,25 +235,48 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     }
   }
 
+  let testFailure: unknown
   try {
+    phases.enter('beacon-start')
     const beacon = fixture.beacon()
+
+    phases.enter('browser-launch')
     browser = await chromium.launch({ executablePath: process.env.CAIRN_NETWORK_CHROMIUM, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] })
+    browser.on('disconnected', () => phases.event('browser-disconnected'))
+
+    phases.enter('browser-page')
     context = await browser.newContext()
+    context.on('close', () => phases.event('context-closed'))
+    context.on('page', watchPage)
     const page = current = await context.newPage()
     // Bootstrap is authenticated relay traffic and never direct-delivery proof.
     await page.route('**/direct/authorize', route => route.fulfill({ contentType: 'application/json', body: '{"available":false}' }))
+
+    phases.enter('beacon-health')
     await expect.poll(() => {
       expect(beacon.exitCode).toBeNull()
       return fetch(`${fixture.url}/health`).then(response => response.ok).catch(() => false)
     }).toBe(true)
+
+    phases.enter('page-navigate')
     await page.goto(fixture.url)
+
+    phases.enter('login-email')
     await page.getByLabel('Email address').fill(`ci4-${Date.now()}@example.test`)
     await page.getByRole('button', { name: 'Send code', exact: true }).click()
+
+    phases.enter('login-code')
     await expect.poll(() => fixture.messages.length).toBe(1)
     await page.getByLabel('Email code').fill(fixture.messages[0]!.match(/\b\d{8}\b/)![0])
+
+    phases.enter('login-submit')
     await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+
+    phases.enter('claim-open')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
+
+    phases.enter('installation-start')
     const installation = fixture.start('target/debug/cairn', {
       DATA_DIR: join(fixture.root, 'data'),
       AGENT_HOME: join(fixture.root, 'home'),
@@ -250,15 +288,21 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       CAIRN_BEACON_ORIGIN: fixture.url,
       CAIRN_INSTALLATION_CLAIM_CODE: code,
     })
+
+    phases.enter('installation-bootstrap')
     await expect(async () => {
       expect(installation.exitCode).toBeNull()
       await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
       await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
     }).toPass({ timeout: 30000 })
+
+    phases.enter('account-session')
     const account = await (await page.request.get(`${fixture.url}/api/account/session`)).json()
     csrf = account.csrf
     installationId = account.installations[0].id
     cookie = (await context.cookies()).map(item => `${item.name}=${item.value}`).join('; ')
+
+    phases.enter('conversation-open')
     const created = await relay('POST', '', {})
     expect(created.status()).toBe(200)
     chatId = (await created.json()).id
@@ -272,6 +316,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
 
     // The exact same first-application starvation plan serves both contracts.
     for (const mode of ['starve', 'headers-only']) {
+      phases.enter(`first-application-${mode}`)
       const page = await document()
       await arm(mode)
       await ready(page)
@@ -331,6 +376,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     }
 
     {
+      phases.enter('browser-fragmented-response-recoverable')
       const page = await document()
       await arm('recoverable', true)
       await ready(page)
@@ -359,6 +405,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
 
     // Preserve the stronger prior-completed-direct requirement where guaranteed.
     {
+      phases.enter('established-starvation')
       const page = await document()
       await arm('pass')
       await ready(page)
@@ -430,18 +477,23 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       await page.evaluate(() => window.ci4.stop())
     }
 
+    phases.enter('document-close')
     await current!.close()
     current = undefined
 
     // A real member keeps this independent group within the unchanged
     // eight-leases-per-account ceiling; no capacity or rate limit is bypassed.
+    phases.enter('member-invite')
     const memberEmail = `ci4-reader-${Date.now()}@example.test`
     const invited = await context.request.post(`${fixture.url}/api/installations/${installationId}/sharing/invitations`, {
       headers: { 'origin': fixture.url, 'x-csrf-token': csrf },
       data: { email: memberEmail },
     })
     expect(invited.ok()).toBe(true)
+
+    phases.enter('member-login')
     const member = await browser.newPage()
+    watchPage(member)
     await member.route('**/direct/authorize', route => route.fulfill({ contentType: 'application/json', body: '{"available":false}' }))
     await member.goto(fixture.url)
     await member.getByLabel('Email address').fill(memberEmail)
@@ -450,14 +502,19 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     await expect.poll(() => fixture.messages.slice(beforeCode).find(message => /\b\d{8}\b/.test(message))).toBeTruthy()
     await member.getByLabel('Email code').fill(fixture.messages.slice(beforeCode).find(message => /\b\d{8}\b/.test(message))!.match(/\b\d{8}\b/)![0])
     await member.getByRole('button', { name: 'Sign in', exact: true }).click()
+
+    phases.enter('member-accept')
     await member.getByRole('button', { name: 'Accept invitation', exact: true }).click()
     await expect(member).toHaveURL(/\/installations\/[^/]+\/$/)
     const memberSession = await (await member.request.get(`${fixture.url}/api/account/session`)).json()
     expect(memberSession.installations.find((item: { id: string }) => item.id === installationId).role).toBe('member')
     cookie = (await member.context().cookies()).map(item => `${item.name}=${item.value}`).join('; ')
+
+    phases.enter('member-close')
     await member.close()
 
     for (let sample = 0; sample < 3; sample++) {
+      phases.enter('rust-request-recoverable')
       await arm('pass')
       const result = await rust(true)
       expect(result.route).toBe('direct')
@@ -465,6 +522,8 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       expect(result.requestLoss).toMatchObject({ armed: true, droppedDatagrams: 2, errors: 0 })
       expect(result.requestLoss.passedTarget).toBeGreaterThan(0)
       evidence.push({ case: 'rust-request-recoverable', sample, result })
+
+      phases.enter('rust-fragmented-response-recoverable')
       await arm('recoverable', true)
       const response = await rust()
       expect(response.route).toBe('direct')
@@ -479,6 +538,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       })
     }
 
+    phases.enter('rust-response-starvation')
     await arm('starve')
     const starved = await rust()
     expect(starved.route).toBe('relay')
@@ -496,6 +556,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     expect(starvationProof.dispatch.some(event => event.event === 'response-produced' && event.method === 'GET')).toBe(true)
     evidence.push({ case: 'rust-response-starvation', result: starved, proof: starvationProof })
 
+    phases.enter('opening-starvation')
     const openingPage = await document()
     await arm('opening', false, true, 2)
     await configure(openingPage)
@@ -506,6 +567,8 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     await completed(openingPage, 'during-opening', 'relay')
     await expect(openingPage.locator('#content')).toContainText(duringText)
     await storedOnce(duringId, duringText)
+
+    phases.enter('opening-channel-close')
     const openingAttempt = rust()
     void openingAttempt.catch(() => {})
     await expect.poll(async () => (await networkTransportDiagnostics(openingPage)).some(item => item.kind === 'channel-close'), { timeout: 35000 }).toBe(true)
@@ -517,10 +580,14 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     expect(openingDiagnostics.some(item => item.kind === 'channel-open' || item.kind === 'heartbeat-timeout')).toBe(false)
     // Teardown only after the real opening failure; retain the live relay consumer.
     await openingPage.evaluate(() => window.ci4.stopNegotiation())
+
+    phases.enter('opening-rust-result')
     const opening = await openingAttempt
     expect(opening.route).toBe('relay')
     expect(opening.directFailure).toEqual({ phase: 'ice', timedOut: true })
     expect(opening.directPhases.map((phase: { event: string }) => phase.event)).not.toContain('channel-open')
+
+    phases.enter('opening-relay-check')
     const afterId = randomUUID()
     const afterText = 'Authenticated relay continues after opening failure'
     await request(openingPage, 'after-opening', `/chats/${chatId}/messages`, 'POST', { id: afterId, text: afterText })
@@ -542,20 +609,32 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       acceptedRelayBatch: true,
       exactlyOnce: true,
     })
+
+    phases.enter('complete')
+  }
+  catch (error) {
+    testFailure = error
+    throw error
   }
   finally {
-    for (const [child, exited] of activeRust) {
-      if (child.exitCode === null && child.signalCode === null)
-        child.kill('SIGKILL')
-      await exited.catch(() => {})
-    }
+    await closeNetworkFixture(phases, {
+      testFailure,
+      browser,
+      fixture,
+      stopClients: async () => {
+        for (const [child, exited] of activeRust) {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill('SIGKILL')
+          await exited.catch(() => {})
+        }
 
-    if (current && !current.isClosed())
-      await current.evaluate(() => window.ci4?.stop()).catch(() => {})
-    await browser?.close()
-    await fixture.close()
-    const output = process.env.CAIRN_NETWORK_OUTPUT!
-    const report = JSON.parse(await readFile(output, 'utf8'))
-    await writeFile(output, `${JSON.stringify({ ...report, qualification: evidence, qualificationElapsedMs: performance.now() - started })}\n`)
+        if (current && !current.isClosed())
+          await current.evaluate(() => window.ci4?.stop()).catch(() => {})
+      },
+      writeReport: async () => {
+        const report = JSON.parse(await readFile(output, 'utf8'))
+        await writeFile(output, `${JSON.stringify({ ...report, qualification: evidence, qualificationElapsedMs: performance.now() - started })}\n`)
+      },
+    })
   }
 })

@@ -8,7 +8,12 @@ interface NetworkPhaseDiagnostics {
 export function networkPhaseDiagnostics(output?: string): NetworkPhaseDiagnostics
 
 export function closeNetworkFixture(phases: NetworkPhaseDiagnostics, resources: {
-  captureTransport: () => Promise<void>
+  testFailure?: unknown
   browser?: { close: () => Promise<void> }
   fixture: { close: () => Promise<void> }
-}): Promise<void>
+} & ({
+  captureTransport: () => Promise<void>
+} | {
+  stopClients: () => Promise<void>
+  writeReport: () => Promise<void>
+})): Promise<void>
