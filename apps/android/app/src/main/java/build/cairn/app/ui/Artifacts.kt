@@ -890,7 +890,7 @@ internal fun FileContent(
                             "Page trop volumineuse. Consultez la source ou enregistrez le fichier.",
                             Modifier.padding(20.dp),
                         )
-                    else InertWebPage(text, name)
+                    else InertWebPage(text, name, interactive = true)
                 } else if (page) {
                     val chunks = remember(text) { htmlSourceChunks(text) }
                     if (current.length() > 1024 * 1024)

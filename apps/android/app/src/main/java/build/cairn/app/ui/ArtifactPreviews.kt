@@ -229,6 +229,9 @@ internal fun InertWebPage(
     html: String,
     description: String,
     onInterrupted: () -> Unit = {},
+    // HTML deliverables run their scripts in an opaque origin: no JavaScript bridge,
+    // cookies, storage, files, navigation or plain-HTTP requests.
+    interactive: Boolean = false,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
     key(html) {
@@ -256,8 +259,10 @@ internal fun InertWebPage(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                 )
                             contentDescription = description
-                            settings.javaScriptEnabled = false
-                            settings.blockNetworkLoads = true
+                            settings.javaScriptEnabled = interactive
+                            settings.blockNetworkLoads = !interactive
+                            settings.domStorageEnabled = false
+                            settings.setGeolocationEnabled(false)
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             webViewClient =
@@ -283,7 +288,11 @@ internal fun InertWebPage(
                                         view: WebView,
                                         request: WebResourceRequest,
                                     ): WebResourceResponse? =
-                                        if (request.url.scheme == "data") null
+                                        if (
+                                            request.url.scheme == "data" ||
+                                                (interactive && request.url.scheme == "https")
+                                        )
+                                            null
                                         else WebResourceResponse("text/plain", "utf-8", null)
                                 }
                             loadDataWithBaseURL(null, html, "text/html", "utf-8", null)

@@ -78,12 +78,12 @@ never a subdomain of `cairn.build` (that would make it same-site with Cairn's
 sessions). In its own Cloudflare zone, point the apex **A** (and **AAAA** when
 served) at the same server, DNS only. The `cairn-usercontent` Traefik router
 sends that host to Beacon and obtains its certificate with the HTTP challenge
-resolver. Set `CAIRN_BEACON_USERCONTENT_ORIGIN=https://cairnusercontent.com`
-(and `CAIRN_USERCONTENT_HOST` to the same host if another domain is used). The
-router is always active, so create the DNS record first; with the origin empty,
-Beacon answers 421 on that host and the viewer keeps the script-less fallback.
+resolver. The Compose derives `CAIRN_BEACON_USERCONTENT_ORIGIN` from
+`CAIRN_USERCONTENT_HOST` (default `cairnusercontent.com`), so the router and
+Beacon always name the same host. Create the DNS record before deploying.
 Beacon rejects only its own host and parent or child hosts: never pick a sibling
-such as `files.example.com` for `app.example.com`, which shares the same site. Beacon serves only the loader page and `robots.txt` on
+such as `files.example.com` for `app.example.com`, which shares the same site.
+Beacon serves only the loader page and `robots.txt` on
 that host. See [HTML pages](DELIVERABLES.md#html-pages).
 
 If Cloudflare proxying is enabled later, use Full (strict) TLS, allow WebSockets,

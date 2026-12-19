@@ -159,9 +159,12 @@ const pageDocument = computed(() => {
   return inertDocument(`<!doctype html>${sanitized}`)
 })
 const pageFrame = ref<HTMLIFrameElement>()
+// Deliverable whose user content frame never loaded; it uses the inert preview.
+const unavailableFrame = ref('')
 watch([pageFrame, content], ([frame, page], _, cleanup) => {
-  if (frame && usercontentOrigin)
-    cleanup(feedDeliverableFrame(frame, page))
+  const id = current.value?.id
+  if (frame && usercontentOrigin && id)
+    cleanup(feedDeliverableFrame(frame, page, { onUnavailable: () => unavailableFrame.value = id }))
 })
 const formatted = computed(() => extension.value === 'json' ? formatJson(content.value) : content.value)
 const html = computed(() => highlight(formatted.value, language.value))
@@ -557,7 +560,7 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <iframe
-              v-else-if="rendering === 'page' && !source && usercontentOrigin"
+              v-else-if="rendering === 'page' && !source && usercontentOrigin && unavailableFrame !== current.id"
               :key="`usercontent:${current.id}`"
               ref="pageFrame"
               :src="`${usercontentOrigin}/`"

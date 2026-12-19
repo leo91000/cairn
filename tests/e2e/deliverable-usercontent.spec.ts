@@ -4,7 +4,8 @@ import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 
 test('HTML deliverables run their scripts and styles on the isolated user content origin', async ({ page }) => {
   test.setTimeout(60_000)
-  const port = 4497
+  // Chromium and WebKit projects may run at once locally.
+  const port = test.info().project.name.includes('webkit') ? 4498 : 4497
   const usercontent = `http://127.0.0.1:${port}`
   const fixture = await beaconRelayFixture(port)
   const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
@@ -25,27 +26,28 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
     await page.evaluate(async (origin) => {
       const frame = document.createElement('iframe')
       frame.title = 'Deliverable'
-      frame.setAttribute('sandbox', 'allow-scripts')
+      frame.setAttribute('sandbox', 'allow-scripts allow-forms')
       frame.src = `${origin}/`
-      const ready = new Promise<void>(resolve => window.addEventListener('message', (event) => {
+      const html = [
+        '<!doctype html><html><head><style>',
+        '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
+        'h1 { color: rgb(0, 128, 0) }',
+        '</style></head><body><h1>Launch ready</h1><script>',
+        'document.body.dataset.ran = "yes";',
+        'try { parent.document.title = "escaped" } catch { document.body.dataset.parent = "blocked" }',
+        'try { localStorage.setItem("x", "1") } catch { document.body.dataset.storage = "blocked" }',
+        'window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name',
+        '</script>',
+        '<form action="https://example.test/collect" onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
+        '<button onclick="location.reload()">Restart</button>',
+        '</body></html>',
+      ].join('')
+      // Same handshake as the viewer: answer every announcement of this frame.
+      window.addEventListener('message', (event) => {
         if (event.source === frame.contentWindow && event.origin === 'null' && event.data?.type === 'cairn:deliverable-ready')
-          resolve()
-      }))
+          frame.contentWindow!.postMessage({ type: 'cairn:deliverable-render', html }, '*')
+      })
       document.body.append(frame)
-      await ready
-      frame.contentWindow!.postMessage({
-        type: 'cairn:deliverable-render',
-        html: [
-          '<!doctype html><html><head><style>',
-          '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
-          'h1 { color: rgb(0, 128, 0) }',
-          '</style></head><body><h1>Launch ready</h1><script>',
-          'document.body.dataset.ran = "yes";',
-          'try { parent.document.title = "escaped" } catch { document.body.dataset.parent = "blocked" }',
-          'try { localStorage.setItem("x", "1") } catch { document.body.dataset.storage = "blocked" }',
-          '</script></body></html>',
-        ].join(''),
-      }, '*')
     }, usercontent)
 
     const frame = page.frameLocator('iframe[title="Deliverable"]')
@@ -55,6 +57,12 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
     await expect(frame.locator('body')).toHaveAttribute('data-storage', 'blocked')
     expect(await frame.locator('body').evaluate(element => element.ownerDocument.compatMode)).toBe('CSS1Compat')
     expect(await page.title()).not.toBe('escaped')
+    await expect(frame.locator('body')).toHaveAttribute('data-runs', '1')
+    await frame.getByRole('button', { name: 'Submit answer' }).click()
+    await expect(frame.locator('body')).toHaveAttribute('data-submitted', 'yes')
+    await frame.getByRole('button', { name: 'Restart' }).click()
+    await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
+    await expect(frame.getByRole('heading', { name: 'Launch ready' })).toBeVisible()
   }
   finally {
     await fixture.close()

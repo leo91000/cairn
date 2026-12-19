@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
 import { feedDeliverableFrame } from '../src/deliverable-frame'
 
 function fixture() {
@@ -30,7 +35,7 @@ describe('deliverable frame', () => {
       frame,
       announce,
     } = fixture()
-    feedDeliverableFrame(frame, '<h1>Page</h1>', host)
+    feedDeliverableFrame(frame, '<h1>Page</h1>', { host })
     expect(sent).toEqual([])
 
     announce(target)
@@ -47,7 +52,7 @@ describe('deliverable frame', () => {
       frame,
       announce,
     } = fixture()
-    feedDeliverableFrame(frame, '<p>Secret</p>', host)
+    feedDeliverableFrame(frame, '<p>Secret</p>', { host })
 
     announce({ postMessage() {} })
     announce(target, 'https://cairnusercontent.com')
@@ -63,9 +68,35 @@ describe('deliverable frame', () => {
       frame,
       announce,
     } = fixture()
-    const stop = feedDeliverableFrame(frame, '<p>Page</p>', host)
+    const stop = feedDeliverableFrame(frame, '<p>Page</p>', { host })
     stop()
     announce(target)
     expect(sent).toEqual([])
+  })
+
+  it('reports a loader that never announces itself, unless it does in time', () => {
+    vi.useFakeTimers()
+    try {
+      const silent = fixture()
+      let unavailable = 0
+      feedDeliverableFrame(silent.frame, '<p>Page</p>', { host: silent.host, onUnavailable: () => unavailable++, timeoutMs: 1000 })
+      vi.advanceTimersByTime(1000)
+      expect(unavailable).toBe(1)
+
+      const ready = fixture()
+      feedDeliverableFrame(ready.frame, '<p>Page</p>', { host: ready.host, onUnavailable: () => unavailable++, timeoutMs: 1000 })
+      ready.announce(ready.target)
+      vi.advanceTimersByTime(1000)
+      expect(unavailable).toBe(1)
+
+      const closed = fixture()
+      const stop = feedDeliverableFrame(closed.frame, '<p>Page</p>', { host: closed.host, onUnavailable: () => unavailable++, timeoutMs: 1000 })
+      stop()
+      vi.advanceTimersByTime(1000)
+      expect(unavailable).toBe(1)
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })

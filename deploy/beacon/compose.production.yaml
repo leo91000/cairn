@@ -47,7 +47,7 @@ services:
       CAIRN_INSTALLATION_IMAGE: ${CAIRN_INSTALLATION_IMAGE:?Set the paired installation digest}
       CAIRN_BEACON_EMAIL_FROM: ${CAIRN_BEACON_EMAIL_FROM:?Set the verified Resend sender}
       CAIRN_BEACON_EMAIL_KEY: ${CAIRN_BEACON_EMAIL_KEY:?Set the private Resend API key}
-      CAIRN_BEACON_USERCONTENT_ORIGIN: ${CAIRN_BEACON_USERCONTENT_ORIGIN:-}
+      CAIRN_BEACON_USERCONTENT_ORIGIN: https://${CAIRN_USERCONTENT_HOST:-cairnusercontent.com}
       CAIRN_BEACON_LIVE_DOMAIN: ${CAIRN_BEACON_LIVE_DOMAIN:-}
       CAIRN_BEACON_LIVE_ORIGIN: ${CAIRN_BEACON_LIVE_ORIGIN:-}
       CAIRN_BEACON_LIVE_KEY: ${CAIRN_BEACON_LIVE_KEY:-}
@@ -72,8 +72,7 @@ services:
       traefik.http.routers.cairn-beacon.tls.certresolver: ${CAIRN_PROXY_CERT_RESOLVER:-letsencrypt}
       traefik.http.routers.cairn-beacon.service: cairn-beacon
       traefik.http.services.cairn-beacon.loadbalancer.server.port: '4311'
-      # Always active: point this host's DNS at the server before deploying, and keep
-      # it equal to the host of CAIRN_BEACON_USERCONTENT_ORIGIN (otherwise Beacon answers 421).
+      # Point this host's DNS at the server before deploying: Traefik requests its certificate.
       traefik.http.routers.cairn-usercontent.rule: Host(`${CAIRN_USERCONTENT_HOST:-cairnusercontent.com}`)
       traefik.http.routers.cairn-usercontent.entrypoints: ${CAIRN_PROXY_HTTPS_ENTRYPOINT:-https}
       traefik.http.routers.cairn-usercontent.tls: 'true'

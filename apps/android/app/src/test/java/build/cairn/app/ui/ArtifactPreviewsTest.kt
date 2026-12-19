@@ -163,6 +163,21 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun htmlDeliverablesRunScriptsInAnIsolatedPage() {
+        compose.setContent {
+            InertWebPage("<script>document.title = 'ran'</script>", "page.html", interactive = true)
+        }
+        compose.waitForIdle()
+        val web = findWebView(compose.activity.window.decorView)!!
+        assertTrue(web.settings.javaScriptEnabled)
+        assertFalse(web.settings.blockNetworkLoads)
+        assertFalse(web.settings.domStorageEnabled)
+        assertFalse(web.settings.allowFileAccess)
+        assertFalse(web.settings.allowContentAccess)
+        assertEquals(null, shadowOf(web).lastLoadDataWithBaseURL.baseUrl)
+    }
+
+    @Test
     fun oversizedGifsKeepTheirStaticImagePreview() {
         val bytes = javaClass.getResourceAsStream("/animated.gif")!!.use { it.readBytes() }
         // Initialize Robolectric's native decoder on the test thread before the IO preview job.

@@ -285,6 +285,15 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
   await frame.getByRole('button', { name: 'Restart' }).click()
   await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
   await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
+
+  // An unreachable user content domain falls back to the script-less preview.
+  await page.context().unroute(`${usercontent}/`)
+  await page.context().route(`${usercontent}/`, route => route.abort())
+  await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+  await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+  await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
+  await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+  await expect(frame.locator('body')).not.toHaveAttribute('data-runs')
 })
 
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {
