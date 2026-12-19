@@ -513,6 +513,8 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
       return
     if (config?.apiKey === apiKey && (config.host || defaultProxyHost) === (next?.host || defaultProxyHost)) {
       flushIdentity()
+      if (enabled.value && (pending.length > 0 || pendingReset || pendingResetIfIdentified))
+        void ensureLoaded()
       return
     }
 
@@ -520,7 +522,8 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     configured.value = true
     if (enabled.value) {
       flushIdentity()
-      void ensureLoaded()
+      if (pending.length > 0 || pendingReset || pendingResetIfIdentified)
+        void ensureLoaded()
     }
   }
 
@@ -646,9 +649,6 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
       trackRoute(to)
     })
   }
-
-  if (config?.apiKey && enabled.value)
-    void ensureLoaded()
 
   return {
     enabled,

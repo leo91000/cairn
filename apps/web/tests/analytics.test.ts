@@ -246,6 +246,7 @@ describe('analytics', () => {
       },
       buildId: 'test-build',
     })
+    runtimeWithOrder.identify('acc-1', 'dev@example.test')
     await vi.waitFor(() => {
       expect(sdk.init).toHaveBeenCalledTimes(2)
     })
@@ -397,5 +398,26 @@ describe('analytics', () => {
       expect(anonSdk.capture).toHaveBeenCalledWith('$pageview', expect.objectContaining({ screen: 'sign_in' }))
     })
     expect(anonSdk.reset).not.toHaveBeenCalled()
+  })
+
+  it('defers PostHog SDK initialization until session resolution queues identity, reset, or an event', async () => {
+    const loadSdk = vi.fn(async () => fakePostHog() as any)
+    const runtime = createAnalyticsRuntime({
+      loadSdk,
+      initialConfig: { apiKey: 'phc_test_lazy' },
+      readPreference: () => true,
+      writePreference: vi.fn(),
+    })
+    runtime.configure({ apiKey: 'phc_test_lazy' })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(runtime.configured.value).toBe(true)
+    expect(loadSdk).not.toHaveBeenCalled()
+
+    runtime.resetIfIdentified()
+    await vi.waitFor(() => {
+      expect(loadSdk).toHaveBeenCalledTimes(1)
+    })
   })
 })

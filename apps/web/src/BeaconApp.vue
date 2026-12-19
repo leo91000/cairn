@@ -366,12 +366,15 @@ async function loadSession() {
     analytics.configure(available?.posthog)
     session.value = account
     options.value = available
-    if (!account?.authenticated && !privacyPage && !claimPage && !authorizePage)
-      analytics.trackScreen('sign_in')
-    else
-      analytics.trackRoute(appRouter.currentRoute?.value)
     ready.value = true
     state.ready = true
+    await nextTick()
+    if (!state.redirecting) {
+      if (!account?.authenticated && !claimPage && !authorizePage)
+        analytics.trackScreen('sign_in')
+      else
+        analytics.trackRoute(appRouter.currentRoute?.value)
+    }
   }
   catch {
     error.value = 'Unable to reach Cairn. Please try again.'
