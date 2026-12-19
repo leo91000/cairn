@@ -110,10 +110,12 @@ private fun maskLine(line: String): Pair<String, String> {
             if (!empty) masked.append("a".repeat(visible.length - index))
             break
         }
-        masked.append("a".repeat(close + run - index))
+        // The closing backtick stays: Markdown sees punctuation before what follows.
+        masked.append("a".repeat(close + run - index - 1)).append('`')
         index = close + run
     }
-    // A complete destination, with any balanced parentheses, is neutral too.
+    // A complete link is neutral too: its destination, with any balanced parentheses,
+    // and its brackets. Its edges read like quotes, so emphasis may open or close there.
     var start = masked.indexOf("](")
     while (start >= 0) {
         var depth = 0
@@ -122,7 +124,21 @@ private fun maskLine(line: String): Pair<String, String> {
             if (masked[close] == '(') depth++ else if (masked[close] == ')') depth--
             close++
         }
-        if (close < masked.length) for (at in start + 2 until close) masked.setCharAt(at, 'a')
+        if (close < masked.length) {
+            var open = start - 1
+            var nested = 0
+            while (open >= 0 && (masked[open] != '[' || nested > 0)) {
+                if (masked[open] == ']') nested++ else if (masked[open] == '[') nested--
+                open--
+            }
+            if (open < 0) {
+                for (at in start + 2 until close) masked.setCharAt(at, 'a')
+            } else {
+                masked.setCharAt(open, '"')
+                for (at in start until close) masked.setCharAt(at, 'a')
+                masked.setCharAt(close, '"')
+            }
+        }
         start = masked.indexOf("](", start + 2)
     }
     // A bare address is an automatic link: its underscores and brackets are not Markdown.
@@ -221,7 +237,7 @@ internal fun streamingText(source: String): String {
             keep(start)
     }
     // A lone `!` may be the start of an image.
-    if (masked.endsWith("!") && (masked.length == 1 || masked[masked.length - 2].isWhitespace()))
+    if (masked.endsWith("!") && (masked.length == 1 || !wordChar(masked[masked.length - 2])))
         keep(masked.length - 1)
 
     // Close every open emphasis in reverse order, so nested italics stay inside bold.
@@ -317,7 +333,7 @@ private fun wordChar(char: Char) = char.isLetterOrDigit() && !cjk(char)
 private fun opens(before: Char, char: Char, size: Int, next: Char) =
     if (before.code < 0x80)
         before.isWhitespace() ||
-            before in "([{\"'*_~:;," ||
+            before in "([{\"'`*_~:;," ||
             (size > 1 && asciiPunctuation(before) && before !in ")]}" && next.isLetterOrDigit())
     else
         before.isWhitespace() ||

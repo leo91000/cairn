@@ -30,7 +30,11 @@ donc en italique jusqu’à la fin de sa ligne. Une image attend son adresse
 complète, une case à cocher vide son texte, et une clôture de bloc de code
 coupée entre deux fragments n’ajoute pas de ligne au code. Comme en Markdown, une emphase
 ou un lien s’ouvre aussi après une ponctuation Unicode, un emoji ou du texte
-chinois, japonais ou coréen, et une adresse nue reste un lien automatique.
+chinois, japonais ou coréen, et une adresse nue reste un lien automatique. Après
+une autre ponctuation ASCII, seule une paire (`**GET**/**POST**`) devant une lettre
+ou un chiffre s’ouvre, jamais après une parenthèse ou un crochet fermant : un
+calcul, un chemin ou une expression régulière (`(a+b)**2`, `src/*.ts`, `a.*b`)
+reste littéral pendant l’écriture.
 Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
 ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
 La largeur de départ tient compte des titres et de la première ligne, comme après

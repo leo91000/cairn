@@ -108,11 +108,13 @@ function maskLine(line: string) {
       break
     }
 
-    masked += 'a'.repeat(close + run - index)
+    // The closing backtick stays: Markdown sees punctuation before what follows.
+    masked += `${'a'.repeat(close + run - index - 1)}\``
     index = close + run
   }
 
-  // A complete destination, with any balanced parentheses, is neutral too.
+  // A complete link is neutral too: its destination, with any balanced parentheses,
+  // and its brackets. Its edges read like quotes, so emphasis may open or close there.
   for (let start = masked.indexOf(']('); start >= 0; start = masked.indexOf('](', start + 2)) {
     let depth = 0
     let close = start + 2
@@ -121,8 +123,15 @@ function maskLine(line: string) {
       close++
     }
 
-    if (close < masked.length)
-      masked = masked.slice(0, start + 2) + 'a'.repeat(close - start - 2) + masked.slice(close)
+    if (close >= masked.length)
+      continue
+
+    let open = start - 1
+    for (let nested = 0; open >= 0 && (masked[open] !== '[' || nested); open--)
+      nested += Number(masked[open] === ']') - Number(masked[open] === '[')
+    masked = open < 0
+      ? masked.slice(0, start + 2) + 'a'.repeat(close - start - 2) + masked.slice(close)
+      : `${masked.slice(0, open)}"${masked.slice(open + 1, start)}${'a'.repeat(close - start)}"${masked.slice(close + 1)}`
   }
 
   // A bare address is an automatic link: its underscores and brackets are not Markdown.
@@ -158,7 +167,7 @@ const wordChar = (char: string) => /[\p{L}\p{Nd}]/u.test(char) && !cjk.test(char
 function opens(before: string, char: string, size: number, next: string) {
   const code = before.charCodeAt(0)
   if (code < 0x80)
-    return /[\s([{"'*_~:;,]/.test(before) || (size > 1 && /[\p{P}\p{S}]/u.test(before) && !')]}'.includes(before) && /[\p{L}\p{Nd}]/u.test(next))
+    return /[\s([{"'`*_~:;,]/.test(before) || (size > 1 && /[\p{P}\p{S}]/u.test(before) && !')]}'.includes(before) && /[\p{L}\p{Nd}]/u.test(next))
   return /[\s\p{P}\p{S}\uFE0F]/u.test(before) || (code >= 0xD800 && code <= 0xDFFF) || (char === '*' && cjk.test(before))
 }
 
@@ -246,7 +255,7 @@ export function streamingText(source: string) {
   }
 
   // A lone `!` may be the start of an image.
-  if (/(?:^|\s)!$/.test(masked))
+  if (masked.endsWith('!') && (masked.length === 1 || !wordChar(masked.at(-2)!)))
     keep(masked.length - 1)
 
   // Close every open emphasis in reverse order, so nested italics stay inside bold.
