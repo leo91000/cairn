@@ -123,7 +123,7 @@ affiche sans script ni réseau. Android n’a pas besoin de ce domaine : la WebV
 sert la page elle-même avec la politique de contenu du chargeur web en en-tête
 (origine opaque, ressources HTTPS, ni cadre chargeant une autre adresse ni envoi de formulaire),
 sans pont JavaScript, cookies, stockage, fichiers ni navigation de la page
-principale ; un rechargement la sert à nouveau, ancres comprises, sauf après un changement d’adresse par `history.pushState` (comme sur le web). Android exécute ces pages même
+principale ; un rechargement la sert à nouveau, ancres comprises, sauf après un changement d’adresse par `history.pushState` (comme sur le web). Un lien vers une autre adresse ne fait rien sur Android, alors que le web l’ouvre dans le cadre de la page. Android exécute ces pages même
 sans le réglage Beacon, uniquement dans le lecteur de livrables et pour la page
 ouverte : les pièces jointes HTML restent sans script. Les images SVG restent sans
 script ni réseau sur les deux plateformes. Sur Android, si le

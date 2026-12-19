@@ -136,6 +136,7 @@ describe('defuseStyleMarkup', () => {
     // `*/*` closes a comment before a universal selector, as minifiers emit.
     expect(defuseStyleMarkup('/* reset */*{margin:0} @media (width<48rem){h1{color:red}}')).toBe('/* reset */*{margin:0} @media (width< 48rem){h1{color:red}}')
     expect(defuseStyleMarkup(`/*/ it's */ @media (width<1px){}`)).toBe(`/*/ it's */ @media (width< 1px){}`)
+    expect(defuseStyleMarkup('a{content:"\\<b>"}')).toBe('a{content:"\\3c b>"}')
     expect(defuseStyleMarkup('<!-- h1{color:red} -->')).toBe('     h1{color:red} -->')
     expect(defuseStyleMarkup('a{background:url(data:image/svg+xml;utf8,<svg/>)} b{c:d<e}')).toBe('a{background:url(data:image/svg+xml;utf8,%3Csvg/>)} b{c:d< e}')
   })

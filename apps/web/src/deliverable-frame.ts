@@ -94,7 +94,8 @@ export function defuseStyleMarkup(css: string) {
 
     if (quote) {
       if (char === '\\') {
-        out += char + next
+        // `\<` is `<` too: escape it the same way when it would read as markup.
+        out += next === '<' && /[/\w!]/.test(css[i + 2] ?? '') ? '\\3c ' : char + next
         i++
         continue
       }
