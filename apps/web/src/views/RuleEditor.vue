@@ -18,6 +18,7 @@ import { getHookRule } from '../../../../packages/contracts/generated/getHookRul
 import { getHookRuleCatalog } from '../../../../packages/contracts/generated/getHookRuleCatalog'
 import { replaceHookRule } from '../../../../packages/contracts/generated/replaceHookRule'
 import { validateHookRule } from '../../../../packages/contracts/generated/validateHookRule'
+import { analytics } from '../analytics'
 import { api, ApiError, notify } from '../api'
 import ClockPreview from '../components/ClockPreview.vue'
 import Icon from '../components/Icon.vue'
@@ -222,7 +223,12 @@ async function save() {
       return
     }
 
-    notify(rule.value ? 'Rule saved as a new version' : 'Rule created')
+    const wasNew = !rule.value
+    notify(wasNew ? 'Rule created' : 'Rule saved as a new version')
+    analytics.track(wasNew ? 'rule_created' : 'rule_updated', {
+      is_schedule: saved.definition.trigger.type === 'clock',
+      from_template: false,
+    })
     leavingAfterSave = true
 
     await router.push({ path: '/rules', query: { rule: saved.id } })

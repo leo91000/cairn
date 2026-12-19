@@ -5,6 +5,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.text.input.KeyboardType
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.contracts.GetTaskStorageLimitsInput
 import build.cairn.contracts.TaskStorageLimits
@@ -17,7 +18,11 @@ import kotlinx.coroutines.launch
 internal fun TaskStorageSettings(vm: CairnViewModel) {
     TaskStorageSettings(
         load = { vm.api.getTaskStorageLimits(GetTaskStorageLimitsInput()) },
-        save = { vm.api.saveTaskStorageLimits(it) },
+        save = {
+            vm.api.saveTaskStorageLimits(it).also {
+                Analytics.track("installation_settings_saved", mapOf("section" to "storage"))
+            }
+        },
     )
 }
 

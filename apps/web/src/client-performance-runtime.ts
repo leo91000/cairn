@@ -1,6 +1,7 @@
 import type { Router } from 'vue-router'
 import type { PerformanceScreen, WebBuild } from './client-performance'
 import { ref, watch } from 'vue'
+import { analytics } from './analytics'
 import { state } from './api'
 import { beaconAccountFetch } from './beacon-account-fetch'
 import { rememberPreference, sharedPreference } from './beacon-location'
@@ -138,6 +139,7 @@ export function startClientPerformance(router: Router) {
     setEnabled(value: boolean) {
       enabled.value = preferenceState.set(value)
       synchronizeUpload()
+      analytics.track('performance_diagnostics_toggled', { enabled: enabled.value })
     },
     stop() {
       stopAccount()

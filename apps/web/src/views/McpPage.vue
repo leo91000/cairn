@@ -18,6 +18,7 @@ import { cancelMcpConnection } from '../../../../packages/contracts/generated/ca
 import { deleteMcp } from '../../../../packages/contracts/generated/deleteMcp'
 import { disconnectMcp } from '../../../../packages/contracts/generated/disconnectMcp'
 import { updateMcp } from '../../../../packages/contracts/generated/updateMcp'
+import { analytics } from '../analytics'
 import {
   api,
   ApiError,
@@ -499,6 +500,7 @@ async function save() {
     if (!latest)
       return
     reset(latest)
+    analytics.track('mcp_server_updated')
     notify('MCP saved')
     await refreshMcps().catch(() => {})
     if (sameScope() && retest && !(updated.auth === 'oauth' && updated.signedIn === false))
@@ -559,6 +561,7 @@ async function confirmRemoval() {
   try {
     if (removing.value === 'delete') {
       await deleteMcp(api, { id: saved.id })
+      analytics.track('mcp_server_deleted')
       if (!sameScope())
         return
       removing.value = null

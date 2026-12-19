@@ -11,6 +11,7 @@ import {
 import { providers } from '../../../../packages/contracts/accounts'
 import { askChatSideQuestion } from '../../../../packages/contracts/generated/askChatSideQuestion'
 import { cancelChatSideQuestion } from '../../../../packages/contracts/generated/cancelChatSideQuestion'
+import { analytics } from '../analytics'
 import { api } from '../api'
 import { MessageSquareQuote, Send, X } from '../icons'
 import { sideQuestionIndicator } from '../side-questions'
@@ -199,6 +200,10 @@ async function send() {
       submission = { id: crypto.randomUUID(), serialized }
     const sent = submission
     await askChatSideQuestion(api, { chatId, question: { id: sent.id, ...body } })
+    analytics.track('conversation_side_question_asked', {
+      coding_agent: props.provider,
+      has_selection: Boolean(body.quote),
+    })
     if (submission === sent)
       submission = undefined
     if (props.chatId === chatId && draftRevision === revision) {

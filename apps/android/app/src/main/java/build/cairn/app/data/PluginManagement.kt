@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.analytics.Analytics
 import build.cairn.contracts.ManagePluginInput
 import build.cairn.contracts.ManagePluginOutput
 import build.cairn.contracts.PluginActionInput
@@ -28,6 +29,12 @@ suspend fun CairnApi.savePlugin(
     (managePlugin(ManagePluginInput.C(data = data, instanceId = instance, pluginId = plugin))
             as ManagePluginOutput.C)
         .instance
+        .also {
+            Analytics.track(
+                if (instance == null) "plugin_instance_created" else "plugin_instance_updated",
+                mapOf("plugin_id" to plugin),
+            )
+        }
 
 suspend fun CairnApi.enablePlugin(plugin: String, instance: String, enabled: Boolean) {
     managePlugin(
@@ -43,6 +50,7 @@ suspend fun CairnApi.enablePlugin(plugin: String, instance: String, enabled: Boo
 suspend fun CairnApi.deletePlugin(plugin: String, instance: String) {
     managePlugin(ManagePluginInput.E(instanceId = instance, pluginId = plugin))
         as ManagePluginOutput.E
+    Analytics.track("plugin_instance_deleted", mapOf("plugin_id" to plugin))
 }
 
 suspend fun CairnApi.disconnectPlugin(plugin: String, instance: String): String =
@@ -54,6 +62,12 @@ suspend fun CairnApi.testPlugin(plugin: String, instance: String): String =
     (managePlugin(ManagePluginInput.G(instanceId = instance, pluginId = plugin))
             as ManagePluginOutput.G)
         .message
+        .also {
+            Analytics.track(
+                "plugin_instance_tested",
+                mapOf("plugin_id" to plugin, "ok" to true),
+            )
+        }
 
 suspend fun CairnApi.pluginView(plugin: String, instance: String): JsonElement? =
     (managePlugin(ManagePluginInput.H(instanceId = instance, pluginId = plugin))

@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { analytics } from './analytics'
 import { installationSubdomains, rememberPreference, sharedPreference } from './beacon-location'
 
 export type ThemePreference = 'system' | 'light' | 'dark'
@@ -19,4 +20,5 @@ window.cairnTheme.subscribe(value => themePreference.value = value)
 export function setThemePreference(value: ThemePreference) {
   window.cairnTheme.setPreference(value)
   rememberPreference('cairn_theme', value)
+  analytics.track('theme_changed', { theme: value })
 }

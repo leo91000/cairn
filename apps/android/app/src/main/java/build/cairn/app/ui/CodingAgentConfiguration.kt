@@ -13,6 +13,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.contracts.CodingAgentConfiguration
 import build.cairn.contracts.CodingAgentConfigurationInput
@@ -59,6 +60,13 @@ internal fun CodingAgentConfigurationScreen(
         preview = { vm.api.previewCodingAgentConfiguration(it) },
         save = {
             val result = vm.api.saveCodingAgentConfiguration(it)
+            Analytics.track(
+                "coding_agent_config_saved",
+                mapOf(
+                    "provider" to result.provider,
+                    "scope" to if (agentId != null) "agent" else "installation",
+                ),
+            )
             try {
                 vm.refresh()
             } catch (e: CancellationException) {

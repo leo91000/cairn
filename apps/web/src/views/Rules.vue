@@ -21,6 +21,7 @@ import { getHookRuleCatalog } from '../../../../packages/contracts/generated/get
 import { listHookRules } from '../../../../packages/contracts/generated/listHookRules'
 import { listHookRuleVersions } from '../../../../packages/contracts/generated/listHookRuleVersions'
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
+import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
@@ -104,6 +105,7 @@ function schedule(open: boolean, ruleId?: string) {
 }
 
 async function scheduled(rule: HookRule) {
+  analytics.track('rule_created', { is_schedule: true, from_template: false })
   schedule(false, rule.id)
   await changed(rule)
 }
@@ -234,6 +236,7 @@ async function toggle(rule: HookRuleSummary) {
   toggling.value = true
   try {
     const saved = await setHookRuleEnabled(api, { ruleId: rule.id, enabled })
+    analytics.track('rule_toggled', { enabled })
     if (!disposed && scope === listScope.value) {
       await changed(saved)
       notify(enabled ? 'Rule enabled' : 'Rule disabled')

@@ -10,6 +10,7 @@ import { liftHookRuleBudget } from '../../../../packages/contracts/generated/lif
 import { runHookRule } from '../../../../packages/contracts/generated/runHookRule'
 import { setHookRuleEmergencyPause } from '../../../../packages/contracts/generated/setHookRuleEmergencyPause'
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
+import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
 import {
   blockLifters,
@@ -80,7 +81,15 @@ async function act(work: () => Promise<HookRule | null>, done: string) {
   }
 }
 
-const toggle = () => act(() => setHookRuleEnabled(api, { ruleId: props.rule.id, enabled: !!props.rule.blocks.some(block => block.kind === 'disabled') }), props.rule.blocks.some(block => block.kind === 'disabled') ? 'Rule enabled' : 'Rule disabled')
+function toggle() {
+  return act(async () => {
+    const enabled = !!props.rule.blocks.some(block => block.kind === 'disabled')
+    const updated = await setHookRuleEnabled(api, { ruleId: props.rule.id, enabled })
+    analytics.track('rule_toggled', { enabled })
+    return updated
+  }, props.rule.blocks.some(block => block.kind === 'disabled') ? 'Rule enabled' : 'Rule disabled')
+}
+
 const pause = (paused: boolean) => act(() => setHookRuleEmergencyPause(api, { ruleId: props.rule.id, paused }), paused ? 'Rule paused' : 'Rule resumed')
 const lift = () => act(() => liftHookRuleBudget(api, { ruleId: props.rule.id }), 'Rule resumed')
 
@@ -106,6 +115,7 @@ async function remove() {
   deleting.value = false
   await act(async () => {
     await deleteHookRule(api, { ruleId: props.rule.id })
+    analytics.track('rule_deleted')
     return null
   }, 'Rule deleted')
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import build.cairn.app.BuildConfig
+import build.cairn.app.analytics.Analytics
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.flow.first
@@ -61,7 +62,12 @@ class NativeDeviceRegistrar(
         registerDevice()
     }
 
+    private suspend fun syncAnalyticsPreference() {
+        Analytics.setEnabled(Preferences(context).analyticsEnabled.first(), recordChange = false)
+    }
+
     private suspend fun registerDevice() {
+        syncAnalyticsPreference()
         val origin = serverOrigin(beaconOrigin, BuildConfig.DEBUG)
         val originalCookie =
             vault.read(origin.toString()) ?: error("Connectez-vous à votre compte Cairn.")
@@ -126,6 +132,7 @@ class NativeDeviceRegistrar(
     }
 
     suspend fun disable() {
+        syncAnalyticsPreference()
         NotificationPreferences(context).setEnabled(false)
         try {
             val stored = context.dataStore.data.first()
