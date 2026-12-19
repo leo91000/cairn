@@ -439,3 +439,87 @@ it('validates the effective edited cell without propagating errors from replaced
   expect(result.valid).toBe(true)
   expect(result.nodes[1].rows[0].cells).toEqual([2])
 })
+
+it('never carries an edit into a different item in the same template slot', () => {
+  const example = {
+    version: 1,
+    id: 'order',
+    summary: 'Items',
+    templates: {
+      item: {
+        params: { name: 'string' },
+        nodes: [
+          {
+            kind: 'card',
+            id: 'product',
+            label: { param: 'name' },
+            children: [
+              {
+                kind: 'number',
+                id: 'qty',
+                label: 'Quantity',
+                min: 0,
+                max: 20,
+                value: 0,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    nodes: [{
+      kind: 'use',
+      id: 'items',
+      template: 'item',
+      each: [{ name: 'Laptops' }, { name: 'Phones' }],
+    }],
+  }
+  const edits = { items_0_qty: 9 }
+  const before = run(example, edits)
+  expect(before.draft).toContain('Laptops · Quantity: 9')
+  const previous = JSON.stringify(example)
+  example.nodes[0].each.reverse()
+  const next = run(example, edits, { previous, reconcile: true })
+  expect(next.discarded).toEqual(['items_0_qty'])
+  expect(next.draft).toContain('Phones · Quantity: 0')
+})
+
+it('hidden edits do not affect calculations until restored', () => {
+  const doc = {
+    version: 1,
+    id: 'price',
+    summary: 'Estimate',
+    nodes: [
+      {
+        kind: 'toggle',
+        id: 'show',
+        label: 'Enable',
+        value: true,
+      },
+      {
+        kind: 'number',
+        id: 'extra',
+        label: 'Extra',
+        value: 1,
+        min: 0,
+        max: 10,
+        validate: ['lt', ['get', 'extra'], 5],
+        message: 'Too high',
+        visible: ['get', 'show'],
+      },
+      {
+        kind: 'metric',
+        id: 'sum',
+        label: 'Total',
+        value: ['+', 2, ['get', 'extra']],
+      },
+    ],
+  }
+  const visible = run(doc, { extra: 8 }, { memo: {} })
+  expect(visible.valid).toBe(false)
+  const hidden = run(doc, { extra: 8, show: false }, { memo: visible.memo })
+  expect(hidden.draft).toContain('Total: 3')
+  expect(hidden.review).toEqual(run(doc, { show: false }).review)
+  const restored = run(doc, { extra: 8, show: true }, { memo: hidden.memo })
+  expect(restored.errors.extra).toBe('Too high')
+})

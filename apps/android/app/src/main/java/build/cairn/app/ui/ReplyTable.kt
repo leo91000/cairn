@@ -32,7 +32,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val controls = (state.edits()[id] ?: node.getValue("value")).jsonObject
     val selectionId = node.string("selectionId").ifEmpty { id }
     val selection = state.edits()[selectionId] as? JsonObject ?: JsonObject(emptyMap())
-    val selected = selection.elements("selected")
+    val selected = node.elements("selection")
     val chosen = rows.filter { it["id"] in selected }
     val selectable = enabled && !node.flag("locked")
     fun select(ids: List<JsonElement>) {

@@ -207,3 +207,29 @@ it('recovers after replacing a pivot that became too large following a local edi
   expect(result.valid).toBe(true)
   expect(result.draft).toContain('category')
 })
+
+it('locks links to hidden selection owners without destroying personal edits', () => {
+  const values = { jobs: { selected: ['r0'] } }
+  const nodes = [
+    {
+      id: 'show',
+      kind: 'toggle',
+      label: 'Show table',
+      value: true,
+    },
+    { ...table, visible: ['get', 'show'] },
+    {
+      id: 'detail',
+      kind: 'table',
+      label: 'Detail',
+      from: 'jobs',
+      link: 'jobs',
+    },
+  ]
+  const visible = run(nodes, values, {})
+  expect(visible.nodes.at(-1)).toMatchObject({ selection: ['r0'], locked: false })
+  const hidden = run(nodes, { ...values, show: false }, visible.memo)
+  expect(hidden.nodes.at(-1)).toMatchObject({ selection: [], locked: true })
+  expect(JSON.parse(hidden.review.split('\n\n').at(-1)).selected).toEqual({})
+  expect(run(nodes, values, hidden.memo).nodes.at(-1)).toMatchObject({ selection: ['r0'], locked: false })
+})

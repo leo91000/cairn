@@ -199,6 +199,7 @@ export default (function interactive(input) {
 
   // Track authored locations separately from the expanded, serializable tree.
   const locations = new WeakMap()
+  const instances = new WeakMap()
 
   // Instantiate literal patterns before type checking. No recursion through
   // templates, property interpolation or expansion of reader-supplied values.
@@ -301,7 +302,17 @@ export default (function interactive(input) {
             const template = `templates.${raw.template}`
             const origin = here + (raw.each ? `.each[${index}]` : '.args')
             const children = instantiate(templates[raw.template], args, raw.slots ?? {}, prefix, origin, template, here)
-            result.push(...compile(children, false, depth, `${template}.nodes`))
+            const identity = signature([raw.id, raw.template, args])
+
+            function identify(item) {
+              instances.set(item, identity)
+              if (Array.isArray(item.children))
+                item.children.forEach(identify)
+            }
+
+            const expanded = compile(children, false, depth, `${template}.nodes`)
+            expanded.forEach(identify)
+            result.push(...expanded)
           })
           continue
         }
@@ -482,6 +493,8 @@ export default (function interactive(input) {
           ])
         }
 
+        if (instances.has(node) && owns(signatures, key))
+          signatures[key] += instances.get(node)
         if (node.children)
           visit(node.children)
       }
@@ -1577,7 +1590,7 @@ export default (function interactive(input) {
     return data
   }
 
-  function dataset(node, out) {
+  function dataset(node, out, active) {
     const state = owns(edits, node.id) ? edits[node.id] : {}
     check(record(state), 'provide table controls')
     known(state, 'query sort descending selected filter hidden collapsed trace zoom drill pending committed aggregate')
@@ -1722,7 +1735,7 @@ export default (function interactive(input) {
       keys: rowKeys,
       selected: out.selected,
       link: node.link,
-      locked: !!out.disabled,
+      locked: !active || !!out.disabled,
     }
     if (out.review.length)
       issue('Commit or discard pending cells')
@@ -2185,6 +2198,10 @@ export default (function interactive(input) {
     const show = node.visible === undefined ? true : (evaluate(node.visible, 'boolean', 'visible') ?? !!errors[key])
     check(typeof show === 'boolean', 'use boolean visibility', 'visible')
     const active = show && shown
+    // The host retains private edits for later restoration. This call has a
+    // fresh copy, so inactive fields can evaluate from authored defaults.
+    if (!active && owns(edits, key))
+      delete edits[key]
     if (node.label !== undefined || !has('layout decoration', group))
       out.label = boundText(node.label, 512, 'label')
     if (node.help !== undefined)
@@ -2260,7 +2277,7 @@ export default (function interactive(input) {
       inspection(node, out)
     }
     else if (group === 'data') {
-      dataset(node, out)
+      dataset(node, out, active)
     }
     else if (kind === 'jump') {
       out.target = id(node.target, 'target')
@@ -2273,7 +2290,7 @@ export default (function interactive(input) {
     return { out, active }
   }
 
-  function build(nodes, parent, depth, shown) {
+  function build(nodes, parent, depth, shown, region = '') {
     path = parent
     check(depth <= limits.depth && Array.isArray(nodes) && nodes.length && nodes.length <= limits.nodes, 'use 1–80 nodes and at most six levels')
     const result = []
@@ -2352,7 +2369,7 @@ export default (function interactive(input) {
       const { active } = entry
       const out = { ...entry.out }
       if (group === 'layout')
-        out.children = build(node.children, `${here}.children`, depth + 1, active)
+        out.children = build(node.children, `${here}.children`, depth + 1, active, out.label || region)
       if (kind === 'jump')
         targets.push({ out, here })
       if (active) {
@@ -2360,6 +2377,7 @@ export default (function interactive(input) {
         if (out.customError)
           authoredErrors.push(key)
         result.push(out)
+        const title = instances.has(node) ? `${region || key} · ${out.label}` : out.label
         if (group === 'input' || group === 'output') {
           const value = out.value
           const selected = Array.isArray(value) ? value : [value]
@@ -2369,16 +2387,16 @@ export default (function interactive(input) {
                 return option.label + (option.resource ? ` (${option.resource})` : '')
               }).join(', ')
             : value
-          draft.push(`${out.label}: ${display === null || display === '' ? '—' : display}${out.unit ? ` ${out.unit}` : ''}`)
+          draft.push(`${title}: ${display === null || display === '' ? '—' : display}${out.unit ? ` ${out.unit}` : ''}`)
         }
 
         if (group === 'repeating') {
           for (const [index, row] of out.value.entries())
-            draft.push(`${out.label} ${index + 1} · ${out.fields.map(f => `${f.label} = ${row[f.id] ?? ''}`).join(', ')}`)
+            draft.push(`${title} ${index + 1} · ${out.fields.map(f => `${f.label} = ${row[f.id] ?? ''}`).join(', ')}`)
         }
 
         if (group === 'inspection' && out.inspect.review)
-          draft.push(`${out.label}: ${out.inspect.review}`)
+          draft.push(`${title}: ${out.inspect.review}`)
 
         if (group === 'data') {
           const selected = out.selected ?? out.value.selected
@@ -2386,12 +2404,12 @@ export default (function interactive(input) {
           // private edits to other rows through a second, unfiltered path.
           if (selected?.length) {
             exportExclusions.add(draft.length)
-            draft.push(`${out.label}: ${selected.join(', ')}`)
+            draft.push(`${title}: ${selected.join(', ')}`)
           }
 
           if (out.value.committed?.length) {
             exportExclusions.add(draft.length)
-            draft.push(`${out.label} · ${JSON.stringify(out.value.committed)}`)
+            draft.push(`${title} · ${JSON.stringify(out.value.committed)}`)
           }
         }
       }
