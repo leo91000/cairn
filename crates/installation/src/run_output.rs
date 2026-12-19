@@ -546,9 +546,9 @@ pub const INTERACTIVE: &str = "This is an interactive chat. Use cairn_workspace.
     approval. Follow the latest user instructions and do not treat a question \
     as authorization to publish changes. Use cairn_workspace.pending_questions and \
     cairn_workspace.withdraw_question to retire a question that became unnecessary \
-    or was answered in ordinary chat. Withdrawal never supplies approval. A completed \
-    outcome retires unanswered questions at the end of the turn; a blocked outcome \
-    preserves pending questions.";
+    or was answered in ordinary chat. Withdrawal never supplies approval. A later \
+    turn, including one resumed by a wait, that ends without a blocked report retires earlier \
+    questions: report blocked while you still need an answer.";
 
 pub(crate) const RESUME_PROMPT: &str = "Continue the same task from the saved conversation and current workspace. Execution was interrupted. Resume the original task from its last completed step. Preserve completed work and verify external effects before repeating any action.";
 
@@ -571,15 +571,12 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             or video in this conversation, paste the returned inlineMarkdown \
             (![description](artifact:<id>)) in your reply. Never embed GitHub \
             user-attachments or private URLs. For other files include the returned \
-            durable URL in your reply. Before your final response, unless ending a \
-            confirmed deferred wait with cairn_workspace.wait_for, call \
-            cairn_workspace.report_outcome with completed or blocked, a \
-            concrete reason, and validation/delivery evidence. A successful process or \
-            local commit is not a completed request when an authorized push, CI check, \
-            or release remains blocked. Use waitingOn external only for work already \
-            underway that can finish without intervention. Missing credentials, \
-            permissions or broken run access require repair by the user or requester; \
-            they are not outside checks. Never include credentials in evidence. Do not \
+            durable URL in your reply. When the request ends blocked, call \
+            cairn_workspace.report_outcome with blocked before your final response, including \
+            when an authorized push, CI check or release did not succeed, unless \
+            ending a confirmed deferred wait with cairn_workspace.wait_for. A turn without a \
+            blocked report counts as completed: report completed only to clear an earlier \
+            blocked report of this turn. Never include credentials in evidence. Do not \
             present VM-local paths as downloadable links."
     } else {
         ""
@@ -661,7 +658,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         },
         requested = if run["requestedBy"].is_object() && run["isolated"] == true {
             " Another agent's work started this run. When the steps left belong to that work, \
-                for example because it asked you to stop before them, report the outcome with \
+                for example because it asked you to stop before them, report blocked with \
                 waitingOn requester so it goes back to that work rather than to the user."
         } else {
             ""

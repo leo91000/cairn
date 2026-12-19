@@ -2044,12 +2044,14 @@ internal fun ChatPage(
                                             }
                                         }
                                     if (!active && delivery.sending.isEmpty() && !live.catchingUp)
-                                        chat?.execution?.outcome?.let { outcome ->
-                                            item(
-                                                key =
-                                                    "outcome:${outcome.messageId}:${outcome.reportedAt}"
-                                            ) {
-                                                CompletionEvidence(outcome, chat.agentName)
+                                        chat?.let { current ->
+                                            visibleOutcome(current.execution)?.let { outcome ->
+                                                item(
+                                                    key =
+                                                        "outcome:${outcome.messageId}:${outcome.reportedAt}"
+                                                ) {
+                                                    AttentionOutcome(outcome, current.agentName)
+                                                }
                                             }
                                         }
                                     items(

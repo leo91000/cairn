@@ -29,8 +29,11 @@ Le plugin GitHub livré en ajoute deux :
   en pause dont le tour a échoué ou été arrêté et qui a des messages à traiter reste
   en attente (ADR-0091). Le résultat indique aussi sa pause et son erreur éventuelle,
   y compris un échec de préparation avant son premier tour ; une conversation supprimée
-  masque l’erreur. Le rapport d'une tâche déléguée se lit ensuite avec `task_status`
-  (voir les [tâches déléguées](adr/0059-delegated-tasks.md)).
+  masque l’erreur. `outcomeStatus` reprend le résultat déclaré (`blocked`, ou
+  `completed` pour lever un blocage) ; un tour réussi sans résultat mais avec une
+  question en attente donne `needs_input`, et sans question la tâche est terminée
+  ([ADR-0099](adr/0099-implicit-completion.md)). Le rapport d'une tâche déléguée
+  se lit ensuite avec `task_status` (voir les [tâches déléguées](adr/0059-delegated-tasks.md)).
 - `github_workflow` : un workflow GitHub Actions identifié par un projet autorisé,
   un identifiant d’exécution et le SHA complet du commit termine. Le résultat
   inclut sa conclusion et son numéro de tentative. Le compte GitHub accordé à

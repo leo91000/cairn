@@ -1816,6 +1816,54 @@ async fn run_failures_include_their_error_in_status_and_wait_results() {
 }
 
 #[tokio::test]
+async fn a_finished_task_still_asking_the_user_reads_as_needing_input() {
+    let f = Fixture::new(true).await;
+    let turn = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(&turn, json!({ "task": "Review" }))
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let child_turn = f.running(child).await;
+    f.s.question_receive(
+        &child_turn.run,
+        json!({
+            "id": "a".repeat(64),
+            "blocking": false,
+            "fields": [{ "id": "scope", "title": "Which scope?" }],
+        }),
+    )
+    .await
+    .unwrap();
+    f.s.store
+        .change_run(
+            &child_turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Completion is implicit (ADR-0099), so a pending question is what tells the requester.
+    let wait = wait_for::schedule(
+        &f.s,
+        &turn.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Observe the question",
+            "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], false);
+    assert_eq!(wait["observation"]["status"], "succeeded");
+    assert_eq!(wait["observation"]["outcomeStatus"], "needs_input");
+}
+
+#[tokio::test]
 async fn removing_delegation_revokes_a_live_requester() {
     let f = Fixture::new(true).await;
     let turn = f.conversation(MAIN_AGENT_ID).await;

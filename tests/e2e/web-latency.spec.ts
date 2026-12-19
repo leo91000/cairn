@@ -661,8 +661,8 @@ test('scrolling refreshes timestamps after a time zone change without new messag
   })))
   workspace.service.store.updateRun(chat.id, {
     outcome: {
-      status: 'completed',
-      reason: 'Done',
+      status: 'blocked',
+      reason: 'Waiting for review',
       evidence: [],
       reportedAt: Date.now(),
       messageId,
