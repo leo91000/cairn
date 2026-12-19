@@ -76,6 +76,11 @@ class MarkdownBlocksTest {
                 "Voir https://ex.com/a_(b)_c et **gras" to
                     "Voir https://ex.com/a_(b)_c et **gras**",
                 "(a+b)*c + d" to "(a+b)*c + d",
+                "**Input**/**Outp" to "**Input**/**Outp**",
+                "~~old~~/~~ne" to "~~old~~/~~ne~~",
+                "x=**5" to "x=**5**",
+                ">**Not" to ">**Not**",
+                "src/**/*.ts files" to "src/**/*.ts files",
                 "glob src/*.ts files" to "glob src/*.ts files",
                 "the regex a.*b matches" to "the regex a.*b matches",
                 "Note:**bold*" to "Note:**bold**",

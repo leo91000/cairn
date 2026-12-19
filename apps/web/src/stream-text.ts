@@ -152,11 +152,12 @@ const wordChar = (char: string) => /[\p{L}\p{N}]/u.test(char) && !cjk.test(char)
 // Emphasis opens after a space, an opening bracket or quote, other punctuation or
 // symbols beyond ASCII, or an emoji (two code units). Bold also opens inside
 // unspaced CJK text; `x**2` stays literal.
-// ASCII math, paths and regexes (`)*`, `.*`, `/*`) stay literal.
-function opens(before: string, char: string) {
+// After other ASCII punctuation only a double run before a letter or digit opens
+// (`**GET**/**POST**`), so math, paths and regexes (`)*c`, `.*`, `/*`) stay literal.
+function opens(before: string, char: string, size: number, next: string) {
   const code = before.charCodeAt(0)
   if (code < 0x80)
-    return /[\s([{"'*_~:;,]/.test(before)
+    return /[\s([{"'*_~:;,]/.test(before) || (size > 1 && /[\p{P}\p{S}]/u.test(before) && /[\p{L}\p{N}]/u.test(next))
   return /[\s\p{P}\p{S}\uFE0F]/u.test(before) || (code >= 0xD800 && code <= 0xDFFF) || (char === '*' && cjk.test(before))
 }
 
@@ -268,7 +269,7 @@ export function streamingText(source: string) {
     while (masked[after] === char)
       after++
     const size = after - index
-    const before = masked[index - 1] ?? ' '
+    const before = index === marker ? ' ' : masked[index - 1] ?? ' '
     const next = masked[after]
     const closes = !/\s/.test(before)
     const nearest = open.findLastIndex(item => item.char === char)
@@ -294,7 +295,7 @@ export function streamingText(source: string) {
         }
       }
     }
-    else if (next !== undefined && !/\s/.test(next) && opens(before, char)) {
+    else if (next !== undefined && !/\s/.test(next) && opens(before, char, size, next)) {
       open.push({
         index,
         end: after,

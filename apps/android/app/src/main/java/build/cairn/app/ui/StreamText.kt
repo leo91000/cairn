@@ -239,7 +239,7 @@ internal fun streamingText(source: String): String {
         var after = index
         while (masked.getOrNull(after) == char) after++
         val size = after - index
-        val before = masked.getOrNull(index - 1) ?: ' '
+        val before = if (index == prefix) ' ' else masked.getOrNull(index - 1) ?: ' '
         val next = masked.getOrNull(after)
         val closes = !before.isWhitespace()
         val nearest = open.indexOfLast { it.char == char }
@@ -259,7 +259,7 @@ internal fun streamingText(source: String): String {
                     if (open[at].size == 0) open.removeAt(at)
                 }
             }
-        } else if (next != null && !next.isWhitespace() && opens(before, char)) {
+        } else if (next != null && !next.isWhitespace() && opens(before, char, size, next)) {
             open.add(Opener(index, after, char, size))
         } else if (next == null && (!closes || !wordChar(before))) {
             strip = index
@@ -311,15 +311,25 @@ private fun wordChar(char: Char) = char.isLetterOrDigit() && !cjk(char)
 // Emphasis opens after a space, an opening bracket or quote, other punctuation or
 // symbols beyond ASCII, or an emoji (two code units). Bold also opens inside
 // unspaced CJK text; `x**2` stays literal.
-// ASCII math, paths and regexes (`)*`, `.*`, `/*`) stay literal.
-private fun opens(before: Char, char: Char) =
-    if (before.code < 0x80) before.isWhitespace() || before in "([{\"'*_~:;,"
+// After other ASCII punctuation only a double run before a letter or digit opens
+// (`**GET**/**POST**`), so math, paths and regexes (`)*c`, `.*`, `/*`) stay literal.
+private fun opens(before: Char, char: Char, size: Int, next: Char) =
+    if (before.code < 0x80)
+        before.isWhitespace() ||
+            before in "([{\"'*_~:;," ||
+            (size > 1 && asciiPunctuation(before) && next.isLetterOrDigit())
     else
         before.isWhitespace() ||
             Character.getType(before).toByte() in punctuationTypes ||
             before.isSurrogate() ||
             before == '\uFE0F' ||
             (char == '*' && cjk(before))
+
+private fun asciiPunctuation(char: Char) =
+    char.code in 0x21..0x2F ||
+        char.code in 0x3A..0x40 ||
+        char.code in 0x5B..0x60 ||
+        char.code in 0x7B..0x7E
 
 // The `[` of the link whose destination is still streaming, else the last one.
 private fun lastBracket(masked: String): Int {
