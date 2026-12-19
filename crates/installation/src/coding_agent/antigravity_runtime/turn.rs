@@ -1054,6 +1054,10 @@ impl Turn<'_> {
             return Ok(());
         };
         let content_len = content.len();
+        if acp_preview && !self.started.contains(&index) && content.trim().is_empty() {
+            // Keep leading indentation buffered, but never open a blank reply card.
+            return Ok(());
+        }
         if acp_preview {
             // These are cumulative snapshots. Reserve the complete answer for
             // terminal publication without forwarding every intermediate copy.

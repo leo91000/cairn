@@ -5443,7 +5443,16 @@ async fn acp_ignores_whitespace_only_trailing_text_after_final_tool_for_receipt(
 
     result.unwrap();
     let answers = completed(&events, "agent_message");
+    assert_eq!(answers.len(), 1, "{events:?}");
     assert_eq!(answers[0]["text"], "Waiting for the background job.");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "item.started" && e["item"]["type"] == "agent_message")
+            .count(),
+        1,
+        "{events:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.path().join("result.md")).unwrap(),
         "Waiting for the background job."
