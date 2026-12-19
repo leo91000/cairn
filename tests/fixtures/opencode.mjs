@@ -38,9 +38,9 @@ async function main() {
 
   const persist = () => writeFile(file, JSON.stringify(sessions))
 
-  function emit(type, data) {
+  function emit(type, data, eventId = id('evt')) {
     for (const stream of streams)
-      stream.write(`data: ${JSON.stringify({ type, data })}\n\n`)
+      stream.write(`data: ${JSON.stringify({ id: eventId, type, data })}\n\n`)
   }
 
   function nativeModel(model, name, variants) {
@@ -97,7 +97,9 @@ async function main() {
   }
 
   function idle(session) {
-    emit('session.execution.succeeded', { sessionID: session.id })
+    const terminal = session.messages.at(-1)
+    const eventId = terminal?.type === 'idle' ? terminal.id.replace(/^msg_/, 'evt_') : id('evt')
+    emit('session.execution.succeeded', { sessionID: session.id }, eventId)
   }
 
   async function finishAnswer(session, text, finish = 'stop') {
@@ -121,8 +123,17 @@ async function main() {
       return
     }
 
-    session.messages.push(message, { type: 'idle', outcome: 'succeeded' })
+    session.messages.push(message, { id: id('msg'), type: 'idle', outcome: 'succeeded' })
     await persist()
+    if (config.fixtureLateActivity && text === 'Child finished.') {
+      // Publish the final transcript before the continuation's SSE frames.
+      // Keep them queued until the adapter has observed that transcript.
+      const probe = path.join(root, 'final-transcript-read')
+      while (!(await readFile(probe).catch(() => null)))
+        await new Promise(resolve => setTimeout(resolve, 10))
+      tool(session, 'todowrite', { todos: [{ content: 'Child done', status: 'completed' }] }, 'Done')
+    }
+
     if (!session.deferIdle)
       idle(session)
   }
@@ -416,6 +427,8 @@ async function main() {
       const limit = Number(url.searchParams.get('limit'))
       const start = Number(url.searchParams.get('cursor'))
       const messages = [...session.messages].reverse()
+      if (config.fixtureLateActivity && messages[1]?.content?.[0]?.text === 'Child finished.')
+        await writeFile(path.join(root, 'final-transcript-read'), 'yes')
       if (config.fixtureHistoricalMedia) {
         if (request.headers['x-opencode-capabilities'] !== 'experimental-media-uri') {
           json(400, {})
@@ -523,6 +536,14 @@ async function main() {
         delete session.pending
         json(200, { data: { id: queued.id, sessionID: session.id } })
         await prompt(session, queued)
+        return
+      }
+
+      if (config.fixtureParkSteer && body.text === 'Park this') {
+        session.pending = { ...body, type: 'user' }
+        await persist()
+        json(200, { data: session.pending })
+        await writeFile(path.join(root, 'parked-steer'), body.id)
         return
       }
 

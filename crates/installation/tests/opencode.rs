@@ -840,8 +840,23 @@ async fn resumed_child_denial_and_background_completion_precede_the_final_receip
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    let input = plan(&root, "fixture:resumed-child");
-    run(&s, input).await.0.unwrap();
+    let mut input = plan(&root, "fixture:resumed-child");
+    input["opencodeConfig"] = json!({ "fixtureLateActivity": true });
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    let plan = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.completed"
+                && event["item"]["type"] == "todo_list"
+                && event["item"]["items"][0]["text"] == "Child done"
+        })
+        .expect("read the delayed plan update");
+    let completed = events
+        .iter()
+        .position(|e| e["type"] == "turn.completed")
+        .unwrap();
+    assert!(plan < completed);
     let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
     assert_eq!(answer, "Child started.\n\nChild finished.");
 }
@@ -1310,6 +1325,110 @@ async fn planned_native_stop_during_opencode_subscription_never_sends_the_prompt
     );
     assert!(!data.join("prompt-after-stop").exists());
     assert!(!root.path().join("result.opencode-receipt.json").exists());
+}
+
+#[tokio::test]
+async fn maintenance_pause_preserves_a_parked_steer_for_exactly_one_delivery_on_resume() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let lease = s
+        .accounts
+        .acquire(&s, "protocol-test", Provider::Opencode, MODEL)
+        .await
+        .unwrap()
+        .unwrap();
+    let broker = broker::serve(&s, &lease).await.unwrap();
+    let mut config = s.config.clone();
+    config.home = lease.home.parent().unwrap().to_owned();
+    let directory = root.path().join("inbox");
+    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let data = lease.home.join("data/opencode");
+    let mut input = plan(&root, "fixture:opencode-hang Original");
+    input["backend"] = "native".into();
+    input["opencodeConfig"] = json!({
+        "fixtureAbortError": "StreamAborted",
+        "fixtureParkSteer": true,
+    });
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(128);
+    let plan = input.clone();
+    let stopping = cancel.clone();
+    let task = tokio::spawn(async move { opencode::run(&config, plan, tx, stopping).await });
+    let mut session = Value::Null;
+    let wire = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(event) = rx.recv().await {
+            if event["type"] == "thread.started" {
+                session = event["thread_id"].clone();
+            }
+            if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+                tokio::fs::write(
+                    directory.join("messages.json"),
+                    json!([{
+                        "id": "steer",
+                        "text": "Park this",
+                    }])
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+                break;
+            }
+        }
+        loop {
+            if let Ok(wire) = tokio::fs::read_to_string(data.join("parked-steer")).await
+                && !wire.is_empty()
+            {
+                break wire;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the native inbox must accept steering");
+    cancel.cancel();
+    let paused = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        paused.code.as_deref(),
+        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+    );
+    while let Some(event) = rx.recv().await {
+        assert!(!(event["type"] == "chat.delivered" && event["messageId"] == "steer"));
+    }
+    drop(broker);
+    s.accounts.release(&s, &lease).await.unwrap();
+
+    input["sessionId"] = session.clone();
+    input["execution"]["recovery"] = true.into();
+    input["opencodeConfig"] = json!({});
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
+    );
+    let history: Value = serde_json::from_slice(
+        &tokio::fs::read(data.join("fixture-sessions.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let saved = &history[session.as_str().unwrap()];
+    assert!(saved["pending"].is_null());
+    let users = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == "user")
+        .collect::<Vec<_>>();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[1]["id"], wire);
+    assert_eq!(users[1]["text"], "Park this");
 }
 
 #[tokio::test]

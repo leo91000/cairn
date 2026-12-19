@@ -396,6 +396,8 @@ struct Turn<'a> {
     wire_counter: u64,
     resumed_prompt: Option<String>,
     interrupt_requested: bool,
+    parked: HashSet<String>,
+    last_success: Option<String>,
     started: bool,
     settling: bool,
 }
@@ -802,9 +804,24 @@ impl Turn<'_> {
         if self.jobs_pending().await? {
             return Ok(true);
         }
+        self.parked.clear();
         for id in &self.sessions {
-            if !self.server.inbox(id).await?.is_empty() {
-                return Ok(true);
+            for item in self.server.inbox(id).await? {
+                // Interrupt parks undelivered steering in the root inbox.
+                // Keep its receipt and native ID intact for reconciliation.
+                if self.interrupt_requested
+                    && id == &self.session
+                    && item.kind == "user"
+                    && self
+                        .receipt
+                        .submissions
+                        .iter()
+                        .any(|(_, wire)| *wire == item.id)
+                {
+                    self.parked.insert(item.id);
+                } else {
+                    return Ok(true);
+                }
             }
         }
         let active = self.server.get("/api/session/active").await?;
@@ -892,7 +909,15 @@ impl Turn<'_> {
                 self.started = true;
                 emit(&self.events, json!({ "type": "turn.started" })).await?;
             }
-            "session.execution.succeeded" => return self.settle_when_idle().await,
+            "session.execution.succeeded" => {
+                // OpenCode projects each terminal event evt_X into idle
+                // message msg_X. This event follows all its streamed activity.
+                let Some(suffix) = text(event, "id").strip_prefix("evt_") else {
+                    return Err(Error::bad_gateway("Invalid OpenCode completion event."));
+                };
+                self.last_success = Some(format!("msg_{suffix}"));
+                return self.settle_when_idle().await;
+            }
             "session.execution.interrupted" if !self.interrupt_requested => {
                 return Err(Error::bad_gateway("OpenCode execution stopped."));
             }
@@ -1075,7 +1100,25 @@ impl Turn<'_> {
         for message in messages.iter().filter(|row| row["type"] == "user") {
             self.observe_user(message)?;
         }
-        let current = self.receipt.submissions.last().map(|(_, wire)| wire);
+        // The job, inbox and transcript reads can overtake SSE. If another
+        // execution is already durable, keep consuming the stream until its
+        // terminal event arrives. Recovery has no live stream for past turns.
+        if !recovering && let Some(latest) = messages.first() {
+            if latest["type"] == "idle" && latest["outcome"] == "succeeded" {
+                if self.last_success.as_deref() != latest["id"].as_str() {
+                    return Ok(false);
+                }
+            } else if latest["type"] != "idle" {
+                return Ok(false);
+            }
+        }
+        let current = self
+            .receipt
+            .submissions
+            .iter()
+            .rev()
+            .find(|(_, wire)| !self.parked.contains(wire))
+            .map(|(_, wire)| wire);
         let position = |wire: &String| {
             messages
                 .iter()
@@ -1127,6 +1170,9 @@ impl Turn<'_> {
             if interrupted {
                 if self.interrupt_requested
                     && current == Some(wire)
+                    && messages
+                        .first()
+                        .is_some_and(|row| row["type"] == "idle" && row["outcome"] == "interrupted")
                     && latest_work.first().is_some_and(|row| row["type"] == "idle")
                 {
                     return Err(crate::coding_agent::stopped(
@@ -1410,6 +1456,8 @@ async fn execute(
         wire_counter: 0,
         resumed_prompt: None,
         interrupt_requested: false,
+        parked: HashSet::new(),
+        last_success: None,
         started: false,
         settling: false,
     };
