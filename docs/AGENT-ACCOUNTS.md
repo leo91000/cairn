@@ -106,6 +106,10 @@ from the older CLI's configuration directory. The adapter rejects instructions
 over 512 KiB before inference because the CLI silently skips larger files.
 A pause requires a durable interruption marker after native work becomes idle.
 An HTTP acknowledgement alone leaves the pause unconfirmed.
+Cairn limits the serialized receipt (answer, timeline items and delivery
+records together) to 8,000,000 bytes for compatibility with the v1 reader.
+An unreadable receipt blocks automatic resubmission. If a response exceeds
+the receipt limit, the turn fails explicitly before reporting completion.
 
 ### Session upgrades and rollback
 

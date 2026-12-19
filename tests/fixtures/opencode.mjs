@@ -499,7 +499,7 @@ async function main() {
         return
       }
 
-      if (config.fixtureStopAfterEnqueue || (config.fixtureStopAfterSteer && body.text === 'withdraw me')) {
+      if (config.fixtureStopAfterEnqueue || (config.fixtureStopAfterSteer && ['withdraw me', 'fixture:opencode-hang Steer'].includes(body.text))) {
         session.pending = { ...body, type: 'user' }
         await persist()
         json(503, {})

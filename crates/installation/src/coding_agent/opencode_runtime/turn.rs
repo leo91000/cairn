@@ -19,6 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 2_000_000;
+// Match the v1 reader as well. This is the encoded receipt including both
+// the plain answer and the timeline items needed for replay.
+const RECEIPT_LIMIT: usize = 8_000_000;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,12 +69,34 @@ impl Receipt {
             )
     }
 
-    async fn read(path: &Path, id: &str) -> Option<Self> {
-        let file = tokio::fs::File::open(path).await.ok()?;
-        let bytes = crate::process::read_bounded(file, 8_000_000).await.ok()?;
-        let value = serde_json::from_slice::<Self>(&bytes).ok()?;
+    async fn read(path: &Path, id: &str) -> Result<Option<Self>> {
+        // Only a missing receipt allows a fresh submission. A previous
+        // process may have completed work even if its record is unreadable.
+        let file = match tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .await
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let invalid = || {
+            Error::conflict(
+                "Cannot verify the saved OpenCode receipt. Check the workspace before repeating the request.",
+            )
+        };
+        if !file.metadata().await?.is_file() {
+            return Err(invalid());
+        }
+        let bytes = crate::process::read_bounded(file, RECEIPT_LIMIT).await?;
+        let value = serde_json::from_slice::<Self>(&bytes).map_err(|_| invalid())?;
+        if value.complete && !value.delivered.contains(&value.message_id) {
+            return Err(invalid());
+        }
         if value.message_id == id {
-            return Some(value);
+            return Ok(Some(value));
         }
         // The manager can still be replacing the previous turn's inbox file.
         // Keep only its acknowledgements; a new turn must not replay old output.
@@ -80,15 +105,21 @@ impl Receipt {
             .union(&value.delivered)
             .cloned()
             .collect();
-        Some(Self {
+        Ok(Some(Self {
             message_id: id.into(),
             previously_delivered,
             ..Self::default()
-        })
+        }))
     }
 
     async fn save(&self, path: &Path) -> Result<()> {
-        atomic_write(path, &serde_json::to_vec(self)?).await
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > RECEIPT_LIMIT {
+            return Err(Error::too_large(
+                "OpenCode's execution receipt is too large to replay safely. Check the conversation before retrying.",
+            ));
+        }
+        atomic_write(path, &bytes).await
     }
 
     async fn replay(&self, plan: &Value, events: &mpsc::Sender<Value>) -> Result<()> {
@@ -115,6 +146,26 @@ impl Receipt {
         }
         emit(events, json!({ "type": "turn.completed" })).await
     }
+}
+
+// The transcript is newest first. An interruption or a provider refusal
+// can terminate a step without finishing the answer. Keep walking back
+// through those steps until the last completed answer or the user boundary.
+fn needs_continuation(messages: &[Value]) -> bool {
+    for row in messages {
+        if row["error"]["type"] == "output-limit" {
+            return false;
+        }
+        match text(row, "type") {
+            "user" => return false,
+            "idle" if row["outcome"] == "succeeded" => return false,
+            "assistant" if row["finish"] == "stop" => return false,
+            "assistant" if row["finish"] == "length" => return true,
+            "synthetic" => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn fingerprint(message: &Value) -> String {
@@ -527,22 +578,23 @@ impl Turn<'_> {
         });
         self.pending = self.submitted.clone();
 
-        let Some(wire) = wake else {
-            if self.receipt.submissions.is_empty() {
-                return Ok(false);
-            }
-            // A promoted notice starts new work after a previous idle
-            // marker. A length fragment can also precede its own notice.
-            // Resume within the same native user turn to keep both pieces.
-            // An assistant row can be created before the first token of
-            // the next step. Inspect the unfinished execution back to the
-            // latest user/idle boundary, including the preceding notice.
-            let unfinished = messages
-                .iter()
-                .take_while(|row| !matches!(text(row, "type"), "idle" | "user"))
-                .take_while(|row| row["finish"] != "stop" && row["error"].is_null())
-                .any(|row| row["type"] == "synthetic" || row["finish"] == "length");
-            if notice.is_none() && !unfinished {
+        if let Some(wire) = wake {
+            // A repeated prompt ID reconciles with the stored item before
+            // waking execution. PATCH only changes a different delivery mode.
+            self.server
+                .post(
+                    &format!("/api/session/{}/prompt", self.session),
+                    &json!({
+                        "id": wire,
+                        "delivery": "steer",
+                        "text": "",
+                    }),
+                )
+                .await?;
+        } else {
+            if self.receipt.submissions.is_empty()
+                || (notice.is_none() && !needs_continuation(&messages))
+            {
                 return Ok(false);
             }
             let mut input = json!({
@@ -558,27 +610,17 @@ impl Turn<'_> {
             self.server
                 .post(&format!("/api/session/{}/synthetic", self.session), &input)
                 .await?;
-            // This continuation has no new user delivery event. The
-            // transcript proves which original submissions were admitted.
-            for (id, wire) in self.receipt.submissions.clone() {
-                if received.contains(&wire) {
-                    self.deliver(&id, true).await?;
-                }
+        }
+
+        // Every replacement needs evidence of the original delivery to open
+        // steering. A queued replacement for that same ID still has to wait
+        // for its own native delivery event, even if an earlier wire succeeded.
+        let mut seen = HashSet::new();
+        for (id, wire) in self.receipt.submissions.clone().into_iter().rev() {
+            if seen.insert(id.clone()) && received.contains(&wire) {
+                self.deliver(&id, true).await?;
             }
-            return Ok(true);
-        };
-        // A repeated prompt ID reconciles with the stored item before
-        // waking execution. PATCH only changes a different delivery mode.
-        self.server
-            .post(
-                &format!("/api/session/{}/prompt", self.session),
-                &json!({
-                    "id": wire,
-                    "delivery": "steer",
-                    "text": "",
-                }),
-            )
-            .await?;
+        }
         Ok(true)
     }
 
@@ -1200,7 +1242,7 @@ async fn execute(
     }
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("opencode-receipt.json");
-    let saved = Receipt::read(&receipt_path, initial).await;
+    let saved = Receipt::read(&receipt_path, initial).await?;
     if let Some(receipt) = saved
         .as_ref()
         .filter(|r| r.complete && r.delivered.contains(initial))
@@ -1400,6 +1442,40 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unreadable_receipts_block_submission_and_oversized_updates_preserve_the_last_record() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("receipt");
+        assert!(Receipt::read(&path, "original").await.unwrap().is_none());
+        let mut receipt = Receipt {
+            message_id: "original".into(),
+            delivered: HashSet::from(["original".into()]),
+            ..Receipt::default()
+        };
+        receipt.save(&path).await.unwrap();
+        receipt.complete = true;
+        for i in 0..4 {
+            let fragment = "a".repeat(1_000_000);
+            receipt.answer.push_str(&fragment);
+            receipt.items.push(json!({
+                "type": "agent_message",
+                "id": format!("msg_{i}"),
+                "text": fragment,
+            }));
+        }
+        assert_eq!(receipt.save(&path).await.unwrap_err().status, 413);
+        let saved = Receipt::read(&path, "original").await.unwrap().unwrap();
+        assert!(!saved.complete);
+        assert!(saved.delivered.contains("original"));
+
+        tokio::fs::write(&path, b"{").await.unwrap();
+        assert!(Receipt::read(&path, "original").await.is_err());
+        tokio::fs::write(&path, serde_json::to_vec(&receipt).unwrap())
+            .await
+            .unwrap();
+        assert!(Receipt::read(&path, "original").await.is_err());
+    }
 
     #[test]
     fn native_session_error_diagnoses_disk_pressure_without_forwarding_provider_data() {

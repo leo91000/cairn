@@ -172,6 +172,14 @@ fn plan(root: &TempDir, body: &str) -> Value {
 }
 
 async fn run(s: &Service, plan: Value) -> (cairn_installation::error::Result<()>, Vec<Value>) {
+    run_with(s, plan, |_| {}).await
+}
+
+async fn run_with(
+    s: &Service,
+    plan: Value,
+    mut observe: impl FnMut(&Value) + Send + 'static,
+) -> (cairn_installation::error::Result<()>, Vec<Value>) {
     let lease = s
         .accounts
         .acquire(s, "protocol-test", Provider::Opencode, text(&plan, "model"))
@@ -185,6 +193,7 @@ async fn run(s: &Service, plan: Value) -> (cairn_installation::error::Result<()>
     let output = tokio::spawn(async move {
         let mut values = Vec::new();
         while let Some(v) = rx.recv().await {
+            observe(&v);
             values.push(v);
         }
         values
@@ -488,6 +497,51 @@ async fn a_new_turn_discards_withdrawn_steering_before_waking_the_native_session
 }
 
 #[tokio::test]
+async fn waking_queued_steering_reopens_the_original_delivery_before_the_next_steer() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let directory = root.path().join("inbox");
+    std::fs::create_dir_all(&directory).unwrap();
+    let inbox = directory.join("messages.json");
+    let mut input = plan(&root, "fixture:opencode-hang Original");
+    input["opencodeConfig"] = json!({ "fixtureStopAfterSteer": true });
+    let pending = json!({ "id": "steer", "text": "fixture:opencode-hang Steer" });
+    let first = pending.clone();
+    let first_inbox = inbox.clone();
+    let (result, events) = run_with(&s, input.clone(), move |event| {
+        if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+            std::fs::write(&first_inbox, json!([first]).to_string()).unwrap();
+        }
+    })
+    .await;
+    assert!(result.unwrap_err().message.contains("503"));
+
+    input["sessionId"] = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    input["execution"]["recovery"] = true.into();
+    input["opencodeConfig"] = json!({});
+    let (result, events) = run_with(&s, input, move |event| {
+        if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+            let further = json!({ "id": "further", "text": "Finish now" });
+            std::fs::write(&inbox, json!([pending, further]).to_string()).unwrap();
+        }
+    })
+    .await;
+    result.unwrap();
+    let deliveries = events
+        .iter()
+        .filter(|e| e["type"] == "chat.delivered")
+        .map(|e| text(e, "messageId"))
+        .collect::<Vec<_>>();
+    assert_eq!(deliveries.first(), Some(&"initial"));
+    assert!(deliveries.contains(&"steer") && deliveries.contains(&"further"));
+}
+
+#[tokio::test]
 async fn output_limit_continuation_keeps_both_fragments_in_receipt_output_and_rollback() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -578,10 +632,10 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
                 "content": [{ "type": "text", "text": "No idle yet." }],
             }));
         }
-        "truncated" | "continuing" => {
+        "truncated" | "continuing" | "interrupted" | "refused" => {
             messages.pop();
             messages[1]["finish"] = "length".into();
-            if phase == "continuing" {
+            if phase != "truncated" {
                 messages.push(notice);
                 messages.push(json!({
                     "id": "msg_partial",
@@ -589,6 +643,20 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
                     "time": { "created": 3 },
                     "content": [],
                 }));
+                if matches!(phase, "interrupted" | "refused") {
+                    let stopped = phase == "interrupted";
+                    let error =
+                        json!({ "type": if stopped { "aborted" } else { "provider.quota" } });
+                    let step = messages.last_mut().unwrap();
+                    step["finish"] = "error".into();
+                    step["error"] = error.clone();
+                    step["time"]["completed"] = 4.into();
+                    messages.push(json!({
+                        "type": "idle",
+                        "outcome": if stopped { "interrupted" } else { "failed" },
+                        "error": error,
+                    }));
+                }
             }
         }
         "exhausted" => {
@@ -631,14 +699,24 @@ async fn restarted_server_never_waits_for_or_replays_unconfirmed_background_work
 
 #[tokio::test]
 async fn restart_continues_pending_work_before_completing_the_original_request() {
-    for phase in ["queued", "promoted", "truncated", "continuing"] {
+    for phase in [
+        "queued",
+        "promoted",
+        "truncated",
+        "continuing",
+        "interrupted",
+        "refused",
+    ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         connect(&s).await;
         let input = interrupted_turn(&root, &s, phase).await;
         run(&s, input.clone()).await.0.unwrap();
         let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
-        let expected = if matches!(phase, "truncated" | "continuing") {
+        let expected = if matches!(
+            phase,
+            "truncated" | "continuing" | "interrupted" | "refused"
+        ) {
             "Partial.Continued."
         } else {
             "Partial.\n\nContinued."
@@ -652,6 +730,21 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
         let history = std::fs::read_to_string(path).unwrap();
         assert_eq!(history.matches("Run this once").count(), 1);
         assert_eq!(history.matches("Continued.").count(), 1);
+        if matches!(phase, "interrupted" | "refused") {
+            let path = Provider::Opencode
+                .driver()
+                .home(&s, "protocol-test")
+                .join("data/opencode/opencode.db");
+            let db = rusqlite::Connection::open(path).unwrap();
+            let projected: String = db
+                .query_row(
+                    "SELECT json_extract(data, '$.text') FROM part ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(projected, expected);
+        }
     }
 }
 
