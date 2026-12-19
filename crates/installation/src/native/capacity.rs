@@ -27,6 +27,7 @@ pub(super) struct Allowance {
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
     recovery: Recovery,
+    job_probes: HashMap<String, Arc<tokio::sync::OnceCell<()>>>,
     recovery_requested: bool,
     process_exited: bool,
     recovery_notice: Option<Arc<Value>>,
@@ -393,6 +394,7 @@ impl Capacity {
                 notice: None,
                 last_notice_at: 0,
                 recovery: Recovery::default(),
+                job_probes: HashMap::new(),
                 recovery_requested: false,
                 process_exited: false,
                 recovery_notice: None,
@@ -615,12 +617,27 @@ impl Capacity {
         }
     }
 
-    pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
+    pub fn job_probe(
+        &mut self,
+        id: &str,
+        job: &str,
+    ) -> Option<(String, Arc<tokio::sync::OnceCell<()>>)> {
+        let attempt = self.attempts.get_mut(id)?;
+        let probe = attempt.job_probes.entry(job.to_owned()).or_default();
+        Some((attempt.run.clone(), probe.clone()))
+    }
+
+    pub fn record_disk_failure(
+        &mut self,
+        id: &str,
+        job: Option<(&str, &Receipt)>,
+        from_bytes: Option<u64>,
+    ) {
         if let Some(attempt) = self.attempts.get_mut(id) {
             if !attempt.recovery.may_request() {
                 attempt.recovery_requested = false;
             }
-            attempt.recovery.record(job);
+            attempt.recovery.record(job, from_bytes);
         }
     }
 
@@ -1061,7 +1078,7 @@ mod tests {
         };
         capacity.register("attempt", "run", bytes);
         capacity.register("late", "late-run", bytes);
-        capacity.record_disk_failure("attempt", None);
+        capacity.record_disk_failure("attempt", None, None);
         let sample = || disk_recovery::Observation {
             pressure: disk_recovery::Pressure::Available {
                 quota_reached: true,
@@ -1077,7 +1094,7 @@ mod tests {
         assert!(capacity.attempts["attempt"].requests_reactive_growth());
         capacity.finish_process("attempt");
         capacity.finish_process("late");
-        capacity.record_disk_failure("late", None);
+        capacity.record_disk_failure("late", None, None);
         let mut report = json!({
             "diskGrowth": {
                 "requests": [
@@ -1115,7 +1132,7 @@ mod tests {
     fn rejected_notice_publish_leaves_the_result_queued_for_retry() {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 32 << 30);
-        capacity.record_disk_failure("attempt", None);
+        capacity.record_disk_failure("attempt", None, None);
         capacity.observe_disk_recovery(
             "attempt",
             disk_recovery::Observation {
@@ -1133,7 +1150,7 @@ mod tests {
         );
         capacity.finish_recovery_notice("attempt", &notice, true);
         assert!(capacity.claim_recovery_notice("attempt").is_none());
-        capacity.record_disk_failure("attempt", None);
+        capacity.record_disk_failure("attempt", None, None);
         capacity.observe_disk_recovery(
             "attempt",
             disk_recovery::Observation {
