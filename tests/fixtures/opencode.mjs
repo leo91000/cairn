@@ -216,7 +216,7 @@ async function main() {
       return
     }
 
-    if (body.includes('fixture:opencode-hang')) {
+    if (body.includes('fixture:opencode-hang') || (config.fixtureHangInitial && session.messages.length === 1)) {
       hanging.add(session.id)
       return
     }

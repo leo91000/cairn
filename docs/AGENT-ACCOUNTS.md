@@ -126,13 +126,13 @@ takes a consistent copy of `data/opencode/opencode.db`, keeps the snapshot as
 on a separate database. A failed import stops resumption. Cairn does not
 silently start a replacement conversation.
 
-The v2 server keeps the full native session in `cairn-v2*.db`. At each
-completed turn Cairn also appends user and final assistant text under the same
-session ID to the v1 database, creating it for new conversations. Rolling back
-the Cairn image to OpenCode 1.19.6 therefore preserves conversational text.
+The v2 server keeps the full native session in `cairn-v2*.db`. Cairn registers
+each new session in the v1 database before announcing its ID, so a rollback
+can resume it even after an interrupted first turn. Each completed turn adds
+user and final assistant text under that ID for OpenCode 1.19.6.
 The rollback copy omits v2 tool activity, reasoning, images and incomplete
-turns. If a rolled-back installation adds messages, the next upgrade imports
-that transcript into another v2 database and keeps the previous database.
+turns. If a rolled-back installation adds sessions or messages, the next
+upgrade imports them into another v2 database and keeps the previous database.
 Budget space for these copies. Only the migration qualification test needs
 both CLI releases.
 

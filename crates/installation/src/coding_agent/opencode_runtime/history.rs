@@ -60,32 +60,29 @@ fn prepare_database(dir: &Path) -> Result<String> {
         [],
         |row| row.get(0),
     )?;
-    let sql = if mirrored {
-        "SELECT id FROM message WHERE id NOT IN (SELECT id FROM cairn_projection) ORDER BY rowid DESC LIMIT 1"
+    // A v1 session can be registered before its first prompt. Track both
+    // cursors independently, including after an earlier rollback and import.
+    let filter = if mirrored {
+        "WHERE id NOT IN (SELECT id FROM cairn_projection)"
     } else {
-        "SELECT id FROM message ORDER BY rowid DESC LIMIT 1"
+        ""
     };
-    let latest: Option<String> = db.query_row(sql, [], |row| row.get(0)).optional()?;
-    // A v1 thread can be registered before its first prompt. Import it
-    // under the default v2 name so a later projection still selects it.
-    let name = if let Some(id) = latest {
-        if !id.starts_with("msg_")
-            || id.len() > 100
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(Error::conflict("Invalid saved OpenCode message ID."));
+    let mut generation = String::new();
+    for (table, prefix) in [("session", "ses_"), ("message", "msg_")] {
+        let sql = format!("SELECT id FROM {table} {filter} ORDER BY rowid DESC LIMIT 1");
+        let latest: Option<String> = db.query_row(&sql, [], |row| row.get(0)).optional()?;
+        if let Some(id) = latest {
+            if id.len() > 100 || !super::turn::valid_id(&id, prefix) {
+                return Err(Error::conflict("Invalid saved OpenCode history ID."));
+            }
+            generation.push('-');
+            generation.push_str(&id);
         }
-
-        format!("cairn-v2-{id}.db")
-    } else if !mirrored
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM session)", [], |row| {
-            row.get::<_, bool>(0)
-        })?
-    {
-        DATABASE.to_owned()
-    } else {
+    }
+    if generation.is_empty() {
         return Ok(DATABASE.to_owned());
-    };
+    }
+    let name = format!("cairn-v2{generation}.db");
     let target = dir.join(&name);
     if !target.try_exists()? {
         let original = dir.join("cairn-original-v1.db");
@@ -134,8 +131,14 @@ fn project_turn(
             VALUES('global', '/', ?1, ?1, '[]')",
         [now],
     )?;
-    tx.execute("INSERT OR IGNORE INTO session(id, project_id, slug, directory, title, version, time_created, time_updated)
-            VALUES(?1, 'global', ?1, ?2, 'Cairn', '1.19.6', ?3, ?3)", params![session,cwd,now])?;
+    let created_session = tx.execute(
+        "INSERT INTO session(id, project_id, slug, directory, title, version, time_created, time_updated)
+            VALUES(?1, 'global', ?1, ?2, 'Cairn', '1.19.6', ?3, ?3) ON CONFLICT(id) DO NOTHING",
+        params![session, cwd, now],
+    )?;
+    if created_session != 0 {
+        tx.execute("INSERT INTO cairn_projection(id) VALUES(?1)", [session])?;
+    }
 
     let mut parent = None;
     let mut fragments = String::new();

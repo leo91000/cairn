@@ -198,8 +198,15 @@ async fn run_with(
         }
         values
     });
+    // Decoding the 84 MiB inline inbox in a debug build can take longer
+    // than a small turn under CI load. Keep the 30s HTTP deadline in force.
+    let budget = if plan["opencodeConfig"]["fixtureInlineBacklog"] == true {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(10)
+    };
     let result = tokio::time::timeout(
-        Duration::from_secs(10),
+        budget,
         opencode::run(&config, plan, tx, CancellationToken::new()),
     )
     .await
@@ -978,20 +985,18 @@ async fn structured_provider_caps_allow_replacement_without_exposing_provider_de
     }
 }
 
-#[tokio::test]
-async fn provider_replacement_preserves_the_latest_delivered_steering() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s).await;
+async fn blocked_steered_turn(root: &TempDir, s: &Service) -> (Value, Value) {
+    connect(s).await;
     s.accounts
-        .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
+        .connect_api_key(s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
         .await
         .unwrap();
-    let mut input = plan(&root, "fixture:opencode-hang Implement the change");
+    let mut input = plan(root, "Implement the change");
+    input["opencodeConfig"] = json!({ "fixtureHangInitial": true });
     input["model"] = "opencode-go/ling-3.1-flash-free".into();
     let inbox = root.path().join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let (result, events) = run_with(&s, input.clone(), move |event| {
+    let (result, events) = run_with(s, input.clone(), move |event| {
         if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
             std::fs::write(
                 inbox.join("messages.json"),
@@ -1014,13 +1019,57 @@ async fn provider_replacement_preserves_the_latest_delivered_steering() {
             .iter()
             .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
     );
-    input["sessionId"] = events
+    let session = events
         .iter()
         .find(|e| e["type"] == "thread.started")
         .unwrap()["thread_id"]
         .clone();
+    input["opencodeConfig"] = json!({});
     input["model"] = MODEL.into();
     input["execution"]["recovery"] = true.into();
+    (input, session)
+}
+
+#[tokio::test]
+async fn returning_to_opencode_transfers_delivered_steering_once_into_a_new_session() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let (mut input, previous) = blocked_steered_turn(&root, &s).await;
+    input["execution"]["context"] = "User: Inspect only".into();
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    let session = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    assert_ne!(session, previous);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
+    );
+    let path = Provider::Opencode
+        .driver()
+        .home(&s, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let history: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let users = history[session.as_str().unwrap()]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == "user")
+        .collect::<Vec<_>>();
+    assert_eq!(users.len(), 1);
+    assert!(text(users[0], "text").contains("Inspect only"));
+}
+
+#[tokio::test]
+async fn provider_replacement_preserves_the_latest_delivered_steering() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let (mut input, session) = blocked_steered_turn(&root, &s).await;
+    input["sessionId"] = session;
     let (result, events) = run(&s, input).await;
     result.unwrap();
     assert!(
@@ -1641,6 +1690,26 @@ async fn legacy_turn(
     session
 }
 
+// Drop the execution the instant the manager can persist the session ID.
+async fn interrupt_at_session_start(config: &Config, input: Value) -> String {
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            event = rx.recv() => {
+                let event: Value = event.unwrap();
+                assert_eq!(event["type"], "thread.started");
+                text(&event, "thread_id").to_owned()
+            }
+            result = opencode::run(config, input, tx, CancellationToken::new()) => {
+                panic!("session did not start: {result:?}");
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
 async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
     use axum::{Router, http::HeaderMap, routing::post};
     let binary = std::env::var("OPENCODE_NATIVE_BIN").expect("set OPENCODE_NATIVE_BIN");
@@ -1985,10 +2054,9 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
     });
     let result = tokio::time::timeout(
         Duration::from_secs(60),
-        opencode::run(&config, input, tx, CancellationToken::new()),
+        opencode::run(&config, input.clone(), tx, CancellationToken::new()),
     )
     .await;
-    server.abort();
     result.expect("native resume timed out").unwrap();
     let events = output.await.unwrap();
     assert!(
@@ -2016,6 +2084,41 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
             }),
         "The follow-up request did not include the first turn"
     );
+
+    if let Some(binary) = v1.filter(|_| upgrade.is_none()) {
+        // A v1 thread created after a rollback can be empty, even when
+        // earlier messages have already been imported and mirrored.
+        let empty = tokio::time::timeout(
+            Duration::from_secs(60),
+            legacy_turn(binary, &lease.home, &input, None, ""),
+        )
+        .await
+        .unwrap();
+        input["execution"]["messageId"] = "empty-legacy".into();
+        input["sessionId"] = empty.clone().into();
+        assert_eq!(
+            interrupt_at_session_start(&config, input.clone()).await,
+            empty
+        );
+
+        input["execution"]["messageId"] = "interrupted".into();
+        input["sessionId"] = Value::Null;
+        let interrupted = interrupt_at_session_start(&config, input.clone()).await;
+        assert_ne!(interrupted, empty);
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            legacy_turn(
+                binary,
+                &lease.home,
+                &input,
+                Some(&interrupted),
+                "Resume after interruption.",
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    server.abort();
 }
 
 #[tokio::test]

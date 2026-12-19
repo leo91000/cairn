@@ -27,6 +27,8 @@ const RECEIPT_LIMIT: usize = 8_000_000;
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     message_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     submissions: Vec<(String, String)>,
     #[serde(default)]
     fingerprints: HashMap<String, String>,
@@ -69,7 +71,7 @@ impl Receipt {
             )
     }
 
-    async fn read(path: &Path, id: &str) -> Result<Option<Self>> {
+    async fn read(path: &Path, plan: &Value) -> Result<Option<Self>> {
         // Only a missing receipt allows a fresh submission. A previous
         // process may have completed work even if its record is unreadable.
         let file = match tokio::fs::OpenOptions::new()
@@ -95,9 +97,21 @@ impl Receipt {
         if value.complete && !value.delivered.contains(&value.message_id) {
             return Err(invalid());
         }
-        if value.message_id == id {
+        // Switching agents keeps the Cairn message ID but clears the native
+        // session and transfers delivered steering in the handoff context.
+        // Old receipts without a session ID can still resume on v1 upgrades.
+        let id = text(&plan["execution"], "messageId");
+        let same_session = match plan["sessionId"].as_str() {
+            Some(session) => value
+                .session_id
+                .as_deref()
+                .is_none_or(|saved| saved == session),
+            None => !plan["execution"]["context"].is_string(),
+        };
+        if value.message_id == id && same_session {
             return Ok(Some(value));
         }
+
         // The manager can still be replacing the previous turn's inbox file.
         // Keep only its acknowledgements; a new turn must not replay old output.
         let previously_delivered = value
@@ -352,7 +366,7 @@ fn native_error(error: &Value, native: bool) -> Error {
     Error::bad_gateway(message)
 }
 
-fn valid_id(id: &str, prefix: &str) -> bool {
+pub(super) fn valid_id(id: &str, prefix: &str) -> bool {
     id.starts_with(prefix) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -1311,7 +1325,7 @@ async fn execute(
     }
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("opencode-receipt.json");
-    let saved = Receipt::read(&receipt_path, initial).await?;
+    let saved = Receipt::read(&receipt_path, &plan).await?;
     if let Some(receipt) = saved
         .as_ref()
         .filter(|r| r.complete && r.delivered.contains(initial))
@@ -1387,7 +1401,10 @@ async fn execute(
         ) => result?,
         () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
-    let session = if let Some(id) = plan["sessionId"].as_str() {
+    let resume = plan["sessionId"]
+        .as_str()
+        .or_else(|| saved.as_ref()?.session_id.as_deref());
+    let session = if let Some(id) = resume {
         if !valid_id(id, "ses_") {
             return Err(Error::bad("Invalid OpenCode session."));
         }
@@ -1418,6 +1435,11 @@ async fn execute(
     if !valid_id(&session, "ses_") {
         return Err(Error::bad_gateway("OpenCode returned an invalid session."));
     }
+    // Once thread.started is observed, a downgraded worker can be asked
+    // to resume this session even if no prompt has been delivered yet.
+    if resume.is_none() {
+        history::project(&home, &session, &plan, Vec::new()).await?;
+    }
     // A shell must not inherit the server's inline provider and MCP keys.
     server
         .response(
@@ -1434,6 +1456,11 @@ async fn execute(
         }),
     )
     .await?;
+    let mut receipt = saved.unwrap_or_else(|| Receipt {
+        message_id: initial.into(),
+        ..Receipt::default()
+    });
+    receipt.session_id = Some(session.clone());
     let mut turn = Turn {
         server,
         cancel: &cancel,
@@ -1441,10 +1468,7 @@ async fn execute(
         events,
         sessions: HashSet::from([session.clone()]),
         session,
-        receipt: saved.unwrap_or_else(|| Receipt {
-            message_id: initial.into(),
-            ..Receipt::default()
-        }),
+        receipt,
         home,
         receipt_path,
         retries: HashMap::new(),
@@ -1524,10 +1548,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn replay_after_handoff_requires_the_receipts_native_session() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("receipt");
+        let receipt = Receipt {
+            message_id: "original".into(),
+            session_id: Some("ses_first".into()),
+            delivered: HashSet::from(["original".into(), "steer".into()]),
+            complete: true,
+            ..Receipt::default()
+        };
+        receipt.save(&path).await.unwrap();
+
+        let mut plan = json!({
+            "execution": { "messageId": "original", "context": "User: Inspect only" },
+        });
+        for session in [Value::Null, json!("ses_second")] {
+            plan["sessionId"] = session;
+            let fresh = Receipt::read(&path, &plan).await.unwrap().unwrap();
+            assert!(!fresh.complete);
+            assert!(fresh.session_id.is_none());
+            assert!(fresh.previously_delivered.contains("steer"));
+        }
+
+        plan["sessionId"] = "ses_first".into();
+        assert!(Receipt::read(&path, &plan).await.unwrap().unwrap().complete);
+    }
+
+    #[tokio::test]
     async fn unreadable_receipts_block_submission_and_oversized_updates_preserve_the_last_record() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("receipt");
-        assert!(Receipt::read(&path, "original").await.unwrap().is_none());
+        let plan = json!({ "execution": { "messageId": "original" } });
+        assert!(Receipt::read(&path, &plan).await.unwrap().is_none());
         let mut receipt = Receipt {
             message_id: "original".into(),
             delivered: HashSet::from(["original".into()]),
@@ -1545,16 +1598,16 @@ mod tests {
             }));
         }
         assert_eq!(receipt.save(&path).await.unwrap_err().status, 413);
-        let saved = Receipt::read(&path, "original").await.unwrap().unwrap();
+        let saved = Receipt::read(&path, &plan).await.unwrap().unwrap();
         assert!(!saved.complete);
         assert!(saved.delivered.contains("original"));
 
         tokio::fs::write(&path, b"{").await.unwrap();
-        assert!(Receipt::read(&path, "original").await.is_err());
+        assert!(Receipt::read(&path, &plan).await.is_err());
         tokio::fs::write(&path, serde_json::to_vec(&receipt).unwrap())
             .await
             .unwrap();
-        assert!(Receipt::read(&path, "original").await.is_err());
+        assert!(Receipt::read(&path, &plan).await.is_err());
     }
 
     #[test]
