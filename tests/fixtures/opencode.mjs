@@ -224,7 +224,7 @@ async function main() {
       return
     }
 
-    if (body.includes('fixture:plan')) {
+    if (body.includes('fixture:plan') && config.experimental?.todo === true) {
       tool(session, 'todowrite', {
         todos: [
           {
@@ -381,11 +381,26 @@ async function main() {
     }
 
     if (request.method === 'GET' && route[2] === '/inbox') {
+      if (config.fixtureInlineBacklog && session.backlog?.length) {
+        // Old inbox entries retain inline base64 even with media references.
+        const data = 'a'.repeat(4 * 1024 * 1024)
+        const payload = { files: [{ data }, { data }, { data }] }
+        json(200, { data: session.backlog.map(id => ({ id, type: 'user', payload })) })
+        return
+      }
+
       json(200, { data: session.pending ? [session.pending] : [] })
       return
     }
 
     if (route[2]?.startsWith('/inbox/')) {
+      if (request.method === 'DELETE' && session.backlog?.length) {
+        session.backlog = session.backlog.filter(id => route[2] !== `/inbox/${id}`)
+        await persist()
+        json(204)
+        return
+      }
+
       if (request.method !== 'DELETE' || route[2] !== `/inbox/${session.pending?.id}`) {
         json(409, {})
         return
@@ -486,6 +501,18 @@ async function main() {
     }
 
     if (route[2] === '/prompt') {
+      if (config.fixtureSeedBacklog) {
+        session.backlog = Array.from({ length: 7 }, () => id('msg'))
+        await persist()
+        json(503, {})
+        return
+      }
+
+      if (session.backlog?.length) {
+        json(409, {})
+        return
+      }
+
       if (session.pending) {
         if (body.id !== session.pending.id) {
           json(409, { error: 'Woke a stale user prompt' })

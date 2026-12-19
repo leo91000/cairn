@@ -749,6 +749,50 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
 }
 
 #[tokio::test]
+async fn restart_reconciles_an_inline_media_backlog_larger_than_one_page() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "Earlier request");
+    input["opencodeConfig"] = json!({ "fixtureSeedBacklog": true });
+    let (result, events) = run(&s, input.clone()).await;
+    assert!(result.unwrap_err().message.contains("503"));
+
+    input["sessionId"] = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    input["opencodeConfig"] = json!({ "fixtureInlineBacklog": true });
+    input["execution"]["messageId"] = "next".into();
+    input["execution"]["text"] = "New request".into();
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+}
+
+#[tokio::test]
+async fn go_subscription_refusals_do_not_request_replacement_keys() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    s.accounts
+        .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", KEY, None)
+        .await
+        .unwrap();
+    let mut input = plan(&root, "Check access");
+    input["model"] = "opencode-go/ling-3.1-flash-free".into();
+    input["opencodeConfig"] = json!({
+        "fixtureQuotaError": { "type": "provider.go-access", "status": 403 },
+    });
+    let (result, events) = run(&s, input).await;
+    let error = result.unwrap_err();
+    assert!(error.message.contains("subscription"));
+    assert!(!error.message.contains("key"));
+    assert!(!error.message.contains("Sensitive provider detail"));
+    assert!(!events.iter().any(cairn_installation::run_output::exhausted));
+}
+
+#[tokio::test]
 async fn oversized_historical_images_do_not_block_text_settlement() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -1519,6 +1563,8 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
         });
         let call = if child {
             (!messages.contains("child-shell-check")).then_some("shell")
+        } else if tools.contains("probe_allowed") && tools.contains("todowrite") && !messages.contains("native-plan-probe") {
+            Some("todowrite")
         } else if tools.contains("probe_allowed") && !messages.contains("called-allowed") {
             Some("probe_allowed")
         } else if tools.contains("probe_confirm") && messages.contains("called-allowed") && !messages.contains("probe_confirm") {
@@ -1532,7 +1578,9 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
         };
         recorded.lock().unwrap().push(request);
         let (delta, finish) = if let Some(name) = call {
-            let arguments = if name == "subagent" {
+            let arguments = if name == "todowrite" {
+                json!({ "todos": [{ "content": "native-plan-probe", "status": "in_progress" }] })
+            } else if name == "subagent" {
                 json!({
                     "agent": "general",
                     "prompt": "Child isolation request",
@@ -1664,6 +1712,15 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
     result.expect("native execution timed out").unwrap();
     let events = output.await.unwrap();
     assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "item.completed"
+                && event["item"]["type"] == "todo_list"
+                && event["item"]["items"][0]["text"] == "native-plan-probe"
+                && event["item"]["items"][0]["status"] == "in_progress"
+        }),
+        "the real v2 tool must publish an agent plan"
+    );
     if check_child {
         assert!(
             root.path().join("child-shell-check").is_file(),

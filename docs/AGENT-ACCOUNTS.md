@@ -101,6 +101,12 @@ A shell launcher removes inline model and MCP configuration and listener
 passwords before running the configured shell (Bash by default), including
 for newly created and resumed subagents. OpenCode still requires YOLO access.
 
+OpenCode v2 enables the native task list and media blob storage by default.
+Existing explicit preferences for `experimental.todo` and
+`experimental.media_blob` take precedence. During recovery Cairn streams the
+native inbox and reads only the item identifiers and types, even when older
+messages include inline images.
+
 OpenCode v2 managed instructions live under `config-v2/opencode`, separate
 from the older CLI's configuration directory. The adapter rejects instructions
 over 512 KiB before inference because the CLI silently skips larger files.

@@ -146,6 +146,18 @@ async fn isolated_shell(home: &Path, settings: &mut Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct Inbox {
+    data: Vec<InboxItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct InboxItem {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 pub(super) struct Server {
     child: Child,
     drains: Vec<JoinHandle<()>>,
@@ -396,6 +408,42 @@ impl Server {
         self.bounded_get(path, LIMIT)
             .await?
             .ok_or_else(|| Error::bad_gateway("OpenCode response exceeded the supported limit."))
+    }
+
+    // This endpoint has no pagination. A pre-existing inbox can include
+    // every image in the chat inline even when we request media references.
+    // Decode just the identities while streaming past the payloads. Allow
+    // for base64 expansion, JSON framing and text in the bounded response.
+    async fn inbox(&self, session: &str) -> Result<Vec<InboxItem>> {
+        const MAX_INBOX: u64 = 2 * crate::attachments::MAX_CHAT;
+        let path = format!("/api/session/{session}/inbox");
+        let started_at = Instant::now();
+        let response = self.response(Method::GET, &path, None).await?;
+        let stream = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other));
+        let reader = tokio_util::io::StreamReader::new(stream).take(MAX_INBOX + 1);
+        let decoded = tokio::task::spawn_blocking(move || {
+            let bridge = tokio_util::io::SyncIoBridge::new(reader);
+            let mut input = std::io::BufReader::with_capacity(64 * 1024, bridge);
+            let inbox = serde_json::from_reader::<_, Inbox>(&mut input);
+            if input.into_inner().into_inner().limit() == 0 {
+                return Err(Error::bad_gateway(
+                    "OpenCode inbox exceeded the supported limit.",
+                ));
+            }
+            inbox
+                .map(|value| value.data)
+                .map_err(|_| Error::bad_gateway("Invalid OpenCode inbox."))
+        })
+        .await
+        .map_err(Error::internal)?;
+        match decoded {
+            Ok(items) => Ok(items),
+            Err(error) => {
+                Err(classify_transport_failure(self.disk_failure.clone(), started_at, error).await)
+            }
+        }
     }
 
     // Only an oversized response is eligible for a smaller page retry.

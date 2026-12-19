@@ -209,7 +209,7 @@ async fn parts(body: &str, attachments: &Value, inbox: &Path) -> Result<Vec<Valu
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .await?;
-        let bytes = crate::process::read_bounded(file, 10_000_000).await?;
+        let bytes = crate::process::read_bounded(file, crate::attachments::MAX_FILE).await?;
         let mime = text(attachment, "mediaType");
         if !mime.starts_with("image/") {
             return Err(Error::bad("Invalid OpenCode image attachment."));
@@ -306,6 +306,16 @@ fn native_error(error: &Value, native: bool) -> Error {
             | "provider.chatgpt-limit"
             | "provider.chatgpt-workspace-limit"
     );
+    if category == "provider.go-access" {
+        return Error::bad_gateway(
+            "OpenCode Go access is inactive. Check the subscription in OpenCode Console or choose another model provider.",
+        );
+    }
+    if category == "provider.go-active" {
+        return Error::bad_gateway(
+            "OpenCode Go is active. Choose an OpenCode Go model to continue.",
+        );
+    }
     if quota || matches!(status, Some(402 | 429)) {
         return Error::coded(
             502,
@@ -471,24 +481,16 @@ impl Turn<'_> {
     // the inbox first so promotion between reads cannot hide the prompt.
     async fn recover(&mut self) -> Result<Recovery> {
         let path = format!("/api/session/{}/inbox", self.session);
-        let inbox = self
-            .server
-            .bounded_get(&path, 64 * 1024 * 1024)
-            .await?
-            .ok_or_else(|| Error::bad_gateway("OpenCode inbox exceeded the supported limit."))?;
-        let rows = inbox["data"]
-            .as_array()
-            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?;
+        let rows = self.server.inbox(&self.session).await?;
         let notice = rows
             .iter()
-            .find(|row| row["type"] == "synthetic")
-            .map(|row| text(row, "id").to_owned());
+            .find(|row| row.kind == "synthetic")
+            .map(|row| row.id.clone());
         let mut queued = rows
-            .iter()
-            .filter(|row| row["type"] == "user")
-            .map(|row| text(row, "id").to_owned())
+            .into_iter()
+            .filter(|row| row.kind == "user")
+            .map(|row| row.id)
             .collect::<HashSet<_>>();
-        drop(inbox);
         // Interrupt leaves undelivered rows in the native inbox. A new
         // turn can promote them immediately, including steering the person
         // has since edited or withdrawn. Reconcile before any wakeup.
@@ -801,19 +803,7 @@ impl Turn<'_> {
             return Ok(true);
         }
         for id in &self.sessions {
-            let path = format!("/api/session/{id}/inbox");
-            let inbox = self
-                .server
-                .bounded_get(&path, 64 * 1024 * 1024)
-                .await?
-                .ok_or_else(|| {
-                    Error::bad_gateway("OpenCode inbox exceeded the supported limit.")
-                })?;
-            if !inbox["data"]
-                .as_array()
-                .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?
-                .is_empty()
-            {
+            if !self.server.inbox(id).await?.is_empty() {
                 return Ok(true);
             }
         }
@@ -1303,6 +1293,15 @@ async fn execute(
     native["model"] = plan["model"].clone();
     native["small_model"] = plan["model"].clone();
     native["enabled_providers"] = json!([provider]);
+    // V2 releases ship the agent plan tool and blob storage as opt-ins.
+    // Respect explicit preferences in existing native profiles.
+    if native["experimental"].is_null() {
+        native["experimental"] = json!({});
+    }
+    if let Some(flags) = native["experimental"].as_object_mut() {
+        flags.entry("todo").or_insert(json!(true));
+        flags.entry("media_blob").or_insert(json!(true));
+    }
     native["automations"] = false.into();
     native["update"] = "disable".into();
     native["share"] = "disabled".into();

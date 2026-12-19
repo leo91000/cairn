@@ -84,7 +84,9 @@ production, the CLIs may still contact their vendors' public endpoints:
 
 - OpenCode lists its provider and model catalog. It executes a turn against a
   local model server, without loading global config, and its session resumes with
-  the history it stored. Sessions created by the oldest supported release resume
+  the history it stored. The local model calls the native `todowrite` tool and
+  Cairn must publish the resulting agent plan. The test also checks MCP
+  permissions and shell environments for the main agent and a subagent. Sessions created by the oldest supported release resume
   on the resolved one. A separate [migration test](AGENT-ACCOUNTS.md#session-upgrades-and-rollback)
   runs the legacy HTTP protocol with the served v1 binary (or 1.19.6 after
   cutover). It exercises import, rollback of conversational text and re-upgrade.
