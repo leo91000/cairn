@@ -373,9 +373,31 @@ impl Control {
     pub(crate) async fn seal_native_admission(&self, expected: Option<&str>) -> bool {
         let mut state = self.state.lock().await;
         state.stopping = true;
+        self.changed.notify_waiters();
         expected.is_some_and(|turn| {
             state.requested_turn.as_deref() != Some(turn) && !state.starts.contains_key(turn)
         })
+    }
+
+    /// Stop needs the sealed turn receipt before its cancellation deadline.
+    /// A best-effort observation may finish later in the controller's drain.
+    pub(crate) async fn before_native_stop(
+        &self,
+        check: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        tokio::pin!(check);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.state.lock().await.stopping {
+                return Ok(());
+            }
+            tokio::select! {
+                () = changed => {}
+                result = &mut check => return result,
+            }
+        }
     }
 
     pub(crate) async fn native_turn_was_forwarded(&self, turn: &str) -> bool {
@@ -413,6 +435,7 @@ impl Control {
                 return None;
             }
             state.stopping = true;
+            self.changed.notify_waiters();
             let unstarted = if let Some(turn) = expected {
                 // A retained request can still be in transit when this Stop
                 // arrives. The dispatch gate is sealed for its exact UUID.

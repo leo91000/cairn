@@ -493,9 +493,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             serde_json::to_value(reply)?
         }
         ("POST", ["runs", id, "environment"]) => {
-            use super::super::disk_recovery::failed_job;
             use crate::background_jobs::{
-                DiskRecovery, Outcome,
+                Outcome,
                 controller::{NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
                 protocol::{
                     Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
@@ -685,12 +684,9 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 job_id, outcome, ..
             } = &mut response
             {
-                let failed = failed_job(outcome);
-                let status = failed.is_some().then_some(DiskRecovery::Unconfirmed);
-                if let Some(receipt) = failed
-                    && let Some(observed) = controller
-                        .observe_disk_failure(id, Some((job_id, receipt)))
-                        .await
+                if let Some(observed) = controller
+                    .check_failed_job_capacity(id, job_id, outcome)
+                    .await
                 {
                     *outcome = observed;
                     return Ok(Json(response).into_response());
@@ -702,7 +698,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 } = outcome
                 {
                     *disk_error = None;
-                    *disk_recovery = status;
+                    *disk_recovery = None;
                 }
             }
             if let Event::Activity { disk, .. } = &mut response {
