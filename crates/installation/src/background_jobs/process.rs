@@ -666,10 +666,12 @@ fn supervise(
         // Reap only after acquiring descendant identities. A shell may exit
         // while a detached child is being adopted by this subreaper.
         let mut has_children = true;
+        let mut reaped = false;
         loop {
             let mut status = 0;
             let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG | libc::__WALL) };
             if pid > 0 {
+                reaped = true;
                 known.remove(&(pid as u32));
                 killed.remove(&(pid as u32));
                 if pid as u32 == root && root_status.is_none() {
@@ -780,10 +782,10 @@ fn supervise(
                     return Err(unstopped(*pid));
                 }
             }
-            if !denied.is_empty()
-                && let Some(started) = force_started
-            {
-                if Process::privileged_kill(&denied, started).is_ok() {
+            // Each batch has its own budget: a child under another UID may be
+            // adopted only when its killed parent finally exits.
+            if !denied.is_empty() {
+                if Process::privileged_kill(&denied, Instant::now()).is_ok() {
                     killed.extend(denied.iter().map(|(pid, _)| *pid));
                 } else if let Some((pid, _)) = denied
                     .iter()
@@ -794,7 +796,8 @@ fn supervise(
             }
             // Judge only after this pass: a child adopted while its killed
             // parent was exiting must receive SIGKILL before its deadline.
-            if let Some(started) = force_started {
+            // A reap can orphan a child this pass never inventoried.
+            if let Some(started) = force_started.filter(|_| !reaped) {
                 check_force_deadline(started.elapsed(), &known, &killed)?;
             }
         }
