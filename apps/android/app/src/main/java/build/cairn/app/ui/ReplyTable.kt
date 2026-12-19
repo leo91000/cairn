@@ -160,7 +160,10 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                             .drawWithContent {
                                 drawContent()
                                 val fade = 16.dp.toPx()
-                                val x = widths.first().toPx()
+                                // The fade starts after the pinned first column, or at the edge.
+                                val x =
+                                    if (widths.first() < viewport * 0.6f) widths.first().toPx()
+                                    else 0f
                                 if (scroll.canScrollForward)
                                     drawRect(
                                         Brush.horizontalGradient(
@@ -269,6 +272,31 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
         }
 }
 
+// Keep the Markdown emphasis Markwon rendered into the cell: bold, italic, code, strikethrough.
+private fun AnnotatedString.Builder.inlineStyles(
+    cell: Spanned,
+    accent: androidx.compose.ui.graphics.Color,
+) {
+    for (span in cell.getSpans(0, cell.length, Any::class.java)) {
+        val style =
+            when (span) {
+                is io.noties.markwon.core.spans.StrongEmphasisSpan ->
+                    SpanStyle(fontWeight = FontWeight.Bold)
+                is io.noties.markwon.core.spans.EmphasisSpan ->
+                    SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)
+                is io.noties.markwon.core.spans.CodeSpan ->
+                    SpanStyle(
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        background = accent.copy(alpha = 0.12f),
+                    )
+                is android.text.style.StrikethroughSpan ->
+                    SpanStyle(textDecoration = TextDecoration.LineThrough)
+                else -> null
+            } ?: continue
+        addStyle(style, cell.getSpanStart(span), cell.getSpanEnd(span))
+    }
+}
+
 @Composable
 private fun GridText(
     cell: Spanned,
@@ -285,6 +313,7 @@ private fun GridText(
         remember(cell, accent) {
             buildAnnotatedString {
                 append(raw)
+                inlineStyles(cell, accent)
                 for (link in cell.getSpans(0, cell.length, LinkSpan::class.java)) {
                     val style =
                         TextLinkStyles(

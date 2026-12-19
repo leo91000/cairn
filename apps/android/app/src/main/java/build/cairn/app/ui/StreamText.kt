@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.AnnotatedString
 
 private val containerPrefix = Regex("""^\s*(?:(?:>|[-*+]|\d+[.)])\s*)+""")
+private val listMarker = Regex("""^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*""")
 private val pipeRow = Regex("""^ {0,3}\|.*""")
 private val partialDelimiter = Regex("""^ {0,3}\|[\s:|-]*$""")
 private val delimiterCell = Regex("""^:?-+:?$""")
@@ -18,6 +19,7 @@ private fun delimiterRow(row: String) =
 
 // Reveal a table with its header, delimiter and first row at once. Its pipes never
 // flash as a paragraph, and its column sample matches the reply once it is stored.
+// Later rows appear once complete, never as a half-filled row.
 private fun pendingTable(source: String, end: Int, line: String): Int {
     if (line.isNotEmpty() && !pipeRow.matches(line)) return -1
 
@@ -31,10 +33,12 @@ private fun pendingTable(source: String, end: Int, line: String): Int {
         start = previous
     }
 
+    if (rows.size == 3) return if (line.isNotEmpty()) end else -1
+
     val table =
         if (rows.size < 2) rows.isEmpty() || line.isEmpty() || partialDelimiter.matches(line)
         else delimiterRow(rows[1])
-    return if (rows.size < 3 && (rows.isNotEmpty() || line.isNotEmpty()) && table) start else -1
+    return if ((rows.isNotEmpty() || line.isNotEmpty()) && table) start else -1
 }
 
 private fun openFence(text: String): Boolean {
@@ -69,11 +73,14 @@ internal fun streamingText(source: String): String {
     if ("``" in line) return source
     if (line.count { it == '`' } % 2 == 1)
         return if (line.endsWith('`')) source.dropLast(1) else "$source`"
-    val codeEnd = line.lastIndexOf('`') + 1
+    // Code spans and a list or quote marker never open emphasis.
+    val prefix = listMarker.find(line)?.value?.length ?: 0
+    val codeEnd = maxOf(line.lastIndexOf('`') + 1, prefix)
     var visible = line
     val bracket = line.lastIndexOf('[')
     if (
         bracket >= codeEnd &&
+            line.getOrNull(bracket + 1) != '^' &&
             (bracket == 0 || line[bracket - 1].isWhitespace() || line[bracket - 1] == '!') &&
             ')' !in line.substring(bracket) &&
             line.getOrNull(bracket - 1) != '\\'

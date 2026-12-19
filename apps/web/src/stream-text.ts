@@ -7,6 +7,7 @@ function delimiterRow(row: string) {
 
 // Reveal a table with its header, delimiter and first row at once. Its pipes never
 // flash as a paragraph, and its column sample matches the reply once it is stored.
+// Later rows appear once complete, never as a half-filled row.
 function pendingTable(source: string, end: number, line: string) {
   if (line && !pipeRow.test(line))
     return -1
@@ -22,11 +23,14 @@ function pendingTable(source: string, end: number, line: string) {
     start = previous
   }
 
+  if (rows.length === 3)
+    return line ? end : -1
+
   const second = rows[1] ?? line
   const table = rows.length < 2
     ? !rows.length || !line || partialDelimiter.test(line)
     : delimiterRow(second)
-  return rows.length < 3 && (rows.length || line) && table ? start : -1
+  return (rows.length || line) && table ? start : -1
 }
 
 function openFence(text: string) {
@@ -65,27 +69,29 @@ export function streamingText(source: string) {
   if ((line.match(/`/g)?.length ?? 0) % 2)
     return line.endsWith('`') ? source.slice(0, -1) : `${source}\``
 
-  const codeEnd = line.lastIndexOf('`') + 1
+  // Code spans and a list or quote marker never open emphasis.
+  const marker = /^ {0,3}(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)*/.exec(line)![0].length
+  const codeEnd = Math.max(line.lastIndexOf('`') + 1, marker)
   let visible = line
   const bracket = line.lastIndexOf('[')
-  if (bracket >= codeEnd && (bracket === 0 || /[!\s]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
+  if (bracket >= codeEnd && line[bracket + 1] !== '^' && (bracket === 0 || /[!\s]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
     const tail = line.slice(bracket + 1)
     if (!tail.includes(']') || /\](?:\([^)]*)?$/.test(tail))
       visible = line.slice(0, bracket - Number(line[bracket - 1] === '!')) + tail.split(']')[0]
   }
 
-  for (const marker of ['**', '~~', '*']) {
-    const start = visible.lastIndexOf(marker)
-    if (start < codeEnd || visible.slice(codeEnd).split(marker).length % 2 !== 0 || (start > 0 && !/\s/.test(visible[start - 1]!)))
+  for (const delimiter of ['**', '~~', '*']) {
+    const start = visible.lastIndexOf(delimiter)
+    if (start < codeEnd || visible.slice(codeEnd).split(delimiter).length % 2 !== 0 || (start > 0 && !/\s/.test(visible[start - 1]!)))
       continue
-    const body = visible.slice(start + marker.length)
+    const body = visible.slice(start + delimiter.length)
     if (!body) {
       visible = visible.slice(0, start)
     }
     else if (!/^\s/.test(body)) {
-      if (marker.length === 2 && visible.endsWith(marker[0]!))
+      if (delimiter.length === 2 && visible.endsWith(delimiter[0]!))
         visible = visible.slice(0, -1)
-      visible = visible.trimEnd() + marker
+      visible = visible.trimEnd() + delimiter
     }
 
     break

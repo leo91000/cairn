@@ -98,12 +98,13 @@ internal class MarkdownBlocks(
         return url.takeIf { it.startsWith("https://") || it.startsWith("http://") }
     }
 
-    private fun standalone(node: Node): Boolean =
+    // The streaming tail stays an inline link: its next words would turn a pill back.
+    private fun standalone(node: Node, live: Boolean): Boolean =
         reply &&
             (node is FencedCodeBlock && !isDiagramLanguage(fenceLanguage(node.info)) ||
-                sourceLink(node) != null)
+                sourceLink(node) != null && !(live && node.next == null))
 
-    fun render(content: String): List<MarkdownBlock> =
+    fun render(content: String, live: Boolean = false): List<MarkdownBlock> =
         Performance.measure(PerfOperation.MARKDOWN) {
             val document = markwon.parse(content)
             // A Mermaid fence still streaming stays code until its closing fence arrives, so
@@ -116,12 +117,12 @@ internal class MarkdownBlocks(
             var node = document.firstChild
             while (node != null) {
                 val group = Document()
-                val separate = standalone(node)
+                val separate = standalone(node, live)
                 var count = 0
                 var open = false
                 // Fixed groups keep already displayed boundaries stable while appending.
                 while (node != null && count < 8) {
-                    if (count > 0 && (separate || standalone(node))) break
+                    if (count > 0 && (separate || standalone(node, live))) break
                     val next = node.next
                     open = open || node === streamingTop
                     group.appendChild(node)

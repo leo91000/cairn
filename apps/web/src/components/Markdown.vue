@@ -306,7 +306,9 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     for (const link of container.querySelectorAll<HTMLAnchorElement>(':scope > p > a[href]')) {
       const href = link.getAttribute('href')!
       const label = link.textContent ?? ''
-      if (link.parentElement!.childNodes.length !== 1 || link.childElementCount || !label || label.length > 36
+      // The streaming tail stays an inline link: its next words would turn a pill back.
+      const tail = props.streaming && link.parentElement === container.lastElementChild
+      if (tail || link.parentElement!.childNodes.length !== 1 || link.childElementCount || !label || label.length > 36
         || label === href || !/^https?:\/\//.test(href) || href.includes('/artifacts/')) {
         continue
       }

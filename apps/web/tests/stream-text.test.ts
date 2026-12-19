@@ -8,7 +8,9 @@ describe('provisional streaming text', () => {
     for (let end = 7; end < table.length; end++)
       expect(streamingText(table.slice(0, end))).toBe('Intro\n\n')
     expect(streamingText(table)).toBe(table)
-    expect(streamingText(`${table}| B | 2`)).toBe(`${table}| B | 2`)
+    expect(streamingText(`${table}| B | 2`)).toBe(table)
+    expect(streamingText(`${table}|`)).toBe(table)
+    expect(streamingText(`${table}| B | 2 h |\n`)).toBe(`${table}| B | 2 h |\n`)
   })
 
   it('leaves pipes that are not a table, or inside code, untouched', () => {
@@ -22,6 +24,8 @@ describe('provisional streaming text', () => {
     expect(streamingText('See `docs` and **bold')).toBe('See `docs` and **bold**')
     expect(streamingText('Call `f(a[0]')).toBe('Call `f(a[0]`')
     expect(streamingText('```js\nconst ids = [42')).toBe('```js\nconst ids = [42')
+    expect(streamingText('* item *it')).toBe('* item *it*')
+    expect(streamingText('See [^1]')).toBe('See [^1]')
   })
 })
 

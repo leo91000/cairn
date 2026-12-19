@@ -41,7 +41,7 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
         compose.onNodeWithTag("markdown-table").assertIsDisplayed()
         compose.waitForIdle()
         val initial = heights.last()
-        compose.runOnIdle { source += "| Bus | Trois heures |" }
+        compose.runOnIdle { source += "| Bus | Trois heures |\n" }
         compose.waitUntil(10000) { heights.last() > initial }
         compose.waitForIdle()
         assertTrue(

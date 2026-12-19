@@ -151,6 +151,10 @@ test('reply sources and code actions keep their targets through a streamed edit'
     })
     window.chatRendering.startConversation('Montre-moi le code.')
   })
+  // The streaming tail stays an inline link: its next words would turn a pill back.
+  await page.evaluate(() => window.chatRendering.streamReply('[Documentation](https://example.test/docs)'))
+  await expect(page.locator('.activity-message .markdown a')).toHaveCount(1)
+  await expect(page.locator('.activity-message .markdown a.reply-source')).toHaveCount(0)
   const prefix = '[Documentation](https://example.test/docs)\n\nVoir [le guide](https://example.test/guide).\n\n```javascript\nconst a = "<test>"'
   await page.evaluate(text => window.chatRendering.streamReply(text), prefix)
   const reply = page.locator('.activity-message .markdown')
@@ -201,7 +205,7 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
       const animated = root.getAnimations({ subtree: true }).length > 0
       const header = table.querySelector('th')!
       const width = header.getBoundingClientRect().width
-      for (const part of ['| Bus | 3 h', ' avec une correspondance à la gare routière |', '\n\n## Bilan']) {
+      for (const part of ['| Bus | 3 h', ' avec une correspondance à la gare routière |\n', '\n## Bilan']) {
         text += part
         await streamReply(text)
         await frame()
@@ -1350,7 +1354,7 @@ test('a live wide table pins both axes, retains a selection and exports the late
     getSelection()!.removeAllRanges()
     getSelection()!.addRange(range)
   })
-  await page.evaluate(text => window.chatRendering.streamReply(text), `${source}\n| T28 | 12:00 | 13:30 | Lyon | 12 | =1 |`)
+  await page.evaluate(text => window.chatRendering.streamReply(text), `${source}\n| T28 | 12:00 | 13:30 | Lyon | 12 | =1 |\n`)
   await expect(modal.locator('tbody tr')).toHaveCount(29)
   expect(await page.evaluate(() => getSelection()?.toString())).toBe('T0')
   expect(await modal.locator('.markdown-table').evaluate(el => el.scrollLeft)).toBe(120)
@@ -1385,6 +1389,8 @@ test('incomplete markup is provisional, without changing code or the final sourc
   }
 
   await page.evaluate(() => window.chatRendering.streamReply('Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n| B'))
+  await expect(reply.locator('tbody tr')).toHaveCount(1)
+  await page.evaluate(() => window.chatRendering.streamReply('Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n| B | 2 h |\n'))
   await expect(reply.locator('tbody tr')).toHaveCount(2)
 
   await page.evaluate(() => window.chatRendering.streamReply('See **bold', true))

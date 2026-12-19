@@ -48,7 +48,7 @@ class MarkdownStreamingDeviceTest {
         val left = table.fetchSemanticsNode().config[key].value()
         org.junit.Assert.assertTrue(left > 0f)
         compose.onNodeWithText("T01", useUnmergedTree = true).assertIsDisplayed()
-        compose.runOnIdle { source += "| T02 | 11:00 | 12:00 | Nice | 13 | 20 |" }
+        compose.runOnIdle { source += "| T02 | 11:00 | 12:00 | Nice | 13 | 20 |\n" }
         compose.waitUntil(10000) {
             compose
                 .onAllNodesWithText("T02", useUnmergedTree = true)

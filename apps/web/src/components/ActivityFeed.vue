@@ -1478,14 +1478,14 @@ defineExpose({
               v-if="showLatest"
               class="absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
               :class="scrolling && !latestFocused ? 'pointer-events-none opacity-0 duration-120' : 'duration-180 delay-120'"
-              :aria-label="chat ? 'Latest messages' : 'Latest activity'"
+              :aria-label="chat ? (unseen ? `Latest messages, ${unseen} new lines` : 'Latest messages') : 'Latest activity'"
               :title="chat ? 'Latest messages' : 'Latest activity'"
               @click="followLatest"
               @focus="latestFocused = true"
               @blur="latestFocused = false"
             >
               <Icon :name="ArrowDown" :size="18" />
-              <span v-if="chat && unseen" class="absolute left-[75%] -top-1 rounded-full bg-accent px-1.5 text-xs font-medium tabular-nums text-on-brand">+{{ unseen }}</span>
+              <span v-if="chat && unseen" aria-hidden="true" class="absolute left-[75%] -top-1 rounded-full bg-accent px-1.5 text-xs font-medium tabular-nums text-on-brand">+{{ unseen }}</span>
               <span v-else-if="chat && streaming" aria-hidden="true" class="absolute top-0 right-0 size-3 rounded-full border-2 border-raised bg-accent" />
             </button>
           </Transition>

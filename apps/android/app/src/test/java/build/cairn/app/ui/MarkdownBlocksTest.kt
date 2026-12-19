@@ -30,7 +30,10 @@ class MarkdownBlocksTest {
         val table = "Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n"
         for (end in 7 until table.length) assertEquals("Intro\n\n", streamingText(table.take(end)))
         assertEquals(table, streamingText(table))
-        assertEquals("$table| B | 2", streamingText("$table| B | 2"))
+        assertEquals(table, streamingText("$table| B | 2"))
+        assertEquals("$table| B | 2 h |\n", streamingText("$table| B | 2 h |\n"))
+        assertEquals("* item *it*", streamingText("* item *it"))
+        assertEquals("See [^1]", streamingText("See [^1]"))
         for (text in listOf("a | b", "| a |\n| b |\n", "```\n| a |\n")) assertEquals(
             text,
             streamingText(text),
@@ -103,6 +106,20 @@ class MarkdownBlocksTest {
                 "[https://example.com](https://example.com)",
                 "[**Gras**](https://example.com)",
             )) assertNull(renderer.render(text).single().sourceLink)
+
+        // While streaming, the tail stays inline until its paragraph is followed by more.
+        assertNull(renderer.render("[OpenAI](https://openai.com)", live = true).single().sourceLink)
+        assertEquals(
+            "https://openai.com",
+            renderer
+                .render("[OpenAI](https://openai.com)\n\nSuite", live = true)
+                .first()
+                .sourceLink,
+        )
+        assertEquals(
+            "https://openai.com",
+            renderer.render("[OpenAI](https://openai.com)").single().sourceLink,
+        )
 
         assertNull(renderer.render("```mermaid\nflowchart LR\nA-->B").single().codeLanguage)
         assertNull(MarkdownBlocks(markwon).render(open).single().codeLanguage)

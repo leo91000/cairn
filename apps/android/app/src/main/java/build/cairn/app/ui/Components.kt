@@ -493,6 +493,7 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
     val visible =
         remember(content, streaming) { if (streaming) streamingText(content) else content }
     val currentVisible by rememberUpdatedState(visible)
+    val currentStreaming by rememberUpdatedState(streaming)
     val syntax = rememberRuleSyntax()
     val renderer =
         remember(markwon, reply) { MarkdownBlocks(markwon, DiagramFonts.get(context), reply) }
@@ -502,16 +503,21 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
     // placeholder resizes after rendering and moves the text the reader is looking at.
     var rendered by
         remember(renderer) { mutableStateOf(visible.takeIf { it.length <= MARKDOWN_SYNC_RENDER }) }
-    var blocks by remember(renderer) { mutableStateOf(rendered?.let(renderer::render).orEmpty()) }
+    var renderedLive by remember(renderer) { mutableStateOf(streaming) }
+    var blocks by
+        remember(renderer) {
+            mutableStateOf(rendered?.let { renderer.render(it, streaming) }.orEmpty())
+        }
     LaunchedEffect(renderer, rendering) {
         // Keep displaying the last complete render while working. Conflation applies
         // to whole texts, after the stream accumulator has accepted every delta.
-        snapshotFlow { currentVisible }
+        snapshotFlow { currentVisible to currentStreaming }
             .conflate()
-            .collect { text ->
-                if (text != rendered) {
-                    blocks = withContext(Dispatchers.Default) { renderer.render(text) }
+            .collect { (text, live) ->
+                if (text != rendered || live != renderedLive) {
+                    blocks = withContext(Dispatchers.Default) { renderer.render(text, live) }
                     rendered = text
+                    renderedLive = live
                 }
                 withFrameNanos {}
                 withFrameNanos {}

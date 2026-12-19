@@ -12,6 +12,8 @@ Les tableaux des réponses gardent leurs en-têtes et leur première colonne
 pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
 Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
 complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
+Les lignes suivantes apparaissent une fois terminées, jamais à moitié remplies.
+Les cellules gardent gras, italique, code et texte barré.
 La largeur de départ tient compte des titres et de la première ligne, comme après
 rechargement. Sur un écran étroit, une limite de colonne tombe sur le bord droit.
 On peut surligner une ligne (au survol aussi sur le web), sélectionner le texte
@@ -33,11 +35,13 @@ Le flux de révisions du même outil donne le texte et la position des ajouts.
 Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
 inachevés en fin de réponse. À la fin du flux il relit le texte original.
 Sur le web, la conversation défile sous la zone de saisie translucide, floutée
-et estompée vers le bas. Android garde une ombre d’élévation, sans flou. Les actions de message restent
+et estompée vers le bas. Android garde la zone de saisie sous la liste, avec une
+ombre d’élévation : le contenu ne passe pas dessous et il n’y a pas de flou. Les actions de message restent
 accessibles au toucher. Le changement d’étape se fait en fondu.
 
 Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
-apparaît en pastille. Les liens intégrés aux phrases et les fichiers Cairn
+apparaît en pastille, une fois le paragraphe suivi d’autre contenu ou la réponse
+terminée : pendant l’écriture, le dernier paragraphe reste un lien simple. Les liens intégrés aux phrases et les fichiers Cairn
 gardent leur présentation. En remontant dans le fil, un point sur la flèche de
 retour signale que la réponse continue.
 
