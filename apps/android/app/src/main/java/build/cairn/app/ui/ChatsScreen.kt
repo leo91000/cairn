@@ -58,7 +58,9 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.withResumed
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
@@ -1714,8 +1716,16 @@ internal fun ChatPage(
                                         chat?.let { visibleOutcome(it.execution) }
                                     else null
                                 // Rows shown as the list appears stay still; a row joining its
-                                // end afterwards arrives. A first message rises instead.
-                                val arrivals = remember(id) { RowArrivals() }
+                                // end afterwards arrives. A first message rises instead. A page
+                                // swiped to or brought back to the foreground opens again.
+                                val shown =
+                                    selected &&
+                                        LocalLifecycleOwner.current.lifecycle
+                                            .currentStateAsState()
+                                            .value
+                                            .isAtLeast(Lifecycle.State.RESUMED)
+                                val clock = LocalArrivalClock.current
+                                val arrivals = remember(id, shown) { RowArrivals(clock) }
                                 val rowKeys =
                                     remember(timeline, quotaChat?.id, outcome, delivery.sending) {
                                         buildList {
@@ -2051,7 +2061,14 @@ internal fun ChatPage(
                                                 key =
                                                     "outcome:${outcome.messageId}:${outcome.reportedAt}"
                                             ) {
-                                                AttentionOutcome(outcome, current.agentName)
+                                                Box(
+                                                    Modifier.arrival(
+                                                        "outcome:${outcome.messageId}:${outcome.reportedAt}",
+                                                        arrivals,
+                                                    )
+                                                ) {
+                                                    AttentionOutcome(outcome, current.agentName)
+                                                }
                                             }
                                         }
                                     items(

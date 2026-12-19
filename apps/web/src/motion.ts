@@ -1,6 +1,6 @@
 /**
  * Scripted motion shared with the CSS tokens of `styles/signal.css` (`--duration-*`,
- * `--ease-out`), which the Web Animations API cannot read. Android mirrors these values in
+ * `--ease-settle`), which the Web Animations API cannot read. Android mirrors these values in
  * RowArrivals.kt.
  */
 export const DURATION = {
@@ -11,7 +11,7 @@ export const DURATION = {
   epic: 700,
 } as const
 
-export const EASE_OUT = 'cubic-bezier(0.16, 1, 0.3, 1)'
+export const EASE_SETTLE = 'cubic-bezier(0.16, 1, 0.3, 1)'
 
 /**
  * A row joining the end of the conversation rises a few pixels from slightly smaller and comes
@@ -32,5 +32,5 @@ export const ARRIVAL: { keyframes: Keyframe[], options: KeyframeAnimationOptions
       transformOrigin: '50% 100%',
     },
   ],
-  options: { duration: DURATION.slow, easing: EASE_OUT },
+  options: { duration: DURATION.slow, easing: EASE_SETTLE },
 }

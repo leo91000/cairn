@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { ARRIVAL, DURATION, EASE_OUT } from '../src/motion'
+import { ARRIVAL, DURATION, EASE_SETTLE } from '../src/motion'
 
 const signal = readFileSync(new URL('../src/styles/signal.css', import.meta.url), 'utf8')
 
@@ -12,12 +12,12 @@ describe('motion', () => {
   it('mirrors the CSS motion tokens', () => {
     for (const [name, ms] of Object.entries(DURATION))
       expect(token(`duration-${name}`)).toBe(`${ms}ms`)
-    expect(token('ease-out')).toBe(EASE_OUT)
+    expect(token('ease-settle')).toBe(EASE_SETTLE)
   })
 
   it('lets an arriving row end at rest', () => {
     const last = ARRIVAL.keyframes.at(-1)
     expect(last).toMatchObject({ opacity: 1, transform: 'none', filter: 'none' })
-    expect(ARRIVAL.options).toMatchObject({ duration: DURATION.slow, easing: EASE_OUT })
+    expect(ARRIVAL.options).toMatchObject({ duration: DURATION.slow, easing: EASE_SETTLE })
   })
 })

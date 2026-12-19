@@ -644,14 +644,16 @@ steps aside (its row stays, invisible, when it carries the side-question action)
 only after one quiet second. The indicator's row opens and closes its height (260 ms). A row
 joining the end of an open conversation rises 10 px from 98.5 % of its size as it fades in
 (420 ms, ease-out `cubic-bezier(0.16, 1, 0.3, 1)`; the web also brings it into focus from a
-3 px blur). Rows shown as the conversation opens (its first 700 ms), older pages, rows ahead of
-a pending message, rows reached later by scrolling and replaced rows neither move nor fade. A
-sent message keeps its row from send to delivery, its arrival continuing as it is delivered.
-A short conversation now starts at the top on both clients (a run's activity still sits at the bottom): a new conversation's first message rises from the composer to the
-top (520 ms) and the reply is written under it. Android opens a conversation it just created on
+3 px blur). Rows shown as the conversation opens (its first 700 ms; on Android also after a
+swipe to it or a return to the foreground), older pages, rows ahead of another row, rows
+reached later by scrolling and replaced rows neither move nor fade. A sent message keeps its
+row from send to delivery, its arrival continuing as it is delivered.
+A short conversation now starts at the top on both clients (a run's activity still sits at
+the bottom): a new conversation's first message rises from the composer to the top (520 ms) and the reply is written under it. Android opens a conversation it just created on
 the sent message instead of the loading outline and its "Connexion…" status. Step summaries say "Browsed files" / "A parcouru les
 fichiers" for file listings and drop the "1 step" / "1 étape" count. Reduced motion (web)
-and the system animation scale (Android) keep rows still. Public MCP and
+keeps rows still; on Android the system animator duration scale stretches or shortens their
+motion, and turning animations off keeps them still. Public MCP and
 `cairn_installation` are unchanged: these are presentation-only changes.
 
 ## Signal Pur login and MCP OAuth consent (2026-11-26)

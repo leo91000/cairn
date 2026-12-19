@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
@@ -18,11 +19,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 /**
- * The web's motion scale (`--duration-slow` and `--ease-out` in `signal.css`): content that arrives
- * settles quickly, then glides to rest without overshooting.
+ * The web's motion scale (`--duration-slow` and `--ease-settle` in `signal.css`): content that
+ * arrives settles quickly, then glides to rest without overshooting.
  */
 internal const val ARRIVAL_MS = 420
 internal val ArrivalEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+
+/** The time arrivals are measured with; tests replace it to hold an arrival still. */
+internal val LocalArrivalClock = staticCompositionLocalOf<() -> Long> { System::currentTimeMillis }
 
 /** Rows that join while a conversation opens belong to its opening, as on the web. */
 internal const val OPENING_GRACE_MS = 700L
