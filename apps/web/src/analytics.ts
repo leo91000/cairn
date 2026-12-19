@@ -428,6 +428,14 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     void ensureLoaded()
   }
 
+  function resetSdk(sdk: PostHog) {
+    sdk.reset()
+    if (!enabled.value)
+      sdk.opt_out_capturing()
+    else if (sdk.has_opted_out_capturing?.())
+      sdk.opt_in_capturing({ captureEventName: false })
+  }
+
   function flushIdentity() {
     if (!pendingIdentity || !enabled.value || !config?.apiKey)
       return
@@ -437,7 +445,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     identifiedAccountId = target.accountId
     enqueue((sdk) => {
       if (isSdkIdentified(sdk) && sdk.get_distinct_id?.() !== target.accountId)
-        sdk.reset()
+        resetSdk(sdk)
       sdk.identify(target.accountId, target.email ? { email: target.email } : undefined)
     })
   }
@@ -480,19 +488,20 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
         })
         initializedKey = target.apiKey
         client = sdk
+        if (pendingReset) {
+          pendingReset = false
+          pendingResetIfIdentified = false
+          resetSdk(sdk)
+        }
+        else if (pendingResetIfIdentified) {
+          pendingResetIfIdentified = false
+          if (isSdkIdentified(sdk))
+            resetSdk(sdk)
+        }
+
         if (enabled.value) {
           if (sdk.has_opted_out_capturing?.())
             sdk.opt_in_capturing({ captureEventName: false })
-          if (pendingReset) {
-            pendingReset = false
-            pendingResetIfIdentified = false
-            sdk.reset()
-          }
-          else if (pendingResetIfIdentified) {
-            pendingResetIfIdentified = false
-            if (isSdkIdentified(sdk))
-              sdk.reset()
-          }
 
           const operations = pending.splice(0, pending.length)
           for (const operation of operations)
@@ -582,7 +591,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     if (client) {
       pendingReset = false
       pendingResetIfIdentified = false
-      client.reset()
+      resetSdk(client)
       return
     }
 
@@ -598,7 +607,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     lastScreen = ''
     if (client) {
       if (isSdkIdentified(client))
-        client.reset()
+        resetSdk(client)
       return
     }
 

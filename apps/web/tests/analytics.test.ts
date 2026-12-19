@@ -14,12 +14,14 @@ import {
 } from '../src/analytics'
 
 function fakePostHog(options?: { distinctId?: string, identified?: boolean }) {
+  let defaultOptOut = false
   let optedOut = false
   let distinctId = options?.distinctId ?? 'anon-initial'
   let identified = options?.identified ?? false
   return {
     init: vi.fn((_key: string, config?: { opt_out_capturing_by_default?: boolean }) => {
-      optedOut = Boolean(config?.opt_out_capturing_by_default)
+      defaultOptOut = Boolean(config?.opt_out_capturing_by_default)
+      optedOut = defaultOptOut
     }),
     capture: vi.fn(),
     identify: vi.fn((nextId: string) => {
@@ -29,6 +31,8 @@ function fakePostHog(options?: { distinctId?: string, identified?: boolean }) {
     reset: vi.fn(() => {
       distinctId = `anon-reset-${Math.random()}`
       identified = false
+      // Mirror posthog-js@1.467.1 consent.reset(), which restores opt_out_capturing_by_default.
+      optedOut = defaultOptOut
     }),
     get_distinct_id: vi.fn(() => distinctId),
     get_property: vi.fn((key: string) => (key === '$user_state' ? (identified ? 'identified' : 'anonymous') : undefined)),
@@ -277,9 +281,10 @@ describe('analytics', () => {
     runtimeWithOrder.track('agent_created', { coding_agent: 'claude' })
     expect(sdk.capture).not.toHaveBeenCalled()
 
-    // Reset clears identified user on sign-out.
+    // Reset clears identified user on sign-out while preserving opt-out state.
     runtimeWithOrder.reset()
     expect(sdk.reset).toHaveBeenCalledTimes(1)
+    expect(sdk.has_opted_out_capturing()).toBe(true)
   })
 
   it('preserves pending identity across identify-before-configure and opt-out to opt-in transitions', async () => {
@@ -430,5 +435,55 @@ describe('analytics', () => {
     await vi.waitFor(() => {
       expect(loadSdk).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it('re-applies opt-out after reset and drains pending reset even when opted out mid-load', async () => {
+    // 1. Mid-load opt-out still resets stale persisted identity before later re-opt-in.
+    const sdkMidLoad = fakePostHog({ distinctId: 'acc-stale', identified: true })
+    const deferred = Promise.withResolvers<any>()
+    let stored = true
+    const runtimeMidLoad = createAnalyticsRuntime({
+      loadSdk: vi.fn(() => deferred.promise),
+      initialConfig: { apiKey: 'phc_test_midload' },
+      readPreference: () => stored,
+      writePreference: (value) => { stored = value },
+    })
+
+    runtimeMidLoad.resetIfIdentified()
+    runtimeMidLoad.setEnabled(false)
+    deferred.resolve(sdkMidLoad)
+    await vi.waitFor(() => {
+      expect(sdkMidLoad.init).toHaveBeenCalledTimes(1)
+    })
+
+    expect(sdkMidLoad.reset).toHaveBeenCalledTimes(1)
+    expect(sdkMidLoad.has_opted_out_capturing()).toBe(true)
+    expect(sdkMidLoad._isIdentified()).toBe(false)
+
+    // Re-enabling analytics must not attribute events to the stale account.
+    runtimeMidLoad.setEnabled(true)
+    expect(sdkMidLoad.has_opted_out_capturing()).toBe(false)
+    expect(sdkMidLoad._isIdentified()).toBe(false)
+    expect(sdkMidLoad.capture).toHaveBeenCalledWith('analytics_preference_changed', expect.objectContaining({ enabled: true }))
+
+    // 2. Calling resetIfIdentified() on an already-loaded opted-out SDK keeps it opted out.
+    const sdkLoaded = fakePostHog({ distinctId: 'acc-1', identified: true })
+    let stored2 = true
+    const runtimeLoaded = createAnalyticsRuntime({
+      loadSdk: vi.fn(async () => sdkLoaded as any),
+      initialConfig: { apiKey: 'phc_test_loaded_optout' },
+      readPreference: () => stored2,
+      writePreference: (value) => { stored2 = value },
+    })
+    runtimeLoaded.identify('acc-1', 'one@example.test')
+    await vi.waitFor(() => {
+      expect(sdkLoaded.identify).toHaveBeenCalledTimes(1)
+    })
+    runtimeLoaded.setEnabled(false)
+    expect(sdkLoaded.has_opted_out_capturing()).toBe(true)
+
+    runtimeLoaded.resetIfIdentified()
+    expect(sdkLoaded.reset).toHaveBeenCalledTimes(1)
+    expect(sdkLoaded.has_opted_out_capturing()).toBe(true)
   })
 })
