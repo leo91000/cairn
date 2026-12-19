@@ -42,6 +42,8 @@ import org.commonmark.node.BlockQuote
 import org.commonmark.node.CustomBlock
 import org.commonmark.node.Document
 import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.HardLineBreak
+import org.commonmark.node.HtmlInline
 import org.commonmark.node.Image
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.Link
@@ -53,6 +55,8 @@ import org.commonmark.node.Text
 import org.commonmark.renderer.html.HtmlRenderer
 
 /** A rendered group is immutable and shared with the UI until its parsed content changes. */
+private val lineBreak = Regex("""(?i)<br\s*/?>""")
+
 internal class MarkdownBlock(
     val signature: String,
     val text: Spanned,
@@ -290,7 +294,14 @@ internal class MarkdownBlocks(
                     val values = mutableListOf<Spanned>()
                     while (cell != null) {
                         val paragraph = Paragraph()
-                        while (cell.firstChild != null) paragraph.appendChild(cell.firstChild)
+                        while (cell.firstChild != null) {
+                            val child = cell.firstChild
+                            // A `<br>` is a line inside the cell, as on the web.
+                            if (child is HtmlInline && lineBreak.matches(child.literal)) {
+                                child.unlink()
+                                paragraph.appendChild(HardLineBreak())
+                            } else paragraph.appendChild(child)
+                        }
                         values.add(markwon.render(paragraph))
                         cell = cell.next
                     }

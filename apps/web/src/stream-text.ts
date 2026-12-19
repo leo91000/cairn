@@ -35,7 +35,23 @@ function pendingTable(source: string, end: number, line: string) {
 
 // A lone block marker can turn the paragraph above into a heading (setext `-`, `=`)
 // or add an empty block. Hold it until the line has content.
-const lonelyMarker = /^[ \t]*(?:[-+*>]|\d{1,9}[.)]|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$/
+// A bare number may be the start of the next list item, before its dot arrives.
+const lonelyMarker = /^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$/
+const listItem = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/
+
+// Four spaces open a code block only after a blank line and outside a list item;
+// otherwise they nest a list or continue a paragraph.
+function indentedCode(source: string, end: number) {
+  const lines = source.slice(0, end).split('\n').slice(0, -1)
+  let index = lines.length - 1
+  while (index >= 0 && /^(?: {4}|\t)/.test(lines[index]!))
+    index--
+  if (index >= 0 && lines[index]!.trim())
+    return false
+  while (index >= 0 && (!lines[index]!.trim() || /^(?: {4}|\t)/.test(lines[index]!)))
+    index--
+  return index < 0 || !listItem.test(lines[index]!)
+}
 
 function openFence(text: string) {
   let fence = ''
@@ -59,7 +75,7 @@ export function streamingText(source: string) {
   const line = source.slice(end)
   const table = pendingTable(source, end, line)
   const lonely = lonelyMarker.test(line)
-  if ((table < 0 && !lonely && !/[`*[~]/.test(line)) || line.length > 4096)
+  if ((table < 0 && !lonely && !/[`*[~_]/.test(line)) || line.length > 4096)
     return source
   if (openFence(source.slice(0, end)) || /^ {0,3}(?:`{3,}|~{3,})/.test(line))
     return source
@@ -68,7 +84,7 @@ export function streamingText(source: string) {
   if (lonely)
     return source.slice(0, end)
 
-  if (/^(?: {4}|\t)/.test(line) || line.includes('\\'))
+  if ((/^(?: {4}|\t)/.test(line) && indentedCode(source, end)) || /\\[\\`*_~[\]()!]/.test(line))
     return source
   // Skip complete code spans and never interpret their brackets or asterisks.
   if (line.includes('``'))
@@ -81,7 +97,7 @@ export function streamingText(source: string) {
   const codeEnd = Math.max(line.lastIndexOf('`') + 1, marker)
   let visible = line
   const bracket = line.lastIndexOf('[')
-  if (bracket >= codeEnd && line[bracket + 1] !== '^' && (bracket === 0 || /[!\s]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
+  if (bracket >= codeEnd && line[bracket + 1] !== '^' && (bracket === 0 || /[!\s*_~(]/.test(line[bracket - 1]!)) && !line.slice(bracket).includes(')') && line[bracket - 1] !== '\\') {
     // Show a link label once `](` proves it is one. Until then hold the bracketed
     // text, so a citation or task box never loses its brackets for a frame.
     const tail = line.slice(bracket + 1)
@@ -92,7 +108,8 @@ export function streamingText(source: string) {
       visible = line.slice(0, start)
   }
 
-  for (const delimiter of ['**', '~~', '*']) {
+  // Underscores inside a word never open emphasis; the preceding-space rule skips them.
+  for (const delimiter of ['***', '**', '__', '~~', '*', '_']) {
     const start = visible.lastIndexOf(delimiter)
     if (start < codeEnd || visible.slice(codeEnd).split(delimiter).length % 2 !== 0 || (start > 0 && !/\s/.test(visible[start - 1]!)))
       continue
@@ -101,7 +118,7 @@ export function streamingText(source: string) {
       visible = visible.slice(0, start)
     }
     else if (!/^\s/.test(body)) {
-      if (delimiter.length === 2 && visible.endsWith(delimiter[0]!))
+      while (delimiter.length > 1 && visible.endsWith(delimiter[0]!))
         visible = visible.slice(0, -1)
       visible = visible.trimEnd() + delimiter
     }

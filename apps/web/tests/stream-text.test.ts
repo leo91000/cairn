@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { tableWidth } from '../src/reply-tables'
 import { streamingText } from '../src/stream-text'
 import { tableCsv, tableHtml } from '../src/table-csv'
 
@@ -32,6 +33,26 @@ describe('provisional streaming text', () => {
     expect(streamingText('Tasks:\n- **')).toBe('Tasks:\n')
   })
 
+  it('hides links wrapped in emphasis, underscores and nested list content', () => {
+    expect(streamingText('1. **[Docs](https://exa')).toBe('1. **Docs**')
+    expect(streamingText('([docs](https://ex')).toBe('(docs')
+    expect(streamingText('Use _emph')).toBe('Use _emph_')
+    expect(streamingText('Use __strong')).toBe('Use __strong__')
+    expect(streamingText('Use ***bold ital')).toBe('Use ***bold ital***')
+    expect(streamingText('Use my_var')).toBe('Use my_var')
+    expect(streamingText('1. Item\n    - Sub with **bold')).toBe('1. Item\n    - Sub with **bold**')
+    expect(streamingText('1. Item\n    - See [docs](https://ex')).toBe('1. Item\n    - See docs')
+    expect(streamingText('Text\n\n    code **raw')).toBe('Text\n\n    code **raw')
+    expect(streamingText('Path C:\\Users and **bold')).toBe('Path C:\\Users and **bold**')
+    expect(streamingText('Keep \\**raw')).toBe('Keep \\**raw')
+  })
+
+  it('holds a list number until its dot arrives', () => {
+    expect(streamingText('1. First\n2')).toBe('1. First\n')
+    expect(streamingText('1. First\n\n2')).toBe('1. First\n\n')
+    expect(streamingText('1. First\n2. Sec')).toBe('1. First\n2. Sec')
+  })
+
   it('holds a lone block marker that would restyle the paragraph above', () => {
     for (const marker of ['-', '- ', '=', '#', '>', '1.', '``'])
       expect(streamingText(`Options:\n${marker}`)).toBe('Options:\n')
@@ -40,10 +61,27 @@ describe('provisional streaming text', () => {
   })
 })
 
+describe('table width', () => {
+  it('keeps a narrow table at the pane width', () => {
+    expect(tableWidth([10, 10], 390)).toBe(390)
+  })
+
+  it('ends the first view on a column edge without a sliver below 72px', () => {
+    const weights = [24, 9, 9, 9, 9]
+    const total = weights.reduce((sum, weight) => sum + weight, 0)
+    const width = tableWidth(weights, 300)
+    let edge = 0
+    const edges = weights.map(weight => (edge += weight / total * width))
+    expect(edges.some(value => Math.abs(value - 300) < 0.5)).toBe(true)
+    expect(Math.min(...weights) / total * width).toBeGreaterThanOrEqual(72)
+  })
+})
+
 describe('table export', () => {
   it('neutralises formulas while keeping signed numbers and placeholders numeric', () => {
     const rows = [['A', 'B', 'C', 'D', 'E'], ['-12', '+3,5', '-', '=1', '@cmd']]
     expect(tableCsv(rows)).toBe('"A","B","C","D","E"\r\n"-12","+3,5","-","\'=1","\'@cmd"')
+    expect(tableHtml([['A'], ['1. X\n2. Y']])).toBe('<table><tr><th>A</th></tr><tr><td>1. X<br>2. Y</td></tr></table>')
     expect(tableHtml([['<b>', 'x'], ['-A1', '"q"']])).toBe('<table><tr><th>&#60;b&#62;</th><th>x</th></tr><tr><td>\'-A1</td><td>&#34;q&#34;</td></tr></table>')
   })
 })

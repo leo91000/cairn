@@ -50,6 +50,44 @@ class MarkdownBlocksTest {
     }
 
     @Test
+    fun `links in emphasis, underscores, nested lists and list numbers stay provisional`() {
+        val cases =
+            mapOf(
+                "1. **[Docs](https://exa" to "1. **Docs**",
+                "([docs](https://ex" to "(docs",
+                "Use _emph" to "Use _emph_",
+                "Use __strong" to "Use __strong__",
+                "Use ***bold ital" to "Use ***bold ital***",
+                "Use my_var" to "Use my_var",
+                "1. Item\n    - Sub with **bold" to "1. Item\n    - Sub with **bold**",
+                "1. Item\n    - See [docs](https://ex" to "1. Item\n    - See docs",
+                "Text\n\n    code **raw" to "Text\n\n    code **raw",
+                "Path C:\\Users and **bold" to "Path C:\\Users and **bold**",
+                "Keep \\**raw" to "Keep \\**raw",
+                "1. First\n2" to "1. First\n",
+                "1. First\n\n2" to "1. First\n\n",
+                "1. First\n2. Sec" to "1. First\n2. Sec",
+            )
+        for ((source, shown) in cases) assertEquals(source, shown, streamingText(source))
+    }
+
+    @Test
+    fun `table columns end the first view on an edge and keep line breaks`() {
+        assertEquals(listOf(195f, 195f), tableWidths(listOf(10, 10), 390f, 84f))
+        val widths = tableWidths(listOf(24, 9, 9, 9, 9), 300f, 84f)
+        assertTrue(widths.runningReduce(Float::plus).any { kotlin.math.abs(it - 300f) <= 1f })
+        assertTrue(widths.min() >= 72f)
+        val blocks =
+            MarkdownBlocks(markwon, reply = true)
+                .render("| Steps |\n| --- |\n| 1. Do X<br>2. Do Y |")
+        assertEquals("1. Do X\n2. Do Y", blocks.first().grid!![1][0].toString())
+        assertEquals(
+            "<table><tr><th>A</th></tr><tr><td>1. X<br>2. Y</td></tr></table>",
+            tableHtml(listOf(listOf("A"), listOf("1. X\n2. Y"))),
+        )
+    }
+
+    @Test
     fun `table export keeps signed numbers numeric and neutralises formulas`() {
         val rows = listOf(listOf("A", "B", "C", "D", "E"), listOf("-12", "+3,5", "-", "=1", "@cmd"))
         assertEquals(

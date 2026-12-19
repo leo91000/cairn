@@ -447,14 +447,24 @@
 .activity-message .reply-grid table { border-collapse: separate; border-spacing: 0; }
 .activity-message .reply-grid th { background: var(--grid-bg); }
 .reply-grid thead { position: relative; z-index: 2; }
-.reply-grid :is(th,td):first-child {
+.reply-grid :is(th,td):first-child { background: var(--grid-bg); }
+.reply-grid.pin-first :is(th,td):first-child {
   position: sticky;
   left: 0;
   z-index: 1;
-  background: var(--grid-bg);
 }
-.reply-grid.more-left :is(th,td):first-child {
+.reply-grid.pin-first.more-left :is(th,td):first-child {
   box-shadow: 9px 0 12px -10px rgb(0 0 0 / 40%);
+}
+/* A wide first column scrolls away; the left edge then fades like the right one. */
+.reply-grid.more-left:not(.pin-first)::before {
+  content: "";
+  position: absolute;
+  inset: 44px auto 0 0;
+  width: 22px;
+  pointer-events: none;
+  background: linear-gradient(to left, transparent, var(--grid-bg));
+  z-index: 3;
 }
 .reply-grid.more-right::after {
   content: "";

@@ -24,13 +24,16 @@ export function prepareReplyTables(container: HTMLElement, marker: string) {
     if (!(table instanceof HTMLTableElement) || !table.hasAttribute(marker) || !table.tHead?.rows[0]?.cells.length)
       continue
     table.removeAttribute(marker)
-    // Keep an image label even if its preview subsequently fails or becomes a video.
+    // Keep an image label even if its preview subsequently fails or becomes a video,
+    // and keep line breaks as lines inside the exported field.
     for (const cell of table.querySelectorAll('td,th')) {
-      if (!cell.querySelector('img,span'))
+      if (!cell.querySelector('img,span,br'))
         continue
       const copy = cell.cloneNode(true) as HTMLElement
       for (const img of copy.querySelectorAll('img'))
         img.replaceWith(img.alt)
+      for (const br of copy.querySelectorAll('br'))
+        br.replaceWith('\n')
       cell.setAttribute('data-export', copy.textContent)
     }
 
@@ -109,7 +112,12 @@ export class ReplyTables {
         this.paneWidths.set(area, width)
       }
 
-      table.style.minWidth = `${tableWidth(this.sizes.get(table)!, width)}px`
+      const weights = this.sizes.get(table)!
+      const total = tableWidth(weights, width)
+      table.style.minWidth = `${total}px`
+      // Pin the first column only while it leaves room to scroll the others.
+      const first = total * weights[0]! / weights.reduce((sum, weight) => sum + weight, 0)
+      panel.classList.toggle('pin-first', first < width * 0.6)
     }
 
     for (const panel of this.panels.keys()) {
@@ -286,7 +294,7 @@ export class ReplyTables {
 
     this.panels.set(grid, () => {
       controller.abort()
-      grid.classList.remove('more-left', 'more-right')
+      grid.classList.remove('more-left', 'more-right', 'pin-first')
       const picked = table.querySelector('.row-picked')
       picked?.classList.remove('row-picked')
       if (picked?.className === '')

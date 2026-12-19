@@ -1338,6 +1338,7 @@ test('a live wide table pins both axes, retains a selection and exports the late
   await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 320)
   await pane.evaluate(el => el.scrollLeft = el.scrollWidth)
   await expect(grid).toHaveClass(/more-left/)
+  await expect(grid).toHaveClass(/pin-first/)
   const corner = grid.locator('th').first()
   await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().top))).toBeLessThan(3)
   await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().left))).toBeLessThan(25)
@@ -1395,6 +1396,42 @@ test('incomplete markup is provisional, without changing code or the final sourc
 
   await page.evaluate(() => window.chatRendering.streamReply('See **bold', true))
   await expect(reply).toHaveText('See **bold')
+})
+
+test('a completed link keeps the label the reader already saw at full opacity', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const reply = page.locator('.activity-message .markdown')
+  await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    const animate = Element.prototype.animate
+    Element.prototype.animate = function (this: Element, ...args: Parameters<Element['animate']>) {
+      if (this.matches('a'))
+        document.body.dataset.faded = this.textContent ?? ''
+      return animate.apply(this, args)
+    }
+
+    await window.chatRendering.streamReply('See **[the docs](https://exam')
+  })
+  await expect(reply.locator('strong')).toHaveText('the docs')
+  await page.evaluate(() => window.chatRendering.streamReply('See **[the docs](https://example.com)** and more'))
+  await expect(reply.locator('strong a')).toHaveText('the docs')
+  expect(await page.locator('body').getAttribute('data-faded')).toBeNull()
+})
+
+test('a wide first column scrolls away instead of covering the table', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  const label = 'A very long first column label'
+  await page.evaluate(async (label) => {
+    window.chatRendering.startConversation('Wide')
+    await window.chatRendering.streamReply(`| ${label} | B | C | D |\n|---|---|---|---|\n| ${label} | 1 | 2 | 3 |\n`, true)
+  }, label)
+  const grid = page.locator('.reply-grid').first()
+  const pane = grid.locator('.markdown-table')
+  await expect(grid).not.toHaveClass(/pin-first/)
+  await pane.evaluate(el => el.scrollLeft = el.scrollWidth)
+  await expect(grid).toHaveClass(/more-left/)
+  const [cell, edge] = await pane.evaluate(el => [el.querySelector('th')!.getBoundingClientRect().left, el.getBoundingClientRect().left])
+  expect(cell).toBeLessThan(edge! - 40)
 })
 
 test('a link in the expanded table goes through the reply link handler', async ({ page }) => {

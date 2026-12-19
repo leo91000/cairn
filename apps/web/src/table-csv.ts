@@ -14,7 +14,7 @@ export function tableCsv(rows: string[][]) {
 
 // Spreadsheets split pasted HTML into cells; plain-text editors receive the CSV.
 export function tableHtml(rows: string[][]) {
-  const escape = (value: string) => value.replace(/[&<>"]/g, char => `&#${char.charCodeAt(0)};`)
+  const escape = (value: string) => value.replace(/[&<>"]/g, char => `&#${char.charCodeAt(0)};`).replaceAll('\n', '<br>')
   const body = rows.map((row, index) => {
     const tag = index ? 'td' : 'th'
     return `<tr>${row.map(field => `<${tag}>${escape(formula(field) ? `'${field}` : field)}</${tag}>`).join('')}</tr>`

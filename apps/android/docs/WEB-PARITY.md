@@ -4,21 +4,28 @@
 
 Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
 gardent leur largeur quand une ligne arrive. Le texte ajouté à un paragraphe
-apparaît en fondu, sans rejouer l’animation du texte déjà lu. Le web respecte
+apparaît en fondu, sans rejouer l’animation du texte déjà lu, y compris quand un
+lien ou une emphase se ferme autour de mots déjà affichés. Le web respecte
 la préférence de réduction des animations et Android le réglage des animations
 système. L’historique chargé s’affiche directement.
 
 Les tableaux des réponses gardent leurs en-têtes et leur première colonne
 pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
+Une première colonne qui occuperait 60 % ou plus de la largeur visible défile
+avec les autres, sur les deux plateformes.
 Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
 complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
 Les lignes suivantes apparaissent une fois terminées, jamais à moitié remplies.
 Cette retenue concerne les tableaux de premier niveau qui commencent par `|`, la
 forme produite par les agents ; un tableau cité ou sans barre initiale s’affiche
 tel qu’il arrive, comme avant. Un marqueur de bloc seul en fin de flux (`-`, `#`,
-`=`, `>`) attend la suite de sa ligne, et un texte entre crochets n’apparaît
-qu’une fois qu’on sait s’il s’agit d’un lien.
-Les cellules gardent gras, italique, code et texte barré.
+`=`, `>`, ou un numéro avant son point) attend la suite de sa ligne, et un texte
+entre crochets n’apparaît qu’une fois qu’on sait s’il s’agit d’un lien, y compris
+dans du gras ou une liste imbriquée. Les emphases ouvertes (`*`, `_`, `**`, `__`,
+`***`, `~~`) sont fermées provisoirement ; un caractère échappé laisse la ligne
+telle quelle.
+Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
+ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
 La largeur de départ tient compte des titres et de la première ligne, comme après
 rechargement. Sur un écran étroit, une limite de colonne tombe sur le bord droit.
 On peut surligner une ligne (au survol aussi sur le web), sélectionner le texte

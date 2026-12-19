@@ -60,15 +60,27 @@ function revealText(text: Text, start: number) {
   paint()
 }
 
+// Fade only the characters after the words the reader has already seen.
+function revealAfter(node: Node, seen: number) {
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+  for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+    if (seen < text.length)
+      revealText(text, seen)
+    seen = Math.max(0, seen - text.length)
+  }
+}
+
 // Only descend into ordinary Markdown containers with identical attributes.
 // Keep media, interactive diagrams and foreign markup on the whole-node path.
-function patchGrowingNode(current: ChildNode, next: ChildNode, animate: boolean): boolean {
+// Returns the visible words a closing delimiter moved out of a text node, or false.
+function patchGrowingNode(current: ChildNode, next: ChildNode, animate: boolean): string | false {
   if (current instanceof Text && next instanceof Text) {
     // Closing a Markdown delimiter can move the last words into a new inline
     // element. Keep the text node that owns the selection before those words.
     if (current.data.startsWith(next.data)) {
-      current.deleteData(next.length, current.length - next.length)
-      return true
+      const moved = current.data.slice(next.length)
+      current.deleteData(next.length, moved.length)
+      return moved
     }
 
     // Marked terminates even an unfinished code line with a newline. Insert
@@ -81,14 +93,14 @@ function patchGrowingNode(current: ChildNode, next: ChildNode, animate: boolean)
     current.replaceData(start, current.length - start, next.data.slice(start))
     if (animate)
       revealText(current, start)
-    return true
+    return ''
   }
 
   if (current instanceof HTMLElement && next instanceof HTMLElement
     && current.matches('p,strong,em,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,div.reply-grid,div.markdown-table,table,thead,tbody,tr,th,td,pre.reply-code,pre.reply-code > code')
     && current.cloneNode(false).isEqualNode(next.cloneNode(false))) {
     updateHtml(current, next, animate)
-    return true
+    return ''
   }
 
   return false
@@ -109,8 +121,14 @@ function updateHtml(element: HTMLElement, next: HTMLElement, animate: boolean) {
     newEnd--
   }
 
-  if (start < oldEnd && start < newEnd && patchGrowingNode(previous[start]!, incoming[start]!, animate))
-    start++
+  let moved = ''
+  if (start < oldEnd && start < newEnd) {
+    const patched = patchGrowingNode(previous[start]!, incoming[start]!, animate)
+    if (patched !== false) {
+      moved = patched
+      start++
+    }
+  }
 
   const anchor = previous[oldEnd] ?? null
   for (let index = start; index < oldEnd; index++)
@@ -123,8 +141,12 @@ function updateHtml(element: HTMLElement, next: HTMLElement, animate: boolean) {
   if (animate && start === oldEnd) {
     for (let index = start; index < newEnd; index++) {
       const node = incoming[index]!
-      if (node instanceof Text)
-        revealText(node, 0)
+      // A completed link or emphasis wraps words already on screen: keep them still.
+      const text = node.textContent ?? ''
+      const seen = moved.startsWith(text) ? text.length : text.startsWith(moved) ? moved.length : 0
+      moved = moved.slice(seen)
+      if (seen || node instanceof Text)
+        revealAfter(node, seen)
       else if (node instanceof HTMLElement)
         node.animate({ opacity: [0.25, 1] }, { duration: 160, easing: 'ease-out' })
     }

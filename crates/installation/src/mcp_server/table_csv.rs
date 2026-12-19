@@ -30,6 +30,8 @@ fn export(text: &str, index: u32) -> Result<String> {
                 first = true;
             }
             Event::Text(s) | Event::Code(s) => cell.push_str(&s),
+            // Readers see a `<br>` as a new line inside the cell; keep it in the field.
+            Event::InlineHtml(s) | Event::Html(s) if line_break(&s) => cell.push('\n'),
             Event::End(TagEnd::TableCell) => {
                 if !first {
                     csv.push(',');
@@ -47,6 +49,15 @@ fn export(text: &str, index: u32) -> Result<String> {
         }
     }
     Err(Error::bad("Table not found in this reply."))
+}
+
+fn line_break(html: &str) -> bool {
+    let tag = html.trim().to_ascii_lowercase();
+    let name = tag
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim_end_matches('/');
+    tag.starts_with('<') && name.trim() == "br"
 }
 
 // Signed numbers and a lone dash placeholder cannot call a function; keep them numeric.
@@ -67,6 +78,15 @@ fn selects_a_rendered_table_and_escapes_spreadsheet_formulas() {
     let text = "| A | B |\n|---|---|\n|one|two|\n\n| C | D |\n|---|---|\n| **é** | =1 |";
     assert_eq!(export(text, 1).unwrap(), "\"C\",\"D\"\r\n\"é\",\"'=1\"");
     assert!(export(text, 2).is_err());
+}
+
+#[test]
+fn keeps_line_breaks_inside_a_field() {
+    let text = "| Steps |\n|---|\n| 1. Do X<br>2. Do Y<BR />3 |";
+    assert_eq!(
+        export(text, 0).unwrap(),
+        "\"Steps\"\r\n\"1. Do X\n2. Do Y\n3\""
+    );
 }
 
 #[test]

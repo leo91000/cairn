@@ -43,8 +43,24 @@ private fun pendingTable(source: String, end: Int, line: String): Int {
 
 // A lone block marker can turn the paragraph above into a heading (setext `-`, `=`)
 // or add an empty block. Hold it until the line has content.
+// A bare number may be the start of the next list item, before its dot arrives.
 private val lonelyMarker =
-    Regex("""^[ \t]*(?:[-+*>]|\d{1,9}[.)]|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$""")
+    Regex("""^[ \t]*(?:[-+*>]|\d{1,9}[.)]?|#{1,6}|=+|-+|`{1,2}|~{1,2})[ \t]*$""")
+private val listItem = Regex("""^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t].*)?$""")
+private val escaped = Regex("""\\[\\`*_~\[\]()!]""")
+
+private fun indented(line: String) = line.startsWith("    ") || line.startsWith("\t")
+
+// Four spaces open a code block only after a blank line and outside a list item;
+// otherwise they nest a list or continue a paragraph.
+private fun indentedCode(source: String, end: Int): Boolean {
+    val lines = source.substring(0, end).split('\n').dropLast(1)
+    var index = lines.lastIndex
+    while (index >= 0 && indented(lines[index])) index--
+    if (index >= 0 && lines[index].isNotBlank()) return false
+    while (index >= 0 && (lines[index].isBlank() || indented(lines[index]))) index--
+    return index < 0 || !listItem.matches(lines[index])
+}
 
 private fun openFence(text: String): Boolean {
     var fence = ""
@@ -66,7 +82,7 @@ internal fun streamingText(source: String): String {
     val line = source.substring(end)
     val table = pendingTable(source, end, line)
     val lonely = lonelyMarker.matches(line)
-    if ((table < 0 && !lonely && line.none { it in "`*[~" }) || line.length > 4096) return source
+    if ((table < 0 && !lonely && line.none { it in "`*[~_" }) || line.length > 4096) return source
     if (
         openFence(source.substring(0, end)) ||
             line.trimStart().startsWith("```") ||
@@ -76,7 +92,8 @@ internal fun streamingText(source: String): String {
     if (table >= 0) return source.substring(0, table)
     if (lonely) return source.substring(0, end)
 
-    if (line.startsWith("    ") || line.startsWith("\t") || '\\' in line) return source
+    if ((indented(line) && indentedCode(source, end)) || escaped.containsMatchIn(line))
+        return source
     if ("``" in line) return source
     if (line.count { it == '`' } % 2 == 1)
         return if (line.endsWith('`')) source.dropLast(1) else "$source`"
@@ -88,7 +105,7 @@ internal fun streamingText(source: String): String {
     if (
         bracket >= codeEnd &&
             line.getOrNull(bracket + 1) != '^' &&
-            (bracket == 0 || line[bracket - 1].isWhitespace() || line[bracket - 1] == '!') &&
+            (bracket == 0 || line[bracket - 1].isWhitespace() || line[bracket - 1] in "!*_~(") &&
             ')' !in line.substring(bracket) &&
             line.getOrNull(bracket - 1) != '\\'
     ) {
@@ -99,14 +116,15 @@ internal fun streamingText(source: String): String {
         if ("](" in tail) visible = line.take(start) + tail.substringBefore(']')
         else if (']' !in tail || tail.endsWith("]")) visible = line.take(start)
     }
-    for (marker in listOf("**", "~~", "*")) {
+    // Underscores inside a word never open emphasis; the preceding-space rule skips them.
+    for (marker in listOf("***", "**", "__", "~~", "*", "_")) {
         val start = visible.lastIndexOf(marker)
         if (start < codeEnd || visible.substring(codeEnd).split(marker).size % 2 != 0) continue
         if (start > 0 && !visible[start - 1].isWhitespace()) continue
         val body = visible.substring(start + marker.length)
         if (body.isEmpty()) visible = visible.take(start)
         else if (!body.first().isWhitespace()) {
-            val value = if (marker.length == 2) visible.removeSuffix(marker.take(1)) else visible
+            val value = if (marker.length > 1) visible.trimEnd(marker[0]) else visible
             visible = value.trimEnd() + marker
         }
         break

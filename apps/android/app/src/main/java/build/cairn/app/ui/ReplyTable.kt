@@ -61,7 +61,9 @@ internal fun tableHtml(rows: List<List<CharSequence>>) =
     rows.withIndex().joinToString("", "<table>", "</table>") { (index, row) ->
         val tag = if (index == 0) "th" else "td"
         row.joinToString("", "<tr>", "</tr>") {
-            "<$tag>" + android.text.TextUtils.htmlEncode(spreadsheetSafe(it)) + "</$tag>"
+            "<$tag>" +
+                android.text.TextUtils.htmlEncode(spreadsheetSafe(it)).replace("\n", "<br>") +
+                "</$tag>"
         }
     }
 
