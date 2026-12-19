@@ -290,7 +290,7 @@ fn task_message(run: &Value, agent: &Value, input: &DelegateTaskInput) -> Result
     let requested_provider = input
         .provider
         .map(|provider| Provider::from(provider).as_str());
-    let caller_provider = text(caller, "provider");
+    let caller_provider = Provider::of_agent(caller)?.as_str();
     let inherits_caller =
         same_agent && requested_provider.is_none_or(|provider| provider == caller_provider);
 
@@ -304,20 +304,6 @@ fn task_message(run: &Value, agent: &Value, input: &DelegateTaskInput) -> Result
         .reasoning
         .as_deref()
         .filter(|reasoning| !reasoning.is_empty());
-    let model = if let Some(model) = explicit_model {
-        model
-    } else if inherits_caller {
-        text(caller, "model")
-    } else {
-        ""
-    };
-    let reasoning = if let Some(reasoning) = explicit_reasoning {
-        reasoning
-    } else if inherits_caller && explicit_model.is_none() {
-        text(caller, "reasoning")
-    } else {
-        ""
-    };
     let speed = if inherits_caller && provider == Provider::Codex.as_str() {
         let caller_speed = text(caller, "speed");
         if caller_speed.is_empty() || caller_speed == crate::models::CODEX_STANDARD_TIER {
@@ -329,14 +315,25 @@ fn task_message(run: &Value, agent: &Value, input: &DelegateTaskInput) -> Result
         ""
     };
 
-    chats::parse_message(json!({
+    let mut message = chats::parse_message(json!({
         "id": id(),
         "text": input.task,
         "provider": provider,
-        "model": model,
-        "reasoning": reasoning,
+        "model": explicit_model.unwrap_or_default(),
+        "reasoning": explicit_reasoning.unwrap_or_default(),
         "speed": speed,
-    }))
+    }))?;
+
+    // Inherited caller models (e.g. OpenCode route IDs with `@` or `+`) may use characters
+    // outside ChatMessageInput's narrow allowlist and are checked by select_engine instead.
+    if inherits_caller && explicit_model.is_none() {
+        message["model"] = text(caller, "model").into();
+        if explicit_reasoning.is_none() {
+            message["reasoning"] = text(caller, "reasoning").into();
+        }
+    }
+
+    Ok(message)
 }
 
 fn repeated(

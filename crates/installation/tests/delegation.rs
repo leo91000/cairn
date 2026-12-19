@@ -1433,6 +1433,42 @@ async fn delegation_preserves_callers_codex_speed_and_survives_later_profile_edi
 }
 
 #[tokio::test]
+async fn delegation_inherits_caller_models_with_extended_route_characters() {
+    let f = Fixture::new(true).await;
+    f.s.agent_fixture(
+        json!({
+            "name": "Main agent",
+            "provider": "codex",
+            "model": "openrouter/model@revision+vision",
+            "reasoning": "high",
+            "access": { "delegation": true },
+        }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+    let turn = f.conversation(MAIN_AGENT_ID).await;
+
+    let delegated = f
+        .delegate(
+            &turn,
+            json!({ "task": "Review with inherited route model" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delegated["provider"], "codex");
+    assert_eq!(delegated["model"], "openrouter/model@revision+vision");
+    let child_turn = f.running(text(&delegated, "chatId")).await;
+    let child_run = f.s.store.run(&child_turn.run).await.unwrap();
+    assert_eq!(child_run["snapshot"]["agent"]["provider"], "codex");
+    assert_eq!(
+        child_run["snapshot"]["agent"]["model"],
+        "openrouter/model@revision+vision"
+    );
+    assert_eq!(child_run["snapshot"]["agent"]["reasoning"], "high");
+}
+
+#[tokio::test]
 async fn deleted_tasks_are_finished_in_status_and_waits() {
     let f = Fixture::new(true).await;
     let turn = f.conversation(MAIN_AGENT_ID).await;

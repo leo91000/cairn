@@ -169,9 +169,10 @@ manages only its direct children. Give each a distinct subtask, then use
 Cancelling a child also stops its working descendants. `delegate_task` takes the task text and optionally a title, an
 agent the caller covers, a project, a coding agent (`codex`, `claude`,
 `opencode`, `antigravity`), a model, a reasoning effort and a retry `requestId`. When
-`agentId` is omitted or names the caller's own agent, omitted engine fields default to
-the caller's current coding agent, model, reasoning and Codex speed; targeting another
-agent defaults to that agent's settings unless overridden. It returns the
+`agentId` is omitted or names the caller's own agent (and no different `provider` is
+chosen), omitted engine fields default to the caller's current coding agent, model,
+reasoning and Codex speed; targeting another agent or switching `provider` defaults to
+that agent's settings for the target engine unless overridden. It returns the
 delegated conversation; `task_status` with its `chatId` returns its state, outcome,
 pending questions and final report. See [delegated tasks](adr/0059-delegated-tasks.md).
 
