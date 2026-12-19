@@ -434,11 +434,14 @@ class ModelPickerTest : ModelPickerCases() {
                 }
             }
         }
-        // The agent's Fast speed is inherited and named with Codex's words.
+        // The agent's Fast speed is inherited and named with Codex's words, with no duplicate chip.
         compose.onNodeWithContentDescription("vitesse Fast", substring = true).assertExists()
         compose.onNodeWithTag("model-picker").performClick()
         compose.onNodeWithTag("speed-default").assertIsSelected()
-        compose.onNodeWithText("Défaut Agent · Fast").assertExists()
+        compose
+            .onAllNodes(hasText("Fast") and hasAnyAncestor(hasTestTag("speed-options")))
+            .assertCountEquals(1)
+        compose.onNodeWithText("· défaut agent").assertExists()
         compose.onNodeWithText("Ultrafast").performClick()
         compose.waitForIdle()
         assert(chosen.third == "ultrafast") { chosen.toString() }

@@ -78,7 +78,7 @@ const reasoning = defineModel<string>('reasoning', { default: '' })
 const speed = defineModel<string>('speed', { default: '' })
 
 const providers = (Object.keys(codingAgents) as Provider[]).map(value => ({ value, ...codingAgents[value], ...brands[value] }))
-const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 const id = useId()
 const trigger = ref<HTMLButtonElement>()
 const dialog = ref<HTMLDialogElement>()
@@ -146,51 +146,139 @@ const speedTag = computed(() => appliedSpeed.value === STANDARD_SPEED
   ? ''
   : `${speedLabel(appliedSpeed.value, knownTiers.value)}${appliedTier.value?.limited || !selected.value?.serviceTiers ? ' requested' : ''}`)
 const speedDefault = computed(() => inheritedSpeed.value ? props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default' : 'Default')
-const defaultSpeedLabel = computed(() => speedLabel(effectiveSpeed('', inheritedSpeed.value), knownTiers.value))
-const unsupportedSpeed = computed(() => !!speed.value && speed.value !== STANDARD_SPEED && !tiers.value.some(tier => tier.id === speed.value))
+const defaultSpeedValue = computed(() => effectiveSpeed('', inheritedSpeed.value))
+const activeSpeedValue = computed(() => speed.value || defaultSpeedValue.value)
+const unsupportedSpeed = computed(() => activeSpeedValue.value !== STANDARD_SPEED && !tiers.value.some(tier => tier.id === activeSpeedValue.value))
 const summary = computed(() => [current.value.label, modelLabel.value, effectiveEffort.value && `${effortLabel(effectiveEffort.value)} reasoning`, speedTag.value && `${speedTag.value.replace(/( requested)?$/, ' speed$1')}`].filter(Boolean).join(' · '))
-// Claude lists its own "default" alias. When the default row already resolves to it,
-// show one row instead of two equivalent choices.
-const alias = computed(() => !inheriting.value || !inheritedModel.value ? catalog.value.models.find(item => item.model === 'default') : undefined)
-const defaultName = computed(() => provider.value === 'claude' && alias.value?.displayName && !alias.value.displayName.startsWith('Default') ? alias.value.displayName : '')
-const visible = computed(() => catalog.value.models.filter(item => (!item.hidden || matches(item, model.value)) && (item !== alias.value || model.value === item.model)))
+const allowsDefaultModel = computed(() => !current.value.requiresModel || (inheriting.value && !!inheritedModel.value))
+const defaultEntry = computed(() => {
+  if (!allowsDefaultModel.value)
+    return undefined
+  if (inheritedModel.value)
+    return catalog.value.models.find(item => matches(item, inheritedModel.value))
+  return catalog.value.models.find(item => item.isDefault)
+})
+// Claude lists both its "default" alias and the concrete family alias (e.g. "opus") for the same
+// resolved model. Merge them into one card so the default model never appears twice.
+const mergedDefaultAlias = computed(() => {
+  const entry = defaultEntry.value
+  if (provider.value !== 'claude' || !entry?.resolvedModel)
+    return undefined
+  return catalog.value.models.find(item => item !== entry && !item.hidden && item.resolvedModel === entry.resolvedModel)
+})
+const redundantClaudeDefault = computed(() => {
+  if (provider.value !== 'claude')
+    return undefined
+  const claudeDefault = catalog.value.models.find(item => item.model === 'default')
+  if (!claudeDefault || claudeDefault === defaultEntry.value || !claudeDefault.resolvedModel)
+    return undefined
+  return catalog.value.models.some(item => item !== claudeDefault && !item.hidden && item.resolvedModel === claudeDefault.resolvedModel)
+    ? claudeDefault
+    : undefined
+})
+const defaultPinModel = computed(() => {
+  const entry = defaultEntry.value
+  if (!entry)
+    return ''
+  if (entry.model !== 'default')
+    return inheritedModel.value && routeOf(entry, inheritedModel.value) ? inheritedModel.value : entry.model
+  return mergedDefaultAlias.value?.model || ''
+})
+const visible = computed(() => {
+  const def = defaultEntry.value
+  const merged = mergedDefaultAlias.value
+  const redundant = redundantClaudeDefault.value
+  const list = catalog.value.models.filter((item) => {
+    if (item === merged)
+      return false
+    if (item === redundant && model.value !== item.model)
+      return false
+    return !item.hidden || matches(item, model.value) || item === def
+  })
+  if (def) {
+    const index = list.indexOf(def)
+    if (index > 0) {
+      list.splice(index, 1)
+      list.unshift(def)
+    }
+  }
+
+  return list
+})
 const models = computed(() => {
   const words = query.value.trim().toLowerCase()
   return words ? visible.value.filter(item => `${item.displayName} ${item.model}`.toLowerCase().includes(words)) : visible.value
 })
 const missing = computed(() => !!model.value && !catalog.value.models.some(item => matches(item, model.value)))
-const inheritedLabel = computed(() => !props.inherit && catalog.value.nativeDefaults ? 'Installation default' : props.defaultSource === 'conversation' ? 'Conversation model' : 'Agent default')
+const inheritedLabel = computed(() => !props.inherit && catalog.value.nativeDefaults ? 'Installation default' : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default')
 const inheritedDescription = computed(() => !props.inherit && catalog.value.nativeDefaults ? 'the installation’s setting' : props.defaultSource === 'conversation' ? 'keep this conversation’s setting' : 'the agent’s setting')
+const followDefaultLabel = computed(() => (!props.inherit && catalog.value.nativeDefaults) || (props.inherit && !!inheritedModel.value)
+  ? 'Follow installation default'
+  : `Follow ${current.value.label} default`)
 const defaultOwner = computed(() => followsReasoningDefault.value ? !props.inherit && catalog.value.nativeDefaults ? 'Installation' : props.defaultSource === 'conversation' ? 'Conversation' : 'Agent' : 'Model')
+
+function cardBadge(item: CodingAgentModel, isDefaultChoice: boolean) {
+  if (isDefaultChoice && inheriting.value)
+    return inheritedLabel.value
+  if (item.isDefault || (provider.value === 'claude' && !!redundantClaudeDefault.value?.resolvedModel && item.resolvedModel === redundantClaudeDefault.value.resolvedModel))
+    return provider.value === 'opencode' || provider.value === 'antigravity' ? 'Provider default' : 'Recommended'
+  return ''
+}
+
+function cardLabel(item: CodingAgentModel) {
+  if (item.model === 'default' && (!item.displayName || item.displayName.startsWith('Default')))
+    return `${current.value.label} default`
+  return item.displayName || item.model
+}
+
+function isDefaultCardSelected() {
+  if (!model.value)
+    return true
+  const entry = defaultEntry.value
+  if (!entry)
+    return false
+  return matches(entry, model.value) || (!!mergedDefaultAlias.value && matches(mergedDefaultAlias.value, model.value))
+}
+
 const choices = computed(() => [
-  ...(!current.value.requiresModel || (inheriting.value && inheritedModel.value)
+  ...(allowsDefaultModel.value && !defaultEntry.value && !query.value.trim()
     ? [
         {
           value: '',
-          label: inheriting.value ? inheritedLabel.value : [`${current.value.label} default`, defaultName.value].filter(Boolean).join(' · '),
-          description: (!inheriting.value && alias.value?.description) || (fallback.value
+          pinValue: '',
+          isDefaultChoice: true,
+          label: inheriting.value ? inheritedLabel.value : `${current.value.label} default`,
+          description: fallback.value
             ? `${fallback.value} · ${inheriting.value ? inheritedDescription.value : `chosen by ${current.value.label}`}`
-            : inheriting.value ? 'Follow the agent’s model' : 'Follow provider settings'),
-          recommended: !inheriting.value && !!alias.value,
+            : inheriting.value ? 'Follow the agent’s model' : 'Follow provider settings',
+          badge: !inheriting.value ? 'Recommended' : '',
           chosen: !model.value,
-          routes: inheriting.value ? catalog.value.models.find(item => matches(item, inheritedModel.value))?.routes?.filter(route => !route.hidden || route.model === inheritedModel.value) ?? [] : [],
+          routes: [],
         },
       ]
     : []),
-  ...models.value.map(item => ({
-    value: item.model,
-    label: item.displayName || item.model,
-    description: item.description,
-    recommended: item.isDefault,
-    chosen: !!model.value && matches(item, model.value),
-    routes: item.routes?.filter(route => !route.hidden || route.model === model.value) ?? [],
-  })),
+  ...models.value.map((item) => {
+    const isDefaultChoice = item === defaultEntry.value
+    const chosen = isDefaultChoice ? isDefaultCardSelected() : !!model.value && matches(item, model.value)
+    return {
+      value: isDefaultChoice ? '' : item.model,
+      pinValue: isDefaultChoice ? defaultPinModel.value : item.model,
+      isDefaultChoice,
+      label: cardLabel(item),
+      description: item.description,
+      badge: cardBadge(item, isDefaultChoice),
+      chosen,
+      routes: item.routes?.filter(route => !route.hidden || route.model === (model.value || inheritedModel.value)) ?? [],
+    }
+  }),
   ...(missing.value
     ? [{
         value: model.value,
+        pinValue: model.value,
+        isDefaultChoice: false,
         label: model.value,
         description: 'Saved model · not in the current catalog',
-        recommended: false,
+        badge: '',
         chosen: true,
         routes: [],
       }]
@@ -205,6 +293,7 @@ watch([provider, () => catalog.value.models, () => inheritedModel.value, () => c
 }, { immediate: true })
 const efforts = computed(() => [...new Map(((route.value ?? selected.value)?.supportedReasoningEfforts ?? []).map(effort => [effort.reasoningEffort, effort])).values()]
   .sort((a, b) => (order.indexOf(a.reasoningEffort) + 1 || 99) - (order.indexOf(b.reasoningEffort) + 1 || 99)))
+const hasKnownDefaultEffort = computed(() => !!defaultEffort.value && efforts.value.some(effort => effort.reasoningEffort === defaultEffort.value))
 const effortDescription = computed(() => efforts.value.find(effort => effort.reasoningEffort === effectiveEffort.value)?.description)
 const unsupported = computed(() => !!reasoning.value && !!selected.value && !efforts.value.some(effort => effort.reasoningEffort === reasoning.value))
 
@@ -228,6 +317,11 @@ function chooseModel(option: { value: string, chosen: boolean }) {
   reasoning.value = ''
 }
 
+function setFollowDefault(follow: boolean, pinValue: string) {
+  emit('reasoningChoice', { kind: 'untouched' })
+  model.value = follow ? '' : pinValue
+}
+
 // Switching between routes of one model keeps a reasoning level they share.
 function chooseRoute(value: string) {
   const effort = effectiveEffort.value
@@ -242,8 +336,17 @@ function chooseDefaultReasoning() {
 }
 
 function chooseReasoningEffort(value: string) {
+  if (hasKnownDefaultEffort.value && value === defaultEffort.value) {
+    chooseDefaultReasoning()
+    return
+  }
+
   reasoning.value = value
   emit('reasoningChoice', { kind: 'effort', value })
+}
+
+function chooseSpeed(value: string) {
+  speed.value = value === defaultSpeedValue.value ? '' : value
 }
 
 function place() {
@@ -520,7 +623,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
             </button>
           </p>
           <div class="flex flex-col gap-1.5" role="radiogroup" aria-label="Model">
-            <template v-for="option in choices" :key="option.value">
+            <template v-for="option in choices" :key="option.pinValue || option.value || 'default'">
               <div class="model-card rounded-xl border transition-[border-color,background]" :class="option.chosen ? 'selected border-accent bg-soft' : 'border-transparent bg-hover/35 hover:bg-hover/60'">
                 <button
                   type="button"
@@ -528,7 +631,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                   data-model
                   :aria-checked="option.chosen"
                   :aria-label="option.label"
-                  :aria-describedby="option.description ? `${id}-${option.value || 'default'}-description` : undefined"
+                  :aria-describedby="option.description ? `${id}-${option.pinValue || option.value || 'default'}-description` : undefined"
                   class="flex w-full items-center gap-3 rounded-xl px-3.5 py-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                   :disabled="disabled"
                   @click="chooseModel(option)"
@@ -536,11 +639,11 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                   <span class="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span class="flex flex-wrap items-center gap-2">
                       <span class="text-sm font-semibold">{{ option.label }}</span>
-                      <span v-if="option.recommended" class="rounded-full bg-accent/12 px-2 py-px text-3xs font-semibold text-accent">{{ provider === 'opencode' || provider === 'antigravity' ? 'Provider default' : 'Recommended' }}</span>
+                      <span v-if="option.badge" class="rounded-full bg-accent/12 px-2 py-px text-3xs font-semibold text-accent">{{ option.badge }}</span>
                     </span>
                     <span
                       v-if="option.description"
-                      :id="`${id}-${option.value || 'default'}-description`"
+                      :id="`${id}-${option.pinValue || option.value || 'default'}-description`"
                       class="text-2xs text-muted"
                       :class="option.chosen ? 'line-clamp-4' : 'line-clamp-2'"
                     >{{ option.description }}</span>
@@ -550,6 +653,23 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                   </span>
                 </button>
                 <div v-if="option.chosen" class="mx-2.5 mb-2.5 flex flex-col gap-2 rounded-lg bg-raised px-3 py-2.5">
+                  <template v-if="variant === 'field' && option.isDefaultChoice && option.pinValue && allowsDefaultModel">
+                    <label class="flex cursor-pointer items-center justify-between gap-3 text-2xs">
+                      <span class="text-muted">{{ followDefaultLabel }}</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        :aria-checked="!model"
+                        :aria-label="followDefaultLabel"
+                        class="follow-switch"
+                        :disabled="disabled"
+                        @click="setFollowDefault(!!model, option.pinValue)"
+                      >
+                        <span class="follow-switch-thumb" />
+                      </button>
+                    </label>
+                    <hr class="my-0.5 border-line">
+                  </template>
                   <template v-if="option.routes.length > 1">
                     <div class="flex items-baseline justify-between gap-2">
                       <span class="text-2xs font-medium text-muted">Connection</span>
@@ -562,7 +682,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                         :aria-checked="!route"
                         class="effort-chip"
                         :disabled="disabled"
-                        @click="chooseRoute(selected?.model || option.value)"
+                        @click="chooseRoute(selected?.model || option.pinValue || option.value)"
                       >
                         <Icon v-if="!route" :name="Check" :size="12" />Auto
                       </button>
@@ -589,10 +709,14 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                   </p>
                   <div class="flex items-baseline justify-between gap-2">
                     <span :id="`${id}-reasoning`" class="text-2xs font-medium text-muted">Reasoning</span>
-                    <strong class="text-sm text-accent">{{ effortLabel(effectiveEffort) }}</strong>
+                    <strong class="flex items-baseline gap-1.5 text-sm text-accent">
+                      <span>{{ effortLabel(effectiveEffort) }}</span>
+                      <span v-if="hasKnownDefaultEffort && !reasoning" class="text-2xs font-normal text-muted">· {{ defaultOwner }} default</span>
+                    </strong>
                   </div>
                   <div class="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Reasoning">
                     <button
+                      v-if="!hasKnownDefaultEffort"
                       type="button"
                       role="radio"
                       :aria-checked="!reasoning"
@@ -607,12 +731,17 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                       :key="effort.reasoningEffort"
                       type="button"
                       role="radio"
-                      :aria-checked="reasoning === effort.reasoningEffort"
+                      :aria-checked="reasoning === effort.reasoningEffort || (!reasoning && hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort)"
+                      :title="hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort ? `${defaultOwner} default` : undefined"
                       class="effort-chip"
                       :disabled="disabled"
                       @click="chooseReasoningEffort(effort.reasoningEffort)"
                     >
-                      {{ effortLabel(effort.reasoningEffort) }}
+                      <Icon v-if="reasoning === effort.reasoningEffort || (!reasoning && hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort)" :name="Check" :size="12" />{{ effortLabel(effort.reasoningEffort) }}<span
+                        v-if="hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort && reasoning"
+                        class="size-1.5 rounded-full bg-accent/70"
+                        aria-hidden="true"
+                      />
                     </button>
                     <button
                       v-if="unsupported"
@@ -641,40 +770,43 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                     <hr class="my-0.5 border-line">
                     <div class="flex items-baseline justify-between gap-2">
                       <span class="text-2xs font-medium text-muted">Speed</span>
-                      <strong class="text-sm text-accent">{{ speedLabel(appliedSpeed, knownTiers) }}</strong>
+                      <strong class="flex items-baseline gap-1.5 text-sm text-accent">
+                        <span>{{ speedLabel(appliedSpeed, knownTiers) }}</span>
+                        <span v-if="!speed && speedOffered" class="text-2xs font-normal text-muted">· {{ speedDefault }}</span>
+                      </strong>
                     </div>
                     <div class="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Speed">
                       <button
                         type="button"
                         role="radio"
-                        :aria-checked="!speed"
+                        :aria-checked="speed === STANDARD_SPEED || (!speed && defaultSpeedValue === STANDARD_SPEED)"
+                        :title="defaultSpeedValue === STANDARD_SPEED ? speedDefault : undefined"
                         class="effort-chip"
                         :disabled="disabled"
-                        @click="speed = ''"
+                        @click="chooseSpeed(STANDARD_SPEED)"
                       >
-                        <Icon v-if="!speed" :name="Check" :size="12" />{{ speedDefault }} · {{ defaultSpeedLabel }}
-                      </button>
-                      <button
-                        type="button"
-                        role="radio"
-                        :aria-checked="speed === STANDARD_SPEED"
-                        class="effort-chip"
-                        :disabled="disabled"
-                        @click="speed = STANDARD_SPEED"
-                      >
-                        Standard
+                        <Icon v-if="speed === STANDARD_SPEED || (!speed && defaultSpeedValue === STANDARD_SPEED)" :name="Check" :size="12" />Standard<span
+                          v-if="defaultSpeedValue === STANDARD_SPEED && speed"
+                          class="size-1.5 rounded-full bg-accent/70"
+                          aria-hidden="true"
+                        />
                       </button>
                       <button
                         v-for="tier in tiers"
                         :key="tier.id"
                         type="button"
                         role="radio"
-                        :aria-checked="speed === tier.id"
+                        :aria-checked="speed === tier.id || (!speed && defaultSpeedValue === tier.id)"
+                        :title="defaultSpeedValue === tier.id ? speedDefault : undefined"
                         class="effort-chip"
                         :disabled="disabled"
-                        @click="speed = tier.id"
+                        @click="chooseSpeed(tier.id)"
                       >
-                        <Icon :name="Gauge" :size="12" />{{ tier.name }}
+                        <Icon v-if="speed === tier.id || (!speed && defaultSpeedValue === tier.id)" :name="Check" :size="12" /><Icon :name="Gauge" :size="12" />{{ tier.name }}<span
+                          v-if="defaultSpeedValue === tier.id && speed"
+                          class="size-1.5 rounded-full bg-accent/70"
+                          aria-hidden="true"
+                        />
                       </button>
                       <button
                         v-if="unsupportedSpeed"
@@ -684,7 +816,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                         class="effort-chip"
                         disabled
                       >
-                        {{ speedLabel(speed, knownTiers) }}
+                        {{ speedLabel(activeSpeedValue, knownTiers) }}
                       </button>
                     </div>
                     <p v-if="!speedOffered" class="text-2xs text-warning" role="status">
@@ -768,6 +900,29 @@ onBeforeUnmount(() => removeEventListener('resize', place))
 }
 .effort-chip:disabled { cursor: not-allowed; opacity: .6; }
 .effort-chip:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.follow-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--color-control);
+  transition: background-color 140ms;
+  flex-shrink: 0;
+}
+.follow-switch[aria-checked="true"] { background: var(--color-accent); }
+.follow-switch:disabled { cursor: not-allowed; opacity: .5; }
+.follow-switch:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.follow-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--color-raised);
+  transition: transform 140ms;
+}
+.follow-switch[aria-checked="true"] .follow-switch-thumb { transform: translateX(14px); }
 @keyframes picker-in {
   from { opacity: 0; transform: translateY(6px) scale(.98); }
 }

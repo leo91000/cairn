@@ -112,7 +112,13 @@ abstract class ModelPickerCases {
         compose.onNodeWithText("Terminé").performClick()
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithTag("model-picker").assertTextContains("Ultra").performClick()
-        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        // Sliding back to the inherited default ("high", index 2) clears the override.
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(2f)
+        }
+        compose.runOnIdle { assertEquals("", result.second) }
         compose
             .onNodeWithTag("reasoning-slider")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Élevé"))
@@ -260,18 +266,147 @@ abstract class ModelPickerCases {
         }
 
         compose.onNodeWithTag("model-picker").assertTextContains("Grand modèle").performClick()
-        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        // The default model appears once (no duplicate "Modèle de l'agent" card).
+        compose.onAllNodes(hasText("Grand modèle") and isSelectable()).assertCountEquals(1)
+        // Picking a non-default effort ("low", index 0) sets an explicit Effort intent.
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(0f)
+        }
         compose.runOnIdle {
             assertEquals("", model)
+            assertEquals("low", reasoning)
+            assertEquals(ResumeReasoningIntent.Effort("low"), intent)
+        }
+        // Sliding back to the inherited default ("high", index 2) restores Untouched.
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(2f)
+        }
+        compose.runOnIdle {
+            assertEquals("", model)
+            assertEquals("", reasoning)
             assertEquals(ResumeReasoningIntent.Untouched, intent)
         }
 
-        compose.onNode(hasText("Grand modèle") and isSelectable()).performClick()
-        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        // Switching to another model and returning to its default effort sets ModelDefault.
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("rapide")
+        compose.onNode(hasText("Modèle rapide") and isSelectable()).performScrollTo().performClick()
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(1f)
+        }
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(0f)
+        }
         compose.runOnIdle {
-            assertEquals("large", model)
+            assertEquals("fast", model)
+            assertEquals("", reasoning)
             assertEquals(ResumeReasoningIntent.ModelDefault, intent)
         }
+    }
+
+    @Test
+    fun agentSettingsOffersDiscreetFollowDefaultToggleOnByDefault() {
+        var model by mutableStateOf("")
+        var reasoning by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        catalog,
+                        model,
+                        reasoning,
+                        field = true,
+                    ) { m, r ->
+                        model = m
+                        reasoning = r
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onAllNodes(hasText("Grand modèle") and isSelectable()).assertCountEquals(1)
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn().performClick()
+        compose.runOnIdle { assertEquals("large", model) }
+        compose.onNodeWithTag("follow-default-toggle").assertIsOff().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+        // Switching away and returning to the default model re-enables the toggle by default.
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("rapide")
+        compose.onNode(hasText("Modèle rapide") and isSelectable()).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("fast", model) }
+        compose.onNodeWithText("Rechercher un modèle").performTextClearance()
+        compose.onNode(hasText("Grand modèle") and isSelectable()).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn()
+    }
+
+    @Test
+    fun unknownDefaultReasoningStartsSliderAtDefaultStopInsteadOfLowestEffort() {
+        val unknownDefaultCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            isDefault = true,
+                            defaultReasoningEffort = "",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high", "max").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high", "max").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                    ),
+            )
+        var reasoning by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(unknownDefaultCatalog, "", reasoning, provider = "claude") { _, r ->
+                        reasoning = r
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        // Claude's "default" and "opus" sharing resolvedModel merge into a single card.
+        compose.onAllNodes(hasText("Opus 5.5") and isSelectable()).assertCountEquals(1)
+        compose
+            .onNodeWithTag("reasoning-slider")
+            .assert(
+                SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Par défaut")
+            )
+        // Stop 1 is "low" ("Faible"), stop 0 returns to "" ("Par défaut").
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(1f)
+        }
+        compose.runOnIdle { assertEquals("low", reasoning) }
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(0f)
+        }
+        compose.runOnIdle { assertEquals("", reasoning) }
     }
 
     @Test
@@ -345,17 +480,17 @@ abstract class ModelPickerCases {
                 Triple(
                     "Opus Fixture (1M context)",
                     "Model recommended for your subscription",
-                    "Modèle par défaut · Opus Fixture (1M context)",
+                    "Opus Fixture (1M context)",
                 ),
                 Triple(
                     "Opus description",
                     "Opus description · Details",
-                    "Modèle par défaut · Opus description",
+                    "Opus description",
                 ),
                 Triple(
                     "claude-opus-fixture[1m]",
                     "",
-                    "Modèle par défaut · claude-opus-fixture[1m]",
+                    "claude-opus-fixture[1m]",
                 ),
                 Triple("Default (recommended)", "", "Modèle par défaut"),
             )

@@ -1136,13 +1136,85 @@ fn group(raw: &Value, connected: &[String]) -> Vec<Value> {
         }
         .into();
     }
-    entries.sort_by_key(|entry| {
-        (
-            entry["isDefault"] != true,
-            text(entry, "displayName").to_lowercase(),
-        )
+    entries.sort_by(|a, b| {
+        (a["isDefault"] != true)
+            .cmp(&(b["isDefault"] != true))
+            .then_with(|| {
+                compare_display_newest_first(text(a, "displayName"), text(b, "displayName"))
+            })
     });
     entries
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NamePart {
+    Text(String),
+    Version(Vec<u64>),
+}
+
+/// Splits a model label into casefolded text and dotted numeric version runs so
+/// families stay alphabetical while newer versions come first (`GLM-5.4` before
+/// `GLM-5.3`, `GPT-6` before `GPT-5.6`, `DeepSeek V4.1` before `DeepSeek V4`).
+fn name_parts(value: &str) -> Vec<NamePart> {
+    let bytes = value.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut nums = Vec::new();
+            loop {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                nums.push(value[start..i].parse::<u64>().unwrap_or(u64::MAX));
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            parts.push(NamePart::Version(nums));
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            parts.push(NamePart::Text(value[start..i].to_lowercase()));
+        }
+    }
+    parts
+}
+
+fn compare_versions_desc(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return bv.cmp(&av);
+        }
+    }
+    b.len().cmp(&a.len())
+}
+
+fn compare_display_newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa = name_parts(a);
+    let pb = name_parts(b);
+    for (left, right) in pa.iter().zip(pb.iter()) {
+        let ord = match (left, right) {
+            (NamePart::Text(l), NamePart::Text(r)) => l.cmp(r),
+            (NamePart::Version(l), NamePart::Version(r)) => compare_versions_desc(l, r),
+            (NamePart::Version(_), NamePart::Text(_)) => std::cmp::Ordering::Less,
+            (NamePart::Text(_), NamePart::Version(_)) => std::cmp::Ordering::Greater,
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    pa.len()
+        .cmp(&pb.len())
+        .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
 }
 
 /// A plain `MAJOR.MINOR.PATCH` release.
@@ -1444,6 +1516,45 @@ mod tests {
         assert_ne!(
             canonical("ling-3.1-flash-free"),
             canonical("ling-3.1-flash")
+        );
+    }
+
+    #[test]
+    fn grouped_models_place_default_first_and_newer_versions_before_older_ones() {
+        let raw = json!({
+            "all": [{
+                "id": "opencode",
+                "name": "OpenCode",
+                "models": {
+                    "glm-5-3": { "name": "GLM-5.3", "status": "active", "variants": {} },
+                    "glm-5-4": { "name": "GLM-5.4", "status": "active", "variants": {} },
+                    "gpt-5-6-luna": { "name": "GPT-5.6 Luna", "status": "active", "variants": {} },
+                    "gpt-6-luna": { "name": "GPT-6 Luna", "status": "active", "variants": {} },
+                    "deepseek-v4-pro": { "name": "DeepSeek V4 Pro", "status": "active", "variants": {} },
+                    "deepseek-v4-1-flash": { "name": "DeepSeek V4.1 Flash", "status": "active", "variants": {} },
+                    "kimi-k3": { "name": "Kimi K3", "status": "active", "variants": {} },
+                    "kimi-k3-1-pro": { "name": "Kimi K3.1 Pro", "status": "active", "variants": {} },
+                }
+            }],
+            "default": { "opencode": "gpt-5-6-luna" },
+        });
+        let entries = group(&raw, &["opencode".to_owned()]);
+        let names = entries
+            .iter()
+            .map(|entry| text(entry, "displayName"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "GPT-5.6 Luna",
+                "DeepSeek V4.1 Flash",
+                "DeepSeek V4 Pro",
+                "GLM-5.4",
+                "GLM-5.3",
+                "GPT-6 Luna",
+                "Kimi K3.1 Pro",
+                "Kimi K3",
+            ]
         );
     }
 }

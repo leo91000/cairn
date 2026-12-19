@@ -9,7 +9,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -143,7 +143,8 @@ fn parse_model(row: &Value) -> Result<CodexModel> {
 }
 
 async fn discover_pages(session: &mut Session) -> Result<Value> {
-    let mut models = BTreeMap::new();
+    let mut models = Vec::new();
+    let mut positions = HashMap::new();
     let mut cursor = Value::Null;
     let mut seen = HashSet::new();
     for _ in 0..20 {
@@ -162,13 +163,17 @@ async fn discover_pages(session: &mut Session) -> Result<Value> {
             .ok_or_else(|| Error::bad_gateway("Codex returned an invalid model list."))?;
         for row in rows {
             let model = parse_model(row)?;
-            models.insert(model.model.clone(), model);
+            match positions.get(&model.model).copied() {
+                Some(index) => models[index] = model,
+                None => {
+                    positions.insert(model.model.clone(), models.len());
+                    models.push(model);
+                }
+            }
         }
         cursor = page["nextCursor"].clone();
         if cursor.is_null() {
-            return Ok(serde_json::to_value(
-                models.into_values().collect::<Vec<_>>(),
-            )?);
+            return Ok(serde_json::to_value(models)?);
         }
         if !cursor.is_string() || !seen.insert(cursor.to_string()) {
             break;
@@ -329,7 +334,8 @@ impl Models {
         } else {
             accounts.iter().map(|a| a.id.clone()).collect()
         };
-        let mut models = BTreeMap::<String, Value>::new();
+        let mut models = Vec::<Value>::new();
+        let mut positions = HashMap::<String, usize>::new();
         let mut catalogs = Vec::new();
         let mut stale = false;
         let mut checked_at: Option<i64> = None;
@@ -351,10 +357,11 @@ impl Models {
             }
             for model in cached["models"].as_array().into_iter().flatten() {
                 let name = text(model, "model").to_owned();
-                match models.get_mut(&name) {
-                    Some(existing) => intersect(existing, model),
+                match positions.get(&name).copied() {
+                    Some(index) => intersect(&mut models[index], model),
                     None => {
-                        models.insert(name, model.clone());
+                        positions.insert(name, models.len());
+                        models.push(model.clone());
                     }
                 }
             }
@@ -365,7 +372,7 @@ impl Models {
                 catalogs.push(cached);
             }
         }
-        let mut models = models.into_values().collect::<Vec<_>>();
+        models.sort_by_key(|model| model["isDefault"] != true);
         for model in &mut models {
             for tier in model["serviceTiers"].as_array_mut().into_iter().flatten() {
                 if let Some(tier) = tier.as_object_mut() {

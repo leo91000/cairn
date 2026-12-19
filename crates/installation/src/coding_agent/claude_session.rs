@@ -305,7 +305,7 @@ pub async fn query_metadata(s: &Service, id: &str, request: Option<Value>) -> Re
     // discovery reads it for the model and effort behind each alias, so let the write finish.
     if request.is_none() && result.is_ok() {
         for _ in 0..50 {
-            if !cached_catalog(&directory).await.is_empty() {
+            if !cached_catalog(&directory).await.models.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -326,18 +326,60 @@ struct CachedFile {
     fetched_at: Option<i64>,
     #[serde(default, deserialize_with = "lenient::or_default")]
     catalog: CachedBody,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    surfaces: CachedSurfaces,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CachedSurfaces {
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    cc: CachedSurface,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CachedSurface {
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    model_selector_config: Vec<CachedConfig>,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    model_selector_state: Vec<CachedState>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct CachedBody {
     #[serde(default, deserialize_with = "lenient::or_default")]
     config: CachedConfig,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    state: CachedState,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 struct CachedConfig {
     #[serde(default, deserialize_with = "lenient::or_default")]
     models: Option<Vec<CachedModel>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct CachedState {
+    #[serde(default, deserialize_with = "lenient::string")]
+    model: String,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    thinking: StateThinking,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    thinking_by_model: Vec<ModelThinkingState>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ModelThinkingState {
+    #[serde(default, deserialize_with = "lenient::string")]
+    id: String,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    thinking: StateThinking,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct StateThinking {
+    #[serde(default, deserialize_with = "lenient::string")]
+    effort: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -348,6 +390,14 @@ struct CachedModel {
     name: String,
     #[serde(default, deserialize_with = "lenient::or_default")]
     thinking: Thinking,
+    #[serde(default, deserialize_with = "lenient::or_default")]
+    runtime: CachedRuntime,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct CachedRuntime {
+    #[serde(default, deserialize_with = "lenient::string")]
+    default_effort: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -368,24 +418,79 @@ struct EffortOption {
 struct Badge {
     #[serde(default, deserialize_with = "lenient::string")]
     message: String,
+    #[serde(default, deserialize_with = "lenient::string")]
+    message_key: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedCatalog {
+    models: Vec<CachedModel>,
+    state: CachedState,
+}
+
+impl CachedState {
+    fn default_effort(&self, model_id: &str) -> Option<&str> {
+        self.thinking_by_model
+            .iter()
+            .find(|entry| entry.id == model_id && !entry.thinking.effort.is_empty())
+            .map(|entry| entry.thinking.effort.as_str())
+            .or_else(|| {
+                (self.model == model_id && !self.thinking.effort.is_empty())
+                    .then_some(self.thinking.effort.as_str())
+            })
+    }
 }
 
 impl CachedModel {
     fn default_effort(&self) -> Option<&str> {
+        if !self.runtime.default_effort.is_empty() {
+            return Some(self.runtime.default_effort.as_str());
+        }
         self.thinking
             .effort_options
             .iter()
-            .find(|option| option.badge.message == "Default")
+            .find(|option| {
+                matches!(option.badge.message.as_str(), "Default" | "Recommended")
+                    || matches!(
+                        option.badge.message_key.as_str(),
+                        "badge.default.message" | "badge.recommended.message"
+                    )
+            })
             .map(|option| option.id.as_str())
+    }
+}
+
+impl CachedFile {
+    fn into_catalog(self) -> Option<CachedCatalog> {
+        if let Some(models) = self.catalog.config.models {
+            return Some(CachedCatalog {
+                models,
+                state: self.catalog.state,
+            });
+        }
+        let models = self
+            .surfaces
+            .cc
+            .model_selector_config
+            .into_iter()
+            .find_map(|config| config.models)?;
+        let state = self
+            .surfaces
+            .cc
+            .model_selector_state
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        Some(CachedCatalog { models, state })
     }
 }
 
 // Claude Code caches its account's model catalog. Unlike the initialize response, it names the
 // model behind each alias and marks the default effort. A missing cache only hides those details.
-async fn cached_catalog(directory: &Path) -> Vec<CachedModel> {
-    let mut newest = (i64::MIN, Vec::new());
+async fn cached_catalog(directory: &Path) -> CachedCatalog {
+    let mut newest = (i64::MIN, CachedCatalog::default());
     let Ok(mut entries) = tokio::fs::read_dir(directory.join("cache/model-catalog")).await else {
-        return Vec::new();
+        return CachedCatalog::default();
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let Ok(bytes) = tokio::fs::read(entry.path()).await else {
@@ -395,30 +500,34 @@ async fn cached_catalog(directory: &Path) -> Vec<CachedModel> {
             continue;
         };
         let at = file.fetched_at.unwrap_or(0);
-        if let Some(models) = file.catalog.config.models
+        if let Some(catalog) = file.into_catalog()
             && at > newest.0
         {
-            newest = (at, models);
+            newest = (at, catalog);
         }
     }
     newest.1
 }
 
 // Applied whenever the catalog is served, including one stored while runs blocked refreshes.
-fn present(catalog: &mut Catalog, cached: &[CachedModel]) {
+fn present(catalog: &mut Catalog, cached: &CachedCatalog) {
     for row in &mut catalog.models {
         let resolved = row.resolved_model.clone().unwrap_or_default();
-        let entry = cached.iter().find(|model| {
-            !resolved.is_empty() && model.id == resolved.strip_suffix("[1m]").unwrap_or(&resolved)
-        });
+        let resolved_id = resolved.strip_suffix("[1m]").unwrap_or(&resolved);
+        let entry = cached
+            .models
+            .iter()
+            .find(|model| !resolved_id.is_empty() && model.id == resolved_id);
         let supported = |effort: &str| {
             row.supported_reasoning_efforts
                 .iter()
                 .any(|e| e.reasoning_effort == effort)
         };
         if row.default_reasoning_effort.is_empty()
-            && let Some(effort) = entry
-                .and_then(CachedModel::default_effort)
+            && let Some(effort) = (!resolved_id.is_empty())
+                .then(|| cached.state.default_effort(resolved_id))
+                .flatten()
+                .or_else(|| entry.and_then(CachedModel::default_effort))
                 .filter(|effort| supported(effort))
         {
             row.default_reasoning_effort = effort.into();
@@ -523,7 +632,7 @@ pub async fn model_catalog(s: &Service) -> Result<Value> {
         Some(source) => {
             cached_catalog(&crate::accounts::claude::account_home(&s.config, source)).await
         }
-        None => Vec::new(),
+        None => CachedCatalog::default(),
     };
     present(&mut catalog, &cached);
     let view = cairn_contracts::ModelCatalog {
@@ -583,5 +692,137 @@ async fn stored_catalog(s: &Service) -> Result<Catalog> {
             Ok(catalog)
         }
         Err(e) => Ok(cached.stale(e.message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model_row(model: &str, resolved: &str, efforts: &[&str]) -> CatalogModel {
+        CatalogModel {
+            model: model.into(),
+            resolved_model: Some(resolved.into()),
+            display_name: Some(model.into()),
+            supported_reasoning_efforts: efforts
+                .iter()
+                .map(|effort| Effort {
+                    reasoning_effort: (*effort).into(),
+                    description: String::new(),
+                })
+                .collect(),
+            ..CatalogModel::default()
+        }
+    }
+
+    #[test]
+    fn present_reads_default_effort_from_state_runtime_and_recommended_badge() {
+        let file: CachedFile = serde_json::from_value(json!({
+            "fetchedAt": 100,
+            "catalog": {
+                "state": {
+                    "model": "claude-opus-5-5",
+                    "thinking": { "type": "effort", "effort": "medium" },
+                    "thinking_by_model": [
+                        { "id": "claude-opus-4-7", "thinking": { "type": "effort", "effort": "xhigh" } }
+                    ]
+                },
+                "config": {
+                    "models": [
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "runtime": { "default_effort": "medium" },
+                            "thinking": {
+                                "effort_options": [
+                                    { "id": "medium", "badge": { "message": "Recommended" } }
+                                ]
+                            }
+                        },
+                        {
+                            "id": "claude-sonnet-5-5",
+                            "name": "Sonnet 5.5",
+                            "thinking": {
+                                "effort_options": [
+                                    { "id": "low" },
+                                    { "id": "medium", "badge": { "message": "Recommended", "message_key": "badge.recommended.message" } }
+                                ]
+                            }
+                        },
+                        {
+                            "id": "claude-opus-4-7",
+                            "name": "Opus 4.7",
+                            "runtime": { "default_effort": "high" }
+                        },
+                        {
+                            "id": "claude-legacy",
+                            "name": "Legacy",
+                            "thinking": {
+                                "effort_options": [
+                                    { "id": "high", "badge": { "message": "Default" } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let cached = file.into_catalog().unwrap();
+        let mut catalog = Catalog {
+            models: vec![
+                model_row("default", "claude-opus-5-5[1m]", &["low", "medium", "high"]),
+                model_row("sonnet", "claude-sonnet-5-5", &["low", "medium", "high"]),
+                model_row(
+                    "claude-opus-4-7",
+                    "claude-opus-4-7",
+                    &["low", "medium", "high", "xhigh"],
+                ),
+                model_row("legacy", "claude-legacy", &["low", "high"]),
+            ],
+            ..Catalog::default()
+        };
+        present(&mut catalog, &cached);
+        assert_eq!(catalog.models[0].default_reasoning_effort, "medium");
+        assert_eq!(catalog.models[1].default_reasoning_effort, "medium");
+        assert_eq!(catalog.models[2].default_reasoning_effort, "xhigh");
+        assert_eq!(catalog.models[3].default_reasoning_effort, "high");
+    }
+
+    #[test]
+    fn present_supports_v1_surfaces_catalog_shape() {
+        let file: CachedFile = serde_json::from_value(json!({
+            "surfaces": {
+                "cc": {
+                    "model_selector_state": [{
+                        "model": "claude-opus-5-5",
+                        "thinking": { "effort": "medium" },
+                        "thinking_by_model": [
+                            { "id": "claude-opus-5-5", "thinking": { "effort": "medium" } }
+                        ]
+                    }],
+                    "model_selector_config": [{
+                        "models": [{
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "runtime": { "default_effort": "medium" }
+                        }]
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        let cached = file.into_catalog().unwrap();
+        let mut catalog = Catalog {
+            models: vec![model_row(
+                "default",
+                "claude-opus-5-5",
+                &["low", "medium", "high"],
+            )],
+            ..Catalog::default()
+        };
+        present(&mut catalog, &cached);
+        assert_eq!(catalog.models[0].default_reasoning_effort, "medium");
     }
 }
