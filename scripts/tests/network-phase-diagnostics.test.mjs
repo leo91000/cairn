@@ -1,8 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import {
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { networkPhaseDiagnostics } from '../ci/network-phase-diagnostics.mjs'
+import { closeNetworkFixture, networkPhaseDiagnostics } from '../ci/network-phase-diagnostics.mjs'
 
 it('keeps the last entered operation through lifecycle and cleanup events', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cairn-network-phases-'))
@@ -10,9 +15,13 @@ it('keeps the last entered operation through lifecycle and cleanup events', () =
     const output = join(directory, 'scenario.json')
     const phases = networkPhaseDiagnostics(output)
     phases.enter('browser-page')
+    // A reader holding the previous inode must never see it truncated or rewritten.
+    const previous = join(directory, 'previous.json')
+    linkSync(join(directory, 'scenario.phases.json'), previous)
     phases.event('page-closed')
     phases.cleanup('capture-transport')
     const report = JSON.parse(readFileSync(join(directory, 'scenario.phases.json'), 'utf8'))
+    expect(JSON.parse(readFileSync(previous, 'utf8')).entered).toHaveLength(1)
     expect(report).toMatchObject({ testPhase: 'browser-page', cleanupPhase: 'capture-transport' })
     expect(report.entered).toMatchObject([{ phase: 'browser-page' }, { event: 'page-closed' }, { phase: 'capture-transport' }])
   }
@@ -50,6 +59,41 @@ it('defers lifecycle write failures until resource cleanup can report them', () 
     rmSync(directory, { recursive: true })
     expect(() => phases.event('page-closed')).not.toThrow()
     expect(() => phases.finish()).toThrow('Network lifecycle journal persistence failed')
+  }
+  finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it('retains the qualification case and attempts the report even if closing Chromium fails', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cairn-network-phases-'))
+  try {
+    const phases = networkPhaseDiagnostics(join(directory, 'qualification.json'))
+    phases.enter('rust-response-starvation')
+    const calls = []
+    const cleanup = closeNetworkFixture(phases, {
+      stopClients: async () => { calls.push('clients') },
+      browser: {
+        close: async () => {
+          calls.push('browser')
+          throw new Error('browser failed')
+        },
+      },
+      fixture: { close: async () => { calls.push('fixture') } },
+      writeReport: async () => { calls.push('report') },
+    })
+    await expect(cleanup).rejects.toThrow('Network qualification cleanup failed')
+    expect(calls).toEqual(['clients', 'browser', 'fixture', 'report'])
+    const report = JSON.parse(readFileSync(join(directory, 'qualification.phases.json'), 'utf8'))
+    expect(report.testPhase).toBe('rust-response-starvation')
+    expect(report.entered.map(entry => entry.phase)).toEqual([
+      'rust-response-starvation',
+      'stop-clients',
+      'browser-close',
+      'fixture-close',
+      'report-write',
+      'complete',
+    ])
   }
   finally {
     rmSync(directory, { recursive: true, force: true })

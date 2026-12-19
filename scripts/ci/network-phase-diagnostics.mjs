@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { renameSync, rmSync, writeFileSync } from 'node:fs'
 
 const phases = new Set([
   'fixture-start',
@@ -29,6 +30,22 @@ const phases = new Set([
   'anonymous-local-read',
   'owner-session',
   'scenario-verification',
+  'first-application-starve',
+  'first-application-headers-only',
+  'browser-fragmented-response-recoverable',
+  'established-starvation',
+  'document-close',
+  'member-invite',
+  'member-login',
+  'member-accept',
+  'member-close',
+  'rust-request-recoverable',
+  'rust-fragmented-response-recoverable',
+  'rust-response-starvation',
+  'opening-starvation',
+  'opening-channel-close',
+  'opening-rust-result',
+  'opening-relay-check',
   'report-write',
   'route-check',
   'logout-session',
@@ -36,8 +53,17 @@ const phases = new Set([
   'logged-out-rust-read',
   'complete',
 ])
-const cleanupPhases = new Set(['capture-transport', 'browser-close', 'fixture-close', 'complete'])
-const lifecycleEvents = new Set(['browser-disconnected', 'context-closed', 'page-closed', 'page-crashed'])
+const cleanupPhases = new Set(['capture-transport', 'stop-clients', 'browser-close', 'fixture-close', 'report-write', 'complete'])
+const lifecycleEvents = new Set([
+  'browser-disconnected',
+  'context-closed',
+  'page-closed',
+  'page-crashed',
+  'rust-spawned',
+  'rust-output',
+  'rust-exited',
+  'rust-closed',
+])
 
 // Persist before awaiting an operation: Playwright's global timeout can close
 // every Page before the test's finally block gets an opportunity to collect it.
@@ -55,7 +81,17 @@ export function networkPhaseDiagnostics(output) {
 
     if (output) {
       const path = output.endsWith('.json') ? `${output.slice(0, -5)}.phases.json` : `${output}.phases.json`
-      writeFileSync(path, `${JSON.stringify({ testPhase, cleanupPhase, entered })}\n`, { mode: 0o600 })
+      // A timeout can interrupt even a synchronous write. Keep the last complete
+      // snapshot available until its replacement is ready in the same directory.
+      const pending = `${path}.${randomUUID()}.tmp`
+      try {
+        writeFileSync(pending, `${JSON.stringify({ testPhase, cleanupPhase, entered })}\n`, { flag: 'wx', mode: 0o600 })
+        renameSync(pending, path)
+      }
+      catch (error) {
+        rmSync(pending, { force: true })
+        throw error
+      }
     }
   }
 
@@ -99,7 +135,13 @@ export function networkPhaseDiagnostics(output) {
   }
 }
 
-export async function closeNetworkFixture(phases, { captureTransport, browser, fixture }) {
+export async function closeNetworkFixture(phases, {
+  captureTransport,
+  stopClients,
+  browser,
+  fixture,
+  writeReport,
+}) {
   const errors = []
 
   async function attempt(operation) {
@@ -113,11 +155,16 @@ export async function closeNetworkFixture(phases, { captureTransport, browser, f
 
   const steps = [
     ['capture-transport', captureTransport],
+    ['stop-clients', stopClients],
     ['browser-close', () => browser?.close()],
     ['fixture-close', () => fixture.close()],
+    ['report-write', writeReport],
     ['complete', () => phases.finish()],
   ]
   for (const [phase, operation] of steps) {
+    if (!operation)
+      continue
+
     await attempt(() => phases.cleanup(phase))
     await attempt(operation)
   }
