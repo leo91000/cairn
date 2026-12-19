@@ -168,7 +168,10 @@ manages only its direct children. Give each a distinct subtask, then use
 `wait_for` with `task_finished` to free the execution slot for queued children.
 Cancelling a child also stops its working descendants. `delegate_task` takes the task text and optionally a title, an
 agent the caller covers, a project, a coding agent (`codex`, `claude`,
-`opencode`), a model, a reasoning effort and a retry `requestId`. It returns the
+`opencode`, `antigravity`), a model, a reasoning effort and a retry `requestId`. When
+`agentId` is omitted or names the caller's own agent, omitted engine fields default to
+the caller's current coding agent, model, reasoning and Codex speed; targeting another
+agent defaults to that agent's settings unless overridden. It returns the
 delegated conversation; `task_status` with its `chatId` returns its state, outcome,
 pending questions and final report. See [delegated tasks](adr/0059-delegated-tasks.md).
 
