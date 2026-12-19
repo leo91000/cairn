@@ -881,6 +881,14 @@ async fn store_event(
         // The native consumer has ended even while controller/process finalization
         // still owns a Running run. Commit closure with the terminal frame itself.
         let boundary = changes.boundary.get_or_insert_with(|| json!({}));
+        if completed && antigravity_adapter {
+            // Missing on headless, older and unadvertised sessions. Clear any
+            // previous observation even if this turn reused the same ID.
+            boundary["antigravityCompactSession"] = event["antigravityCompactSession"]
+                .as_str()
+                .filter(|id| crate::validation::uuid(id).is_ok())
+                .into();
+        }
         boundary["sideQuestionsClosed"] = json!(true);
         boundary["providerTurnTerminal"] = json!(true);
         changed = true;

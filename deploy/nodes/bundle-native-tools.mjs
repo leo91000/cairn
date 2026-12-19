@@ -204,7 +204,9 @@ export async function selectPinnedBinaries(packageRoot, versions) {
 // Native nodes receive exactly the engine versions this image's build resolved
 // (APP_<NAME>_VERSION), never whatever another install left on PATH.
 export function pinnedVersion(name, output, resolved) {
-  const version = output.match(/\b\d+\.\d+\.\d+\b/)?.[0]
+  const version = name === 'opencode'
+    ? output.trim().match(/^(?:opencode v)?(\d+\.\d+\.\d+)$/)?.[1]
+    : output.match(/\b\d+\.\d+\.\d+\b/)?.[0]
   if (!version)
     throw new Error(`Cannot identify pinned CLI version: ${name}`)
   if (resolved !== undefined && version !== resolved)

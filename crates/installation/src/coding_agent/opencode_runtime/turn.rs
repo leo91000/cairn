@@ -1,4 +1,4 @@
-use super::{Server, model_id};
+use super::{Server, history, model_id};
 use crate::{
     accounts::broker,
     config::Config,
@@ -13,18 +13,37 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 2_000_000;
+// Match the v1 reader as well. This is the encoded receipt including both
+// the plain answer and the timeline items needed for replay.
+const RECEIPT_LIMIT: usize = 8_000_000;
+// V1 could write its 16 MB transcript response twice (answer and items)
+// in addition to the delivery record. Never replay that oversized output.
+const LEGACY_RECEIPT_LIMIT: usize = 2 * 16_000_000 + RECEIPT_LIMIT;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyDeliveries {
+    message_id: String,
+    delivered: HashSet<String>,
+    previously_delivered: HashSet<String>,
+    complete: bool,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     message_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     submissions: Vec<(String, String)>,
+    #[serde(default)]
+    fingerprints: HashMap<String, String>,
     submitted_at: Option<i64>,
     delivered: HashSet<String>,
     previously_delivered: HashSet<String>,
@@ -64,29 +83,93 @@ impl Receipt {
             )
     }
 
-    async fn read(path: &Path, id: &str) -> Option<Self> {
-        let file = tokio::fs::File::open(path).await.ok()?;
-        let bytes = crate::process::read_bounded(file, 8_000_000).await.ok()?;
-        let value = serde_json::from_slice::<Self>(&bytes).ok()?;
-        if value.message_id == id {
-            return Some(value);
+    async fn read(path: &Path, plan: &Value) -> Result<Option<Self>> {
+        // Only a missing receipt allows a fresh submission. A previous
+        // process may have completed work even if its record is unreadable.
+        let file = match tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .await
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let invalid = || {
+            Error::conflict(
+                "Cannot verify the saved OpenCode receipt. Check the workspace before repeating the request.",
+            )
+        };
+        if !file.metadata().await?.is_file() {
+            return Err(invalid());
         }
+        let id = text(&plan["execution"], "messageId");
+        let bytes = crate::process::read_bounded(file, LEGACY_RECEIPT_LIMIT).await?;
+        if bytes.len() > RECEIPT_LIMIT {
+            // Skip the old answer and timeline without allocating either.
+            // Only a distinct turn can proceed with delivery evidence alone.
+            let prior: LegacyDeliveries = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if prior.message_id.is_empty()
+                || prior.message_id == id
+                || (prior.complete && !prior.delivered.contains(&prior.message_id))
+            {
+                return Err(invalid());
+            }
+            return Ok(Some(Self::next_turn(
+                id,
+                prior.previously_delivered,
+                prior.delivered,
+            )));
+        }
+        let value = serde_json::from_slice::<Self>(&bytes).map_err(|_| invalid())?;
+        if value.complete && !value.delivered.contains(&value.message_id) {
+            return Err(invalid());
+        }
+        // Switching agents keeps the Cairn message ID but clears the native
+        // session and transfers delivered steering in the handoff context.
+        // Old receipts without a session ID can still resume on v1 upgrades.
+        let same_session = match plan["sessionId"].as_str() {
+            Some(session) => value
+                .session_id
+                .as_deref()
+                .is_none_or(|saved| saved == session),
+            None => !plan["execution"]["context"].is_string(),
+        };
+        if value.message_id == id && same_session {
+            return Ok(Some(value));
+        }
+
+        Ok(Some(Self::next_turn(
+            id,
+            value.previously_delivered,
+            value.delivered,
+        )))
+    }
+
+    fn next_turn(
+        id: &str,
+        mut previously_delivered: HashSet<String>,
+        delivered: HashSet<String>,
+    ) -> Self {
         // The manager can still be replacing the previous turn's inbox file.
         // Keep only its acknowledgements; a new turn must not replay old output.
-        let previously_delivered = value
-            .previously_delivered
-            .union(&value.delivered)
-            .cloned()
-            .collect();
-        Some(Self {
+        previously_delivered.extend(delivered);
+        Self {
             message_id: id.into(),
             previously_delivered,
             ..Self::default()
-        })
+        }
     }
 
     async fn save(&self, path: &Path) -> Result<()> {
-        atomic_write(path, &serde_json::to_vec(self)?).await
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > RECEIPT_LIMIT {
+            return Err(Error::too_large(
+                "OpenCode's execution receipt is too large to replay safely. Check the conversation before retrying.",
+            ));
+        }
+        atomic_write(path, &bytes).await
     }
 
     async fn replay(&self, plan: &Value, events: &mpsc::Sender<Value>) -> Result<()> {
@@ -113,6 +196,56 @@ impl Receipt {
         }
         emit(events, json!({ "type": "turn.completed" })).await
     }
+}
+
+fn has_tool_call(row: &Value) -> bool {
+    row["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool"))
+}
+
+// The transcript is newest first. An interruption or a provider refusal
+// can terminate a step without finishing the answer. Keep walking back
+// through those steps until the last completed answer or the user boundary.
+fn needs_continuation(messages: &[Value], legacy_v1: bool) -> bool {
+    let has_v2_turn_marker = messages
+        .iter()
+        .take_while(|row| text(row, "type") != "user")
+        .any(|row| matches!(text(row, "type"), "synthetic" | "idle"));
+    let pure_legacy_v1 = legacy_v1 && !has_v2_turn_marker;
+    let mut seen_failed_or_interrupted = false;
+    for row in messages {
+        if row["error"]["type"] == "output-limit" {
+            return false;
+        }
+        match text(row, "type") {
+            "user" => return false,
+            "idle" if row["outcome"] == "succeeded" => return false,
+            "idle" => seen_failed_or_interrupted = true,
+            "assistant" if row["finish"] == "stop" => {
+                if !has_tool_call(row) {
+                    return false;
+                }
+                if seen_failed_or_interrupted {
+                    return true;
+                }
+                // Native v2 needs a durable idle marker to confirm whether a
+                // tool-bearing stop step ended the turn or crashed before the
+                // next step; let settle(true) fail closed. Imported v1 has no
+                // idle or synthetic marker and never completed on a tool step.
+                return pure_legacy_v1;
+            }
+            "assistant" if row["finish"] == "length" => return true,
+            "synthetic" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn fingerprint(message: &Value) -> String {
+    let source = (&message["text"], &message["attachments"]);
+    blake3::hash(&serde_json::to_vec(&source).expect("JSON message")).to_string()
 }
 
 fn wire_id(timestamp: i64, counter: u64) -> String {
@@ -151,7 +284,7 @@ async fn parts(body: &str, attachments: &Value, inbox: &Path) -> Result<Vec<Valu
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .await?;
-        let bytes = crate::process::read_bounded(file, 10_000_000).await?;
+        let bytes = crate::process::read_bounded(file, crate::attachments::MAX_FILE).await?;
         let mime = text(attachment, "mediaType");
         if !mime.starts_with("image/") {
             return Err(Error::bad("Invalid OpenCode image attachment."));
@@ -231,36 +364,126 @@ fn chat_item(part: &Value, native: bool) -> Option<Value> {
 }
 
 fn native_error(error: &Value, native: bool) -> Error {
-    let status = error["data"]["statusCode"]
+    let status = error["status"].as_u64().or(error["data"]["statusCode"]
         .as_u64()
-        .or(error["statusCode"].as_u64());
+        .or(error["statusCode"].as_u64()));
+    // V2 reports account caps in streamed errors too, without an HTTP
+    // status. Only the structured category or status can trigger failover.
+    let category = text(error, "type");
+    let quota = matches!(
+        category,
+        "provider.quota"
+            | "provider.rate-limit"
+            | "provider.budget-limit"
+            | "provider.model-budget-limit"
+            | "provider.free-limit"
+            | "provider.go-limit"
+            | "provider.chatgpt-limit"
+            | "provider.chatgpt-workspace-limit"
+    );
+    if category == "provider.go-access" {
+        return Error::bad_gateway(
+            "OpenCode Go access is inactive. Check the subscription in OpenCode Console or choose another model provider.",
+        );
+    }
+    if category == "provider.go-active" {
+        return Error::bad_gateway(
+            "OpenCode Go is active. Choose an OpenCode Go model to continue.",
+        );
+    }
+    if quota || matches!(status, Some(402 | 429)) {
+        return Error::coded(
+            502,
+            "usage_limit_reached",
+            "Usage limit reached for OpenCode. Check this model provider's capacity or connect another account.",
+        );
+    }
+    if category == "provider.auth" || matches!(status, Some(401 | 403)) {
+        return Error::bad_gateway(
+            "OpenCode authentication failed. Check the model provider and replace its API key in Connections.",
+        );
+    }
+    let detail = error["message"]
+        .as_str()
+        .or(error["data"]["message"].as_str());
     if native
         && status.is_none()
-        && error["data"]["message"]
-            .as_str()
-            .is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
+        && detail.is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
     {
         return super::disk_error();
     }
     let message = match status {
         Some(400)
-            if error["data"]["message"].as_str().is_some_and(|message| {
+            if detail.is_some_and(|message| {
                 message.contains("This Go model requires Global regions.")
             }) =>
         {
             "OpenCode Go requires Global regions for this model. Review your OpenCode workspace Privacy settings and select Global if appropriate, then retry. To keep your current settings, start a new conversation with another model."
-        }
-        Some(401 | 403) => {
-            "OpenCode authentication failed. Check the model provider and replace its API key in Connections."
-        }
-        Some(429) => {
-            "Usage limit reached for OpenCode. Check this model provider's capacity or connect another account."
         }
         _ => {
             "OpenCode could not complete this response. Check the model, provider connection, and available capacity."
         }
     };
     Error::bad_gateway(message)
+}
+
+pub(super) fn valid_id(id: &str, prefix: &str) -> bool {
+    id.starts_with(prefix) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(super) fn answer_fragment(row: &Value) -> bool {
+    row["type"] == "assistant" && matches!(text(row, "finish"), "length" | "stop")
+}
+
+pub(super) fn content_text(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+enum Recovery {
+    Submit,
+    Resumed,
+    Complete,
+}
+
+// The native journal holds 64 MiB after base64 and framing. Share a
+// smaller JSON budget across all cumulative text and reasoning previews.
+// Terminal items and receipt replay always bypass preview throttling.
+const TEXT_LIMIT: usize = 8_000_000;
+const PREVIEW_BUDGET: usize = 8_000_000;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct Previews {
+    bytes: usize,
+    last: Option<Instant>,
+}
+
+impl Previews {
+    fn update(&mut self, item: &Value) -> Result<Option<Value>> {
+        if self.bytes >= PREVIEW_BUDGET
+            || self
+                .last
+                .is_some_and(|last| last.elapsed() < PREVIEW_INTERVAL)
+        {
+            return Ok(None);
+        }
+        let event = json!({ "type": "item.updated", "item": item });
+        let bytes = serde_json::to_vec(&event)?.len() + 1;
+        if bytes > PREVIEW_BUDGET - self.bytes {
+            self.bytes = PREVIEW_BUDGET;
+            return Ok(None);
+        }
+        self.bytes += bytes;
+        self.last = Some(Instant::now());
+        Ok(Some(event))
+    }
 }
 
 struct Turn<'a> {
@@ -271,25 +494,73 @@ struct Turn<'a> {
     session: String,
     sessions: HashSet<String>,
     receipt: Receipt,
+    home: PathBuf,
     receipt_path: PathBuf,
+    retries: HashMap<String, String>,
     submitted: HashSet<String>,
     pending: HashSet<String>,
-    user_messages: HashSet<String>,
+    tools: HashMap<String, Value>,
     items: HashMap<String, Value>,
+    previews: Previews,
     finished_items: HashSet<String>,
     wire_counter: u64,
     resumed_prompt: Option<String>,
-    abort_confirmed: bool,
+    interrupt_requested: bool,
+    parked: HashSet<String>,
+    last_success: Option<String>,
+    legacy_v1_recovery: bool,
     started: bool,
+    settling: bool,
 }
 
 impl Turn<'_> {
+    // A v1 worker retries the initial prompt on recovery. Preserve the
+    // delivered follow-up and its precedence before Cairn removes it from
+    // the inbox, even if a quota refusal prevents a completed answer.
+    async fn project_steering(&self, id: &str) -> Result<()> {
+        let messages = self.messages(&self.parked).await?;
+        let mut users = Vec::new();
+        let mut confirmed = false;
+        for mut row in messages {
+            if row["type"] != "user" {
+                continue;
+            }
+            let Some((source, _)) = self
+                .receipt
+                .submissions
+                .iter()
+                .find(|(_, wire)| row["id"] == wire.as_str())
+            else {
+                continue;
+            };
+            if source == id {
+                confirmed = true;
+                row["text"] = format!(
+                    "Cairn follow-up. If automatic recovery repeats the earlier request, this instruction still applies.\n{}",
+                    text(&row, "text")
+                ).into();
+            } else if source != &self.receipt.message_id {
+                continue;
+            }
+            users.push(row);
+        }
+        if !confirmed {
+            return Err(Error::conflict(
+                "OpenCode could not confirm the follow-up in the saved history.",
+            ));
+        }
+        history::project(&self.home, &self.session, self.plan, users).await
+    }
+
     async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
         let first = self.receipt.delivered.insert(id.into());
         if first {
+            if id != self.receipt.message_id {
+                self.project_steering(id).await?;
+            }
             self.receipt.save(&self.receipt_path).await?;
         }
         if first || resumed {
@@ -305,11 +576,14 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
-        let (provider, model) = model_id(text(self.plan, "model"))?;
+    async fn submit(&mut self, id: &str, body: &str, message: &Value) -> Result<()> {
+        let attachments = &message["attachments"];
         self.wire_counter += 1;
         let submitted_at = crate::config::now();
-        let wire = wire_id(submitted_at, self.wire_counter);
+        let wire = self
+            .retries
+            .remove(id)
+            .unwrap_or_else(|| wire_id(submitted_at, self.wire_counter));
         let input = parts(
             body,
             attachments,
@@ -317,18 +591,33 @@ impl Turn<'_> {
         )
         .await?;
         self.receipt.submitted_at.get_or_insert(submitted_at);
+        self.receipt
+            .fingerprints
+            .insert(wire.clone(), fingerprint(message));
         self.receipt.submissions.push((id.into(), wire.clone()));
         self.receipt.save(&self.receipt_path).await?;
-        let mut message = json!({
-            "messageID": wire,
-            "model": { "providerID": provider, "modelID": model },
-            "system": self.plan["instructions"],
-            "parts": input,
+        let content = input
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files = input
+            .iter()
+            .filter(|part| part["type"] == "file")
+            .map(|part| {
+                json!({
+                    "uri": part["url"],
+                    "name": part["filename"],
+                })
+            })
+            .collect::<Vec<_>>();
+        let message = json!({
+            "id": wire,
+            "text": content,
+            "files": files,
+            "delivery": "steer",
         });
-        if !text(self.plan, "reasoning").is_empty() {
-            message["variant"] = self.plan["reasoning"].clone();
-        }
-        let path = format!("/session/{}/prompt_async", self.session);
+        let path = format!("/api/session/{}/prompt", self.session);
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
@@ -339,6 +628,194 @@ impl Turn<'_> {
         }
         self.submitted.insert(id.into());
         self.pending.insert(id.into());
+        Ok(())
+    }
+
+    // A native prompt can be durable but still waiting for delivery. Read
+    // the inbox first so promotion between reads cannot hide the prompt.
+    async fn recover(&mut self) -> Result<Recovery> {
+        let path = format!("/api/session/{}/inbox", self.session);
+        let rows = self.server.inbox(&self.session).await?;
+        let notice = rows
+            .iter()
+            .find(|row| row.kind == "synthetic")
+            .map(|row| row.id.clone());
+        let mut queued = rows
+            .into_iter()
+            .filter(|row| row.kind == "user")
+            .map(|row| row.id)
+            .collect::<HashSet<_>>();
+        // Interrupt leaves undelivered rows in the native inbox. A new
+        // turn can promote them immediately, including steering the person
+        // has since edited or withdrawn. Reconcile before any wakeup.
+        if !queued.is_empty() {
+            let directory = Path::new(text(self.plan, "inputDirectory"));
+            let current: Vec<Value> = match crate::chat_inbox::read(directory, LIMIT).await? {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => Vec::new(),
+            };
+            let mut authorized = HashMap::new();
+            for message in current {
+                if crate::chat_inbox::joins_turn(&message, self.plan)
+                    && !message["sideQuestion"].is_object()
+                    && message["sideQuestionCancelled"] != true
+                    && message["questionCancelled"] != true
+                {
+                    authorized.insert(text(&message, "id").to_owned(), fingerprint(&message));
+                }
+            }
+            authorized.insert(
+                self.receipt.message_id.clone(),
+                fingerprint(&self.plan["execution"]),
+            );
+
+            let mut stale = HashSet::new();
+            for wire in &queued {
+                if !valid_id(wire, "msg_") {
+                    return Err(Error::bad_gateway("Invalid OpenCode inbox ID."));
+                }
+                let allowed = self.receipt.submissions.iter().any(|(id, saved)| {
+                    wire == saved
+                        && authorized
+                            .get(id)
+                            .is_some_and(|hash| self.receipt.fingerprints.get(wire) == Some(hash))
+                });
+                if !allowed {
+                    self.server
+                        .response(reqwest::Method::DELETE, &format!("{path}/{wire}"), None)
+                        .await?;
+                    stale.insert(wire.clone());
+                }
+            }
+            self.receipt
+                .submissions
+                .retain(|(_, wire)| !stale.contains(wire));
+            queued.retain(|wire| !stale.contains(wire));
+        }
+        if self.receipt.submissions.is_empty() {
+            return Ok(Recovery::Submit);
+        }
+        // Each attempt starts a fresh, unmanaged server. It lists jobs
+        // persisted by its predecessor but cannot reattach their workers.
+        // Never poll those records as live work or implicitly redo them.
+        if self.jobs_pending().await? {
+            return Err(Error::conflict(
+                "OpenCode lost contact with background work during restart. Check the workspace and send a new message before repeating any actions.",
+            ));
+        }
+        // An enqueued item cannot also be in the transcript. In particular,
+        // never search years of history for a first prompt still in the inbox.
+        let messages = if self
+            .receipt
+            .submissions
+            .iter()
+            .all(|(_, wire)| queued.contains(wire))
+        {
+            Vec::new()
+        } else {
+            self.messages(&queued).await?
+        };
+        let mut received = HashSet::new();
+        for row in messages.iter().filter(|row| row["type"] == "user") {
+            self.observe_user(row)?;
+            received.insert(text(row, "id").to_owned());
+        }
+
+        for (id, wire) in &self.receipt.submissions {
+            if id != &self.receipt.message_id
+                && self.receipt.delivered.contains(id)
+                && !received.contains(wire)
+                && !queued.contains(wire)
+            {
+                return Err(Error::conflict(
+                    "OpenCode could not confirm a delivered follow-up in the saved history.",
+                ));
+            }
+        }
+
+        let mut wake = None;
+        self.receipt.submissions.retain(|(id, wire)| {
+            if queued.contains(wire) && !received.contains(wire) {
+                if *id == self.receipt.message_id && self.plan["execution"]["recovery"] == true {
+                    self.resumed_prompt = Some(wire.clone());
+                }
+                wake = Some(wire.clone());
+            } else if !received.contains(wire) && !self.receipt.delivered.contains(id) {
+                // A receipt predates the POST. Keep the idempotency key even
+                // if neither store observed it yet.
+                self.retries.insert(id.clone(), wire.clone());
+                return false;
+            }
+            self.submitted.insert(id.clone());
+            true
+        });
+        self.pending = self.submitted.clone();
+
+        if let Some(wire) = wake {
+            if self.legacy_v1_recovery {
+                self.receipt.save(&self.receipt_path).await?;
+            }
+            // A repeated prompt ID reconciles with the stored item before
+            // waking execution. PATCH only changes a different delivery mode.
+            self.server
+                .post(
+                    &format!("/api/session/{}/prompt", self.session),
+                    &json!({
+                        "id": wire,
+                        "delivery": "steer",
+                        "text": "",
+                    }),
+                )
+                .await?;
+        } else {
+            if self.receipt.submissions.is_empty() {
+                return Ok(Recovery::Submit);
+            }
+            if notice.is_none() && !needs_continuation(&messages, self.legacy_v1_recovery) {
+                if self.settle(true).await? {
+                    return Ok(Recovery::Complete);
+                }
+                // Follow-ups can narrow or supersede the original request.
+                // Keep their precedence across a provider replacement.
+                let steered = self.receipt.submissions.iter().any(|(id, _)| {
+                    id != &self.receipt.message_id && !self.receipt.operational_notices.contains(id)
+                });
+                if !steered {
+                    return Ok(Recovery::Submit);
+                }
+            }
+            if self.legacy_v1_recovery {
+                self.receipt.save(&self.receipt_path).await?;
+            }
+            self.continue_history(notice).await?;
+        }
+
+        // Every replacement needs evidence of the original delivery to open
+        // steering. A queued replacement for that same ID still has to wait
+        // for its own native delivery event, even if an earlier wire succeeded.
+        let mut seen = HashSet::new();
+        for (id, wire) in self.receipt.submissions.clone().into_iter().rev() {
+            if seen.insert(id.clone()) && received.contains(&wire) {
+                self.deliver(&id, true).await?;
+            }
+        }
+        Ok(Recovery::Resumed)
+    }
+
+    async fn continue_history(&self, notice: Option<String>) -> Result<()> {
+        let mut input = json!({
+            "text": "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action.",
+            "delivery": "steer",
+        });
+        if let Some(id) = notice {
+            if !valid_id(&id, "msg_") {
+                return Err(Error::bad_gateway("Invalid OpenCode notice ID."));
+            }
+            input["id"] = id.into();
+        }
+        self.server
+            .post(&format!("/api/session/{}/synthetic", self.session), &input)
+            .await?;
         Ok(())
     }
 
@@ -372,19 +849,36 @@ impl Turn<'_> {
                 self.submitted.insert(id.into());
                 continue;
             }
-            self.submit(id, text(&message, "text"), &message["attachments"])
-                .await?;
+            self.submit(id, text(&message, "text"), &message).await?;
         }
         Ok(())
     }
 
     fn observe_user(&mut self, info: &Value) -> Result<()> {
-        let id = text(info, "id");
-        self.user_messages.insert(id.into());
         if self.receipt.unexpected_user(info) {
             return Err(Error::bad_gateway(
                 "OpenCode created an unsupported continuation. Automatic compaction is disabled for this integration. Start a new conversation; working files were preserved.",
             ));
+        }
+        Ok(())
+    }
+
+    async fn append_text(&mut self, id: &str, delta: &str) -> Result<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| Error::bad_gateway("Missing OpenCode text item."))?;
+        let Value::String(content) = &mut item["text"] else {
+            return Err(Error::bad_gateway("Invalid OpenCode text item."));
+        };
+        if content.len() + delta.len() > TEXT_LIMIT {
+            return Err(Error::bad_gateway(
+                "OpenCode response exceeded the supported limit.",
+            ));
+        }
+        content.push_str(delta);
+        if let Some(event) = self.previews.update(item)? {
+            emit(&self.events, event).await?;
         }
         Ok(())
     }
@@ -418,7 +912,7 @@ impl Turn<'_> {
                 }),
             )
             .await?;
-        } else if previous.as_ref() != Some(&item) && !completed {
+        } else if previous.as_ref() != Some(&item) && !completed && part["type"] == "tool" {
             emit(
                 &self.events,
                 json!({
@@ -431,165 +925,278 @@ impl Turn<'_> {
         Ok(())
     }
 
-    /// OpenCode publishes an error for its own successful abort. Only
-    /// tolerate that exact outcome on the session we just stopped.
-    fn expected_abort(&self, error: &Value) -> bool {
-        self.abort_confirmed && error["name"] == "MessageAbortedError"
+    // A resumed child does not emit session.created again. Only remember
+    // ancestors after their chain reaches a session owned by this turn.
+    async fn owns_session(&mut self, id: &str) -> Result<bool> {
+        let mut child = id.to_owned();
+        let mut visited = HashSet::new();
+        while !self.sessions.contains(&child) {
+            if !valid_id(&child, "ses_") || visited.len() >= 32 || !visited.insert(child.clone()) {
+                return Ok(false);
+            }
+            let session = self.server.get(&format!("/api/session/{child}")).await?;
+            if session["data"]["id"] != child {
+                return Ok(false);
+            }
+            child = text(&session["data"], "parentID").to_owned();
+        }
+        self.sessions.extend(visited);
+        Ok(true)
+    }
+
+    async fn jobs_pending(&mut self) -> Result<bool> {
+        let path = format!(
+            "/api/experimental/job?sessionID={}&descendants=true",
+            self.session
+        );
+        let jobs = self.server.get(&path).await?;
+        let rows = jobs["data"]
+            .as_array()
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode job list."))?;
+        let mut pending = false;
+        for job in rows {
+            if job["kind"] == "shell" && job["persistent"] == true {
+                continue;
+            }
+            if let (Some(since), Some(started)) =
+                (self.receipt.submitted_at, job["time"]["started"].as_i64())
+                && started < since
+            {
+                continue;
+            }
+            pending = true;
+            for key in ["sessionID", "childSessionID"] {
+                let owner = text(job, key);
+                if valid_id(owner, "ses_") {
+                    self.sessions.insert(owner.into());
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    // OpenCode can report root success while a background shell or child
+    // is still working. A completion moves from job to inbox to execution.
+    // Read in that order, then settle from the final transcript.
+    async fn background_pending(&mut self) -> Result<bool> {
+        if self.jobs_pending().await? {
+            return Ok(true);
+        }
+        self.parked.clear();
+        for id in &self.sessions {
+            for item in self.server.inbox(id).await? {
+                // Interrupt parks undelivered steering in the root inbox.
+                // Keep its receipt and native ID intact for reconciliation.
+                if self.interrupt_requested
+                    && id == &self.session
+                    && item.kind == "user"
+                    && self
+                        .receipt
+                        .submissions
+                        .iter()
+                        .any(|(_, wire)| *wire == item.id)
+                {
+                    self.parked.insert(item.id);
+                } else {
+                    return Ok(true);
+                }
+            }
+        }
+        let active = self.server.get("/api/session/active").await?;
+        let sessions = active["data"]
+            .as_object()
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode active sessions."))?;
+        Ok(sessions.keys().any(|id| self.sessions.contains(id)))
+    }
+
+    async fn settle_when_idle(&mut self) -> Result<bool> {
+        self.settling = self.background_pending().await?;
+        if self.settling {
+            return Ok(false);
+        }
+        self.settle(false).await
     }
 
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
-        let props = &event["properties"];
-        if self.cancel.is_cancelled()
-            && matches!(text(event, "type"), "permission.asked" | "question.asked")
+        let kind = text(event, "type");
+        let data = &event["data"];
+        let session = text(data, "sessionID");
+        if kind == "session.created"
+            && self.sessions.contains(text(data, "parentID"))
+            && valid_id(session, "ses_")
         {
-            return Err(Error::bad_gateway("OpenCode execution stopped."));
+            self.sessions.insert(session.into());
         }
-        match text(event, "type") {
-            "session.created" if self.sessions.contains(text(&props["info"], "parentID")) => {
-                self.sessions.insert(text(&props["info"], "id").into());
+        // Forms include MCP elicitation. Never grant a native prompt, including
+        // those from subagents. Cairn's own question tool is the supported path.
+        if kind == "form.created" {
+            let form = &data["form"];
+            let owner = text(form, "sessionID");
+            if owner == "global" || self.owns_session(owner).await? {
+                let id = text(form, "id");
+                if !valid_id(id, "frm_") {
+                    return Err(Error::bad_gateway("OpenCode returned an invalid form."));
+                }
+                let guidance = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair(
+                        "message",
+                        "Native question tools are disabled. Use cairn_workspace.ask_questions to ask the user.",
+                    )
+                    .finish();
+                self.server
+                    .response(
+                        reqwest::Method::DELETE,
+                        &format!("/api/session/{owner}/form/{id}?{guidance}"),
+                        None,
+                    )
+                    .await?;
             }
-            "message.updated" => {
-                let info = &props["info"];
-                if info["sessionID"] != self.session {
+        }
+        if kind == "permission.asked" && self.owns_session(session).await? {
+            let id = text(data, "id");
+            if !valid_id(id, "per_") {
+                return Err(Error::bad_gateway(
+                    "OpenCode returned an invalid permission request.",
+                ));
+            }
+            self.server
+                .post(
+                    &format!("/api/session/{session}/permission/{id}/reply"),
+                    &json!({
+                        "decision": "reject",
+                        "message": "This tool is outside the agent's access policy. Ask the user in your response.",
+                    }),
+                )
+                .await?;
+        }
+        if session != self.session {
+            return Ok(false);
+        }
+        let assistant = text(data, "assistantMessageID");
+        match kind {
+            "session.inbox.delivered" => {
+                let wire = text(data, "inboxID");
+                if let Some((id, _)) = self
+                    .receipt
+                    .submissions
+                    .iter()
+                    .find(|(_, native)| native == wire)
+                {
+                    let resumed = self
+                        .resumed_prompt
+                        .take_if(|pending| pending == wire)
+                        .is_some();
+                    self.deliver(&id.clone(), resumed).await?;
+                }
+            }
+            "session.execution.started" if !self.started => {
+                self.started = true;
+                emit(&self.events, json!({ "type": "turn.started" })).await?;
+            }
+            "session.execution.succeeded" => {
+                // OpenCode projects each terminal event evt_X into idle
+                // message msg_X. This event follows all its streamed activity.
+                let Some(suffix) = text(event, "id").strip_prefix("evt_") else {
+                    return Err(Error::bad_gateway("Invalid OpenCode completion event."));
+                };
+                self.last_success = Some(format!("msg_{suffix}"));
+                return self.settle_when_idle().await;
+            }
+            "session.execution.interrupted" if !self.interrupt_requested => {
+                return Err(Error::bad_gateway("OpenCode execution stopped."));
+            }
+            "session.execution.failed" => {
+                return Err(native_error(
+                    &data["error"],
+                    self.plan["backend"] == "native",
+                ));
+            }
+            "session.text.started"
+            | "session.text.delta"
+            | "session.text.ended"
+            | "session.reasoning.started"
+            | "session.reasoning.delta"
+            | "session.reasoning.ended" => {
+                let category = if kind.starts_with("session.text.") {
+                    "text"
+                } else {
+                    "reasoning"
+                };
+                let id = format!("{assistant}-{category}-{}", data["ordinal"]);
+                if self.finished_items.contains(&id) {
                     return Ok(false);
                 }
-                if info["role"] == "user" {
-                    self.observe_user(info)?;
-                    let owned = self
-                        .receipt
-                        .submissions
-                        .iter()
-                        .find(|(_, wire)| info["id"] == wire.as_str())
-                        .map(|(id, _)| id.clone());
-                    if let Some(id) = owned {
-                        // Only the new wire ID confirms this replacement.
-                        let resumed = self
-                            .resumed_prompt
-                            .take_if(|wire| info["id"] == wire.as_str())
-                            .is_some();
-                        self.deliver(&id, resumed).await?;
-                    }
-                } else if !info["error"].is_null() && !self.expected_abort(&info["error"]) {
-                    return Err(native_error(
-                        &info["error"],
-                        self.plan["backend"] == "native",
-                    ));
+                // A subscription can begin mid-stream. Establish the stable
+                // item ID even if the first observed event is a delta or end.
+                if !self.items.contains_key(&id) {
+                    self.publish_part(&json!({
+                        "id": id,
+                        "type": category,
+                        "text": "",
+                    }))
+                    .await?;
                 }
-            }
-            "message.part.updated"
-                if props["part"]["sessionID"] == self.session
-                    && !self
-                        .user_messages
-                        .contains(text(&props["part"], "messageID"))
-                    && !self
-                        .receipt
-                        .submissions
-                        .iter()
-                        .any(|(_, wire)| props["part"]["messageID"] == wire.as_str()) =>
-            {
-                self.publish_part(&props["part"]).await?;
-            }
-            "message.part.delta"
-                if props["sessionID"] == self.session && props["field"] == "text" =>
-            {
-                let id = text(props, "partID");
-                if let Some(item) = self.items.get_mut(id) {
-                    let content = format!("{}{}", text(item, "text"), text(props, "delta"));
-                    if content.len() > 8_000_000 {
+                if kind.ends_with(".ended") {
+                    let content = text(data, "text");
+                    if content.len() > TEXT_LIMIT {
                         return Err(Error::bad_gateway(
                             "OpenCode response exceeded the supported limit.",
                         ));
                     }
-                    item["text"] = content.into();
-                    emit(
-                        &self.events,
+                    self.publish_part(&json!({
+                        "id": id,
+                        "type": category,
+                        "text": content,
+                        "time": { "end": true },
+                    }))
+                    .await?;
+                } else {
+                    let delta = if kind.ends_with(".delta") {
+                        text(data, "delta")
+                    } else {
+                        text(data, "text")
+                    };
+                    if !delta.is_empty() {
+                        self.append_text(&id, delta).await?;
+                    }
+                }
+            }
+            "session.tool.input.started"
+            | "session.tool.called"
+            | "session.tool.success"
+            | "session.tool.failed" => {
+                let id = format!("{assistant}-tool-{}", text(data, "id"));
+                if kind == "session.tool.input.started" {
+                    let name = match text(data, "name") {
+                        "shell" => "bash",
+                        other => other,
+                    };
+                    self.tools.insert(
+                        id.clone(),
                         json!({
-                            "type": "item.updated",
-                            "item": item,
+                            "id": id,
+                            "type": "tool",
+                            "tool": name,
+                            "state": { "status": "running" },
                         }),
-                    )
-                    .await?;
+                    );
+                } else if let Some(part) = self.tools.get_mut(&id) {
+                    if kind == "session.tool.called" {
+                        part["state"]["input"] = data["input"].clone();
+                    } else {
+                        part["state"]["status"] = if kind.ends_with(".success") {
+                            "completed"
+                        } else {
+                            "error"
+                        }
+                        .into();
+                        part["state"]["output"] = content_text(data).into();
+                        part["state"]["metadata"] = data["metadata"].clone();
+                        part["state"]["error"] = data["error"]["message"].clone();
+                    }
+                    let snapshot = part.clone();
+                    self.publish_part(&snapshot).await?;
                 }
-            }
-            "session.error"
-                if props["sessionID"] == self.session && !self.expected_abort(&props["error"]) =>
-            {
-                return Err(native_error(
-                    &props["error"],
-                    self.plan["backend"] == "native",
-                ));
-            }
-            "question.asked" if self.sessions.contains(text(props, "sessionID")) => {
-                let id = text(props, "id");
-                if !id.starts_with("que_")
-                    || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    return Err(Error::bad_gateway("OpenCode returned an invalid question."));
-                }
-                // The reject endpoint has no feedback field. Add context without
-                // starting another inference, before releasing the native tool.
-                self.wire_counter += 1;
-                let note_id = wire_id(crate::config::now(), self.wire_counter);
-                self.receipt.context_messages.insert(note_id.clone());
-                if text(props, "sessionID") == self.session {
-                    let (message_id, _) = self.receipt.submissions.last().ok_or_else(|| {
-                        Error::bad_gateway("OpenCode refused a question before receiving input.")
-                    })?;
-                    // The next assistant response is parented to this new user
-                    // context. It still completes the same Cairn submission.
-                    self.receipt
-                        .submissions
-                        .push((message_id.clone(), note_id.clone()));
-                }
-                self.receipt.save(&self.receipt_path).await?;
-                self.server
-                    .post(
-                        &format!("/session/{}/message", text(props, "sessionID")),
-                        &json!({
-                            "messageID": note_id,
-                            "noReply": true,
-                            "parts": [{
-                                "type": "text",
-                                "text": crate::chats::questions::NATIVE_DENIED,
-                            }],
-                        }),
-                    )
-                    .await?;
-                self.server
-                    .post(&format!("/question/{id}/reject"), &json!({}))
-                    .await?;
-            }
-            "permission.asked" if self.sessions.contains(text(props, "sessionID")) => {
-                let id = text(props, "id");
-                if !id.starts_with("per_")
-                    || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    return Err(Error::bad_gateway(
-                        "OpenCode returned an invalid permission request.",
-                    ));
-                }
-                // Configured MCP denials remain denials. Unexpected prompts are rejected;
-                // the engine may explain them to the user rather than escalate access.
-                self.server.post(&format!("/permission/{id}/reply"), &json!({
-                    "reply": "reject",
-                    "message": "This tool is outside the agent's access policy. Ask the user in your response.",
-                })).await?;
-            }
-            "session.idle" if props["sessionID"] == self.session => {
-                return self.settle(false).await;
-            }
-            "session.status"
-                if props["sessionID"] == self.session && props["status"]["type"] == "idle" =>
-            {
-                return self.settle(false).await;
-            }
-            "session.status"
-                if props["sessionID"] == self.session
-                    && props["status"]["type"] == "busy"
-                    && !self.started =>
-            {
-                self.started = true;
-                emit(&self.events, json!({ "type": "turn.started" })).await?;
             }
             _ => {}
         }
@@ -620,106 +1227,209 @@ impl Turn<'_> {
         Ok(false)
     }
 
-    async fn settle(&mut self, recovering: bool) -> Result<bool> {
-        let messages = self
-            .server
-            .get(&format!("/session/{}/message?limit=100", self.session))
-            .await?;
-        if self.abort_confirmed {
-            // The abort response can precede its terminal subscription
-            // events. Do not rely on an older acknowledgement or a truncated
-            // page that omits the current submission.
-            let current = self.receipt.submissions.last().map(|(_, wire)| wire);
-            let observed = messages.as_array().is_some_and(|messages| {
-                messages.iter().any(|message| {
-                    let info = &message["info"];
-                    info["role"] == "user"
-                        && info["sessionID"] == self.session
-                        && current.is_some_and(|wire| info["id"] == wire.as_str())
-                })
-            });
-            if !observed {
-                return Err(Error::bad_gateway("OpenCode execution stopped."));
-            }
-        }
-        for message in messages.as_array().into_iter().flatten() {
-            if message["info"]["role"] == "user" {
-                self.observe_user(&message["info"])?;
-            }
-        }
-        let Some(response) = messages
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                m["info"]["role"] == "assistant"
+    // V2 returns a newest-first transcript without parent IDs. Pair the
+    // latest answer with the user immediately preceding it in transcript order.
+    async fn messages(&self, queued: &HashSet<String>) -> Result<Vec<Value>> {
+        let mut remaining = self
+            .receipt
+            .submissions
+            .iter()
+            .map(|(_, wire)| wire.as_str())
+            .filter(|wire| !queued.contains(*wire))
+            .collect::<HashSet<_>>();
+        let mut limit = 32;
+        let mut after = String::new();
+        let mut rows = Vec::new();
+        loop {
+            let path = format!("/api/session/{}/message?limit={limit}{after}", self.session);
+            // Without blob storage the CLI still inlines media. Retry the
+            // same cursor, allowing a single 40 MiB message encoded as base64.
+            let budget = if limit == 1 {
+                64 * 1024 * 1024
+            } else {
+                super::LIMIT
+            };
+            let Some(mut page) = self.server.bounded_get(&path, budget).await? else {
+                if limit == 1 {
+                    return Err(Error::bad_gateway(
+                        "OpenCode message exceeded the supported limit.",
+                    ));
+                }
+                limit = 1;
+                continue;
+            };
+            let messages = page["data"]
+                .as_array_mut()
+                .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
+            // Overlapping prompts can be promoted in reverse order. Stop
+            // only after every submitted user row or a historical boundary
+            // (a POST recorded in the receipt might never have arrived).
+            let mut historical = false;
+            for row in messages.iter().filter(|row| row["type"] == "user") {
+                if !remaining.remove(text(row, "id"))
                     && self
                         .receipt
-                        .submissions
-                        .iter()
-                        .any(|(_, wire)| m["info"]["parentID"] == wire.as_str())
-            })
-            .max_by_key(|message| {
-                let info = &message["info"];
-                // Overlapping prompts can create responses out of order. Settle
-                // the newest submission before comparing its assistant messages.
-                let submission = self
-                    .receipt
-                    .submissions
-                    .iter()
-                    .rposition(|(_, wire)| info["parentID"] == wire.as_str());
-                (
-                    submission,
-                    info["time"]["created"].as_i64().unwrap_or(0),
-                    text(info, "id"),
-                )
-            })
-        else {
-            return Ok(false);
-        };
-        let info = &response["info"];
-        if !info["error"].is_null() {
-            let current = self
-                .receipt
-                .submissions
-                .last()
-                .is_some_and(|(_, wire)| info["parentID"] == wire.as_str());
-            // A replacement account resumes the same native history. Its new
-            // submission must not inherit the previous account's terminal error.
-            if recovering || !current || self.expected_abort(&info["error"]) {
+                        .submitted_at
+                        .zip(row["time"]["created"].as_i64())
+                        .is_some_and(|(submitted, created)| created < submitted)
+                {
+                    historical = true;
+                }
+            }
+            let empty = messages.is_empty();
+            for row in messages.iter_mut() {
+                if let Some(fields) = row.as_object_mut() {
+                    fields.remove("files");
+                }
+            }
+            rows.append(messages);
+            let Some(cursor) = page["cursor"]["next"].as_str() else {
+                break;
+            };
+            if remaining.is_empty() || historical || empty {
+                break;
+            }
+            if rows.len() >= 2000 {
+                return Err(Error::bad_gateway(
+                    "OpenCode turn exceeded the transcript limit.",
+                ));
+            }
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("cursor", cursor)
+                .finish();
+            after = format!("&{query}");
+        }
+        Ok(rows)
+    }
+
+    async fn settle(&mut self, recovering: bool) -> Result<bool> {
+        let messages = self.messages(&self.parked).await?;
+        for message in messages.iter().filter(|row| row["type"] == "user") {
+            self.observe_user(message)?;
+        }
+        // The job, inbox and transcript reads can overtake SSE. If another
+        // execution is already durable, keep consuming the stream until its
+        // terminal event arrives. Recovery has no live stream for past turns.
+        if !recovering && let Some(latest) = messages.first() {
+            if latest["type"] == "idle" && latest["outcome"] == "succeeded" {
+                if self.last_success.as_deref() != latest["id"].as_str() {
+                    return Ok(false);
+                }
+            } else if latest["type"] != "idle" {
                 return Ok(false);
             }
-            return Err(native_error(
-                &info["error"],
-                self.plan["backend"] == "native",
-            ));
         }
-        if info["time"]["completed"].is_null() {
-            return Ok(false);
+        let current = self
+            .receipt
+            .submissions
+            .iter()
+            .rev()
+            .find(|(_, wire)| !self.parked.contains(wire))
+            .map(|(_, wire)| wire);
+        let position = |wire: &String| {
+            messages
+                .iter()
+                .position(|row| row["id"] == wire.as_str() && row["type"] == "user")
+        };
+        if self.interrupt_requested && current.and_then(position).is_none() {
+            return Err(Error::bad_gateway("OpenCode execution stopped."));
         }
-        if info["finish"] != "stop" {
-            let latest = self
-                .receipt
-                .submissions
-                .last()
-                .is_some_and(|(_, wire)| info["parentID"] == wire.as_str());
-            if latest
-                && !text(info, "finish").is_empty()
-                && info["finish"] != "tool-calls"
-                && info["finish"] != "unknown"
-            {
+
+        // Several steering prompts may settle together or in reverse order.
+        // Match by Cairn submission order, never by wrapped native IDs.
+        let mut response = None;
+        for (index, (_, wire)) in self.receipt.submissions.iter().enumerate().rev() {
+            let Some(at) = position(wire) else { continue };
+            let start = messages[..at]
+                .iter()
+                .rposition(|row| row["type"] == "user")
+                .map_or(0, |previous| previous + 1);
+            let turn = &messages[start..at];
+            // The transcript is newest first. An earlier execution's
+            // answer or idle marker cannot complete a later notification.
+            let latest_work = turn
+                .split(|row| row["type"] == "synthetic")
+                .next()
+                .unwrap_or_default();
+            let terminal = latest_work.iter().find(|row| row["type"] == "idle");
+            let latest = latest_work.iter().find(|row| row["type"] == "assistant");
+            let interrupted = terminal.is_some_and(|idle| idle["outcome"] == "interrupted");
+            // A streaming stop records both an aborted assistant and an
+            // interrupted idle marker. Only that pair (or the marker alone)
+            // confirms a requested stop. Keep any real failure from either row.
+            let error = [terminal, latest]
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get("error"))
+                .filter(|error| !error.is_null())
+                .find(|error| !interrupted || error["type"] != "aborted");
+            if let Some(error) = error {
+                if error["type"] == "output-limit" && current == Some(wire) {
+                    return Err(Error::bad_gateway(
+                        "OpenCode exhausted its output limit continuations.",
+                    ));
+                }
+                if recovering || current != Some(wire) {
+                    return Ok(false);
+                }
+                return Err(native_error(error, self.plan["backend"] == "native"));
+            }
+            if interrupted {
+                if self.interrupt_requested
+                    && current == Some(wire)
+                    && messages
+                        .first()
+                        .is_some_and(|row| row["type"] == "idle" && row["outcome"] == "interrupted")
+                    && latest_work.first().is_some_and(|row| row["type"] == "idle")
+                {
+                    return Err(crate::coding_agent::stopped(
+                        502,
+                        "OpenCode execution stopped.",
+                    ));
+                }
+                return Ok(false);
+            }
+            let succeeded = terminal.is_some_and(|idle| idle["outcome"] == "succeeded");
+            let legacy_v1 = recovering && self.legacy_v1_recovery;
+            let unconfirmed_stop =
+                |row: &Value| row["finish"] == "stop" && !row["time"]["completed"].is_null();
+            if latest_work.len() < turn.len() && (!succeeded || latest.is_none()) {
+                if recovering && terminal.is_none() && latest.is_some_and(unconfirmed_stop) {
+                    return Err(Error::conflict(
+                        "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
+                    ));
+                }
+                return Ok(false);
+            }
+            let Some(latest) = latest else { continue };
+            if !legacy_v1 && !succeeded {
+                if recovering && terminal.is_none() && unconfirmed_stop(latest) {
+                    return Err(Error::conflict(
+                        "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
+                    ));
+                }
+                return Ok(false);
+            }
+            if latest["time"]["completed"].is_null() {
+                return Ok(false);
+            }
+            if latest["finish"] != "stop" {
+                if matches!(text(latest, "finish"), "tool-calls" | "unknown" | "")
+                    && terminal.is_none()
+                {
+                    return Ok(false);
+                }
                 return Err(Error::bad_gateway(
                     "OpenCode stopped before completing the response. Check the model output limit and provider policy.",
                 ));
             }
-            return Ok(false);
+            if legacy_v1 && !succeeded && has_tool_call(latest) {
+                return Ok(false);
+            }
+            response = Some((index, turn));
+            break;
         }
-        let Some(parent) = self
-            .receipt
-            .submissions
-            .iter()
-            .rposition(|(_, wire)| info["parentID"] == wire.as_str())
-        else {
+        let Some((parent, turn)) = response else {
             return Ok(false);
         };
         let settled = self.receipt.submissions[..=parent]
@@ -739,22 +1449,42 @@ impl Turn<'_> {
         if !self.pending.is_empty() {
             return Ok(false);
         }
-        let answer = response["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.receipt.answer = answer;
-        self.receipt.items = response["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| chat_item(part, false))
-            .collect();
+        // An output-limit continuation has its own assistant ID and
+        // continues mid-text. Keep the stream IDs and the entire answer.
+        self.receipt.answer.clear();
+        self.receipt.items.clear();
+        let mut separate = false;
+        for response in turn.iter().rev().filter(|row| answer_fragment(row)) {
+            let fragment = content_text(response);
+            if separate && !self.receipt.answer.is_empty() && !fragment.is_empty() {
+                self.receipt.answer.push_str("\n\n");
+            }
+            self.receipt.answer.push_str(&fragment);
+            separate = response["finish"] == "stop";
+            for (ordinal, part) in response["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "text")
+                .enumerate()
+            {
+                self.receipt.items.push(json!({
+                    "id": format!("{}-text-{ordinal}", text(response,"id")),
+                    "type": "agent_message",
+                    "text": part["text"],
+                }));
+            }
+        }
+        let mut history = messages;
+        if let Some(start) = history.iter().rposition(|row| {
+            self.receipt
+                .submissions
+                .iter()
+                .any(|(_, id)| row["id"] == id.as_str())
+        }) {
+            history.truncate(start + 1);
+            history::project(&self.home, &self.session, self.plan, history).await?;
+        }
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
     }
@@ -803,7 +1533,7 @@ async fn execute(
     }
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("opencode-receipt.json");
-    let saved = Receipt::read(&receipt_path, initial).await;
+    let saved = Receipt::read(&receipt_path, &plan).await?;
     if let Some(receipt) = saved
         .as_ref()
         .filter(|r| r.complete && r.delivered.contains(initial))
@@ -818,7 +1548,7 @@ async fn execute(
         Duration::from_secs(10),
     )
     .await?;
-    let (provider, _) = model_id(text(&plan, "model"))?;
+    let (provider, model) = model_id(text(&plan, "model"))?;
     if credentials["modelProvider"] != provider {
         return Err(Error::bad(
             "This OpenCode account does not match the selected model provider.",
@@ -831,6 +1561,17 @@ async fn execute(
     native["model"] = plan["model"].clone();
     native["small_model"] = plan["model"].clone();
     native["enabled_providers"] = json!([provider]);
+    // V2 releases ship the agent plan tool and blob storage as opt-ins.
+    // Respect explicit preferences in existing native profiles.
+    if native["experimental"].is_null() {
+        native["experimental"] = json!({});
+    }
+    if let Some(flags) = native["experimental"].as_object_mut() {
+        flags.entry("todo").or_insert(json!(true));
+        flags.entry("media_blob").or_insert(json!(true));
+    }
+    native["automations"] = false.into();
+    native["update"] = "disable".into();
     native["share"] = "disabled".into();
     native["autoupdate"] = false.into();
     native["plugin"] = json!([]);
@@ -838,10 +1579,29 @@ async fn execute(
         native["compaction"] = json!({});
     }
     native["compaction"]["auto"] = false.into();
+    native["compaction"]["background"] = false.into();
     native["compaction"]["prune"] = false.into();
     if native["permission"].is_null() {
         native["permission"] = json!({ "*": "allow" });
     }
+    native["permission"]["question"] = "deny".into();
+    let mut selection = json!({ "id": model, "providerID": provider });
+    if !text(&plan, "reasoning").is_empty() {
+        selection["variant"] = plan["reasoning"].clone();
+    }
+    // V2 prompts carry user text and files only. Load managed instructions
+    // through the isolated global instruction file on every server start.
+    let instructions = text(&plan, "instructions").as_bytes();
+    // OpenCode silently drops larger guidance files. Never start a turn
+    // without the managed instructions that were frozen for it.
+    if instructions.len() > 512 * 1024 {
+        return Err(Error::bad(
+            "OpenCode instructions exceed 512 KiB. Shorten agent instructions or remove skills before retrying.",
+        ));
+    }
+    let directory = home.join(super::CONFIG_DIR);
+    crate::skills::private_dir(&directory).await?;
+    atomic_write(&directory.join("AGENTS.md"), instructions).await?;
     let server = tokio::select! {
         result = crate::performance::wait(
             "opencode_startup",
@@ -849,26 +1609,67 @@ async fn execute(
         ) => result?,
         () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
-    let session = if let Some(id) = plan["sessionId"].as_str() {
-        if !id.starts_with("ses_") || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    let resume = plan["sessionId"]
+        .as_str()
+        .or_else(|| saved.as_ref()?.session_id.as_deref());
+    let session = if let Some(id) = resume {
+        if !valid_id(id, "ses_") {
             return Err(Error::bad("Invalid OpenCode session."));
         }
-        let saved_session = server.get(&format!("/session/{id}")).await?;
+        let saved_session = server.get(&format!("/api/session/{id}")).await?["data"].take();
         if saved_session["id"] != id {
             return Err(Error::conflict(
                 "The OpenCode session is unavailable. Working files were preserved.",
             ));
         }
+        if saved_session["location"]["directory"] != plan["cwd"] {
+            server
+                .post(
+                    &format!("/api/session/{id}/move"),
+                    &json!({ "directory": plan["cwd"] }),
+                )
+                .await?;
+        }
+        server
+            .post(
+                &format!("/api/session/{id}/model"),
+                &json!({ "model": selection }),
+            )
+            .await?;
         id.to_owned()
     } else {
-        text(&server.create().await?, "id").to_owned()
+        text(&server.create(&selection).await?["data"], "id").to_owned()
     };
-    if !session.starts_with("ses_")
-        || !session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if !valid_id(&session, "ses_") {
         return Err(Error::bad_gateway("OpenCode returned an invalid session."));
+    }
+    // Once thread.started is observed, a downgraded worker can be asked
+    // to resume this session even if no prompt has been delivered yet.
+    if resume.is_none() {
+        history::project(&home, &session, &plan, Vec::new()).await?;
+    }
+    // A shell must not inherit the server's inline provider and MCP keys.
+    server
+        .response(
+            reqwest::Method::PUT,
+            &format!("/api/session/{session}/environment"),
+            Some(&json!({ "variables": super::environment(config, &home) })),
+        )
+        .await?;
+    // A handoff can reuse a v1 message ID. Replace its unbound receipt
+    // before the manager can retry with the newly announced session ID.
+    let bind_handoff =
+        resume.is_none() && saved.is_some() && plan["execution"]["context"].is_string();
+    let legacy_v1_recovery = saved
+        .as_ref()
+        .is_some_and(|r| r.session_id.is_none() && !r.submissions.is_empty());
+    let mut receipt = saved.unwrap_or_else(|| Receipt {
+        message_id: initial.into(),
+        ..Receipt::default()
+    });
+    receipt.session_id = Some(session.clone());
+    if bind_handoff {
+        receipt.save(&receipt_path).await?;
     }
     emit(
         &events,
@@ -885,59 +1686,40 @@ async fn execute(
         events,
         sessions: HashSet::from([session.clone()]),
         session,
-        receipt: saved.unwrap_or_else(|| Receipt {
-            message_id: initial.into(),
-            ..Receipt::default()
-        }),
+        receipt,
+        home,
         receipt_path,
+        retries: HashMap::new(),
         submitted: HashSet::new(),
         pending: HashSet::new(),
-        user_messages: HashSet::new(),
+        tools: HashMap::new(),
         items: HashMap::new(),
+        previews: Previews::default(),
         finished_items: HashSet::new(),
         wire_counter: 0,
         resumed_prompt: None,
-        abort_confirmed: false,
+        interrupt_requested: false,
+        parked: HashSet::new(),
+        last_success: None,
+        legacy_v1_recovery,
         started: false,
+        settling: false,
     };
     let mut stream = turn.server.subscribe().await?;
-    if !turn.receipt.submissions.is_empty() {
-        let messages = turn
-            .server
-            .get(&format!("/session/{}/message?limit=100", turn.session))
-            .await?;
-        let received = messages
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| m["info"]["role"] == "user")
-            .map(|m| text(&m["info"], "id").to_owned())
-            .collect::<HashSet<_>>();
-        // A receipt is saved before submission. Unacknowledged messages that never
-        // reached the native session remain eligible for resubmission from the inbox.
-        turn.receipt
-            .submissions
-            .retain(|(id, wire)| received.contains(wire) || turn.receipt.delivered.contains(id));
+    match turn.recover().await? {
+        Recovery::Complete => return turn.complete().await,
+        Recovery::Resumed => {}
+        Recovery::Submit => {
+            let mut message = crate::chats::execution_text(&plan);
+            if plan["execution"]["recovery"] == true {
+                message = format!(
+                    "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
+                );
+            }
+            turn.submit(initial, &message, &plan["execution"]).await?;
+        }
     }
-    turn.submitted = turn
-        .receipt
-        .submissions
-        .iter()
-        .map(|(id, _)| id.clone())
-        .collect();
-    turn.pending = turn.submitted.clone();
-    // Recover a native result saved just before the manager's completion receipt.
-    if !turn.receipt.submissions.is_empty() && turn.settle(true).await? {
-        return turn.complete().await;
-    }
-    let mut message = crate::chats::execution_text(&plan);
-    if plan["execution"]["recovery"] == true {
-        message = format!(
-            "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
-        );
-    }
-    turn.submit(initial, &message, &plan["execution"]["attachments"])
-        .await?;
+    turn.legacy_v1_recovery = false;
     active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -948,19 +1730,29 @@ async fn execute(
                 }
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
-                turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
-                if turn.abort_confirmed && turn.settle(false).await? {
-                    return turn.complete().await;
+                turn.interrupt_requested = matches!(confirmed, Ok(Ok(true)));
+                // The HTTP reply only acknowledges the request. The outer
+                // cancellation deadline bounds this drain. Only an idle,
+                // durably interrupted submission can certify a pause.
+                loop {
+                    if turn.drain_for_pause(&mut stream).await? {
+                        return turn.complete().await;
+                    }
+                    if !turn.interrupt_requested {
+                        return Err(Error::bad_gateway("OpenCode execution stopped."));
+                    }
+                    if turn.settle_when_idle().await? {
+                        return turn.complete().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                if turn.drain_for_pause(&mut stream).await? {
-                    return turn.complete().await;
-                }
-                if !turn.abort_confirmed {
-                    return Err(Error::bad_gateway("OpenCode execution stopped."));
-                }
-                return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
             }
-            _ = timer.tick() => turn.poll_inbox().await?,
+            _ = timer.tick() => {
+                turn.poll_inbox().await?;
+                if turn.settling && turn.settle_when_idle().await? {
+                    return turn.complete().await;
+                }
+            }
             event = stream.recv() => {
                 let event = event.unwrap_or_else(|| Err(Error::bad_gateway("OpenCode event stream closed.")))?;
                 if turn.on_event(&event).await? {
@@ -975,6 +1767,81 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_previews_share_one_turn_budget_across_items() {
+        let mut previews = Previews {
+            bytes: PREVIEW_BUDGET - 256,
+            last: None,
+        };
+        let item = json!({ "id": "first", "type": "agent_message", "text": "\0".repeat(64) });
+        assert!(previews.update(&item).unwrap().is_none());
+        let next = json!({ "id": "second", "type": "reasoning", "text": "next" });
+        assert!(previews.update(&next).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn replay_after_handoff_requires_the_receipts_native_session() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("receipt");
+        let receipt = Receipt {
+            message_id: "original".into(),
+            session_id: Some("ses_first".into()),
+            delivered: HashSet::from(["original".into(), "steer".into()]),
+            complete: true,
+            ..Receipt::default()
+        };
+        receipt.save(&path).await.unwrap();
+
+        let mut plan = json!({
+            "execution": { "messageId": "original", "context": "User: Inspect only" },
+        });
+        for session in [Value::Null, json!("ses_second")] {
+            plan["sessionId"] = session;
+            let fresh = Receipt::read(&path, &plan).await.unwrap().unwrap();
+            assert!(!fresh.complete);
+            assert!(fresh.session_id.is_none());
+            assert!(fresh.previously_delivered.contains("steer"));
+        }
+
+        plan["sessionId"] = "ses_first".into();
+        assert!(Receipt::read(&path, &plan).await.unwrap().unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn unreadable_receipts_block_submission_and_oversized_updates_preserve_the_last_record() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("receipt");
+        let plan = json!({ "execution": { "messageId": "original" } });
+        assert!(Receipt::read(&path, &plan).await.unwrap().is_none());
+        let mut receipt = Receipt {
+            message_id: "original".into(),
+            delivered: HashSet::from(["original".into()]),
+            ..Receipt::default()
+        };
+        receipt.save(&path).await.unwrap();
+        receipt.complete = true;
+        for i in 0..4 {
+            let fragment = "a".repeat(1_000_000);
+            receipt.answer.push_str(&fragment);
+            receipt.items.push(json!({
+                "type": "agent_message",
+                "id": format!("msg_{i}"),
+                "text": fragment,
+            }));
+        }
+        assert_eq!(receipt.save(&path).await.unwrap_err().status, 413);
+        let saved = Receipt::read(&path, &plan).await.unwrap().unwrap();
+        assert!(!saved.complete);
+        assert!(saved.delivered.contains("original"));
+
+        tokio::fs::write(&path, b"{").await.unwrap();
+        assert!(Receipt::read(&path, &plan).await.is_err());
+        tokio::fs::write(&path, serde_json::to_vec(&receipt).unwrap())
+            .await
+            .unwrap();
+        assert!(Receipt::read(&path, &plan).await.is_err());
+    }
 
     #[test]
     fn native_session_error_diagnoses_disk_pressure_without_forwarding_provider_data() {

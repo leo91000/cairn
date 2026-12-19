@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  readFile,
+  rename,
+  writeFile,
+} from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
 import { askCairn } from './cairn-questions.mjs'
 
 if (process.argv.includes('--version')) {
-  process.stdout.write('1.19.0\n')
+  process.stdout.write('opencode v2.6.4\n')
   process.exit(0)
 }
 
@@ -27,8 +32,8 @@ async function main() {
   const streams = new Set()
   const questions = new Map()
   const hanging = new Set()
-  const auth = JSON.parse(process.env.OPENCODE_AUTH_CONTENT || '{}')
-  const headers = `Basic ${Buffer.from(`cairn:${process.env.OPENCODE_SERVER_PASSWORD}`).toString('base64')}`
+  const auth = config.provider || {}
+  const headers = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`
   let counter = 100
   const id = (prefix) => {
     // The native CLI stores the lower six timestamp bytes in its IDs.
@@ -36,11 +41,22 @@ async function main() {
     return `${prefix}_${timestamp.toString(16).padStart(12, '0')}${randomUUID().replaceAll('-', '').slice(0, 14)}`
   }
 
-  const persist = () => writeFile(file, JSON.stringify(sessions))
+  // Prompt promotion can overlap a second POST, and the adapter can stop
+  // the server immediately after that POST. Publish whole snapshots in order.
+  let pendingWrite = Promise.resolve()
+  const persist = () => {
+    const snapshot = JSON.stringify(sessions)
+    pendingWrite = pendingWrite.then(async () => {
+      const temporary = `${file}.${process.pid}.tmp`
+      await writeFile(temporary, snapshot)
+      await rename(temporary, file)
+    })
+    return pendingWrite
+  }
 
-  function emit(type, properties) {
+  function emit(type, data, eventId = id('evt')) {
     for (const stream of streams)
-      stream.write(`data: ${JSON.stringify({ type, properties })}\n\n`)
+      stream.write(`data: ${JSON.stringify({ id: eventId, type, data })}\n\n`)
   }
 
   function nativeModel(model, name, variants) {
@@ -48,7 +64,7 @@ async function main() {
       id: model,
       name,
       status: 'active',
-      variants: Object.fromEntries(variants.map(value => [value, {}])),
+      variants: variants.map(id => ({ id })),
     }
   }
 
@@ -95,157 +111,146 @@ async function main() {
     },
     connected: Object.keys(auth),
   }
+  const delayedGo = auth['opencode-go']?.options?.apiKey === 'fixture-delayed-provider'
+  const readyAt = Date.now() + (delayedGo ? 500 : 0)
 
-  async function finish(session, parent, text, finish = 'stop') {
+  function idle(session) {
+    const terminal = session.messages.at(-1)
+    const eventId = terminal?.type === 'idle' ? terminal.id.replace(/^msg_/, 'evt_') : id('evt')
+    emit('session.execution.succeeded', { sessionID: session.id }, eventId)
+  }
+
+  async function finishAnswer(session, text, finish = 'stop') {
     const now = Date.now()
     const message = {
-      info: {
-        id: id('msg'),
-        sessionID: session.id,
-        parentID: parent,
-        role: 'assistant',
-        finish,
-        time: { created: now, completed: now + 1 },
-      },
-      parts: [],
+      id: id('msg'),
+      type: 'assistant',
+      finish,
+      time: { created: now, completed: now + 1 },
+      content: [{ type: 'text', text }],
     }
-    const part = {
-      id: id('prt'),
-      sessionID: session.id,
-      messageID: message.info.id,
-      type: 'text',
-      text: '',
-      time: { start: now },
+    const data = { sessionID: session.id, assistantMessageID: message.id, ordinal: 0 }
+    if (config.fixtureMixedContent)
+      message.content.unshift({ type: 'reasoning', text: 'analysis' })
+    if (config.fixtureTerminalToolStop) {
+      message.content.push({
+        type: 'tool',
+        id: id('call'),
+        name: 'shell',
+        state: { status: 'completed', output: 'ok' },
+      })
     }
-    emit('message.part.updated', { part })
-    emit('message.part.delta', {
-      sessionID: session.id,
-      messageID: message.info.id,
-      partID: part.id,
-      field: 'text',
-      delta: text,
-    })
-    part.text = text
-    part.time.end = now + 1
-    message.parts.push(part)
-    session.messages.push(message)
+
+    emit('session.text.started', data)
+    if (config.fixtureManyDeltas) {
+      for (let offset = 0; offset < text.length; offset += 32)
+        emit('session.text.delta', { ...data, delta: text.slice(offset, offset + 32) })
+    }
+    else {
+      emit('session.text.delta', { ...data, delta: text })
+    }
+
+    emit('session.text.ended', { ...data, text })
+    if (finish === 'length' && config.fixtureContinue) {
+      session.messages.push(message, { type: 'synthetic', text: 'Continue the response' })
+      await finishAnswer(session, 'second half')
+      return
+    }
+
+    session.messages.push(message, { id: id('msg'), type: 'idle', outcome: 'succeeded' })
     await persist()
-    emit('message.updated', { info: message.info })
-    emit('message.part.updated', { part })
+    if (config.fixtureLateActivity && text === 'Child finished.') {
+      // Publish the final transcript before the continuation's SSE frames.
+      // Keep them queued until the adapter has observed that transcript.
+      const probe = path.join(root, 'final-transcript-read')
+      while (!(await readFile(probe).catch(() => null)))
+        await new Promise(resolve => setTimeout(resolve, 10))
+      tool(session, 'todowrite', { todos: [{ content: 'Child done', status: 'completed' }] }, 'Done')
+    }
+
     if (!session.deferIdle)
-      emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
+      idle(session)
+  }
+
+  function tool(session, name, input, output) {
+    const data = { sessionID: session.id, assistantMessageID: id('msg'), id: id('call') }
+    emit('session.tool.input.started', { ...data, name })
+    emit('session.tool.called', { ...data, input })
+    emit('session.tool.success', { ...data, content: [{ type: 'text', text: output }] })
   }
 
   async function prompt(session, input) {
-    const provider = input.model.providerID
-    if (!auth[provider]?.key)
+    const provider = session.lastModel.providerID
+    if (!auth[provider]?.options.apiKey)
       throw new Error('The selected provider did not receive the managed key')
-    const body = input.parts.filter(part => part.type === 'text').map(part => part.text).join('\n')
+    const body = input.text
     const user = {
-      info: {
-        id: input.messageID,
-        sessionID: session.id,
-        role: 'user',
-        time: { created: Date.now() },
-      },
-      parts: input.parts.map(part => ({
-        ...part,
-        id: id('prt'),
-        sessionID: session.id,
-        messageID: input.messageID,
-      })),
+      id: input.id,
+      type: 'user',
+      time: { created: Date.now() },
+      text: body,
+      files: input.files,
     }
     session.messages.push(user)
     session.receivedManagedKey = true
-    session.lastModel = input.model
-    session.lastVariant = input.variant || ''
+    session.lastVariant = session.lastModel.variant || ''
     await persist()
-    emit('message.updated', { info: user.info })
-    for (const part of user.parts)
-      emit('message.part.updated', { part })
-    emit('session.status', { sessionID: session.id, status: { type: 'busy' } })
-    // A subscription past its limit; Auto continues on the next connection.
-    if (body.includes('fixture:opencode-limit') && provider === 'opencode-go') {
-      const error = { name: 'APIError', data: { statusCode: 429, message: 'Go limit reached' } }
-      const failed = {
-        info: {
-          id: id('msg'),
-          sessionID: session.id,
-          parentID: input.messageID,
-          role: 'assistant',
-          error,
-          time: { created: Date.now(), completed: Date.now() },
-        },
-        parts: [],
-      }
-      // The real processor retains its terminal error before a session resumes.
-      session.messages.push(failed)
+    emit('session.inbox.delivered', { sessionID: session.id, inboxID: input.id })
+    emit('session.execution.started', { sessionID: session.id })
+
+    let status
+    if (body.includes('fixture:opencode-limit') && provider === 'opencode-go')
+      status = 429
+    else if (body.includes('fixture:opencode-error'))
+      status = 401
+    else if (body.includes('fixture:opencode-region') || body.includes('fixture:opencode-unknown-error'))
+      status = 400
+    if (provider === 'opencode-go' && config.fixtureQuotaError) {
+      const error = { ...config.fixtureQuotaError, message: 'Sensitive provider detail' }
+      session.messages.push({ type: 'idle', outcome: 'failed', error })
       await persist()
-      emit('message.updated', { info: failed.info })
-      emit('session.error', { sessionID: session.id, error })
+      emit('session.execution.failed', { sessionID: session.id, error })
+      return
+    }
+
+    if (status) {
+      const message = body.includes('fixture:opencode-region')
+        ? 'Upstream request failed: This Go model requires Global regions.'
+        : 'Sensitive provider detail'
+      const error = { type: 'APIError', status, message }
+      session.messages.push({ type: 'idle', outcome: 'failed', error })
+      await persist()
+      emit('session.execution.failed', { sessionID: session.id, error })
       return
     }
 
     if (body.includes('fixture:opencode-limit')) {
-      // An idle observation can still expose the previous provider's saved error
-      // while the replacement's request has no assistant message yet.
-      emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
+      idle(session)
       await new Promise(resolve => setTimeout(resolve, 100))
     }
 
-    if (body.includes('fixture:opencode-error')) {
-      emit('session.error', { sessionID: session.id, error: { name: 'APIError', data: { statusCode: 401, message: 'Sensitive provider detail' } } })
-      return
-    }
-
-    if (body.includes('fixture:opencode-region') || body.includes('fixture:opencode-unknown-error')) {
-      const message = body.includes('fixture:opencode-region')
-        ? 'Upstream request failed: This Go model requires Global regions. Select Global in your workspace\'s Privacy settings to use it.'
-        : 'Sensitive provider detail'
-      const failed = {
-        info: {
-          id: id('msg'),
-          sessionID: session.id,
-          parentID: input.messageID,
-          role: 'assistant',
-          error: { name: 'APIError', data: { statusCode: 400, message, responseBody: 'Sensitive provider detail' } },
-          time: { created: Date.now(), completed: Date.now() },
-        },
-        parts: [],
-      }
-      session.messages.push(failed)
-      await persist()
-      emit('message.updated', { info: failed.info })
-      emit('session.error', { sessionID: session.id, error: failed.info.error })
-      return
-    }
-
     if (body.includes('fixture:opencode-continuation')) {
-      const continuation = {
-        info: {
-          id: id('msg'),
-          sessionID: session.id,
-          role: 'user',
-          time: { created: Date.now() },
-        },
-        parts: [],
-      }
-      continuation.parts.push({
-        id: id('prt'),
-        sessionID: session.id,
-        messageID: continuation.info.id,
-        type: 'text',
+      session.messages.push({
+        id: id('msg'),
+        type: 'user',
+        time: { created: Date.now() },
         text: 'Continue if you have next steps...',
       })
-      session.messages.push(continuation)
-      await persist()
-      emit('message.updated', { info: continuation.info })
-      emit('message.part.updated', { part: continuation.parts[0] })
-      await finish(session, continuation.info.id, 'Synthetic continuation response')
+      await finishAnswer(session, 'Synthetic continuation response')
       return
     }
 
-    if (body.includes('fixture:opencode-hang')) {
+    if (body.includes('fixture:resumed-child')) {
+      const child = id('ses')
+      sessions[child] = { id: child, parentID: session.id, messages: [] }
+      session.job = { kind: 'subagent', sessionID: session.id, childSessionID: child }
+      // A resumed child has no session.created event.
+      emit('permission.asked', { sessionID: child, id: 'per_child' })
+      await finishAnswer(session, 'Child started.')
+      return
+    }
+
+    if (body.includes('fixture:opencode-hang') || (config.fixtureHangInitial && session.messages.length === 1)) {
       hanging.add(session.id)
       return
     }
@@ -253,73 +258,53 @@ async function main() {
     if (body.includes('fixture:cairn-question')) {
       const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
       await askCairn(config.mcp.cairn_workspace, [{ id: 'layout', title: 'Which layout?', options: [{ id: 'compact', label: 'Compact' }] }])
-      await finish(session, input.messageID, 'Awaiting input')
+      await finishAnswer(session, 'Awaiting input')
       return
     }
 
     if (body.includes('fixture:opencode-question')) {
-      const request = id('que')
-      questions.set(request, { session, parent: input.messageID })
-      emit('question.asked', { id: request, sessionID: session.id, questions: [{ question: 'Which layout should I build?', header: 'Layout', options: [{ label: 'Compact', description: 'A focused workspace' }, { label: 'Spacious', description: 'More room for the details' }] }] })
+      const request = id('frm')
+      questions.set(request, session)
+      emit('form.created', { form: { id: request, sessionID: session.id } })
       return
     }
 
-    // OpenCode announces todowrite before its arguments, then rewrites the whole list.
-    if (body.includes('fixture:plan')) {
-      const todos = {
-        id: id('prt'),
-        sessionID: session.id,
-        messageID: id('msg'),
-        type: 'tool',
-        tool: 'todowrite',
-        state: { status: 'pending', input: {} },
-      }
-      emit('message.part.updated', { part: todos })
-      todos.state = {
-        status: 'completed',
-        input: {
-          todos: [
-            {
-              id: '1',
-              content: 'Check the workspace',
-              status: 'in_progress',
-              priority: 'high',
-            },
-            {
-              id: '2',
-              content: 'Prepare the status panel',
-              status: 'pending',
-              priority: 'medium',
-            },
-            {
-              id: '3',
-              content: 'Write a changelog',
-              status: 'cancelled',
-              priority: 'low',
-            },
-          ],
-        },
-        output: '[]',
-      }
-      emit('message.part.updated', { part: todos })
+    if (body.includes('fixture:plan') && config.experimental?.todo === true) {
+      tool(session, 'todowrite', {
+        todos: [
+          {
+            id: '1',
+            content: 'Check the workspace',
+            status: 'in_progress',
+            priority: 'high',
+          },
+          {
+            id: '2',
+            content: 'Prepare the status panel',
+            status: 'pending',
+            priority: 'medium',
+          },
+          {
+            id: '3',
+            content: 'Write a changelog',
+            status: 'cancelled',
+            priority: 'low',
+          },
+        ],
+      }, '[]')
     }
 
-    const tool = {
-      id: id('prt'),
-      sessionID: session.id,
-      messageID: id('msg'),
-      type: 'tool',
-      tool: 'bash',
-      state: { status: 'running', input: { command: 'printf "Workspace ready\\n"' } },
-    }
-    emit('message.part.updated', { part: tool })
-    tool.state = { ...tool.state, status: 'completed', output: 'Workspace ready\n' }
-    emit('message.part.updated', { part: tool })
+    tool(session, 'shell', { command: 'printf "Workspace ready\\n"' }, 'Workspace ready\n')
     hanging.delete(session.id)
+    if (config.fixtureManyDeltas) {
+      await finishAnswer(session, '0123456789abcdef'.repeat(4096))
+      return
+    }
+
     const answer = config.fixtureReversePromptCompletion
       ? body
       : 'I checked the workspace and prepared a compact status panel. The model and API key were selected through OpenCode.'
-    await finish(session, input.messageID, answer, body.includes('fixture:opencode-length') ? 'length' : 'stop')
+    await finishAnswer(session, config.fixtureContinue ? 'first half, ' : answer, body.includes('fixture:opencode-length') ? 'length' : 'stop')
   }
 
   const server = http.createServer(async (request, response) => {
@@ -334,17 +319,62 @@ async function main() {
     }
 
     const url = new URL(request.url, 'http://localhost')
-    if (request.method === 'GET' && url.pathname === '/global/health') {
-      json(200, { healthy: true, version: '1.19.0' })
+    if (request.method === 'GET' && url.pathname === '/api/info') {
+      json(200, { healthy: true, version: '2.6.4' })
       return
     }
 
-    if (request.method === 'GET' && url.pathname === '/provider') {
-      json(200, providers)
+    if (url.pathname === '/api/experimental/migration/v1') {
+      json(200, { status: 'completed' })
       return
     }
 
-    if (request.method === 'GET' && url.pathname === '/event') {
+    if (url.pathname === '/api/plugin') {
+      const ready = Date.now() >= readyAt
+      json(200, {
+        data: ready
+          ? [{
+              id: 'opencode.config.policy',
+              source: { type: 'builtin' },
+              features: { server: true },
+              state: { status: 'active' },
+            }]
+          : [],
+      })
+      return
+    }
+
+    if (url.pathname === '/api/integration') {
+      const ready = Date.now() >= readyAt
+      const listed = ready ? providers.all : providers.all.filter(p => p.id !== 'opencode-go')
+      json(200, { data: listed.map(({ id, name }) => ({ id, name })) })
+      return
+    }
+
+    if (url.pathname === '/api/model') {
+      if (auth.openai?.options?.apiKey === 'fixture-no-enabled-models')
+        providers.all.find(p => p.id === 'openai').models = {}
+      const ready = Date.now() >= readyAt
+      const listed = ready ? providers.all : providers.all.filter(p => p.id !== 'opencode-go')
+      json(200, { data: listed.flatMap(p => Object.values(p.models).map(model => ({ ...model, providerID: p.id }))) })
+      return
+    }
+
+    if (url.pathname === '/api/model/default') {
+      const providerID = providers.connected.find(p => providers.default[p])
+      json(200, { data: { id: providers.default[providerID], providerID } })
+      return
+    }
+
+    if (request.method === 'GET' && url.pathname === '/api/event') {
+      if (config.fixtureHistoricalMedia) {
+        const types = url.searchParams.getAll('types')
+        if (!types.includes('session.execution.succeeded') || types.includes('session.inbox.enqueued')) {
+          json(400, {})
+          return
+        }
+      }
+
       if (config.fixtureHoldSubscription) {
         await writeFile(path.join(root, 'subscribing'), 'waiting')
         while (!(await readFile(path.join(root, 'release-subscription')).catch(() => null)))
@@ -352,9 +382,21 @@ async function main() {
       }
 
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
-      response.write('data: {"type":"server.connected","properties":{}}\n\n')
+      response.write('data: {"type":"server.connected","data":{}}\n\n')
       streams.add(response)
       request.on('close', () => streams.delete(response))
+      return
+    }
+
+    if (url.pathname === '/api/experimental/job') {
+      const job = sessions[url.searchParams.get('sessionID')]?.job
+      json(200, { data: job && url.searchParams.get('descendants') === 'true' ? [job] : [] })
+      return
+    }
+
+    if (url.pathname === '/api/session/active') {
+      const active = Object.values(sessions).filter(session => session.interrupting)
+      json(200, { data: Object.fromEntries(active.map(session => [session.id, {}])) })
       return
     }
 
@@ -362,91 +404,219 @@ async function main() {
     for await (const chunk of request)
       input += chunk
     const body = input ? JSON.parse(input) : {}
-    if (request.method === 'POST' && url.pathname === '/session') {
-      const session = { id: id('ses'), directory: url.searchParams.get('directory'), messages: [] }
+    if (request.method === 'POST' && url.pathname === '/api/session') {
+      const session = {
+        id: id('ses'),
+        location: body.location,
+        lastModel: body.model,
+        messages: [],
+      }
       sessions[session.id] = session
       await persist()
-      json(200, { id: session.id, directory: session.directory })
+      json(200, { data: { id: session.id, parentID: session.parentID, location: session.location } })
       return
     }
 
-    const question = url.pathname.match(/^\/question\/(que_\w+)\/(reply|reject)$/)
-    if (question && request.method === 'POST') {
-      const pending = questions.get(question[1])
-      if (!pending) {
+    const denied = url.pathname.match(/^\/api\/session\/(ses_\w+)\/permission\/per_child\/reply$/)
+    if (denied && body.decision === 'reject') {
+      json(204)
+      const parent = sessions[sessions[denied[1]].parentID]
+      setTimeout(() => {
+        delete parent.job
+        void finishAnswer(parent, 'Child finished.')
+      }, 400)
+      return
+    }
+
+    const question = url.pathname.match(/^\/api\/session\/(ses_\w+)\/form\/(frm_\w+)$/)
+    if (question && request.method === 'DELETE') {
+      const pending = questions.get(question[2])
+      if (pending?.id !== question[1]) {
         json(404, {})
         return
       }
 
-      questions.delete(question[1])
-      json(200, true)
-      const rejected = question[2] === 'reject'
-      emit(rejected ? 'question.rejected' : 'question.replied', { sessionID: pending.session.id, requestID: question[1] })
-      await finish(pending.session, rejected ? pending.session.questionRefusalParent : pending.parent, rejected ? pending.session.questionRefusal : `I will use the ${body.answers[0].join(', ')} layout.`)
+      questions.delete(question[2])
+      await writeFile(path.join(root, 'form-rejected'), question[2])
+      json(204)
+      await finishAnswer(pending, url.searchParams.get('message') || 'Form cancelled without guidance.')
       return
     }
 
-    const route = url.pathname.match(/^\/session\/(ses_\w+)(\/message|\/prompt_async|\/abort)?$/)
+    const route = url.pathname.match(/^\/api\/session\/(ses_\w+)(\/message|\/prompt|\/synthetic|\/interrupt|\/model|\/move|\/environment|\/inbox(?:\/msg_\w+)?)?$/)
     const session = route && sessions[route[1]]
     if (!session) {
       json(404, {})
       return
     }
 
-    if (request.method === 'GET') {
-      json(200, route[2] === '/message' ? session.messages : { id: session.id, directory: session.directory })
-      return
-    }
-
-    if (route[2] === '/message' && request.method === 'POST' && body.noReply === true) {
-      session.questionRefusal = body.parts.map(part => part.text).join('\n')
-      session.questionRefusalParent = body.messageID
-      const info = {
-        id: body.messageID,
-        sessionID: session.id,
-        role: 'user',
-        time: { created: Date.now() },
-      }
-      session.messages.push({ info, parts: body.parts })
-      await persist()
-      emit('message.updated', { info })
-      json(200, { info, parts: body.parts })
-      return
-    }
-
-    if (route[2] === '/abort' && config.fixtureAbortError) {
-      const error = { name: config.fixtureAbortError, data: { message: 'Interrupted' } }
-      const info = {
-        id: id('msg'),
-        sessionID: session.id,
-        parentID: session.messages.at(-1).info.id,
-        role: 'assistant',
-        error,
-        time: { created: Date.now(), completed: Date.now() },
-      }
-      session.messages.push({ info, parts: [] })
-      await persist()
-      if (config.fixtureAbortBeforeEvents) {
-        // Withhold the event stream until after the adapter has to decide.
-        // The committed message history is already visible over HTTP.
-        json(200, true)
+    if (request.method === 'GET' && route[2] === '/inbox') {
+      if (config.fixtureInlineBacklog && session.backlog?.length) {
+        // Old inbox entries retain inline base64 even with media references.
+        const data = 'a'.repeat(4 * 1024 * 1024)
+        const payload = { files: [{ data }, { data }, { data }] }
+        json(200, { data: session.backlog.map(id => ({ id, type: 'user', payload })) })
         return
       }
 
-      emit('session.error', { sessionID: session.id, error })
-      emit('message.updated', { info })
-      emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
-      await new Promise(resolve => setTimeout(resolve, 50))
-      json(200, true)
+      json(200, { data: session.pending ? [session.pending] : [] })
       return
     }
 
-    if (route[2] === '/prompt_async') {
+    if (route[2]?.startsWith('/inbox/')) {
+      if (request.method === 'DELETE' && session.backlog?.length) {
+        session.backlog = session.backlog.filter(id => route[2] !== `/inbox/${id}`)
+        await persist()
+        json(204)
+        return
+      }
+
+      if (request.method !== 'DELETE' || route[2] !== `/inbox/${session.pending?.id}`) {
+        json(409, {})
+        return
+      }
+
+      delete session.pending
+      await persist()
+      json(204)
+      return
+    }
+
+    if (request.method === 'GET' && route[2] === '/message') {
+      const limit = Number(url.searchParams.get('limit'))
+      const start = Number(url.searchParams.get('cursor'))
+      const messages = [...session.messages].reverse()
+      if (config.fixtureLateActivity && messages[1]?.content?.[0]?.text === 'Child finished.')
+        await writeFile(path.join(root, 'final-transcript-read'), 'yes')
+      if (config.fixtureHistoricalMedia) {
+        if (request.headers['x-opencode-capabilities'] !== 'experimental-media-uri') {
+          json(400, {})
+          return
+        }
+
+        // Two older images still inlined by a session without blob storage.
+        if (limit > messages.length)
+          messages.push(...Array.from({ length: 2 }, () => ({ type: 'user', files: [{ data: 'a'.repeat(8_000_000) }] })))
+      }
+
+      json(200, {
+        data: messages.slice(start, start + limit),
+        cursor: { next: start + limit < messages.length ? String(start + limit) : undefined },
+      })
+      return
+    }
+
+    if (request.method === 'GET') {
+      json(200, { data: { id: session.id, parentID: session.parentID, location: session.location } })
+      return
+    }
+
+    if (route[2] === '/model') {
+      session.lastModel = body.model
+      await persist()
+      json(204)
+      return
+    }
+
+    if (route[2] === '/interrupt' && config.fixtureAbortError) {
+      if (['DelayedInterruption', 'StillActive', 'NoTerminal'].includes(config.fixtureAbortError)) {
+        session.interrupting = config.fixtureAbortError !== 'NoTerminal'
+        json(200, { interrupted: true })
+        if (config.fixtureAbortError === 'DelayedInterruption') {
+          await new Promise(resolve => setTimeout(resolve, 125))
+          session.messages.push({ type: 'idle', outcome: 'interrupted' })
+          session.interrupting = false
+          await persist()
+          emit('session.execution.interrupted', { sessionID: session.id })
+        }
+
+        return
+      }
+
+      const interrupted = ['MessageAbortedError', 'StreamAborted', 'StreamFailure'].includes(config.fixtureAbortError)
+      if (config.fixtureAbortError.startsWith('Stream')) {
+        const type = config.fixtureAbortError === 'StreamAborted' ? 'aborted' : 'provider.auth'
+        session.messages.push({
+          id: id('msg'),
+          type: 'assistant',
+          finish: 'error',
+          error: { type, message: 'Interrupted' },
+          time: { completed: Date.now() },
+        })
+      }
+
+      const error = interrupted ? undefined : { type: config.fixtureAbortError, message: 'Interrupted' }
+      session.messages.push({ type: 'idle', outcome: interrupted ? 'interrupted' : 'failed', error })
+      await persist()
+      if (!config.fixtureAbortBeforeEvents) {
+        emit(interrupted ? 'session.execution.interrupted' : 'session.execution.failed', { sessionID: session.id, error })
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+
+      json(200, { interrupted: true })
+      return
+    }
+
+    if (route[2] === '/synthetic') {
+      if (session.pending && session.pending.id !== body.id) {
+        json(409, {})
+        return
+      }
+
+      const notice = session.pending || { type: 'synthetic', id: id('msg'), text: body.text }
+      delete session.pending
+      session.messages.push(notice)
+      json(200, { data: notice })
+      emit('session.execution.started', { sessionID: session.id })
+      await finishAnswer(session, 'Continued.')
+      return
+    }
+
+    if (route[2] === '/prompt') {
+      if (config.fixtureSeedBacklog) {
+        session.backlog = Array.from({ length: 7 }, () => id('msg'))
+        await persist()
+        json(503, {})
+        return
+      }
+
+      if (session.backlog?.length) {
+        json(409, {})
+        return
+      }
+
+      if (session.pending) {
+        if (body.id !== session.pending.id) {
+          json(409, { error: 'Woke a stale user prompt' })
+          return
+        }
+
+        const queued = session.pending
+        delete session.pending
+        json(200, { data: { id: queued.id, sessionID: session.id } })
+        await prompt(session, queued)
+        return
+      }
+
+      if (config.fixtureParkSteer && body.text === 'Park this') {
+        session.pending = { ...body, type: 'user' }
+        await persist()
+        json(200, { data: session.pending })
+        await writeFile(path.join(root, 'parked-steer'), body.id)
+        return
+      }
+
+      if (config.fixtureStopAfterEnqueue || (config.fixtureStopAfterSteer && ['withdraw me', 'fixture:opencode-hang Steer'].includes(body.text))) {
+        session.pending = { ...body, type: 'user' }
+        await persist()
+        json(503, {})
+        return
+      }
+
       if (config.fixtureHoldSubscription)
         await writeFile(path.join(root, 'prompt-after-stop'), 'sent')
-      response.writeHead(204)
-      response.end()
-      const fail = () => emit('session.error', { sessionID: session.id, error: { name: 'FixtureError' } })
+      json(200, { data: { id: body.id, sessionID: session.id } })
+      const fail = () => emit('session.execution.failed', { sessionID: session.id, error: { name: 'FixtureError' } })
       if (config.fixtureReversePromptCompletion) {
         if (!session.firstPrompt) {
           session.firstPrompt = body
@@ -460,7 +630,7 @@ async function main() {
           await prompt(session, body)
           await prompt(session, session.firstPrompt)
           session.deferIdle = false
-          emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
+          idle(session)
         })().catch(fail)
       }
       else {

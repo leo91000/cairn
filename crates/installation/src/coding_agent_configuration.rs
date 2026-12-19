@@ -803,6 +803,9 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
             "/provider",
             "/providers",
             "/plugins",
+            "/policies",
+            "/experimental/policies",
+            "/identities",
             "/enabled_providers",
             "/disabled_providers",
             "/mcp",
@@ -923,6 +926,9 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
             ));
         }
         for (path, expected) in [
+            ("/update", json!("disable")),
+            ("/automations", json!(false)),
+            ("/compaction/background", json!(false)),
             ("/autoupdate", json!(false)),
             ("/share", json!("disabled")),
             ("/plugin", json!([])),

@@ -414,7 +414,9 @@ fn compaction_state(
     run: Option<&Value>,
 ) -> Result<cairn_contracts::ChatCompaction> {
     let provider = run.and_then(|run| Provider::of_run(run).ok());
-    let supported = provider.is_some_and(Provider::compacts_context);
+    let supported = provider.is_some_and(Provider::compacts_context)
+        && (provider != Some(Provider::Antigravity)
+            || run.is_some_and(antigravity_offers_compaction));
     let running = run.is_some_and(|run| run_is_active(run) && is_compaction(run));
     let blocker = if running {
         Some("The conversation is already compacting its context.".to_owned())
@@ -427,6 +429,10 @@ fn compaction_state(
         available: blocker.is_none(),
         reason: blocker,
     })
+}
+
+fn antigravity_offers_compaction(run: &Value) -> bool {
+    run["sessionId"].is_string() && run["antigravityCompactSession"] == run["sessionId"]
 }
 
 /// Why the conversation cannot compact its native context now, if it cannot.
@@ -483,6 +489,32 @@ fn compaction_blocker(
         return Ok(Some(
             "Compact after the scheduled continuation resumes.".into(),
         ));
+    }
+    if provider == Provider::Antigravity {
+        if !antigravity_offers_compaction(run) {
+            return Ok(Some(
+                "Antigravity context compaction requires ACP and a saved session that advertised /compact.".into(),
+            ));
+        }
+        // Cards omit the frozen snapshot. Read just the native settings for
+        // an otherwise eligible session so admission and the UI agree.
+        let document: Option<String> =
+            db.0.prepare_cached(
+                "SELECT json_extract(snapshot, '$.nativeConfiguration.document')
+                 FROM conversation_snapshots WHERE chat_id=?",
+            )?
+            .query_row([&chat.id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        if let Some(document) = document {
+            let allows_acp = crate::coding_agent_configuration::parse(provider, &document)
+                .is_ok_and(|settings| !crate::antigravity::restricted(&settings));
+            if !allows_acp {
+                return Ok(Some(
+                    "Antigravity context compaction requires ACP, which this conversation's native settings prevent.".into(),
+                ));
+            }
+        }
     }
     let undelivered: bool = db.0.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=?

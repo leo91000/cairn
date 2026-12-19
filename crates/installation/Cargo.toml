@@ -32,7 +32,8 @@ axum = { workspace = true, features = [
 tokio = { workspace = true, features = [ "full" ] }
 tokio-util = { workspace = true, features = [
   "rt",
-  "io"
+  "io",
+  "io-util"
 ] }
 tower-http = { workspace = true, features = [
   "fs",

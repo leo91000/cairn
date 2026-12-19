@@ -9,9 +9,9 @@ before deciding whether to reuse an image. It prints JSON and, when
 
 | Tool | Official source | Channel | Native check in CI |
 | --- | --- | --- | --- |
-| Codex | npm `@openai/codex` | dist-tag `latest` | plan-turn boundary, side questions |
+| Codex | npm `@openai/codex` | dist-tag `latest` | turn, resumption, MCP, approval policy, context and compaction settings, plan-turn boundary, side questions |
 | Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
-| OpenCode | npm `opencode-ai` | dist-tag `latest` | catalog, turn, resumption |
+| OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
 
@@ -28,12 +28,12 @@ a model becomes available to Cairn when it ships in a qualified stable release.
 The adapter supports Claude Code 2.1.280 and later (its `minimum`); a channel
 release older than that fails resolution.
 
-OpenCode documents its npm package `opencode-ai` as the install path and
-publishes releases on the `latest` dist-tag. Only that dist-tag is read; the
-others carry `0.0.0-*` development snapshots or older release lines. The adapter
-speaks the HTTP session protocol of OpenCode 1.19.0 and later, and rejects older
-releases at startup (`opencode::MINIMUM`). A `latest` release older than that
-fails resolution.
+OpenCode 2 [uses `@opencode/cli`](https://opencode.ai/docs/migrate-v1).
+The previous package, `opencode-ai`, tracks only the 1.x line. The image and
+native qualification install the exact resolved release and verify
+its `opencode vMAJOR.MINOR.PATCH` output. The adapter requires 2.6.4 or later
+in the v2 line (`opencode::MINIMUM`). A release below this minimum fails resolution.
+A different major release fails native qualification pending adapter review.
 
 Antigravity (`agy`) has no npm package. Google's CLI updater publishes one
 manifest per platform,
@@ -84,8 +84,12 @@ production, the CLIs may still contact their vendors' public endpoints:
 
 - OpenCode lists its provider and model catalog. It executes a turn against a
   local model server, without loading global config, and its session resumes with
-  the history it stored. Sessions created by the oldest supported release resume
-  on the resolved one.
+  the history it stored. The local model calls the native `todowrite` tool and
+  Cairn must publish the resulting agent plan. The test also checks MCP
+  permissions and shell environments for the main agent and a subagent. Sessions created by the oldest supported release resume
+  on the resolved one. A separate [migration test](AGENT-ACCOUNTS.md#session-upgrades-and-rollback)
+  runs the legacy HTTP protocol with the served v1 binary (or 1.19.6 after
+  cutover). It exercises import, rollback of conversational text and re-upgrade.
 - Claude Code ships the OAuth client and token endpoint that account token
   rotation uses (`accounts/claude.rs`). It answers the `initialize` and
   `get_usage` control requests that model
@@ -95,8 +99,18 @@ production, the CLIs may still contact their vendors' public endpoints:
   executes a turn through the adapter against a local Messages API with a
   synthetic API key, and its session resumes with its history. Sessions created by
   the oldest supported release resume on the resolved one.
-- For both engines, sessions move both ways between the resolved release and the
-  release production serves, as after an update or a rollback.
+- Codex runs two workspace-write turns through separate app-server processes
+  against a scripted local Responses API (`tests/native_codex.rs`). The second
+  process must resume the same thread with the first request, tool result and
+  answer in its model input. Each turn gets a fresh loopback MCP endpoint.
+  A read-only lookup must reach it and return to the adapter and model.
+  With Cairn's `never` approval policy, Codex must deny a change requiring
+  approval and a shell escalation without executing either. The resolved
+  app-server also reports the requested context window and automatic compaction
+  threshold through `config/read`. This checks configuration only.
+- For Codex, Claude Code and OpenCode, sessions move both ways between the
+  resolved release and the release production serves, as after an update or a
+  rollback. When the versions match, the resolved self-resume covers both.
 - Antigravity: the job downloads the resolved archive, checks its SHA-512 and
   version, and runs the ignored tests in `tests/antigravity.rs` with
   `ANTIGRAVITY_NATIVE_BIN`. Only the current release can be downloaded, so no
@@ -121,7 +135,7 @@ The `resolve` job reads the served versions from the configuration of the
 installation image production reports at `CAIRN_BEACON_ORIGIN/install/release`
 (`scripts/release/served-tools.mjs`), and checks registry content against its digest.
 When production or the registry cannot be read, or the served image does not record
-its Claude Code or OpenCode version, no version is guessed: the rollback checks are
+a Codex, Claude Code or OpenCode version, the rollback checks are
 skipped with a warning, and the evidence records `served: null`. Such evidence is
 never reused, and a tag fails at once, before building. Before deploying, the
 release job reads the served release again and stops unless it still matches the
@@ -139,6 +153,9 @@ can be reused for the same source tree only when every resolved version matches
 its evidence. Evidence recorded before Claude Code and OpenCode were resolved
 names only Codex and GitHub CLI. It is never reused: such a tree validates a new
 image. The same applies to evidence recorded before Antigravity was resolved.
+A schema 3 record missing `served.codex` also triggers fresh qualification.
+Existing served images already store `APP_CODEX_VERSION`, so they can be used
+as rollback targets without rebuilding them.
 Tools never change after image validation:
 Claude Code runs with `DISABLE_AUTOUPDATER=1`, OpenCode with automatic updates
 disabled, and Antigravity with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, set in the image, exported by the microVM init and passed by Cairn's adapter to every `agy` it starts.
@@ -175,9 +192,9 @@ that depends on engine behavior, or a reported engine regression, needs the
 following checks before merge:
 
 - OpenCode: run the native adapter tests with the candidate binary:
-  `OPENCODE_NATIVE_BIN=/path/to/opencode pnpm test:backend -p cairn-installation --test opencode -- --include-ignored`,
-  and with `OPENCODE_NATIVE_RESUME_BIN` set to the previous release. Check the
-  `/global/health` version, the session and event protocol, and the catalog.
+  `OPENCODE_NATIVE_BIN=/path/to/opencode OPENCODE_V1_BIN=/path/to/v1 pnpm test:backend -p cairn-installation --test opencode -- --include-ignored`,
+  and with `OPENCODE_NATIVE_RESUME_BIN` set to the previous v2 release. Check the
+  `/api/info` version, the session and event protocol, and the catalog.
 - Claude Code: run the ignored native tests in `tests/claude.rs` the same way,
   with `CLAUDE_NATIVE_BIN` and `CLAUDE_NATIVE_RESUME_BIN`. Compare the credential-free
   `initialize` response with the current release's: the model catalog fields and
@@ -188,6 +205,11 @@ following checks before merge:
   resuming a subscription session.
 - Antigravity: run the native adapter tests with the candidate binary:
   `ANTIGRAVITY_NATIVE_BIN=/path/to/agy pnpm test:backend -p cairn-installation --test antigravity -- --include-ignored`.
+- Run the Codex checks with
+  `CODEX_NATIVE_BIN=/path/to/codex pnpm test:backend -p cairn-installation --test codex --test native_codex -- --ignored`.
+  Repeat the `native_codex` test with `CODEX_NATIVE_RESUME_BIN` set to the served
+  release, then exchange the two paths to check the opposite direction. The
+  first binary creates the thread and the second opens it from disk.
 - Plan turns (Claude Code and Codex): CI runs `native_plan_turns` for the resolved
   releases. To run it elsewhere:
   `CLAUDE_NATIVE_BIN=… CODEX_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test native_plan_turns -- --ignored`.

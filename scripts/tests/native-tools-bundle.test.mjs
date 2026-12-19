@@ -74,6 +74,7 @@ it('bundles only the engine versions resolved for this image', () => {
   expect(pinnedVersion('claude', '2.1.308 (Claude Code)\n', '2.1.308')).toBe('2.1.308')
   expect(pinnedVersion('codex', 'codex-cli 0.164.0\n', undefined)).toBe('0.164.0')
   expect(pinnedVersion('agy', '1.5.14\n', '1.5.14')).toBe('1.5.14')
+  expect(pinnedVersion('opencode', 'opencode v2.6.4\n', '2.6.4')).toBe('2.6.4')
   expect(() => pinnedVersion('opencode', '1.19.0\n', '1.19.4')).toThrow('Installed opencode 1.19.0 is not the resolved 1.19.4')
   expect(() => pinnedVersion('claude', 'unknown\n', '2.1.308')).toThrow('Cannot identify pinned CLI version: claude')
 })

@@ -239,8 +239,34 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         Ok(result)
     }
 
-    pub fn accepts_images(&self) -> bool {
-        self.capabilities["promptCapabilities"]["image"] == true
+    pub fn prompt_capabilities(&self) -> &Value {
+        &self.capabilities["promptCapabilities"]
+    }
+
+    /// Fork only in a disposable agent store. The new session can persist
+    /// even after the connection closes. Older agents reopen the private copy.
+    pub async fn fork_or_resume_copy(&mut self, cwd: &Path, id: &str) -> Result<Value> {
+        if self.capabilities["sessionCapabilities"]["fork"].is_object() {
+            let params = json!({
+                "cwd": cwd,
+                "sessionId": id,
+                "mcpServers": [],
+            });
+            match self.call("session/fork", params).await {
+                Err(error) if error.code.as_deref() == Some("acp_-32601") => {}
+                Err(error) => return Err(error),
+                Ok(session) => {
+                    if session["sessionId"]
+                        .as_str()
+                        .is_none_or(|fork| fork.is_empty() || fork == id)
+                    {
+                        return Err(invalid_message());
+                    }
+                    return Ok(session);
+                }
+            }
+        }
+        self.open(cwd, Some(id), json!([]), |_| {}).await
     }
 
     pub fn prepare_prompt(
@@ -259,7 +285,16 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.call_with_events(method, params, SETUP_TIMEOUT, |_| {})
+        self.call_observing(method, params, |_| {}).await
+    }
+
+    pub async fn call_observing(
+        &mut self,
+        method: &str,
+        params: Value,
+        on_event: impl FnMut(Message) + Send,
+    ) -> Result<Value> {
+        self.call_with_events(method, params, SETUP_TIMEOUT, on_event)
             .await?
             .map_err(|error| method_failure(method, &error))
     }
@@ -498,6 +533,59 @@ fn decode(mut value: Value) -> Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn forks_only_accept_distinct_ids_and_fall_back_only_for_missing_methods() {
+        for (reply, fallback, success) in [
+            (json!({ "result": { "sessionId": "branch" } }), false, true),
+            (json!({ "result": { "sessionId": "source" } }), false, false),
+            (json!({ "result": {} }), false, false),
+            (
+                json!({ "error": { "code": -32601, "message": "missing" } }),
+                true,
+                true,
+            ),
+            (
+                json!({ "error": { "code": -32603, "message": "failed" } }),
+                false,
+                false,
+            ),
+        ] {
+            let (io, agent) = tokio::io::duplex(4096);
+            let (input, output) = tokio::io::split(io);
+            let mut client = Client::new(output, input, |_, _| async { unreachable!() });
+            client.capabilities = json!({ "sessionCapabilities": { "fork": {}, "resume": {} } });
+            let agent = async {
+                let (input, mut output) = tokio::io::split(agent);
+                let mut lines = BufReader::new(input).lines();
+                for method in ["session/fork", "session/resume"] {
+                    let request: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(request["method"], method);
+                    assert_eq!(request["params"]["sessionId"], "source");
+                    assert_eq!(request["params"]["mcpServers"], json!([]));
+                    let mut frame = json!({ "jsonrpc": "2.0", "id": request["id"] });
+                    if method == "session/fork" {
+                        crate::store::merge(&mut frame, &reply);
+                    } else {
+                        frame["result"] = json!({ "sessionId": "source" });
+                    }
+                    output
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    if !fallback {
+                        break;
+                    }
+                }
+            };
+            let ((), result) = tokio::join!(
+                agent,
+                client.fork_or_resume_copy(Path::new("/private"), "source")
+            );
+            assert_eq!(result.is_ok(), success);
+        }
+    }
 
     async fn reopen(result: Value) -> Result<Value> {
         let (client, agent) = tokio::io::duplex(16 * 1024);
