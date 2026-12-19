@@ -13,7 +13,7 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
-import { feedDeliverableFrame, usercontentOrigin, usercontentUnavailable } from '../deliverable-frame'
+import { feedDeliverableFrame, usercontentOrigin } from '../deliverable-frame'
 import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { highlight } from '../highlight'
 import {
@@ -159,9 +159,12 @@ const pageDocument = computed(() => {
   return inertDocument(`<!doctype html>${sanitized}`)
 })
 const pageFrame = ref<HTMLIFrameElement>()
+// Deliverable whose user content frame did not load; it uses the inert preview.
+const unavailableFrame = ref('')
 watch([pageFrame, content], ([frame, page], _, cleanup) => {
-  if (frame && usercontentOrigin)
-    cleanup(feedDeliverableFrame(frame, page, { onUnavailable: () => usercontentUnavailable.value = true }))
+  const id = current.value?.id
+  if (frame && usercontentOrigin && id)
+    cleanup(feedDeliverableFrame(frame, page, { onUnavailable: () => unavailableFrame.value = id }))
 })
 const formatted = computed(() => extension.value === 'json' ? formatJson(content.value) : content.value)
 const html = computed(() => highlight(formatted.value, language.value))
@@ -557,7 +560,7 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <iframe
-              v-else-if="rendering === 'page' && !source && usercontentOrigin && !usercontentUnavailable"
+              v-else-if="rendering === 'page' && !source && usercontentOrigin && unavailableFrame !== current.id"
               :key="`usercontent:${current.id}`"
               ref="pageFrame"
               :src="`${usercontentOrigin}/`"

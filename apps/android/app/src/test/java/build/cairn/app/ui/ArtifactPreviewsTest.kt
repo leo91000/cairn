@@ -215,6 +215,12 @@ class ArtifactPreviewsTest {
             document.startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\"")
         )
         assertTrue(document.endsWith("<html><body>Page</body></html>"))
+        val commented = interactiveDocument("<!-- generated -->\n<!DOCTYPE html><p>Page</p>")
+        assertTrue(
+            commented.startsWith(
+                "<!-- generated -->\n<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\""
+            )
+        )
     }
 
     @Test

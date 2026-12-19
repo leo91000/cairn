@@ -84,7 +84,8 @@ Beacon always name the same host. Create the DNS record before deploying.
 Releases only update the image values of the Coolify service, so apply this
 Compose change to the stored Beacon service once, by hand (Coolify keeps container
 label escaping off), then restart it. Verify that `https://cairnusercontent.com/`
-returns the loader with `frame-ancestors https://cairn.build https://*.cairn.build`
+returns the loader with `frame-ancestors https://cairn.build` (followed by
+`https://*.cairn.build` when installation subdomains are on)
 once a release containing it is deployed, and that the shell carries
 `data-usercontent-origin`.
 Beacon rejects only its own host and parent or child hosts: never pick a sibling

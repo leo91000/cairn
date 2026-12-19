@@ -92,6 +92,7 @@ test('the loader serves installation subdomains and refuses other parents', asyn
     const parent = '<!doctype html><title>Parent</title>'
     await page.route(`http://leo.cairn.localhost:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
     await page.route(`http://evil.test:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
+    await page.route(`http://a.b.cairn.localhost:${port}/parent`, route => route.fulfill({ contentType: 'text/html', body: parent }))
 
     const render = (origin: string) => page.evaluate(async (origin) => {
       const frame = document.createElement('iframe')
@@ -114,6 +115,13 @@ test('the loader serves installation subdomains and refuses other parents', asyn
     await page.goto(`http://leo.cairn.localhost:${port}/parent`)
     expect(await render(usercontent)).toBe(true)
     await expect(page.frameLocator('iframe[title="Deliverable"]').getByRole('heading', { name: 'Subdomain page' })).toBeVisible()
+
+    // frame-ancestors admits any depth of subdomain, but the loader only accepts
+    // a single installation label: it announces itself and ignores the page.
+    await page.goto(`http://a.b.cairn.localhost:${port}/parent`)
+    expect(await render(usercontent)).toBe(true)
+    await page.waitForTimeout(1000)
+    await expect(page.frameLocator('iframe[title="Deliverable"]').getByRole('heading', { name: 'Subdomain page' })).toHaveCount(0)
 
     await page.goto(`http://evil.test:${port}/parent`)
     expect(await render(usercontent)).toBe(false)

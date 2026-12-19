@@ -232,12 +232,20 @@ private const val INTERACTIVE_PAGE_POLICY =
         "connect-src https: data: blob:; worker-src blob:; frame-src 'none'; " +
         "object-src 'none'; form-action 'none'; base-uri 'none'"
 
+// Leading whitespace, comments and doctype: the policy goes after them so the page
+// keeps its standards mode.
+private val documentPrologue =
+    Regex(
+        "^(?:\\s|<!--.*?-->)*(?:<!doctype[^>]*>)?",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+
 /** Places the interactive page policy before the document's own content. */
 internal fun interactiveDocument(html: String): String {
-    val doctype = Regex("^\\s*<!doctype[^>]*>", RegexOption.IGNORE_CASE).find(html)?.value ?: ""
+    val prologue = documentPrologue.find(html)?.value ?: ""
     val policy =
         "<meta http-equiv=\"Content-Security-Policy\" content=\"$INTERACTIVE_PAGE_POLICY\">"
-    return doctype + policy + html.substring(doctype.length)
+    return prologue + policy + html.substring(prologue.length)
 }
 
 /**

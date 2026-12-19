@@ -10,7 +10,7 @@ function fixture() {
   const host = new EventTarget() as unknown as Window
   const sent: Array<{ message: unknown, origin: string }> = []
   const target = { postMessage: (message: unknown, origin: string) => sent.push({ message, origin }) }
-  const frame = { contentWindow: target } as unknown as HTMLIFrameElement
+  const frame = Object.assign(new EventTarget(), { contentWindow: target }) as unknown as HTMLIFrameElement
   const announce = (source: unknown, origin = 'null', type = 'cairn:deliverable-ready') => {
     const event = new Event('message')
     Object.assign(event, { data: { type }, origin, source })
@@ -93,6 +93,28 @@ describe('deliverable frame', () => {
       const stop = feedDeliverableFrame(closed.frame, '<p>Page</p>', { host: closed.host, onUnavailable: () => unavailable++, timeoutMs: 1000 })
       stop()
       vi.advanceTimersByTime(1000)
+      expect(unavailable).toBe(1)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a frame that loaded without a loader soon after it loads, not after it announced', () => {
+    vi.useFakeTimers()
+    try {
+      let unavailable = 0
+      const broken = fixture()
+      feedDeliverableFrame(broken.frame, '<p>Page</p>', { host: broken.host, onUnavailable: () => unavailable++, loadGraceMs: 100 })
+      broken.frame.dispatchEvent(new Event('load'))
+      vi.advanceTimersByTime(100)
+      expect(unavailable).toBe(1)
+
+      const working = fixture()
+      feedDeliverableFrame(working.frame, '<p>Page</p>', { host: working.host, onUnavailable: () => unavailable++, loadGraceMs: 100 })
+      working.announce(working.target)
+      working.frame.dispatchEvent(new Event('load'))
+      vi.advanceTimersByTime(20000)
       expect(unavailable).toBe(1)
     }
     finally {
