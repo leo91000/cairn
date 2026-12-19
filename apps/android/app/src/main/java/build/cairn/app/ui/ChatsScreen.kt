@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1707,14 +1706,20 @@ internal fun ChatPage(
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
-                                // Rows shown when the list appears stay still; later ones arrive.
+                                // Rows shown as the list appears stay still; a row joining its
+                                // end afterwards arrives. A first message rises instead.
                                 val arrivals =
-                                    remember(id) {
-                                        RowArrivals(
-                                            timeline.map(::messageKey) +
-                                                delivery.sending.map { "message:${it.message.id}" }
-                                        )
+                                    remember(id) { RowArrivals(System.currentTimeMillis()) }
+                                val rowKeys =
+                                    remember(timeline, delivery.sending) {
+                                        timeline.map(::messageKey) +
+                                            delivery.sending.map { "message:${it.message.id}" }
                                     }
+                                arrivals.update(
+                                    rowKeys,
+                                    System.currentTimeMillis(),
+                                    still = id == null || launching,
+                                )
                                 LazyColumn(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to
@@ -1760,18 +1765,8 @@ internal fun ChatPage(
                                                 chooseProject = { project = it },
                                             )
                                         }
-                                    itemsIndexed(
-                                        timeline,
-                                        key = { _, entry -> messageKey(entry) },
-                                    ) { index, it ->
-                                        Column(
-                                            Modifier.animateItem(arrivalSpec(), null, null)
-                                                .arrivalRise(
-                                                    messageKey(it),
-                                                    arrivals,
-                                                    atEnd = index == timeline.lastIndex,
-                                                )
-                                        ) {
+                                    items(timeline, key = { messageKey(it) }) {
+                                        Column(Modifier.arrival(messageKey(it), arrivals)) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
@@ -2071,12 +2066,10 @@ internal fun ChatPage(
                                         key = { "message:${it.message.id}" },
                                     ) { sending ->
                                         Column(
-                                            Modifier.animateItem(arrivalSpec(), null, null)
-                                                .arrivalRise(
-                                                    "message:${sending.message.id}",
-                                                    arrivals,
-                                                    atEnd = true,
-                                                )
+                                            Modifier.arrival(
+                                                "message:${sending.message.id}",
+                                                arrivals,
+                                            )
                                         ) {
                                             MessageRow(
                                                 vm,

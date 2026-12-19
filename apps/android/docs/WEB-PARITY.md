@@ -641,12 +641,13 @@ Between steps the indicator says the agent is working, without repeating the las
 Its title sits centred on the halo; a detail line (the running command, or the lasting wait)
 opens under it without changing the row's height. While a reply streams the indicator
 steps aside (its row stays, invisible, when it carries the side-question action) and returns
-only after one quiet second. The indicator's row opens and closes its height (260 ms), a new
-row at the end rises 10 px from 98.5 % of its size as it fades in (420 ms, ease-out
-`cubic-bezier(0.16, 1, 0.3, 1)`; the web also brings it into focus from a 3 px blur), while
-rows already shown, older pages and rows scrolled back into view never move, and a sent message keeps its row
-from send to delivery. A short conversation now starts at the top on both clients (a run's activity
-still sits at the bottom): a new conversation's first message rises from the composer to the
+only after one quiet second. The indicator's row opens and closes its height (260 ms). A row
+joining the end of an open conversation rises 10 px from 98.5 % of its size as it fades in
+(420 ms, ease-out `cubic-bezier(0.16, 1, 0.3, 1)`; the web also brings it into focus from a
+3 px blur). Rows shown as the conversation opens (its first 700 ms), older pages, rows ahead of
+a pending message, rows reached later by scrolling and replaced rows neither move nor fade. A
+sent message keeps its row from send to delivery, its arrival continuing as it is delivered.
+A short conversation now starts at the top on both clients (a run's activity still sits at the bottom): a new conversation's first message rises from the composer to the
 top (520 ms) and the reply is written under it. Android opens a conversation it just created on
 the sent message instead of the loading outline and its "Connexion…" status. Step summaries say "Browsed files" / "A parcouru les
 fichiers" for file listings and drop the "1 step" / "1 étape" count. Reduced motion (web)

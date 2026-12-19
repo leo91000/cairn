@@ -221,6 +221,50 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
   })
 }
 
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`a reply joining an open conversation rises into place with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply } = window.chatRendering
+      const arrivals = () => document.getAnimations()
+        .map(animation => animation.effect)
+        .filter((effect): effect is KeyframeEffect => effect instanceof KeyframeEffect && effect.getTiming().duration === 420)
+      startConversation('Compare les trajets.')
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const opening = arrivals().length
+      // Rows that join while the conversation opens stay still.
+      await new Promise(resolve => setTimeout(resolve, 800))
+      await streamReply('Le train reste le plus rapide.')
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const arrived = arrivals()
+      const target = arrived[0]?.target
+      return {
+        opening,
+        arrived: arrived.length,
+        easing: arrived[0]?.getTiming().easing ?? null,
+        settled: arrived[0]?.getKeyframes().at(-1)?.transform ?? null,
+        reply: target instanceof HTMLElement && !!target.textContent?.includes('Le train reste') && !target.textContent.includes('Compare'),
+      }
+    })
+    expect(result).toEqual(reducedMotion === 'reduce'
+      ? {
+          opening: 0,
+          arrived: 0,
+          easing: null,
+          settled: null,
+          reply: false,
+        }
+      : {
+          opening: 0,
+          arrived: 1,
+          easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+          settled: 'none',
+          reply: true,
+        })
+  })
+}
+
 test('streaming keeps selection within a growing paragraph and the scroll offset within a growing table', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 })
   const result = await page.evaluate(async () => {
