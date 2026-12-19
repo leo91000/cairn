@@ -888,6 +888,9 @@ pub(crate) fn requeue(
         retry: Some(None),
         boundary: Some(json!({
             "outcome": null,
+            // The resumed turn keeps the earlier questions its blocked report protected.
+            "earlierQuestionsKept": run["outcome"]["status"] == "blocked"
+                || run["earlierQuestionsKept"] == true,
             (crate::nodes::disk_capacity::MEASUREMENT_ADMISSION): {
                 "generation": crate::config::id(),
             },
@@ -1270,6 +1273,39 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resuming_a_blocked_turn_keeps_the_earlier_questions_it_protected() {
+        for (outcome, kept) in [("blocked", true), ("completed", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(root.path()).unwrap();
+            store
+                .transaction(move |db| {
+                    db.add_run_fixture(&json!({
+                        "id": "run", "taskId": "chat", "status": "failed",
+                        "sessionId": "saved-session", "resumeAvailable": true,
+                        "turnStartedAt": 10,
+                        "outcome": { "status": outcome, "reason": "CI failed", "evidence": [], "messageId": "turn" },
+                        "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
+                        "snapshot": { "agent": { "provider": "codex" } },
+                    }))?;
+                    db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                    db.save_checkpoint_boundary(
+                        "run",
+                        &json!({ "launched": true, "prepared": { "cwd": "/workspace" } }),
+                    )?;
+
+                    let resumed = requeue(db, "run", Some("turn"), None, None, None)?;
+
+                    assert!(resumed["outcome"].is_null());
+                    assert_eq!(resumed["turnStartedAt"], 10);
+                    assert_eq!(resumed["earlierQuestionsKept"], kept);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

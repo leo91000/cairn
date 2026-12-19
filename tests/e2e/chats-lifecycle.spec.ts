@@ -549,7 +549,7 @@ test('a rejected ordinary send preserves its draft and removes the optimistic me
   await workspace.restart()
 })
 
-test('task outcomes stay with the reply and expose evidence without crowding the composer', async ({ page, workspace }) => {
+test('blocked outcomes stay with the reply and expose evidence without crowding the composer', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   const messageId = randomUUID()
@@ -557,8 +557,8 @@ test('task outcomes stay with the reply and expose evidence without crowding the
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   const artifactPath = `/api/chats/${chat.id}/artifacts/${randomUUID()}`
   const outcome = {
-    status: 'completed' as const,
-    reason: 'Android fix pushed to main. Signed APK published and checks passed.',
+    status: 'blocked' as const,
+    reason: 'Android fix pushed to main, but the release needs your approval.',
     evidence: [
       'Changes pushed to **main** · https://github.com/leo91000/cairn/commit/2b62b45',
       '**Local validation passed**\n\n73 tests · lint · debug & release builds',
@@ -573,14 +573,14 @@ test('task outcomes stay with the reply and expose evidence without crowding the
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const panel = page.getByRole('region', { name: 'Task outcome', exact: true })
-  await expect(panel.getByText('Task completed', { exact: true })).toBeVisible()
+  await expect(panel.getByText('Blocked', { exact: true })).toBeVisible()
   expect(await panel.evaluate(element => !!element.closest('.activity-scroll'))).toBe(true)
   expect(await panel.evaluate(element => element.previousElementSibling?.classList.contains('activity-message'))).toBe(true)
   await expect(page.getByTestId('agent-actions').filter({ hasText: 'Followed the run' })).toHaveCount(0)
   expect(await panel.evaluate(element => element.parentElement?.lastElementChild === element)).toBe(true)
   const toggle = panel.getByRole('button', { name: 'View evidence', exact: true })
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(panel.getByText(outcome.reason, { exact: true })).toHaveCount(0)
+  await expect(panel.getByText(outcome.reason, { exact: true })).toBeVisible()
   await toggle.focus()
   await page.keyboard.press('Enter')
   await expect(panel.getByRole('button', { name: 'Hide evidence' })).toHaveAttribute('aria-expanded', 'true')
@@ -608,12 +608,12 @@ test('task outcomes stay with the reply and expose evidence without crowding the
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: test.info().outputPath('outcome-collapsed-desktop-dark.png'), animations: 'disabled' })
-  // The next turn must never inherit the previous reply's completion report.
+  // The next turn must never inherit the previous reply's outcome report.
   // The run is reused and already succeeded, so wait for this turn to be delivered and finish;
   // otherwise its completion can overwrite the outcomes written below.
   const previousFinish = workspace.service.chats.detail(chat.id).execution?.finishedAt ?? 0
   const nextId = randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: nextId, text: 'Another reply without a completion report' })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: nextId, text: 'Another reply without an outcome report' })
   await expect.poll(() => {
     const detail = workspace.service.chats.detail(chat.id)
     return !detail.messages.some(message => message.id === nextId && message.status !== 'delivered')
@@ -622,6 +622,7 @@ test('task outcomes stay with the reply and expose evidence without crowding the
   }).toBe(true)
   await page.reload()
   await expect(panel).toHaveCount(0)
+  // Completion is implicit, so a completed report adds nothing beneath the reply.
   // Outcomes without evidence still expose their reason; attention stays visible.
   for (const status of ['completed', 'blocked', 'needs_input'] as const) {
     workspace.service.store.updateRun(chat.id, {
@@ -634,12 +635,13 @@ test('task outcomes stay with the reply and expose evidence without crowding the
       },
     })
     await page.reload()
-    await expect(panel.getByRole('button', { name: 'View details' })).toBeVisible()
     if (status === 'completed') {
-      await expect(panel.getByText('A concrete explanation of this result.')).toHaveCount(0)
-      await panel.getByRole('button', { name: 'View details' }).click()
+      await expect(page.locator('.activity-message').last()).toBeVisible()
+      await expect(panel).toHaveCount(0)
+      continue
     }
 
+    await expect(panel.getByRole('button', { name: 'View details' })).toBeVisible()
     await expect(panel.getByText('A concrete explanation of this result.')).toBeVisible()
   }
 

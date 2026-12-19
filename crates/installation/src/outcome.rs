@@ -10,17 +10,16 @@ use serde_json::{Value, json};
 pub fn tool() -> Value {
     json!({
         "name": "report_outcome",
-        "description": "Before your final response, report whether the user's current request was completed \
-            or blocked. When clarification from the user is needed, call cairn_workspace.ask_questions \
-            instead; a blocked outcome preserves pending questions while completed retires them. \
-            Include concrete validation/delivery evidence and a precise reason. Process exit success \
-            alone is not task completion. Replace your report if circumstances change. When the work \
-            is blocked, waitingOn says who must act next: user (the person using Cairn, the default), \
-            requester (the agent conversation that delegated this task, when it kept the remaining \
-            steps for itself), or external (a CI run, a reviewer or another system that finishes on \
-            its own). Use external only for work already underway that can finish without \
-            intervention. Missing credentials, permissions or broken run access require repair by \
-            the user or requester; they are not outside checks.",
+        "description": "Report blocked work: a turn without a blocked report counts as completed. \
+            Work is blocked when the request cannot be delivered, including an authorized push, \
+            CI check or release that did not succeed. Give a precise reason and concrete evidence. \
+            Ask the user with cairn_workspace.ask_questions; when the turn ends still waiting for \
+            an answer, also report blocked. \
+            waitingOn names who acts next: user (default), requester (the delegating conversation \
+            kept the remaining steps) or external (a check or reviewer already underway that \
+            finishes on its own). Missing credentials, permissions or run access need the user or \
+            requester. Report completed only to clear a blocked report made earlier in this turn; \
+            it also retires pending questions.",
         "inputSchema": {
             "type": "object",
             "properties": {
