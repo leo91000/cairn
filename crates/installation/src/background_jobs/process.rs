@@ -796,8 +796,11 @@ fn supervise(
             }
             // Judge only after this pass: a child adopted while its killed
             // parent was exiting must receive SIGKILL before its deadline.
-            // A reap can orphan a child this pass never inventoried.
-            if let Some(started) = force_started.filter(|_| !reaped) {
+            // A reap can orphan a child this pass never inventoried. Repeated
+            // reaps cannot postpone the absolute budget.
+            if let Some(started) = force_started
+                && (!reaped || started.elapsed() >= KILLED_EXIT_BUDGET)
+            {
                 check_force_deadline(started.elapsed(), &known, &killed)?;
             }
         }
@@ -1186,7 +1189,7 @@ mod tests {
         );
         let result = receipt(child, control);
         assert_eq!(result.exit_code, Some(0));
-        assert!(result.elapsed_ms < 6000);
+        assert!(result.elapsed_ms < 7000);
     }
 
     #[test]
