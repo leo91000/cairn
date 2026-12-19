@@ -154,6 +154,42 @@ fn claim_paid_retry(
     Ok(!expired)
 }
 
+#[derive(Default)]
+struct SnapshotBatch {
+    snapshots: Vec<super::super::checkpoint::TextSnapshot>,
+    #[cfg(test)]
+    frames: Vec<output::Output>,
+}
+
+impl SnapshotBatch {
+    fn push(&mut self, execution: &Execution<'_>, event: &Value, _frame: output::Output) {
+        self.snapshots.push(output::redact_snapshot(
+            &execution.id,
+            event,
+            &execution.sensitive.snapshot(),
+        ));
+        #[cfg(test)]
+        self.frames.push(_frame);
+    }
+
+    async fn publish(&mut self, execution: &Execution<'_>) -> Result<()> {
+        let snapshots = std::mem::take(&mut self.snapshots);
+        crate::performance::wait(
+            "persist_output",
+            execution.checkpoint.record_text_snapshots(snapshots),
+        )
+        .await?;
+
+        #[cfg(test)]
+        if let Some(probe) = &execution.output_probe {
+            for frame in self.frames.drain(..) {
+                probe.recorded(&frame);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -1957,14 +1993,9 @@ impl Execution<'_> {
 
         self.begin_output(&output, activity).await?;
         activity.observe(&first);
-        let mut snapshots = vec![output::redact_snapshot(
-            &self.id,
-            &first,
-            &self.sensitive.snapshot(),
-        )];
-        #[cfg(test)]
-        let mut frames = vec![output];
-        let mut failure = None;
+        let mut batch = SnapshotBatch::default();
+        batch.push(self, &first, output);
+
         let deadline = tokio::time::Instant::now() + Duration::from_millis(4);
         for _ in 0..available {
             if self.cancel.is_cancelled()
@@ -1979,51 +2010,34 @@ impl Execution<'_> {
                 events.pending = Some(next);
                 break;
             };
-            match tokio::time::timeout_at(deadline, self.begin_output(&next, activity)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    failure = Some(error);
-                    break;
-                }
-                Err(_) => {
-                    // A slow redaction read must not hold back the prefix. Retry
-                    // this frame from scratch, including its credential refresh.
-                    events.pending = Some(next);
-                    break;
+            {
+                // A credential read can already hold an open file from a
+                // generation about to rotate. Publish the prefix on timeout,
+                // but always finish that same read before redacting this frame.
+                let refresh = self.begin_output(&next, activity);
+                tokio::pin!(refresh);
+                match tokio::time::timeout_at(deadline, &mut refresh).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        batch.publish(self).await?;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        batch.publish(self).await?;
+                        refresh.await?;
+                    }
                 }
             }
+
             activity.observe(&event);
-            snapshots.push(output::redact_snapshot(
-                &self.id,
-                &event,
-                &self.sensitive.snapshot(),
-            ));
-            #[cfg(test)]
-            frames.push(next);
+            batch.push(self, &event, next);
         }
 
-        crate::performance::wait(
-            "persist_output",
-            self.checkpoint.record_text_snapshots(snapshots),
-        )
-        .await?;
-        #[cfg(test)]
-        if let Some(probe) = &self.output_probe {
-            for frame in &frames {
-                probe.recorded(frame);
-            }
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
+        batch.publish(self).await?;
         Ok(false)
     }
 
-    async fn begin_output(
-        &mut self,
-        output: &output::Output,
-        activity: &mut Activity,
-    ) -> Result<()> {
+    async fn begin_output(&self, output: &output::Output, activity: &mut Activity) -> Result<()> {
         use output::OutputKind;
 
         let queue_ms = output.received.elapsed().as_millis() as u64;
@@ -2076,7 +2090,7 @@ impl Execution<'_> {
     }
 
     /// Account credentials may rotate while the process runs.
-    pub(super) async fn refresh_redactions(&mut self) -> Result<()> {
+    pub(super) async fn refresh_redactions(&self) -> Result<()> {
         #[cfg(test)]
         if let Some(probe) = &self.output_probe {
             probe.refresh(self.sensitive).await;

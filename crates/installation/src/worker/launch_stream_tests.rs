@@ -15,6 +15,11 @@ impl OutputProbe {
     pub(super) async fn refresh(&self, sensitive: &History) {
         let n = self.refreshes.fetch_add(1, Ordering::Relaxed) + 1;
         if self.rotate {
+            // The sixth refresh models an already-open credential file
+            // replaced before its read completes.
+            if n == 6 {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
             sensitive.extend([format!("secret-{n}")]);
             return;
         }
@@ -339,7 +344,7 @@ async fn canonical_refresh_preserves_account_rotations_on_retained_output_path()
     );
     let cancel = CancellationToken::new();
     let mut run = json!({ "id": id });
-    let mut execution = Execution {
+    let execution = Execution {
         s: &service,
         id: id.clone(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
@@ -1255,6 +1260,7 @@ async fn text_snapshots_refresh_secrets_and_stop_at_control_and_terminal_frames(
         "{\"type\":\"runner.output_interrupted\"}\n".into(),
         snapshot_frame("second secret-2"),
         snapshot_frame("second secret-2 secret-5"),
+        snapshot_frame("delayed secret-6"),
         "{\"type\":\"turn.failed\",\"error\":{\"message\":\"failure\"}}\n".into(),
     ]
     .concat();
@@ -1266,10 +1272,10 @@ async fn text_snapshots_refresh_secrets_and_stop_at_control_and_terminal_frames(
         .unwrap();
     tokio::time::resume();
 
-    assert_eq!(service.store.revision() - before, 4);
-    assert_eq!(probe.refreshes.load(Ordering::Relaxed), 6);
+    assert_eq!(service.store.revision() - before, 5);
+    assert_eq!(probe.refreshes.load(Ordering::Relaxed), 7);
     let saved = checkpoint.snapshot().await;
-    assert_eq!(saved.last_message(), "second [redacted] [redacted]");
+    assert_eq!(saved.last_message(), "delayed [redacted]");
     assert!(!saved.progress.as_ref().unwrap().complete);
     assert!(saved.provider_failed());
     assert_eq!(saved.output_interrupted, Some(true));
@@ -1280,12 +1286,13 @@ async fn text_snapshots_refresh_secrets_and_stop_at_control_and_terminal_frames(
         .read(move |db| db.events_fixture(&id, 0, 100))
         .await
         .unwrap();
-    assert_eq!(stored.len(), 6);
+    assert_eq!(stored.len(), 7);
     assert!(!serde_json::to_string(&stored).unwrap().contains("secret-"));
     assert_eq!(stored[1]["text"], "first [redacted]");
     assert_eq!(stored[2]["type"], "status");
-    assert_eq!(stored[4]["text"], saved.last_message());
-    assert_eq!(stored[5]["type"], "turn.failed");
+    assert_eq!(stored[4]["text"], "second [redacted] [redacted]");
+    assert_eq!(stored[5]["text"], saved.last_message());
+    assert_eq!(stored[6]["type"], "turn.failed");
 }
 
 #[tokio::test]
