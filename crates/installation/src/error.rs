@@ -13,8 +13,6 @@ pub struct Error {
     pub code: Option<String>,
     /// Internal evidence from a revision guard, never supplied by a remote peer.
     pub(crate) stale_agent_revision: bool,
-    /// True when no OAuth scope step-up can lift this refusal (e.g. human-only or wrong tool).
-    pub(crate) unliftable_by_scope: bool,
     /// Measured at native startup. Keep the canonical refusal string stable
     /// so that an older runner can still recognize a safe retry.
     pub disk_shortfall_bytes: Option<u64>,
@@ -32,18 +30,12 @@ impl Error {
             oauth: None,
             code: None,
             stale_agent_revision: false,
-            unliftable_by_scope: false,
             disk_shortfall_bytes: None,
         }
     }
 
     pub(crate) fn with_stale_agent_revision(mut self) -> Self {
         self.stale_agent_revision = true;
-        self
-    }
-
-    pub(crate) fn unliftable(mut self) -> Self {
-        self.unliftable_by_scope = true;
         self
     }
 

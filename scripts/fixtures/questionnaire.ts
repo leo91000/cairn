@@ -1,12 +1,10 @@
-import type { Chat, ChatQuestion } from '../../packages/contracts/chats'
+import type { ChatQuestion } from '../../packages/contracts/chats'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { createApp, h, shallowRef } from 'vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import ChatQuestions from '../../apps/web/src/components/ChatQuestions.vue'
-import ReplyDecision from '../../apps/web/src/components/ReplyDecision.vue'
-import { decisionChat } from '../../apps/web/src/reply-decision'
 import { contractSchema } from '../../packages/contracts/schema'
 import '../../apps/web/src/styles/index.css'
 
@@ -74,16 +72,8 @@ window.questionnaire = (fields: unknown) => {
   questions.value = [value]
 }
 
-const proposal = shallowRef('')
-window.reviewDecision = (text) => {
-  proposal.value = text
-}
-
 createApp({
-  render: () => h('main', [proposal.value && h(ReplyDecision, {
-    questionId: 'question',
-    payload: readOnly.value ? '' : proposal.value,
-  }), h(ChatQuestions, {
+  render: () => h('main', [h(ChatQuestions, {
     questions: questions.value,
     active: false,
     readOnly: readOnly.value,
@@ -102,15 +92,9 @@ createApp({
     trimmed: 0,
     chat: true,
   })]),
-}).provide(decisionChat, () => ({
-  id: 'chat',
-  title: 'Review',
-  agentName: 'Test agent',
-  questions: questions.value,
-}) as Chat).mount('#app')
+}).mount('#app')
 declare global {
   interface Window {
-    reviewDecision: (text: string) => void
     questionnaireRaw: (fields: unknown) => void
     questionnaireHistory: (text: string) => void
     questionnaire: (fields: unknown) => void

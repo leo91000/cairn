@@ -244,7 +244,7 @@ private fun isInteractivePage(url: android.net.Uri) =
     url.buildUpon().fragment(null).build().toString() == INTERACTIVE_PAGE_URL
 
 /** The interactive page's own document, served with [INTERACTIVE_PAGE_POLICY]. */
-private fun interactivePageResponse(file: File) =
+private fun interactivePageResponse(html: String, file: File?) =
     WebResourceResponse(
         "text/html",
         "utf-8",
@@ -255,7 +255,7 @@ private fun interactivePageResponse(file: File) =
             "Cache-Control" to "no-store",
         ),
         try {
-            file.inputStream()
+            file?.inputStream() ?: html.byteInputStream()
         } catch (_: IOException) {
             // The cache may have been cleared between the initial load and a reload.
             "<p>Aperçu indisponible. Rouvrez le fichier.</p>".byteInputStream()
@@ -263,20 +263,20 @@ private fun interactivePageResponse(file: File) =
     )
 
 /**
- * Renders untrusted HTML without network, file or content access. With [interactivePage], scripts
- * run and HTTPS resources load under [INTERACTIVE_PAGE_POLICY], in an opaque origin without
- * JavaScript bridge, storage or top-level navigation; a reload serves the same page again.
+ * Renders untrusted HTML without network, file or content access. With [interactive], scripts run
+ * and HTTPS resources load under [INTERACTIVE_PAGE_POLICY], in an opaque origin without JavaScript
+ * bridge, storage or top-level navigation; a reload serves the same page again.
  */
 @Composable
 internal fun InertWebPage(
     html: String,
     description: String,
     onInterrupted: () -> Unit = {},
-    interactivePage: File? = null,
+    interactive: Boolean = false,
+    pageFile: File? = null,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
-    val interactive = interactivePage != null
-    key(html, interactivePage) {
+    key(html, interactive, pageFile) {
         val notifyInterruption by rememberUpdatedState(onInterrupted)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
@@ -334,12 +334,12 @@ internal fun InertWebPage(
                                         // A POST form skips shouldOverrideUrlLoading: never let a
                                         // page load anything else as the main frame.
                                         if (
-                                            interactivePage != null &&
+                                            interactive &&
                                                 request.isForMainFrame &&
                                                 request.method == "GET" &&
                                                 isInteractivePage(request.url)
                                         )
-                                            interactivePageResponse(interactivePage)
+                                            interactivePageResponse(html, pageFile)
                                         else if (
                                             request.url.scheme == "data" ||
                                                 (interactive &&

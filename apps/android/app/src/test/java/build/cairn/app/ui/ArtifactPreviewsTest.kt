@@ -205,7 +205,7 @@ class ArtifactPreviewsTest {
         val file = File(compose.activity.cacheDir, "page.html")
         file.writeText("<script>document.title = 'ran'</script>")
         compose.setContent {
-            InertWebPage("", "page.html", interactivePage = file)
+            InertWebPage("", "page.html", interactive = true, pageFile = file)
         }
         compose.waitForIdle()
         val web = findWebView(compose.activity.window.decorView)!!

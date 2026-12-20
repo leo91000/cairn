@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
-import DOMPurify from 'dompurify'
 import {
   computed,
   defineAsyncComponent,
@@ -17,11 +16,9 @@ import {
   codePreviewBytes,
   documentPreviewBytes,
   formatJson,
-  inertDocument,
   parseDelimited,
 } from '../artifact-preview'
 import {
-  defuseStyleMarkup,
   deliverableFrameUrl,
   feedDeliverableFrame,
   usercontentOrigin,
@@ -42,6 +39,7 @@ import {
   Trash2,
   X,
 } from '../icons'
+import { inertPage } from '../inert-page'
 import { iconButton } from '../ui'
 import ArtifactGallery from './ArtifactGallery.vue'
 import ArtifactImage from './ArtifactImage.vue'
@@ -158,21 +156,7 @@ const rendering = computed(() => {
   return undefined
 })
 const table = computed(() => rendering.value === 'table' ? parseDelimited(content.value, extension.value === 'tsv' ? '\t' : ',') : undefined)
-// Own instance, so its hook never reaches the app's other sanitizers.
-const pagePurifier = DOMPurify(window)
-pagePurifier.addHook('uponSanitizeElement', (node, data) => {
-  if (data.tagName === 'style' && node instanceof HTMLStyleElement && node.textContent)
-    node.textContent = defuseStyleMarkup(node.textContent)
-})
-const pageDocument = computed(() => {
-  const sanitized = pagePurifier.sanitize(content.value, {
-    WHOLE_DOCUMENT: true,
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base', 'meta', 'form'],
-    FORBID_ATTR: ['href', 'xlink:href', 'action', 'formaction', 'target', 'ping'],
-  })
-  // DOMPurify removes doctypes. Keep CSS layout in standards mode after sanitizing.
-  return inertDocument(`<!doctype html>${sanitized}`)
-})
+const pageDocument = computed(() => inertPage(content.value))
 const pageFrame = ref<HTMLIFrameElement>()
 // One frame name per opened deliverable: re-rendering must not reload the frame.
 const pageFrameUrl = ref('')

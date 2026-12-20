@@ -280,7 +280,7 @@ fn content_read(path: &str) -> bool {
             "chats",
             _,
             "activity" | "event-content" | "timeline-content"
-        ] | ["", "api", "chats", _, "reply-workspace", "read"]
+        ]
     )
 }
 

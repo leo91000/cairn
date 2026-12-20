@@ -42,6 +42,29 @@ describe('coding-agent model catalogs', () => {
     expect(models.connection.failed).toBe(true)
   })
 
+  it('distinguishes fresh partial results from cached rows after a transport failure', async () => {
+    const { modelCatalogs } = await import('../src/models')
+    const models = modelCatalogs.antigravity
+    const inventory = {
+      connected: true,
+      models: [{ model: 'gemini' }],
+      stale: false,
+      error: 'One account needs a connection',
+    }
+    request.mockResolvedValueOnce(inventory)
+    await models.load()
+    expect(models.catalog).toMatchObject({ ...inventory, inventoryReceived: true })
+    request.mockResolvedValueOnce({ ...inventory, stale: true })
+    await models.load()
+    expect(models.catalog.inventoryReceived).toBe(true)
+    request.mockResolvedValueOnce({ ...inventory, stale: true, models: [] })
+    await models.load()
+    expect(models.catalog).toMatchObject({ models: inventory.models, inventoryReceived: false })
+    request.mockRejectedValueOnce(new Error('Offline'))
+    await models.load()
+    expect(models.catalog).toMatchObject({ models: inventory.models, stale: true, error: 'Offline' })
+  })
+
   it('uses a successful inventory status after an availability request fails', async () => {
     const { modelCatalogs } = await import('../src/models')
     const models = modelCatalogs.opencode
