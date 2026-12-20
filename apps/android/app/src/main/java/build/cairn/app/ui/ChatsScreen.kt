@@ -52,7 +52,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
@@ -1130,7 +1133,16 @@ internal fun ChatPage(
             chat.codingAgentSwitch == null &&
             !showSkills
     val compact = canFoldComposer && !writing
-    val overlap = if (canFoldComposer && !fullscreen && questions.isEmpty()) 56.dp else 0.dp
+    val bottomInset = LocalChatBottomInset.current
+    val floating =
+        android.os.Build.VERSION.SDK_INT >= 31 &&
+            chat != null &&
+            !fullscreen &&
+            !readOnly &&
+            !noAgent
+    var footerHeight by remember(id) { mutableIntStateOf(0) }
+    val overlap =
+        if (floating) with(LocalDensity.current) { footerHeight.toDp() } + bottomInset else 0.dp
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
         writing = true
@@ -1187,7 +1199,7 @@ internal fun ChatPage(
         LocalActivityReader provides activityReader,
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(bottom = bottomInset)) {
                 if (!fullscreen) {
                     val headerProject =
                         chat?.projectName ?: state.projects.find { it.id == project }?.name
@@ -1767,7 +1779,18 @@ internal fun ChatPage(
                                     }
                                 }
                         }
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                        // The controls below the history can grow with the draft, a queue,
+                        // a question or a plan. The list still ends above all of them.
+                        Box(
+                            Modifier.weight(1f).fillMaxWidth().onPlaced { history ->
+                                val parent = history.parentLayoutCoordinates ?: return@onPlaced
+                                footerHeight =
+                                    (parent.size.height -
+                                            history.positionInParent().y.toInt() -
+                                            history.size.height)
+                                        .coerceAtLeast(0)
+                            }
+                        ) {
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
@@ -2396,7 +2419,7 @@ internal fun ChatPage(
                                     ),
                                 color =
                                     MaterialTheme.colorScheme.surfaceContainerHigh.copy(
-                                        alpha = if (overlap.value > 0) 0.86f else 1f
+                                        alpha = if (floating) 0.86f else 1f
                                     ),
                             ) {
                                 Column(Modifier.padding(4.dp)) {
