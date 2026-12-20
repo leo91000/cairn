@@ -30,7 +30,7 @@ import {
   UPLOADER_SHA,
 } from '../ci/ci-backend-durable.mjs'
 
-function fixture(t, mode = 'success', { periodicDelayMs = 0, uploadMs = 1000 } = {}) {
+function fixture(t, mode = 'success', { periodicDelayMs = 0, readinessDelayMs = 0, uploadMs = 1000 } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-durable-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const output = path.join(root, 'proof')
@@ -60,8 +60,7 @@ function fixture(t, mode = 'success', { periodicDelayMs = 0, uploadMs = 1000 } =
       if(${periodicDelayMs}>0&&JSON.parse(data).acquisition==='periodic') await new Promise(resolve=>setTimeout(resolve,${periodicDelayMs}));
       if(mode==='periodic-failure'&&JSON.parse(data).acquisition==='periodic'){console.error(process.env.ACTIONS_RUNTIME_TOKEN);process.exit(7)}
       if(mode===JSON.parse(data).acquisition+'-hang'){
-        // Exercise slow readiness beyond the ordinary fixture's one-second upload budget.
-        if(mode==='finished-hang') await new Promise(resolve=>setTimeout(resolve,1100));
+        if(${readinessDelayMs}>0) await new Promise(resolve=>setTimeout(resolve,${readinessDelayMs}));
         hang();
         await new Promise(()=>{});
       }
@@ -478,11 +477,15 @@ it.each(['hang', 'before-admission'])('bounds each uploader by the actual remain
 
 for (const mode of ['hang', 'periodic-hang', 'finished-hang']) {
   it(`cancels the credentialed uploader during ${mode} without leaking a helper or returning success`, async (t) => {
-    // Expiry must not retire the uploader during readiness or mask a missed
-    // abort. Give cancellation its own bound after observing a live helper.
-    const readinessMs = 3000
+    // Exceed the ordinary one-second upload budget without consuming the
+    // allowance for startup, containment and earlier uploads.
+    const readinessDelayMs = mode === 'finished-hang' ? 1100 : 0
+    const readinessMs = 3000 + readinessDelayMs
     const cancellationMs = 1000
-    const f = fixture(t, mode, { uploadMs: readinessMs + cancellationMs })
+    const f = fixture(t, mode, {
+      readinessDelayMs,
+      uploadMs: readinessMs + cancellationMs,
+    })
     f.receipt.clock.startedAt = Date.now() - 27 * 60000
     f.env.CI_JOB_STARTED_AT = f.receipt.clock.startedAt / 1000
     const signal = new AbortController()
@@ -498,11 +501,17 @@ for (const mode of ['hang', 'periodic-hang', 'finished-hang']) {
       const uploader = { pid, startTicks: start }
       assert.ok(isLive(uploader), 'Uploader must be alive at cancellation')
 
-      const abortedAt = performance.now()
+      // A periodic abort can precede containment startup. Bound uploader
+      // retirement independently and still require it at guard return.
       signal.abort()
-      assert.equal(await result, 130)
-      assert.ok(performance.now() - abortedAt < cancellationMs, 'Cancellation must settle before upload expiry')
-      assert.ok(!isLive(uploader))
+      await Promise.all([
+        vi.waitFor(() => assert.ok(!isLive(uploader)), { timeout: cancellationMs, interval: 10 }),
+        result.then((status) => {
+          assert.equal(status, 130)
+          assert.ok(!isLive(uploader))
+        }),
+      ])
+
       const proof = readProof(path.join(f.output, 'latest.json'))
       assert.equal(proof.samples.at(-1).processCount, 0)
     }, async () => {
