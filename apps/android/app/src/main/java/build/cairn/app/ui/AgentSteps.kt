@@ -123,21 +123,34 @@ private fun ActivityPresentation.matchesEvent(id: Long) =
     eventId == id || folded?.first == id || id in sourceIds
 
 /** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
-internal fun pageMembers(page: List<AgentStep>): Map<Long, Int> {
-    val members = hashMapOf<Long, Int>()
+internal fun pageMembers(page: List<AgentStep>): Map<Long, Int?> {
+    val members = hashMapOf<Long, Int?>()
     page.forEachIndexed { index, step ->
         for (item in step.items) {
-            members[item.eventId] = index
-            item.folded?.let { members[it.first] = index }
+            // Folded endpoints locate the page but imply no read grouping.
+            members[item.eventId] =
+                if (item.kind == ActivityKind.READ && !step.failed && !step.running) index else null
+            item.folded?.let { members[it.first] = null }
         }
     }
     return members
 }
 
+/** Retain the selected cards in order when earlier starts split an open read step. */
+internal fun sheetStep(
+    selected: AgentStep,
+    current: AgentStep,
+    items: List<ActivityPresentation>,
+): AgentStep {
+    if (selected.items.size == 1) return current
+    val latest = items.associateBy { it.eventId }
+    return selected.copy(items = selected.items.map { latest[it.eventId] ?: it })
+}
+
 internal data class StepRange(val start: Int, val end: Int)
 
 /** Use the full surviving span, even if the last visible call moved to the front. */
-internal fun pageRange(steps: List<AgentStep>, members: Map<Long, Int>): StepRange {
+internal fun pageRange(steps: List<AgentStep>, members: Map<Long, Int?>): StepRange {
     fun belongs(step: AgentStep) =
         step.items.any { item ->
             item.eventId in members || item.sourceIds.any(members::containsKey)
@@ -150,7 +163,7 @@ internal fun pageRange(steps: List<AgentStep>, members: Map<Long, Int>): StepRan
 
 internal fun agentSteps(
     items: List<ActivityPresentation>,
-    membership: Map<Long, Int> = emptyMap(),
+    membership: Map<Long, Int?> = emptyMap(),
 ): List<AgentStep> {
     val steps = mutableListOf<AgentStep>()
     var index = 0
@@ -229,7 +242,7 @@ internal fun AgentActions(
             }
         }
     val updates = shown.size - listed.size
-    var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int>>(emptyMap()) }
+    var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
     val steps = remember(listed, members) { agentSteps(listed, members) }
 
     fun collapse() {
@@ -481,7 +494,10 @@ internal fun AgentActions(
         val index = steps.indexOfEvent(id)
         val step = steps.getOrNull(index)
         if (step == null) LaunchedEffect(id) { opened = null }
-        else StepSheet(step, index, steps.size) { opened = null }
+        else {
+            val selected = remember(key, id) { step }
+            StepSheet(sheetStep(selected, step, listed), index, steps.size) { opened = null }
+        }
     }
 }
 

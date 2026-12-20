@@ -7,7 +7,12 @@ import {
   teamEntries,
   withDetails,
 } from '../src/activity'
-import { actionSentence, agentSteps, stepIndex } from '../src/agent-steps'
+import {
+  actionSentence,
+  agentSteps,
+  pageMembers,
+  stepIndex,
+} from '../src/agent-steps'
 import { LiveTimeline, unfoldEvents } from '../src/live-timeline'
 
 function event(id: number, item: Record<string, unknown>, type = 'item.completed', createdAt = id * 1000): ChatEvent {
@@ -408,4 +413,15 @@ it('resolves the first visible call across a prepend before and after unfolding'
   const index = (events: ChatEvent[]) => stepIndex(agentSteps(artifacts([...earlier, ...events, cmd(104, 1)])), 'chat:101')
   expect(index([run])).toBe(30)
   expect(index([cmd(101), cmd(102), cmd(103)])).toBe(30)
+})
+
+it('uses folded endpoints as anchors without splitting consecutive reads', () => {
+  const members = pageMembers(agentSteps(artifacts([folded(6, 2, { command_execution: 3 })])))
+  const calls = [2, 4, 6].map(id => event(id, {
+    id: `r${id}`,
+    type: 'command_execution',
+    command: `cat file${id}`,
+    exit_code: 0,
+  }))
+  expect(agentSteps(artifacts(calls), members).map(step => step.items.length)).toEqual([3])
 })

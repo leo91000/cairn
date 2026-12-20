@@ -8,12 +8,12 @@ function settledRead(item: ActivityArtifact) {
   return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
 }
 
-function endOfStep(artifacts: ActivityArtifact[], start: number, membership?: Map<string, number>) {
+function endOfStep(artifacts: ActivityArtifact[], start: number, membership?: Map<string, number | null>) {
   let end = start + 1
   if (settledRead(artifacts[start]!)) {
-    const group = membership?.get(eventAnchor(artifacts[start]!))
+    const group = membership?.get(eventAnchor(artifacts[start]!)) ?? null
     while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!)) {
-      if (membership?.get(eventAnchor(artifacts[end]!)) !== group)
+      if ((membership?.get(eventAnchor(artifacts[end]!)) ?? null) !== group)
         break
       end++
     }
@@ -52,19 +52,20 @@ export function eventAnchor(item: ActivityArtifact) {
 
 /** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
 export function pageMembers(steps: AgentStep[]) {
-  const members = new Map<string, number>()
+  const members = new Map<string, number | null>()
   steps.forEach((step, index) => {
     for (const item of step.items) {
-      members.set(eventAnchor(item), index)
+      // Folded endpoints locate the page but imply no read grouping.
+      members.set(eventAnchor(item), settledRead(item) ? index : null)
       if (item.folded)
-        members.set(`${item.folded.chatId}:${item.folded.first}`, index)
+        members.set(`${item.folded.chatId}:${item.folded.first}`, null)
     }
   })
   return members
 }
 
 /** Use the full surviving span, even if the last visible call moved to the front. */
-export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, number>) {
+export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, number | null>) {
   const belongs = (step: AgentStep) => step.items.some(item =>
     item.sourceIds?.some(id => members.has(id)) ?? members.has(item.id))
   const last = steps.findLastIndex(belongs)
@@ -86,10 +87,18 @@ export function stepIndex(steps: AgentStep[], anchor: string | null) {
   return steps.findLastIndex(step => step.items.some(item => matchesEvent(item, anchor)))
 }
 
+/** Keep the cards in the order the reader opened them, even if a prepend splits the step. */
+export function sheetStep(selected: AgentStep, current: AgentStep, artifacts: ActivityArtifact[]) {
+  if (selected.items.length === 1)
+    return current
+  const latest = new Map(artifacts.map(item => [eventAnchor(item), item]))
+  return { ...selected, items: selected.items.map(item => latest.get(eventAnchor(item)) ?? item) }
+}
+
 const fileName = (path: string) => path.split('/').at(-1) ?? path
 const isRunning = (artifact: ActivityArtifact) => artifact.status === 'running'
 
-export function agentSteps(artifacts: ActivityArtifact[], membership?: Map<string, number>): AgentStep[] {
+export function agentSteps(artifacts: ActivityArtifact[], membership?: Map<string, number | null>): AgentStep[] {
   const steps: AgentStep[] = []
   const step = (items: ActivityArtifact[], title: string, detail: string): AgentStep => ({
     id: items[0]!.id,

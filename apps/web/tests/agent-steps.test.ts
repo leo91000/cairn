@@ -5,6 +5,7 @@ import {
   agentSteps,
   pageMembers,
   pageRange,
+  sheetStep,
   stepCounts,
 } from '../src/agent-steps'
 import { fixtureEntries } from './timeline-fixture'
@@ -165,4 +166,12 @@ it('retains the page when its last command started before the other 29', () => {
   expect(pageRange(agentSteps(reordered, members), members)).toEqual({ start: 0, end: 30 })
   const appended = artifacts([command('echo next', 0)])
   expect(pageRange(agentSteps([...reordered, ...appended], members), members)).toEqual({ start: 0, end: 30 })
+})
+
+it('preserves ordered sheet cards when an older start splits a read step', () => {
+  const reads = artifacts([command('cat a.ts', 0), command('cat b.ts', 0), command('echo done', 0)])
+  const selected = agentSteps(reads)[0]!
+  const reordered = [reads[1]!, reads[2]!, reads[0]!]
+  const current = agentSteps(reordered)[2]!
+  expect(sheetStep(selected, current, reordered).items).toEqual(reads.slice(0, 2))
 })

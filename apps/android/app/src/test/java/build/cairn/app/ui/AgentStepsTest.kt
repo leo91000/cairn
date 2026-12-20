@@ -168,6 +168,18 @@ class AgentStepsTest {
         val calls = (101L..103L).map { presentActivity(command(it, "echo $it")) }
         assertEquals(30, agentSteps(earlier + placeholder + failure).indexOfEvent(run.first))
         assertEquals(30, agentSteps(earlier + calls + failure).indexOfEvent(run.first))
+        val members = pageMembers(agentSteps(listOf(placeholder)))
+        val reads = (101L..103L).map { presentActivity(command(it, "cat file$it")) }
+        assertEquals(reads, agentSteps(reads, members).single().items)
+    }
+
+    @Test
+    fun `the open sheet keeps its ordered cards when earlier starts split the step`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val selected = agentSteps(reads).single()
+        val reordered =
+            listOf(reads.last(), presentActivity(command(3, "echo done")), reads.first())
+        assertEquals(reads, sheetStep(selected, agentSteps(reordered).last(), reordered).items)
     }
 
     @Test

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import type { ActivityArtifact } from '../activity'
+import type { AgentStep } from '../agent-steps'
 import {
   computed,
   inject,
   ref,
+  shallowRef,
   useId,
   watch,
 } from 'vue'
@@ -14,6 +16,7 @@ import {
   eventAnchor,
   pageMembers,
   pageRange,
+  sheetStep,
   STEP_PAGE_SIZE,
   stepCounts,
   stepIndex,
@@ -48,8 +51,9 @@ const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, susp
 const emit = defineEmits<{ anchor: [anchor: { event: string | null, sheet: boolean }] }>()
 const pageAnchor = ref<string | null>(null)
 const expanded = computed(() => pageAnchor.value !== null)
-const opened = ref<string | null>(null)
-watch([opened, pageAnchor], ([detail, page]) => emit('anchor', { event: detail ?? page, sheet: detail !== null }), { flush: 'sync' })
+const opened = shallowRef<AgentStep | null>(null)
+const openedAnchor = computed(() => opened.value ? eventAnchor(opened.value.items[0]!) : null)
+watch([openedAnchor, pageAnchor], ([detail, page]) => emit('anchor', { event: detail ?? page, sheet: detail !== null }), { flush: 'sync' })
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
@@ -59,7 +63,7 @@ const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
-const members = ref(new Map<string, number>())
+const members = ref(new Map<string, number | null>())
 const steps = computed(() => agentSteps(listed.value, members.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
@@ -94,8 +98,11 @@ const start = computed(() => range.value.start)
 const end = computed(() => range.value.end)
 const visible = computed(() => steps.value.slice(start.value, end.value))
 const newer = computed(() => steps.value.length - end.value)
-const openedIndex = computed(() => stepIndex(steps.value, opened.value))
-const openedStep = computed(() => opened.value === null ? undefined : steps.value[openedIndex.value])
+const openedIndex = computed(() => stepIndex(steps.value, openedAnchor.value))
+const openedStep = computed(() => {
+  const current = steps.value[openedIndex.value]
+  return opened.value && current ? sheetStep(opened.value, current, listed.value) : undefined
+})
 
 function showThrough(limit: number) {
   const end = Math.min(limit, steps.value.length)
@@ -133,7 +140,7 @@ async function openStep(index: number) {
   const folded = step.items[0]!.folded
   if (!folded) {
     members.value = pageMembers(visible.value)
-    opened.value = eventAnchor(step.items[0]!)
+    opened.value = step
     return
   }
 
@@ -291,7 +298,7 @@ function stepState(step: (typeof steps.value)[number]) {
       </div>
       <section
         v-for="(artifact, index) in openedStep.items"
-        :key="artifact.id"
+        :key="eventAnchor(artifact)"
         class="grid gap-3"
         :class="index ? 'border-t border-line pt-3' : ''"
         :aria-label="artifact.title"
