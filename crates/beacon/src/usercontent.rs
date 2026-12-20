@@ -116,19 +116,14 @@ impl UserContent {
         }))
     }
 
+    /// Reads the host as Beacon's own host guard does: a single `Host` header.
     fn owns(&self, request: &Request) -> bool {
-        let authority = request
-            .uri()
-            .authority()
-            .map(|authority| authority.as_str().to_owned())
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|host| host.to_str().ok())
-                    .map(str::to_owned)
-            });
-        authority.is_some_and(|authority| normalize(&authority, self.secure) == self.authority)
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let (Some(host), None) = (hosts.next(), hosts.next()) else {
+            return false;
+        };
+        host.to_str()
+            .is_ok_and(|host| normalize(host, self.secure) == self.authority)
     }
 
     fn respond(&self, request: &Request) -> Response {
@@ -411,6 +406,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(robots.text().await.unwrap(), "User-agent: *\nDisallow: /\n");
+
+        // Like Beacon's host guard, only the Host header decides, never an absolute URI.
+        for (target, host, loader) in [
+            ("http://content.test/", "cairn.test", false),
+            ("http://cairn.test/", "content.test", true),
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(base.trim_start_matches("http://"))
+                .await
+                .unwrap();
+            stream
+                .write_all(
+                    format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert_eq!(
+                response.contains("cairn:deliverable-render"),
+                loader,
+                "{target} {host}"
+            );
+        }
 
         for host in ["content.test.", "content.test:443"] {
             let response = client
