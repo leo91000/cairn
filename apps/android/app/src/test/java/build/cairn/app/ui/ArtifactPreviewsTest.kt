@@ -92,6 +92,19 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun textExcerptsPreserveMultibyteCharacters() {
+        val file = File.createTempFile("excerpt", ".txt")
+        try {
+            val text = "é".repeat(600_000)
+            file.writeText(text + "🌄")
+            assertEquals(text + "🌄", readTextExcerpt(file, 1024 * 1024))
+            assertEquals(text, readTextExcerpt(file, text.length + 1))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun copyUsesTheOriginalHtmlAcrossUnicodeChunkBoundaries() {
         val text = "x".repeat(4095) + "🌄" + "y".repeat(4096)
         val chunks = htmlSourceChunks(text)
@@ -223,6 +236,12 @@ class ArtifactPreviewsTest {
                 .shouldInterceptRequest(web, request("${INTERACTIVE_PAGE_URL}#notes", true))!!
                 .responseHeaders
                 .containsKey("Content-Security-Policy")
+        )
+        assertTrue(file.delete())
+        val reload = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
+        assertEquals(INTERACTIVE_PAGE_POLICY, reload.responseHeaders["Content-Security-Policy"])
+        assertTrue(
+            reload.data.bufferedReader().use { it.readText() }.contains("Rouvrez le fichier")
         )
     }
 

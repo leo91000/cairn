@@ -335,6 +335,13 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await expect(viewer.getByText('Showing a source excerpt.', { exact: false })).toBeVisible()
     await expect(viewer.locator('pre code')).not.toContainText('<h1>Interactive</h1>')
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError') } },
+      })
+    })
+    await viewer.getByRole('button', { name: 'Copy source' }).click()
+    await expect(viewer.getByRole('status')).toContainText('Download the original for the full source')
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')

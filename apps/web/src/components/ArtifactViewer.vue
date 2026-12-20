@@ -267,7 +267,9 @@ async function copySource() {
     notify('Source copied.')
   }
   catch {
-    notify('Could not copy the source. Select the text to copy it manually.')
+    notify(sourceExcerpt.value
+      ? 'Could not copy the source. Download the original for the full source.'
+      : 'Could not copy the source. Select the text to copy it manually.')
   }
 }
 

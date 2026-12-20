@@ -258,7 +258,7 @@ private fun interactivePageResponse(file: File) =
             file.inputStream()
         } catch (_: IOException) {
             // The cache may have been cleared between the initial load and a reload.
-            null
+            "<p>Aperçu indisponible. Rouvrez le fichier.</p>".byteInputStream()
         },
     )
 

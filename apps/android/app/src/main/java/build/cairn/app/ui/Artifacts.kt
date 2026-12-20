@@ -59,7 +59,6 @@ import androidx.core.graphics.createBitmap
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.DeleteChatArtifactsInput
-import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -804,6 +803,21 @@ private const val SOURCE_BYTES = 1024 * 1024
 private const val MARKDOWN_BYTES = 2 * 1024 * 1024
 private const val HTML_BYTES = 25 * 1024 * 1024
 
+// Keep the original character budget for attachments and source excerpts. A byte
+// cut could split a UTF-8 character or shorten an existing non-ASCII preview.
+internal fun readTextExcerpt(file: File, maxChars: Int): String =
+    file.bufferedReader().use { reader ->
+        val chars = CharArray(maxChars)
+        var count = 0
+        while (count < chars.size) {
+            val read = reader.read(chars, count, chars.size - count)
+            if (read < 0) break
+            count += read
+        }
+        if (count > 0 && chars[count - 1].isHighSurrogate()) count--
+        String(chars, 0, count)
+    }
+
 /** The body of a downloaded file: native image, PDF and media views, text, tables and pages. */
 @Composable
 internal fun FileContent(
@@ -894,9 +908,7 @@ internal fun FileContent(
                 loaded =
                     try {
                         withContext(Dispatchers.IO) {
-                            val bytes = ByteArray(minOf(size, textLimit.toLong()).toInt())
-                            DataInputStream(current.inputStream()).use { it.readFully(bytes) }
-                            bytes.decodeToString()
+                            readTextExcerpt(current, minOf(size, textLimit.toLong()).toInt())
                         }
                     } catch (_: IOException) {
                         unavailable = true

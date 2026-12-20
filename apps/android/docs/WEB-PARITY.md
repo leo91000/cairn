@@ -154,10 +154,10 @@ processus de rendu est arrêté, le lecteur propose de réessayer et laisse
 la source et l’enregistrement accessibles. Les deux lecteurs affichent les pages HTML publiées
 jusqu’à 25 Mio et le Markdown jusqu’à 2 Mio. Au-delà, le web propose le
 téléchargement et Android conserve un extrait. Pour le reste du code, le web
-garde sa limite de 512 Kio et Android son extrait de 1 Mio.
+garde sa limite de 512 Kio et Android son extrait de 1 048 576 unités UTF-16.
 La vue source HTML sur le web affiche au plus 524 288 unités UTF-16 et
 permet de copier le texte original complet. Android lit la page directement
-depuis le cache et limite l’extrait source à 1 Mio. Si la source est tronquée
+depuis le cache et limite l’extrait source à 1 048 576 unités UTF-16. Si la source est tronquée
 ou dépasse 320 000 unités UTF-16, Android propose d’enregistrer le fichier
 pour éviter de dépasser les limites du presse-papiers.
 
