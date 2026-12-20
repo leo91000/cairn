@@ -249,7 +249,9 @@ private class RelaxDrawNode(private val effect: OverscrollEffect) :
     private var frameRequested = false
 
     override fun ContentDrawScope.draw() {
-        drawContent()
+        // Compose calls both draw delegates. Calling drawContent here would overlay
+        // an unstretched copy of the history on the effect's drawing.
+
         // Ask for the next frame from the overscroll's own layer, outside this draw pass,
         // until the effect has settled.
         if (effect.isInProgress && !frameRequested) {
