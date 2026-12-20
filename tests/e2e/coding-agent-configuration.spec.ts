@@ -405,8 +405,10 @@ isolatedWorkspaceTest('an existing conversation displays and launches the change
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   await save(workspace, 'model = "fixture-deep"\nmodel_context_window = 1000000\n')
   await page.goto(workspacePath(`/chats/${chat.id}`))
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.focus()
   await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Deep thinker/)
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Use the updated preferences')
+  await composer.fill('Use the updated preferences')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect.poll(async () => {
     const current = await workspace.api(`/api/chats/${chat.id}`)

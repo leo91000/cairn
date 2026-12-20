@@ -194,14 +194,6 @@ abstract class SkillMentionCases {
                         }
                     }
                 }
-                compose.waitUntil(20000) {
-                    compose
-                        .onAllNodesWithText(
-                            if (noSkills) "Votre message…" else "Votre message… $ pour les skills"
-                        )
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
                 // History and suggestions render asynchronously on slower machines.
                 fun shown(matcher: SemanticsMatcher) =
                     compose.waitUntil(15000) {
@@ -221,6 +213,16 @@ abstract class SkillMentionCases {
                         .size == 1
                 }
                 val field = compose.onNode(hasSetTextAction())
+                // Open the idle composer before checking the full skills hint.
+                field.performClick()
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithText(
+                            if (noSkills) "Votre message…" else "Votre message… $ pour les skills"
+                        )
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 if (noSkills) {
                     val empty = hasText("Aucun skill disponible pour cette conversation")
                     field.performTextInput("$")

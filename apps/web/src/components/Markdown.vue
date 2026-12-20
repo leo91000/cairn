@@ -15,10 +15,12 @@ import { isDiagramLanguage } from '../diagram'
 import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
 import { Check, Copy, ExternalLink } from '../icons'
+import { useLiveMoments } from '../live-moments'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 import { prepareReplyTables } from '../reply-tables'
+import { streamCaret } from '../stream-caret'
 import { streamingText } from '../stream-text'
 import { iconBase } from '../ui'
 
@@ -29,6 +31,9 @@ const props = defineProps<{
   compactLinks?: boolean
   resolveArtifact?: ArtifactResolver
 }>()
+// A caret marks where the reply being written continues, and fades once it is complete.
+const live = useLiveMoments()
+const caret = streamCaret(() => !!props.streaming, () => !live())
 const opening = ref<{ items: Deliverable[], id: string }>()
 const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
@@ -366,6 +371,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   <div
     v-markdown-html="html"
     :data-streaming="streaming || undefined"
+    :data-caret="caret"
     class="markdown text-sm leading-[1.8] wrap-anywhere"
     @click="onClick"
   />
@@ -395,3 +401,37 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     @close="viewing = undefined"
   />
 </template>
+
+<style>
+.markdown[data-caret='ending'] {
+  --markdown-caret-fade: markdown-caret-out var(--duration-quick) ease-out forwards;
+}
+
+/* The caret follows the last words of the text being written: the last paragraph, list item or
+   heading, within lists and quotes. It is drawn, never part of the text to select or copy, and
+   holds still: the words arriving are the reply's sign of life. Code and tables have none. */
+.markdown[data-caret] :is(p, li, h1, h2, h3, h4, h5, h6):last-child:not(
+  .markdown[data-caret] :not(:last-child) *,
+  :is(pre, table, figure) *,
+  :has(> :is(p, ul, ol, pre, blockquote, div, table, figure, h1, h2, h3, h4, h5, h6))
+)::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  margin-inline-start: 3px;
+  vertical-align: -0.2em;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.55;
+  pointer-events: none;
+  user-select: none;
+  animation: var(--markdown-caret-fade, none);
+}
+
+@keyframes markdown-caret-out {
+  to {
+    opacity: 0;
+  }
+}
+</style>

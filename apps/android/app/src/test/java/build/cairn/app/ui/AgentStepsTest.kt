@@ -138,6 +138,40 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `closing an older page keeps its rows and disables them during the exit`() {
+        val calls = (1L..31L).map { presentActivity(command(it, "echo task-$it")) }
+        compose.setContent {
+            CairnTheme { AgentActions("closing", calls, hideRunning = false) }
+        }
+        val toggle = compose.onNodeWithTag("agent-actions")
+        toggle.performClick()
+        compose.onNodeWithText("Précédentes").performClick()
+        compose.onNodeWithText("echo task-1").assertExists()
+        compose.mainClock.autoAdvance = false
+        toggle.performClick()
+        compose.mainClock.advanceTimeBy(48)
+        compose.onNodeWithText("echo task-1").assertIsNotEnabled()
+        compose.onNodeWithText("Suivantes (30)").assertIsNotEnabled()
+        compose.onNodeWithText("echo task-2").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(BASE_MS + 100L)
+        compose.onNodeWithText("echo task-1").assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+        toggle.performClick()
+        compose.onNodeWithText("echo task-2").assertIsEnabled()
+    }
+
+    @Test
+    fun `a stopped read cannot show a completed group`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it")) }
+        val stopped = listOf(reads.first(), reads.last().copy(state = SubagentState.STOPPED.label))
+        // A stopped call keeps its own row. An already grouped detail still reports interruption.
+        assertEquals(2, agentSteps(stopped).size)
+        val step = agentSteps(reads).single().copy(items = stopped)
+        compose.setContent { CairnTheme { StepRow(step, last = true) {} } }
+        compose.onNodeWithText("Arrêté").assertExists()
+    }
+
+    @Test
     fun `refresh shows a newly failed call before the visible page`() {
         val calls = (1L..32L).map { presentActivity(command(it, "echo task-$it")) }
         var failed by mutableStateOf(false)
@@ -149,7 +183,10 @@ class AgentStepsTest {
             }
         }
         compose.onNodeWithTag("agent-actions").performClick()
+        val success = compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true)
+        success.assertExists()
         compose.runOnIdle { failed = true }
+        success.assertDoesNotExist()
         compose.onNodeWithText("echo task-1").assertDoesNotExist()
         compose.onNodeWithText("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-1").assertIsDisplayed()
@@ -449,6 +486,66 @@ class AgentStepsTest {
         capture("agent-actions-expanded-dark")
         compose.onNodeWithTag("agent-actions").performClick()
         compose.onAllNodesWithTag("agent-step").assertCountEquals(0)
+    }
+
+    @Test
+    fun `an unfinished command is stopped on the page and in the sheet after the run ends`() {
+        var active by mutableStateOf(true)
+        val command = presentations.last()
+        compose.setContent {
+            CairnTheme {
+                AgentActions("activity:7", listOf(command), hideRunning = active, active = active)
+            }
+        }
+        compose.onNodeWithTag("agent-actions").assertDoesNotExist()
+        compose.runOnIdle { active = false }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText("Arrêté").performClick()
+        compose.onNodeWithText("Arrêté · étape 1 sur 1").assertExists()
+        assertTrue(command.isRunning())
+    }
+
+    @Test
+    fun `another turn cannot hide a stopped command or close its sheet`() {
+        val done = command(1, "echo done")
+        val unfinished =
+            item(2, "command_execution", started = true) {
+                put("command", "pnpm test")
+                put("status", "in_progress")
+            }
+        val cancelled =
+            ChatEvent(id = 3, createdAt = 3, type = "status", text = "cancelled", timeline = true)
+        val next =
+            ChatEvent(id = 4, createdAt = 4, type = "turn.started", text = "", timeline = true)
+        val alone = timelineEntries(listOf(unfinished, cancelled, next), chat = true).single()
+        assertTrue(!alone.hiddenByWorkingIndicator())
+        val indicator = workingStep(listOf(unfinished, cancelled, next), "Cairn", 500L)
+        assertEquals("Cairn travaille", indicator.title)
+        assertEquals("", indicator.detail)
+        assertEquals(500L, indicator.since)
+
+        val cache = ActivityPresentationCache()
+        val before = timelineEntries(listOf(done, unfinished), chat = true).single()
+        assertTrue(cache.present(before).last().isRunning())
+        var active by mutableStateOf(false)
+        compose.setContent {
+            val events =
+                if (active) listOf(done, unfinished, cancelled, next)
+                else listOf(done, unfinished, cancelled)
+            val group = timelineEntries(events, chat = true).single()
+            CairnTheme {
+                AgentActions(group.key, cache.present(group), hideRunning = active, active = active)
+            }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onNodeWithText("Arrêté").performClick()
+        compose.onNodeWithText("Arrêté · étape 2 sur 2").assertExists()
+        compose.runOnIdle { active = true }
+        compose.onNodeWithText("Arrêté · étape 2 sur 2").assertExists()
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        compose.onNodeWithText("Arrêté").assertExists()
+        compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test

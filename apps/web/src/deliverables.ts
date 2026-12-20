@@ -69,8 +69,13 @@ export function deliveryEntries(entries: ActivityEntry[], files: Deliverable[]) 
 
   function append(index: number) {
     const files = groups.get(index)
-    if (files)
-      result.push({ kind: 'deliverables', id: `deliverables:${index}`, files })
+    if (!files)
+      return
+
+    // Paging changes positions. Keep the rail with its preceding entry so Vue
+    // never treats files from another answer as additions to this one.
+    const anchor = index < 0 ? 'start' : `after:${entries[index]!.id}`
+    result.push({ kind: 'deliverables', id: `deliverables:${anchor}`, files })
   }
 
   append(-1)

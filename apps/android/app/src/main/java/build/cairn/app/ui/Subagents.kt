@@ -201,8 +201,6 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         )
 }
 
-private val endedStatuses = listOf("succeeded", "failed", "cancelled", "interrupted")
-
 /** When a call started: its first snapshot, which a summary may have replaced. */
 private fun ChatEvent.startedAt(item: JsonObject?) =
     (item?.get("started_at") as? JsonPrimitive)?.longOrNull ?: createdAt
@@ -231,10 +229,7 @@ internal fun subagentTimeline(events: List<ChatEvent>): SubagentTimeline {
         if (event.type == "artifact" || event.type == "chat.user") continue
 
         // Keep ended children stopped in the history when a later execution starts.
-        val ended =
-            event.type in listOf("turn.completed", "turn.failed") ||
-                (event.type == "status" && event.text in endedStatuses)
-        if (ended)
+        if (event.type != "turn.started" && event.endsPreviousCalls())
             for ((key, builder) in builders) if (key.startsWith("${event.chatId}:"))
                 builder.stop(event.createdAt)
 
@@ -337,8 +332,12 @@ internal fun Subagent.withOpenedSteps(opened: List<ChatEvent>): Subagent {
                 item.string("replaces_id").takeIf { it.isNotBlank() }?.let { builder.itemIds += it }
                 builder.update(item, event)
             }
-            event.timeline != true ->
-                steps["$id:${itemId.ifBlank { "event:${event.id}" }}"] = presentActivity(event)
+            event.timeline != true -> {
+                val key = "$id:${itemId.ifBlank { "event:${event.id}" }}"
+                val previous = steps[key] as? ActivityPresentation
+                val start = previous?.startedAt?.let { minOf(it, event.startedAt(item)) }
+                steps[key] = presentActivity(event, start)
+            }
         }
     }
     // A subagent that stopped will not finish the step it was taking.

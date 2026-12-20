@@ -2,6 +2,9 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -33,10 +36,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -129,20 +133,60 @@ private fun StateDot(state: SubagentState, size: Dp = 6.dp) {
                 )
             value
         } else 1f
-    Box(Modifier.size(size).alpha(pulse).clip(CircleShape).background(state.color()))
+    val pop = settlePop(state)
+    val color by animateColorAsState(state.color(), stateSpec(stateChangeSpec()), label = "dot")
+    Box(
+        Modifier.size(size)
+            .graphicsLayer {
+                alpha = pulse
+                scaleX = pop.value
+                scaleY = pop.value
+            }
+            .clip(CircleShape)
+            .drawBehind { drawRect(color) }
+            .testTag("subagent-dot")
+    )
+}
+
+/**
+ * The scale of a subagent's pill or dot: it pops once as it takes its colour when the subagent
+ * reports back while shown. One shown finished rests.
+ */
+@Composable
+private fun settlePop(state: SubagentState): Animatable<Float, AnimationVector1D> {
+    val changedFrom = liveChangeFrom(state)
+    val still = animationsOff()
+    val pop =
+        remember(state) {
+            Animatable(if (changedFrom == SubagentState.RUNNING && !still) 0.9f else 1f)
+        }
+    LaunchedEffect(pop) { pop.animateTo(1f, popSpec()) }
+    return pop
 }
 
 @Composable
 private fun StatePill(state: SubagentState) {
+    val pop = settlePop(state)
+    val container by
+        animateColorAsState(
+            when (state) {
+                SubagentState.RUNNING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                SubagentState.FAILED -> signal.attentionSoft
+                else -> MaterialTheme.colorScheme.surfaceVariant
+            },
+            stateSpec(stateChangeSpec()),
+            label = "pill",
+        )
+    val content by
+        animateColorAsState(state.color(), stateSpec(stateChangeSpec()), label = "pill text")
     Row(
-        Modifier.clip(CircleShape)
-            .background(
-                when (state) {
-                    SubagentState.RUNNING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                    SubagentState.FAILED -> signal.attentionSoft
-                    else -> MaterialTheme.colorScheme.surfaceVariant
-                }
-            )
+        Modifier.graphicsLayer {
+                scaleX = pop.value
+                scaleY = pop.value
+            }
+            .clip(CircleShape)
+            .drawBehind { drawRect(container) }
+            .testTag("subagent-pill")
             .padding(horizontal = 8.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -154,7 +198,7 @@ private fun StatePill(state: SubagentState) {
             state.label,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
-            color = state.color(),
+            color = content,
         )
     }
 }
@@ -252,8 +296,10 @@ internal fun SubagentTeam(agents: List<Subagent>, active: Boolean, identity: Str
             }
             if (expanded)
                 agents.forEach { agent ->
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    SubagentRow(agent, active, now) { open(agent.id) }
+                    key(agent.id) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SubagentRow(agent, active, now) { open(agent.id) }
+                    }
                 }
         }
     }
@@ -370,7 +416,7 @@ internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String)
                         Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        agents.forEach { agent ->
+                        for (agent in agents) key(agent.id) {
                             val state = agent.state(active)
                             val interactions = remember { MutableInteractionSource() }
                             Surface(
@@ -558,7 +604,7 @@ internal fun SubagentSheet(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Spacer(Modifier.width(6.dp))
-                                        StateDot(item.state(active))
+                                        key(item.id) { StateDot(item.state(active)) }
                                     }
                                 },
                             )
@@ -607,7 +653,7 @@ internal fun SubagentSheet(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    StatePill(state)
+                    key(agent.id) { StatePill(state) }
                 }
                 Text(
                     listOf(

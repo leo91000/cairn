@@ -170,7 +170,7 @@ export class ReplyTables {
     this.modal = undefined
   }
 
-  refresh(root: HTMLElement) {
+  refresh(root: HTMLElement, animate = false) {
     const originals = [...root.querySelectorAll<HTMLElement>('.reply-grid')].filter(grid => grids.has(grid))
     if (this.modal && !originals.includes(this.modal.original))
       this.destroy()
@@ -186,7 +186,7 @@ export class ReplyTables {
         const original = grid.lastElementChild!.firstElementChild as HTMLTableElement
         const next = document.createElement('div')
         next.append(original.cloneNode(true))
-        this.reconcile(pane as HTMLElement, next, root.hasAttribute('data-streaming') && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+        this.reconcile(pane as HTMLElement, next, animate)
         const copy = pane.firstElementChild as HTMLTableElement
         this.picked.set(copy, this.picked.get(original) ?? -1)
         this.sizes.set(copy, this.sizes.get(original) ?? widths(original))

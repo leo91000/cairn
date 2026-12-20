@@ -109,6 +109,7 @@ internal fun tableWidths(weights: List<Int>, viewport: Float, minColumn: Float):
 internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink: (String) -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableIntStateOf(-1) }
+    val animate = streaming && LocalLiveMoments.current() && !animationsOff()
     val csv = remember(rows) { tableCsv(rows) }
     val html = remember(rows) { tableHtml(rows) }
     val askAbout = LocalSideQuestionAsk.current
@@ -210,9 +211,10 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                                         .onSizeChanged { headerHeight = it.height }
                                         .graphicsLayer { translationY = shift }
                                 else
-                                    Modifier.clickable {
-                                        selected = if (selected == index) -1 else index
-                                    }
+                                    Modifier.rowArrival(animate && index >= previousCount[0])
+                                        .clickable {
+                                            selected = if (selected == index) -1 else index
+                                        }
                             Column(
                                 rowModifier
                                     .width(widths.reduce { a, b -> a + b })
@@ -242,7 +244,7 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                                             if (cell != null)
                                                 GridText(
                                                     cell,
-                                                    streaming,
+                                                    animate,
                                                     index >= previousCount[0],
                                                     header || i == 0,
                                                     openLink,
@@ -272,6 +274,32 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
         ) {
             Surface(Modifier.fillMaxSize()) { Panel(true) }
         }
+}
+
+/** The web's `--duration-quick`: a row added to a table being written comes into place. */
+internal const val TABLE_ROW_ARRIVAL_MS = 160
+
+/**
+ * A row added to a table being written fades in as it rises the last 4 dp into place, as on the
+ * web. Rows shown with the table stay still. Compose scales the tween by the system animator
+ * duration scale, so turning animations off shows the row at once.
+ */
+@Composable
+private fun Modifier.rowArrival(arriving: Boolean): Modifier {
+    val entrance = remember { Animatable(if (arriving) 0f else 1f) }
+    LaunchedEffect(Unit) {
+        if (entrance.value < 1f)
+            entrance.animateTo(1f, tween(TABLE_ROW_ARRIVAL_MS, easing = ArrivalEasing))
+    }
+    // Its frames only redraw the row's layer; the row recomposes once, when it comes to rest.
+    val resting by remember { derivedStateOf { entrance.value >= 1f } }
+    if (resting) return this
+
+    val rise = with(androidx.compose.ui.platform.LocalDensity.current) { 4.dp.toPx() }
+    return graphicsLayer {
+        alpha = entrance.value
+        translationY = rise * (1f - entrance.value)
+    }
 }
 
 // Keep the Markdown emphasis Markwon rendered into the cell: bold, italic, code, strikethrough.

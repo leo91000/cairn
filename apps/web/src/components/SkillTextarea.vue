@@ -18,7 +18,7 @@ import {
 import Icon from './Icon.vue'
 
 defineOptions({ inheritAttrs: false })
-const props = defineProps<{ skills: SkillOption[] }>()
+const props = defineProps<{ skills: SkillOption[], compact?: boolean }>()
 const emit = defineEmits<{ keydown: [KeyboardEvent], skillsOpen: [] }>()
 const model = defineModel<string>({ required: true })
 const textarea = ref<HTMLTextAreaElement>()
@@ -32,7 +32,7 @@ const segments = computed(() => mentionSegments(model.value, names.value))
 const highlighted = computed(() => segments.value.some(segment => segment.skill))
 const mention = computed<Mention | null>(() => mentionAt(model.value, caret.value))
 const matches = computed(() => mention.value ? matchSkills(props.skills, mention.value.query) : [])
-const open = computed(() => !!mention.value && dismissed.value !== mention.value.start && (matches.value.length > 0 || !/^\d/.test(mention.value.query)))
+const open = computed(() => !props.compact && !!mention.value && dismissed.value !== mention.value.start && (matches.value.length > 0 || !/^\d/.test(mention.value.query)))
 watch(open, (value) => {
   if (value)
     emit('skillsOpen')
@@ -163,7 +163,7 @@ defineExpose({ focus: () => textarea.value?.focus() })
         </li>
       </ul>
     </div>
-    <div v-if="highlighted" aria-hidden="true" class="skill-mirror pointer-events-none absolute inset-0 overflow-hidden text-sm text-transparent phone:text-[16px]">
+    <div v-if="highlighted && !compact" aria-hidden="true" class="skill-mirror pointer-events-none absolute inset-0 overflow-hidden text-[16px] leading-6 text-transparent">
       <div :style="{ transform: `translateY(${-scrollTop}px)` }">
         <template v-for="(segment, index) in segments" :key="index">
           <mark v-if="segment.skill" class="skill-token" v-text="segment.text" /><span v-else v-text="segment.text" />
@@ -177,7 +177,8 @@ defineExpose({ focus: () => textarea.value?.focus() })
       aria-autocomplete="list"
       :aria-controls="open ? listId : undefined"
       :aria-activedescendant="open && matches.length ? `${listId}-${active}` : undefined"
-      class="relative block max-h-40 min-h-14 w-full resize-none border-0! bg-transparent! p-0! text-sm! phone:text-[16px]! shadow-none! outline-none! focus:ring-0!"
+      class="relative block max-h-40 min-h-14 w-full resize-none border-0! bg-transparent! text-[16px]! leading-6! shadow-none! outline-none! focus:ring-0!"
+      :class="compact ? 'px-0! py-2.5!' : 'p-0!'"
       @keydown="key"
       @input="track"
       @click="track"

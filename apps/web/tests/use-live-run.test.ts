@@ -318,6 +318,55 @@ it('keeps the saved origin on an empty confirmation and resets it on navigation'
   expect(live.snapshot.value).toBeUndefined()
 })
 
+it('distinguishes a completed replay from a live delta after the first confirmation', async () => {
+  const { live, accept } = await openSavedConversation()
+  const batch = {
+    events: [],
+    reset: false,
+    more: false,
+    history: 'v2:r:1',
+  }
+  await accept(batch, 5)
+  const before = live.replayRevision.value
+  await accept({ ...batch, more: true }, 6)
+  expect(live.synced.value).toBe(true)
+  expect(live.replayRevision.value).toBe(before)
+  await accept(batch, 7)
+  expect(live.replayRevision.value).toBe(before + 1)
+  await accept(batch, 8)
+  expect(live.replayRevision.value).toBe(before + 1)
+
+  const status = vi.mocked(liveConnection).mock.calls.at(-1)![2]
+  status('connecting', true)
+  await accept(batch, 9)
+  expect(live.replayRevision.value).toBe(before + 2)
+  await accept(batch, 10)
+  expect(live.replayRevision.value).toBe(before + 2)
+})
+
+it('marks a loaded page as history even while the stream stays synced', async () => {
+  const { live, accept } = await openSavedConversation()
+  await accept({
+    events: [],
+    reset: false,
+    more: false,
+    history: 'v2:r:1',
+    oldest: 4,
+    hasOlder: true,
+  }, 5)
+  const before = live.replayRevision.value
+  vi.mocked(api).mockResolvedValueOnce({
+    events: [call(2)],
+    entries: [],
+    oldest: 2,
+    hasOlder: false,
+    history: 'v2:r:1',
+  })
+  await live.loadOlder()
+  expect(live.synced.value).toBe(true)
+  expect(live.replayRevision.value).toBe(before + 1)
+})
+
 it('treats a saved copy completed over several batches as the server list', async () => {
   const { live, accept } = await openSavedConversation()
   // The catch-up's first batch carries the state; the completing one has nothing new.

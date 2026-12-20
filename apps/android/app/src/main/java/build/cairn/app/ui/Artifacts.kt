@@ -232,10 +232,26 @@ private fun ConfirmArtifactDeletion(
     )
 }
 
+/** What identifies a deliverable across its versions, as on the web. */
+internal fun deliverableIdentity(artifact: Deliverable) =
+    "${artifact.messageId.orEmpty()}:${artifact.key}"
+
 @Composable
-internal fun ArtifactStrip(vm: CairnViewModel, artifacts: List<Deliverable>) {
+internal fun ArtifactStrip(
+    vm: CairnViewModel,
+    artifacts: List<Deliverable>,
+    previousPublications: Set<String> = emptySet(),
+) {
     val openArtifact = LocalArtifactLinks.current
     var opening by remember { mutableStateOf<Deliverable?>(null) }
+    // Files that join the strip while it is shown arrive one after another; those it first shows,
+    // and a new version replacing a card, are already in place.
+    val clock = LocalArrivalClock.current
+    val arrivals = remember(clock) { CascadeArrivals(clock) }
+    val identities = remember(artifacts) { artifacts.map(::deliverableIdentity) }
+    // Recorded before the strip composes its cards for this frame.
+    val live = LocalLiveMoments.current
+    SideEffect { arrivals.update(identities, live(), previousPublications) }
     // The transcript is a reader, not a file gallery. Keep every file accessible
     // in one compact rail; full previews, groups and versions remain in Files.
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -245,11 +261,13 @@ internal fun ArtifactStrip(vm: CairnViewModel, artifacts: List<Deliverable>) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(artifacts, key = { it.id }) { artifact ->
+                val turn = remember(artifact.id) { arrivals.delayOf(deliverableIdentity(artifact)) }
                 Surface(
                     onClick = {
                         if (!openArtifact("/api" + artifact.path())) opening = artifact
                     },
-                    modifier = Modifier.width(rowWidth),
+                    modifier =
+                        Modifier.width(rowWidth).cascadeArrival(turn).testTag("conversation-file"),
                     color = MaterialTheme.colorScheme.background,
                     shape = RoundedCornerShape(8.dp),
                 ) {

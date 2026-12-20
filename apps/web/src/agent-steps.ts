@@ -5,7 +5,7 @@ export const STEP_PAGE_SIZE = 30
 const MAX_READS_PER_STEP = 30
 
 function settledRead(item: ActivityArtifact) {
-  return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
+  return item.kind === 'read' && item.status !== 'error' && item.status !== 'running' && item.statusLabel !== 'Stopped'
 }
 
 // Read steps use nonnegative page indices. The edges of an unopened run
@@ -55,6 +55,7 @@ export interface AgentStep {
   detail: string
   failed: boolean
   running: boolean
+  stopped: boolean
 }
 
 /** Anchor pages and sheets to persisted events, even across a prepend or a folded run opening. */
@@ -219,6 +220,7 @@ export function agentSteps(artifacts: ActivityArtifact[], membership?: Map<strin
     detail,
     failed: items.some(item => item.status === 'error'),
     running: items.some(isRunning),
+    stopped: items.some(item => item.statusLabel === 'Stopped'),
   })
   let index = 0
   while (index < artifacts.length) {

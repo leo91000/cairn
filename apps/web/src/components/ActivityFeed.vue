@@ -23,12 +23,23 @@ import {
 } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
-import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
+import {
+  activityEntries,
+  ActivityGroups,
+  FOLDED_ACTIVITY,
+  proposedPlanApproval,
+} from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
-import { RISE_MS, riseOf } from '../first-send'
+import {
+  flight,
+  flightOf,
+  RISE_MS,
+  riseOf,
+} from '../first-send'
 import {
   ArrowDown,
+  CheckCheck,
   Hammer,
   ListFilter,
   Maximize2,
@@ -37,10 +48,17 @@ import {
   NotebookPen,
   X,
 } from '../icons'
+import { deliverableIdentity, useLiveMoments, useRestoringMotion } from '../live-moments'
 import { messageTimeContext } from '../message-times'
+import { ARRIVAL } from '../motion'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
-import { backgroundWait, waitingStep, workingStep } from '../signal'
+import {
+  backgroundWait,
+  initial,
+  waitingStep,
+  workingStep,
+} from '../signal'
 import { mentionSegments } from '../skill-mentions'
 import { currentSubagents, subagentTeams, waitingForSubagents } from '../subagents'
 import { iconButton } from '../ui'
@@ -172,6 +190,25 @@ const entries = computed(() => {
 
   return deliveryEntries(entries, props.deliverables ?? [])
 })
+// Rails are placed beside their answer. A different anchor after publishing or
+// paging is a move, so compare file identities across the entire conversation.
+const publications = computed<{ known: Set<string>, added: Set<string> }>((previous) => {
+  const known = new Set<string>()
+  for (const entry of entries.value) {
+    if (entry.kind === 'deliverables') {
+      for (const file of entry.files)
+        known.add(deliverableIdentity(file))
+    }
+  }
+
+  const added = new Set([...known].filter(key => !previous?.known.has(key)))
+  return { known, added }
+})
+
+function newRail(files: Deliverable[]) {
+  return files.every(file => publications.value.added.has(deliverableIdentity(file)))
+}
+
 const teams = computed(() => subagentTeams(entries.value))
 const subagents = computed(() => currentSubagents(entries.value))
 const activity = computed(() => entries.value.filter((entry): entry is ActivityEntry => entry.kind !== 'deliverables'))
@@ -509,29 +546,65 @@ watch([scroller, conversation], ([element, content]) => {
     observeArrivals(content)
 })
 
-// What the feed opens with appears at once; what arrives at its end afterwards eases in. Older
+// What the feed opens with appears at once; what arrives at its end afterwards rises into place. Older
 // pages and replaced rows never move, and reduced motion keeps every row still.
+const liveMoments = useLiveMoments()
+const restoringMotion = useRestoringMotion()
 let arrivalsFrom = 0
 watch(() => props.cacheKey, () => arrivalsFrom = Date.now() + 700, { immediate: true })
 
+// A message sent in this conversation flies from the composer to its place instead of arriving.
+// It is measured once following has pinned the end, where the reader will see it land.
+function flies(row: HTMLElement) {
+  const id = row.dataset.messageId
+  const launched = id ? flightOf(id) : null
+  if (!launched)
+    return false
+
+  stick()
+  const distance = launched.top - row.getBoundingClientRect().top
+  if (distance <= 0)
+    return false
+
+  const { keyframes, options } = flight(distance)
+  row.animate(keyframes, options).currentTime = launched.elapsed
+  return true
+}
+
+// Unfolding can replace the group itself when its first call changes. The
+// observer runs before nextTick, even if the group is the last visible row.
+let unfoldingHistory = false
+watch(() => props.events, (current, previous) => {
+  if (current.length <= previous.length || !previous.some(event => event.type === FOLDED_ACTIVITY))
+    return
+
+  const remaining = new Set(current.filter(event => event.type === FOLDED_ACTIVITY).map(event => event.id))
+  if (!previous.some(event => event.type === FOLDED_ACTIVITY && !remaining.has(event.id)))
+    return
+
+  unfoldingHistory = true
+  void nextTick(() => {
+    unfoldingHistory = false
+  })
+})
+
 function observeArrivals(content: HTMLElement) {
   arrivals = new MutationObserver((records) => {
-    if (Date.now() < arrivalsFrom || props.loading || prependPending || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    if (Date.now() < arrivalsFrom || props.loading || prependPending || !liveMoments())
       return
     for (const record of records) {
       for (const node of record.addedNodes) {
-        if (!(node instanceof HTMLElement) || node.classList.contains('working-slot'))
+        if (!(node instanceof HTMLElement) || node.classList.contains('working-slot') || node.hasAttribute('data-settled-row'))
+          continue
+        if (unfoldingHistory && node.classList.contains('agent-actions'))
           continue
         // Only the end of the conversation grows live.
         let next = node.nextElementSibling
         while (next && (next.classList.contains('working-slot') || next.classList.contains('activity-working') || next.matches('[role="status"]')))
           next = next.nextElementSibling
-        if (next)
+        if (next || flies(node))
           continue
-        node.animate(
-          [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
-          { duration: 240, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)' },
-        )
+        node.animate(ARRIVAL.keyframes, ARRIVAL.options)
       }
     }
   })
@@ -928,10 +1001,19 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
         // Use the text below it when anchoring is enabled, the viewport
         // size is stable, and the movement clears the old preview.
         const pastPreview = top - pausedEnd.top > pausedEnd.firstBottom
-        if (resized || !firstShrank || !pastPreview || bounds.top >= viewport.bottom)
+        if (resized || !pastPreview || bounds.top >= viewport.bottom)
           break
         const previous = element.previousElementSibling
-        if (!previous || previous.getBoundingClientRect().bottom > viewport.top || !canAnchorTo(element, el))
+        if (!previous || previous.getBoundingClientRect().bottom > viewport.top)
+          break
+        // The shrinking block can be below the old first line. In that case
+        // the first line measures only part of the gesture. Accept an exact
+        // return measured by the line just beyond the gap.
+        const travelled = offset - anchorOffset(element, top, false)
+        const crossedShrink = travelled > top - pausedEnd.top + 1
+        if (crossedShrink && Math.abs(end - pausedEnd.top - travelled) <= 1)
+          return true
+        if (!firstShrank || !canAnchorTo(element, el))
           break
       }
 
@@ -1213,7 +1295,7 @@ defineExpose({
         aria-label="Fullscreen activity"
         @cancel.prevent="exitFullscreen()"
       >
-        <div ref="fullscreenHost" class="activity-fullscreen-host h-full rounded-[0]" />
+        <div ref="fullscreenHost" :class="{ 'restoring-motion': restoringMotion }" class="activity-fullscreen-host h-full rounded-[0]" />
       </dialog>
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
@@ -1281,8 +1363,8 @@ defineExpose({
               </p>
               <ActivityRows v-slot="{ messageTimes }" :time-context="timeContext">
                 <template v-for="entry in entries" :key="entryKey(entry)">
-                  <div v-if="entry.kind === 'deliverables'" class="my-3">
-                    <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
+                  <div v-if="entry.kind === 'deliverables'" class="my-3" :data-settled-row="newRail(entry.files) ? undefined : ''">
+                    <ArtifactRail :items="entry.files" :published="publications.added" @open="artifactViewer = $event.id" />
                   </div>
                   <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
                   <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
@@ -1295,8 +1377,8 @@ defineExpose({
                   >
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
-                    <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
-                      <p class="whitespace-pre-wrap text-lg leading-normal">
+                    <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3' : 'contents'">
+                      <p v-if="entry.text" class="whitespace-pre-wrap text-lg leading-normal">
                         <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
                           <span
                             v-if="segment.skill"
@@ -1306,19 +1388,17 @@ defineExpose({
                           /><span v-else v-text="segment.text" />
                         </template>
                       </p>
-                      <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
+                      <p class="flex justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
                         <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                         <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
                         <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                        <span v-if="chat && entry.delivery == null" data-testid="message-delivered">
+                          <Icon :name="CheckCheck" :size="15" class="text-accent" />
+                          <span class="sr-only">Message delivered</span>
+                        </span>
                       </p>
                     </div>
-                    <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
-                      <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
-                      <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
-                      <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
-                      <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                    </p>
                     <MessageActions
                       v-if="chat && !entry.delivery"
                       :text="entry.text"
@@ -1336,10 +1416,16 @@ defineExpose({
                     :data-reply-events="entry.replyEventIds?.join(' ')"
                   >
                     <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
-                    <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
-                      <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
+                    <div class="reply-byline mb-1.5! flex items-center gap-2 text-xs text-muted">
+                      <span
+                        v-if="chat"
+                        aria-hidden="true"
+                        class="reply-initial"
+                        :data-initial="initial(agent)"
+                      />
+                      <span class="truncate font-semibold text-ink">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
                       <!-- On phones, the count's 44 px touch target stays clear of the time. -->
-                      <span class="flex shrink-0 items-center gap-1 phone:gap-6">
+                      <span class="reply-time flex shrink-0 items-center gap-3 phone:gap-6">
                         <button
                           v-if="chat && entry.itemId && replyCount(entry)"
                           type="button"
@@ -1351,7 +1437,15 @@ defineExpose({
                         </button>
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                       </span>
-                    </p>
+                      <span class="flex-1" />
+                      <MessageActions
+                        v-if="chat && !entry.delivery"
+                        agent-reply
+                        :text="entry.text"
+                        :source="forkSources?.get(entry.id)"
+                        @fork="emit('fork', $event)"
+                      />
+                    </div>
                     <AgentAnswer
                       :key="chatId"
                       :content="entry.text"
@@ -1361,13 +1455,6 @@ defineExpose({
                       :fork-source="forkSources?.get(entry.id)"
                       :entry-id="entry.id"
                       @draft="draftResults"
-                    />
-                    <MessageActions
-                      v-if="chat && !entry.delivery"
-                      agent-reply
-                      :text="entry.text"
-                      :source="forkSources?.get(entry.id)"
-                      @fork="emit('fork', $event)"
                     />
                   </article>
                   <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
@@ -1511,7 +1598,7 @@ defineExpose({
           >
             <button
               v-if="showLatest"
-              class="absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
+              class="chat-latest absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
               :class="scrolling && !latestFocused ? 'pointer-events-none opacity-0 duration-120' : 'duration-180 delay-120'"
               :aria-label="chat ? 'Latest messages' : 'Latest activity'"
               :aria-describedby="chat && unseen ? unseenId : undefined"

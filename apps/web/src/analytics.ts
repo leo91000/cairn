@@ -62,6 +62,7 @@ export type AnalyticsEventName
     | 'search_opened'
     | 'conversation_created'
     | 'conversation_message_sent'
+    | 'conversation_composer_expanded'
     | 'conversation_forked'
     | 'conversation_deleted'
     | 'conversation_run_stopped'

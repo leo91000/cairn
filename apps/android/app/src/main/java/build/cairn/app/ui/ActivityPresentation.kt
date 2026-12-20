@@ -61,6 +61,8 @@ internal data class ActivityPresentation(
     val durationMs: Long? = null,
     /** The finished calls this row stands for, until the reader opens it. */
     val folded: FoldedRun? = null,
+    /** The call's first event: the row it stays as while [eventId] follows its snapshots. */
+    val callId: Long = 0,
 ) {
     /**
      * The recorded source, formatted only when the reader opens it. Timelines present every event
@@ -298,22 +300,34 @@ internal fun foldedRun(event: ChatEvent): FoldedRun? {
     )
 }
 
-internal fun presentActivity(event: ChatEvent): ActivityPresentation {
+internal fun presentActivity(event: ChatEvent, observedStart: Long? = null): ActivityPresentation {
     val presentation =
         if (event.type == "diagnostic")
             presentEvent(event).copy(title = "Diagnostic de l’agent", verbatim = true)
         else presentEvent(event)
     // A summary replacing earlier snapshots of its call says when the call started.
     val startedAt =
-        (presentation.item?.get("started_at") as? JsonPrimitive)?.longOrNull
+        observedStart
+            ?: (presentation.item?.get("started_at") as? JsonPrimitive)?.longOrNull
             ?: presentation.folded?.startedAt
             ?: event.createdAt
+    val elapsed = (event.createdAt - startedAt).coerceAtLeast(0)
+    val reported =
+        (presentation.item?.get("duration_ms") as? JsonPrimitive)
+            ?.takeUnless { it.isString }
+            ?.longOrNull
+            ?.takeIf { it in 1..9007199254740991L }
     return presentation.copy(
         chatId = event.chatId,
         eventId = event.id,
+        callId = event.id,
         startedAt = startedAt,
         durationMs =
-            if (presentation.isRunning()) null else (event.createdAt - startedAt).coerceAtLeast(0),
+            when {
+                presentation.isRunning() -> null
+                elapsed > 0 -> elapsed
+                else -> reported ?: 0L
+            },
     )
 }
 

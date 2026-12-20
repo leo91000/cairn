@@ -44,11 +44,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
@@ -57,8 +62,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.withResumed
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
@@ -264,6 +272,17 @@ internal fun ChatPage(
     // written, while the introduction gives way; the conversation then opens at the same place.
     val launching = id == null && outgoing != null
     val rise = remember(id) { Animatable(0f) }
+    // A later message flies from the composer to its place in the conversation.
+    val shown =
+        selected &&
+            LocalLifecycleOwner.current.lifecycle
+                .currentStateAsState()
+                .value
+                .isAtLeast(Lifecycle.State.RESUMED)
+    val isLive =
+        rememberLiveMoments(id, shown, live.synced && !live.catchingUp, live.replayRevision)
+    val arrivalClock = LocalArrivalClock.current
+    val sendFlights = remember(id) { SendFlights(arrivalClock) }
     LaunchedEffect(launching) {
         if (launching) {
             rise.snapTo(1f)
@@ -337,6 +356,9 @@ internal fun ChatPage(
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
     val composerEnabled = !state.busy && !readOnly && !noAgent
     val composerFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    var writing by rememberSaveable(id) { mutableStateOf(false) }
+    var focusAfterHandoff by remember(id) { mutableStateOf(false) }
     var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     // Approval uses the latest durable source, not the row chosen for reading.
@@ -640,7 +662,8 @@ internal fun ChatPage(
         if (mention == null || mention.start == dismissedMention) emptyList()
         else matchSkills(skillOptions, mention.query)
     val showSkills =
-        mention != null &&
+        writing &&
+            mention != null &&
             mention.start != dismissedMention &&
             (suggestions.isNotEmpty() || mention.query.firstOrNull()?.isDigit() != true)
     BackHandler(selected && showSkills) { dismissedMention = mention?.start }
@@ -847,6 +870,7 @@ internal fun ChatPage(
                         plan = plan,
                         speed = selectedSpeed,
                     )
+            if (direct && id != null && isLive()) sendFlights.launch(submissionId)
             val resumes = editing == null && resumesOnSend
             try {
                 val edited = editing
@@ -1022,6 +1046,7 @@ internal fun ChatPage(
             return
         val sourceId = entry.proposalSourceId ?: return
         val revision = chat?.revision ?: return
+        writing = true
         planning = false
         send(
             "queue",
@@ -1086,6 +1111,43 @@ internal fun ChatPage(
         lastContentIndex = timeline.lastIndex,
     )
     val agentName = chat?.agentName?.ifBlank { null } ?: selectedAgent?.name ?: "Agent"
+    val canFoldComposer =
+        chat != null &&
+            timeline.isNotEmpty() &&
+            !readOnly &&
+            !noAgent &&
+            editing == null &&
+            !held &&
+            pending.isEmpty() &&
+            !active &&
+            delivery.sending.isEmpty() &&
+            quota == null &&
+            chat.wakeup == null &&
+            chat.execution?.stoppable != true &&
+            !planRequested &&
+            attachments.isEmpty() &&
+            rejected.isEmpty() &&
+            chat.codingAgentSwitch == null &&
+            !showSkills
+    val compact = canFoldComposer && !writing
+    val overlap = if (canFoldComposer && !fullscreen && questions.isEmpty()) 56.dp else 0.dp
+    fun beginWriting() {
+        if (compact && !writing) Analytics.track("conversation_composer_expanded")
+        writing = true
+    }
+    fun closeComposer() {
+        writing = false
+        focusManager.clearFocus()
+    }
+    val hideRunning = chat?.execution?.status == "running"
+    val hiddenGroups =
+        remember(timeline, hideRunning) {
+            if (hideRunning)
+                timeline
+                    .filter { it.hiddenByWorkingIndicator() }
+                    .mapTo(mutableSetOf(), ::messageKey)
+            else emptySet()
+        }
     val reuse =
         remember(chat?.id) {
             chat?.id?.let { chatId ->
@@ -1103,6 +1165,7 @@ internal fun ChatPage(
     val activityReader = rememberActivityReader(vm, state, id?.let(::savedChatPath), live)
     val messageFiles = chat?.let { MessageFiles(vm, it.id, live.state?.artifacts.orEmpty()) }
     CompositionLocalProvider(
+        LocalLiveMoments provides isLive,
         LocalSkillNames provides skillNames,
         LocalAttachmentReuse provides reuse,
         LocalInspectionAttachment provides
@@ -1561,6 +1624,7 @@ internal fun ChatPage(
                         )
                         ActionIcon("Masquer l’erreur", CairnIcons.Close) { errorDismissed = true }
                     }
+                // A recovery the conversation opens with is already there.
                 if (quota == null)
                     ChatRunWaitingNotice(
                         chat?.execution,
@@ -1575,6 +1639,7 @@ internal fun ChatPage(
                                 }
                             }
                         },
+                        live = isLive(),
                     )
                 if (gallery) {
                     ModalBottomSheet(
@@ -1706,6 +1771,77 @@ internal fun ChatPage(
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
+                                val quotaChat = chat?.takeIf {
+                                    quota != null || it.codingAgentSwitch != null
+                                }
+
+                                val outcome =
+                                    if (!active && delivery.sending.isEmpty() && !live.catchingUp)
+                                        chat?.let { visibleOutcome(it.execution) }
+                                    else null
+
+                                // Rows shown as the list appears stay still; a row joining its
+                                // end afterwards arrives. A first message rises instead. A page
+                                // swiped to or brought back to the foreground opens again.
+                                val clock = LocalArrivalClock.current
+                                val arrivals =
+                                    remember(id, shown) {
+                                        // The notice and the quota card can leave and return.
+                                        RowArrivals(clock) {
+                                            it == "exclusive-suspended" ||
+                                                (it as? String)?.startsWith("quota:") == true
+                                        }
+                                    }
+                                val rowKeys =
+                                    remember(
+                                        timeline,
+                                        hiddenGroups,
+                                        quotaChat?.id,
+                                        outcome,
+                                        delivery.sending,
+                                        chat?.exclusiveSuspended,
+                                    ) {
+                                        buildList {
+                                            timeline.mapNotNullTo(this) { row ->
+                                                messageKey(row).takeUnless { it in hiddenGroups }
+                                            }
+                                            quotaChat?.let { add("quota:${it.id}") }
+                                            outcome?.let {
+                                                add("outcome:${it.messageId}:${it.reportedAt}")
+                                            }
+                                            delivery.sending.mapTo(this) {
+                                                "message:${it.message.id}"
+                                            }
+                                            if (chat?.exclusiveSuspended == true)
+                                                add("exclusive-suspended")
+                                        }
+                                    }
+
+                                val rails =
+                                    remember(timeline) {
+                                        buildMap {
+                                            for (entry in timeline) {
+                                                if (entry.files.isNotEmpty())
+                                                    put(
+                                                        messageKey(entry),
+                                                        entry.files.map(::deliverableIdentity),
+                                                    )
+                                            }
+                                        }
+                                    }
+
+                                val previousPublications =
+                                    remember(arrivals, rails) { arrivals.knownPublications() }
+
+                                // Recorded before the list composes its rows for this frame.
+                                SideEffect {
+                                    arrivals.update(
+                                        rowKeys,
+                                        still = id == null || !isLive(),
+                                        notice = "exclusive-suspended",
+                                        rails = rails,
+                                    )
+                                }
                                 LazyColumn(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to
@@ -1713,7 +1849,9 @@ internal fun ChatPage(
                                         .historyVisibility(positionReady || handedOff)
                                         .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
-                                        .historyFollowGesture(followGesture),
+                                        .historyFollowGesture(followGesture)
+                                        .onReadingTap(if (writing) ::closeComposer else null)
+                                        .underComposer(overlap),
                                     state = listState,
                                     overscrollEffect = rememberHistoryOverscroll(),
                                     // The indicator's row comes last: its spacing is part of
@@ -1724,8 +1862,10 @@ internal fun ChatPage(
                                             top = 16.dp,
                                             end = 16.dp,
                                             bottom =
-                                                if (workingRow && (id != null || launching)) 4.dp
-                                                else 16.dp,
+                                                overlap +
+                                                    if (workingRow && (id != null || launching))
+                                                        4.dp
+                                                    else 16.dp,
                                         ),
                                     // As on the web, a short conversation starts at the top,
                                     // where its reply is written.
@@ -1752,7 +1892,15 @@ internal fun ChatPage(
                                             )
                                         }
                                     items(timeline, key = { messageKey(it) }) {
-                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
+                                        Column(
+                                            if (messageKey(it) in hiddenGroups) Modifier
+                                            else
+                                                Modifier.arrivalOrFlight(
+                                                    messageKey(it),
+                                                    arrivals,
+                                                    sendFlights,
+                                                )
+                                        ) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
@@ -1809,10 +1957,10 @@ internal fun ChatPage(
                                                     it,
                                                     chat?.agentName ?: "Cairn",
                                                     rendering,
-                                                    hideRunning =
-                                                        chat?.execution?.status == "running",
+                                                    hideRunning = hideRunning,
                                                     active = active,
                                                     livePlan = livePlan,
+                                                    previousPublications = previousPublications,
                                                     timelineKeys = timelineKeys,
                                                     implement =
                                                         if (it.key == implementable)
@@ -1843,10 +1991,9 @@ internal fun ChatPage(
                                                                             combined
                                                                         )
                                                                     persistDraft()
-                                                                    if (fullscreen)
-                                                                        fullscreen = false
-                                                                    else if (selected)
-                                                                        composerFocus.requestFocus()
+                                                                    writing = true
+                                                                    focusAfterHandoff = true
+                                                                    fullscreen = false
                                                                 }
                                                             },
                                                     canImplement =
@@ -1876,10 +2023,14 @@ internal fun ChatPage(
                                             }
                                         }
                                     }
-                                    chat
-                                        ?.takeIf { quota != null || it.codingAgentSwitch != null }
-                                        ?.let { currentChat ->
-                                            item(key = "quota:${currentChat.id}") {
+                                    quotaChat?.let { currentChat ->
+                                        item(key = "quota:${currentChat.id}") {
+                                            Box(
+                                                Modifier.arrival(
+                                                    "quota:${currentChat.id}",
+                                                    arrivals,
+                                                )
+                                            ) {
                                                 ChatQuotaRecovery(
                                                     vm,
                                                     currentChat,
@@ -2037,14 +2188,30 @@ internal fun ChatPage(
                                                 )
                                             }
                                         }
-                                    if (!active && delivery.sending.isEmpty() && !live.catchingUp)
+                                    }
+                                    if (outcome != null)
                                         chat?.let { current ->
-                                            visibleOutcome(current.execution)?.let { outcome ->
-                                                item(
-                                                    key =
-                                                        "outcome:${outcome.messageId}:${outcome.reportedAt}"
+                                            item(
+                                                key =
+                                                    "outcome:${outcome.messageId}:${outcome.reportedAt}"
+                                            ) {
+                                                Box(
+                                                    Modifier.arrival(
+                                                        "outcome:${outcome.messageId}:${outcome.reportedAt}",
+                                                        arrivals,
+                                                    )
                                                 ) {
-                                                    AttentionOutcome(outcome, current.agentName)
+                                                    AttentionOutcome(
+                                                        outcome,
+                                                        current.agentName,
+                                                        arriving =
+                                                            remember {
+                                                                arrivals.startedAt(
+                                                                    "outcome:${outcome.messageId}:${outcome.reportedAt}",
+                                                                    ARRIVAL_MS.toLong(),
+                                                                ) != null
+                                                            },
+                                                    )
                                                 }
                                             }
                                         }
@@ -2052,7 +2219,13 @@ internal fun ChatPage(
                                         delivery.sending,
                                         key = { "message:${it.message.id}" },
                                     ) { sending ->
-                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
+                                        Column(
+                                            Modifier.arrivalOrFlight(
+                                                "message:${sending.message.id}",
+                                                arrivals,
+                                                sendFlights,
+                                            )
+                                        ) {
                                             MessageRow(
                                                 vm,
                                                 user = true,
@@ -2078,10 +2251,12 @@ internal fun ChatPage(
                                     }
                                     if (chat?.exclusiveSuspended == true)
                                         item(key = "exclusive-suspended") {
-                                            Text(
-                                                "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.execution?.suspendedByExclusive?.reason.orEmpty()}",
-                                                color = signal.warning,
-                                            )
+                                            Box(Modifier.arrival("exclusive-suspended", arrivals)) {
+                                                Text(
+                                                    "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.execution?.suspendedByExclusive?.reason.orEmpty()}",
+                                                    color = signal.warning,
+                                                )
+                                            }
                                         }
                                     else if (workingRow && (id != null || launching))
                                         item(key = "agent-working") {
@@ -2171,38 +2346,10 @@ internal fun ChatPage(
                                 openedSubagent = null
                             }
                         }
-                        if (questions.isNotEmpty() && readOnly)
-                            Notice(
-                                "${questions.size} ${if (questions.size == 1) "question attend" else "questions attendent"} une personne ayant accès à cet agent.",
-                                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                icon = CairnIcons.Hourglass,
-                            )
-                        else if (questions.isNotEmpty())
-                            Surface(
-                                onClick = { asking = questions.first() },
-                                modifier =
-                                    Modifier.fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                color = signal.attentionSoft,
-                            ) {
-                                Row(
-                                    Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
-                                        Modifier.size(8.dp)
-                                            .clip(androidx.compose.foundation.shape.CircleShape)
-                                            .background(signal.attention)
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        "${questions.size} ${if (questions.size == 1) "question" else "questions"} · Répondre",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                }
-                            }
+                        // Questions the conversation opens with are already there.
+                        QuestionBanner(questions, readOnly, isLive()) {
+                            asking = it
+                        }
                         if (!fullscreen && noAgent)
                             Notice(
                                 "Vous pouvez lire toutes les conversations de l’installation. Pour en démarrer une, demandez l’accès à un agent au propriétaire de l’installation.",
@@ -2223,21 +2370,34 @@ internal fun ChatPage(
                             )
                         if (!fullscreen)
                             Surface(
-                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                Modifier.align(Alignment.CenterHorizontally)
+                                    .widthIn(max = if (compact) 668.dp else 804.dp)
+                                    .padding(
+                                        horizontal = if (compact) 24.dp else 12.dp,
+                                        vertical = 8.dp,
+                                    )
                                     .testTag("conversation-composer")
+                                    .onGloballyPositioned {
+                                        sendFlights.composerTop = it.positionInRoot().y
+                                    }
                                     // Text selection and editing own horizontal gestures in the
                                     // composer.
                                     .pointerInput(Unit) {
                                         detectHorizontalDragGestures { _, _ -> }
                                     },
-                                shape = RoundedCornerShape(26.dp),
+                                shape = RoundedCornerShape(if (compact) 30.dp else 24.dp),
                                 shadowElevation = 6.dp,
                                 border =
                                     androidx.compose.foundation.BorderStroke(
                                         1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant,
+                                        MaterialTheme.colorScheme.primary.copy(
+                                            alpha = if (writing) 0.48f else 0.24f
+                                        ),
                                     ),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                color =
+                                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+                                        alpha = if (overlap.value > 0) 0.86f else 1f
+                                    ),
                             ) {
                                 Column(Modifier.padding(4.dp)) {
                                     // Queued follow-ups open the composer itself, sharing its
@@ -2335,257 +2495,333 @@ internal fun ChatPage(
                                         lifecycle,
                                         composerEnabled,
                                         composerFocusRequest,
+                                        focusAfterHandoff,
+                                        selected,
                                     ) {
-                                        if (
+                                        val focusNew =
                                             id == null &&
-                                                composerEnabled &&
                                                 focusedComposerRequest != composerFocusRequest
+                                        // A fullscreen draft handoff mounts the field again. Wait
+                                        // until it
+                                        // can receive focus, just as when opening a new
+                                        // conversation.
+                                        if (
+                                            selected &&
+                                                composerEnabled &&
+                                                (focusAfterHandoff || focusNew)
                                         ) {
-                                            // Wait for the outgoing screen or dialog to release
-                                            // focus.
                                             lifecycle.withResumed {
                                                 if (composerFocus.requestFocus()) {
                                                     focusedComposerRequest = composerFocusRequest
+                                                    focusAfterHandoff = false
                                                 }
                                             }
                                         }
                                     }
-                                    BasicTextField(
-                                        composer,
-                                        Modifier.fillMaxWidth()
-                                            .focusRequester(composerFocus)
-                                            // Images pasted or inserted from the keyboard join the
-                                            // attachments.
-                                            .contentReceiver { content ->
-                                                val images = pastedImages(content)
-                                                attach(images.uris, images.mediaType)
-                                                images.rest
-                                            }
-                                            .heightIn(min = 48.dp)
-                                            .padding(
-                                                top = 12.dp,
-                                                bottom = 4.dp,
-                                                start = 12.dp,
-                                                end = 12.dp,
-                                            ),
-                                        textStyle =
-                                            MaterialTheme.typography.bodyLarge.copy(
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            ),
-                                        cursorBrush =
-                                            androidx.compose.ui.graphics.SolidColor(
-                                                MaterialTheme.colorScheme.primary
-                                            ),
-                                        inputTransformation = InputTransformation.maxLength(50000),
-                                        keyboardOptions = InputKeyboards.Sentences,
-                                        outputTransformation =
-                                            SkillMentionHighlight(skillNames, skillMentionStyle()),
-                                        lineLimits =
-                                            TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
-                                        enabled = composerEnabled,
-                                        decorator = { inner ->
-                                            Box {
-                                                if (draft.isEmpty())
-                                                    Text(
-                                                        // Any message cancels a pending wait,
-                                                        // paused or not.
-                                                        if (readOnly || noAgent)
-                                                            "Réservé aux personnes ayant accès à cet agent"
-                                                        else if (planRequested)
-                                                            "Que faut-il planifier ? Rien ne sera modifié"
-                                                        else if (held)
-                                                            if (liveWakeup(chat) != null)
-                                                                "Ajouter à la file — annule l’attente"
-                                                            else "Ajouter à la file…"
-                                                        else if (liveWakeup(chat) != null)
-                                                            "Répondre maintenant annule l’attente"
-                                                        else if (steers)
-                                                            "Écrire à l’agent pendant qu’il travaille…"
-                                                        else if (active) "Ajouter un message…"
-                                                        else if (skillOptions.isNotEmpty())
-                                                            "Votre message… $ pour les skills"
-                                                        else "Votre message…",
-                                                        color =
-                                                            MaterialTheme.colorScheme
-                                                                .onSurfaceVariant,
-                                                    )
-                                                inner()
-                                            }
-                                        },
-                                    )
-                                    // Message first, then one toolbar: attach, agent/model/effort,
-                                    // send.
-                                    Row(
-                                        Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        // Files and the assistant only go with a message, which
-                                        // needs access to the agent.
-                                        ActionIcon(
-                                            "Joindre",
-                                            CairnIcons.Plus,
-                                            !state.busy &&
-                                                !readOnly &&
-                                                !noAgent &&
-                                                attachments.size < 8,
-                                        ) {
-                                            attaching = true
-                                        }
-                                        if (attaching)
-                                            AttachSheet(
-                                                remaining = 8 - attachments.size,
-                                                attach = { uris, staged ->
-                                                    attach(uris, staged = staged)
-                                                },
-                                            ) {
-                                                attaching = false
-                                            }
-                                        Box(Modifier.weight(1f).padding(end = 4.dp)) {
-                                            ModelPicker(
-                                                state.modelCatalog(chosenProvider),
-                                                model,
-                                                reasoning,
-                                                defaultModel,
-                                                defaultReasoning,
-                                                inherit = inheritedAssistant != null,
-                                                conversationDefault = inheritConversation,
-                                                enabled = !state.busy && !readOnly && !noAgent,
-                                                refresh = { vm.refreshModels(chosenProvider) },
-                                                provider = chosenProvider,
-                                                changeProvider = ::chooseProvider,
-                                                switching = switchingProvider,
-                                                speed = speed,
-                                                defaultSpeed = defaultSpeed,
-                                                changeSpeed = { speed = it },
-                                                onReasoningIntent = ::setResumeReasoningIntent,
-                                                catalogs = state.modelCatalogs,
-                                                savedProvider = editedProvider ?: currentProvider,
-                                                refreshCatalog = {
-                                                    vm.refreshModels(it, availabilityOnly = true)
-                                                },
-                                                openConnections =
-                                                    openConnections.takeIf { state.isOwner },
-                                            ) { m, r ->
-                                                model = m
-                                                reasoning = r
-                                            }
-                                        }
-                                        if (planAllowed || planRequested)
-                                            FilterChip(
-                                                planRequested,
-                                                { planning = !planning },
-                                                label = { Text("Plan") },
-                                                modifier =
-                                                    Modifier.padding(end = 4.dp)
-                                                        .testTag("plan-toggle"),
-                                                enabled =
-                                                    !state.busy && (planAvailable || planning),
-                                                leadingIcon = {
-                                                    Icon(
-                                                        CairnIcons.Tasks,
-                                                        null,
-                                                        Modifier.size(16.dp),
-                                                    )
-                                                },
-                                            )
-                                        val canSend =
-                                            !planBlocked &&
-                                                !state.busy &&
-                                                !readOnly &&
-                                                !noAgent &&
-                                                rejected.isEmpty() &&
-                                                uploadProgress.isEmpty() &&
-                                                (draft.isNotBlank() || attachments.isNotEmpty()) &&
-                                                (id == null || chat != null) &&
-                                                live.error == null
-                                        // Without access a leftover draft cannot be sent, so
-                                        // stopping stays offered.
-                                        val hasDraft =
-                                            draft.isNotBlank() || attachments.isNotEmpty()
-                                        // During a reply, sending joins the agent's turn; the
-                                        // clock queues the message for the next one.
-                                        if (steers && editing == null && hasDraft && !readOnly)
-                                            RoundAction(
-                                                "Envoyer après ce tour",
-                                                CairnIcons.Clock,
-                                                container =
-                                                    MaterialTheme.colorScheme.primaryContainer,
-                                                content =
-                                                    MaterialTheme.colorScheme.onPrimaryContainer,
-                                                outlined = false,
-                                                size = 40.dp,
-                                                enabled = canSend,
-                                            ) {
-                                                send("queue")
-                                            }
-                                        if (
-                                            (chat?.execution?.stoppable == true ||
-                                                chat?.wakeup != null) && (!hasDraft || readOnly)
+                                    val spacing by
+                                        androidx.compose.animation.core.animateDpAsState(
+                                            if (compact) (-48).dp else 0.dp,
+                                            animationSpec = settle(motionAllowed() && isLive()),
+                                            label = "composer disclosure",
                                         )
-                                            RoundAction(
-                                                "Arrêter",
-                                                CairnIcons.StopSolid,
-                                                content = signal.attention,
-                                                size = 40.dp,
-                                                enabled = !state.busy,
-                                            ) {
-                                                stopping = true
-                                            }
-                                        else
-                                            IconButton(
-                                                onClick = {
-                                                    send(
-                                                        if (editing != null) editedMode
-                                                        else if (steers) "steer" else "queue"
-                                                    )
-                                                },
-                                                enabled = canSend,
-                                                modifier =
-                                                    Modifier.size(48.dp)
-                                                        .testTag("conversation-send"),
-                                            ) {
-                                                // Keep the native touch target generous while the
-                                                // visible
-                                                // button stays discreet alongside the message
-                                                // field.
-                                                Surface(
-                                                    Modifier.size(40.dp)
-                                                        .testTag("conversation-send-face"),
-                                                    shape =
-                                                        androidx.compose.foundation.shape
-                                                            .CircleShape,
-                                                    color =
-                                                        if (canSend)
-                                                            MaterialTheme.colorScheme.primary
-                                                        else
-                                                            MaterialTheme.colorScheme.onSurface
-                                                                .copy(alpha = 0.10f),
-                                                    contentColor =
-                                                        if (canSend)
-                                                            MaterialTheme.colorScheme.onPrimary
-                                                        else
-                                                            MaterialTheme.colorScheme.onSurface
-                                                                .copy(alpha = 0.38f),
-                                                ) {
-                                                    Box(
-                                                        Modifier.fillMaxSize(),
-                                                        contentAlignment = Alignment.Center,
-                                                    ) {
-                                                        Icon(
-                                                            if (editing != null) Icons.Default.Check
-                                                            else if (!steers && (active || held))
-                                                                Icons.Default.Add
-                                                            else CairnIcons.Up,
-                                                            if (editing != null) "Modifier"
-                                                            else if (steers) "Envoyer maintenant"
-                                                            else if (active || held)
-                                                                "Ajouter à la file"
-                                                            else "Envoyer",
-                                                            Modifier.size(18.dp),
+                                    Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+                                        BasicTextField(
+                                            composer,
+                                            Modifier.fillMaxWidth()
+                                                .padding(horizontal = if (compact) 48.dp else 0.dp)
+                                                .focusRequester(composerFocus)
+                                                .onFocusChanged { if (it.isFocused) beginWriting() }
+                                                // Images pasted or inserted from the keyboard join
+                                                // the
+                                                // attachments.
+                                                .contentReceiver { content ->
+                                                    val images = pastedImages(content)
+                                                    attach(images.uris, images.mediaType)
+                                                    images.rest
+                                                }
+                                                .heightIn(min = 48.dp)
+                                                .padding(
+                                                    top = 12.dp,
+                                                    bottom = if (compact) 12.dp else 4.dp,
+                                                    start = if (compact) 0.dp else 12.dp,
+                                                    end = if (compact) 0.dp else 12.dp,
+                                                ),
+                                            textStyle =
+                                                MaterialTheme.typography.bodyLarge.copy(
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    textAlign =
+                                                        if (compact) TextAlign.Center
+                                                        else TextAlign.Start,
+                                                ),
+                                            cursorBrush =
+                                                androidx.compose.ui.graphics.SolidColor(
+                                                    MaterialTheme.colorScheme.primary
+                                                ),
+                                            inputTransformation =
+                                                InputTransformation.maxLength(50000),
+                                            keyboardOptions = InputKeyboards.Sentences,
+                                            outputTransformation =
+                                                SkillMentionHighlight(
+                                                    skillNames,
+                                                    skillMentionStyle(),
+                                                ),
+                                            lineLimits =
+                                                TextFieldLineLimits.MultiLine(
+                                                    maxHeightInLines = if (compact) 1 else 4
+                                                ),
+                                            enabled = composerEnabled,
+                                            decorator = { inner ->
+                                                Box {
+                                                    if (draft.isEmpty())
+                                                        Text(
+                                                            // Any message cancels a pending wait,
+                                                            // paused or not.
+                                                            if (compact) "Écrire à $agentName…"
+                                                            else if (readOnly || noAgent)
+                                                                "Réservé aux personnes ayant accès à cet agent"
+                                                            else if (planRequested)
+                                                                "Que faut-il planifier ? Rien ne sera modifié"
+                                                            else if (held)
+                                                                if (liveWakeup(chat) != null)
+                                                                    "Ajouter à la file — annule l’attente"
+                                                                else "Ajouter à la file…"
+                                                            else if (liveWakeup(chat) != null)
+                                                                "Répondre maintenant annule l’attente"
+                                                            else if (steers)
+                                                                "Écrire à l’agent pendant qu’il travaille…"
+                                                            else if (active) "Ajouter un message…"
+                                                            else if (skillOptions.isNotEmpty())
+                                                                "Votre message… $ pour les skills"
+                                                            else "Votre message…",
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            maxLines =
+                                                                if (compact) 1 else Int.MAX_VALUE,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            textAlign =
+                                                                if (compact) TextAlign.Center
+                                                                else TextAlign.Start,
+                                                            color =
+                                                                MaterialTheme.colorScheme
+                                                                    .onSurfaceVariant,
                                                         )
+                                                    inner()
+                                                }
+                                            },
+                                        )
+                                        // Message first, then one toolbar: attach,
+                                        // agent/model/effort,
+                                        // send.
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            // Files and the assistant only go with a message, which
+                                            // needs access to the agent.
+                                            ActionIcon(
+                                                "Joindre",
+                                                CairnIcons.Plus,
+                                                !state.busy &&
+                                                    !readOnly &&
+                                                    !noAgent &&
+                                                    attachments.size < 8,
+                                            ) {
+                                                attaching = true
+                                            }
+                                            if (attaching)
+                                                AttachSheet(
+                                                    remaining = 8 - attachments.size,
+                                                    attach = { uris, staged ->
+                                                        attach(uris, staged = staged)
+                                                    },
+                                                ) {
+                                                    attaching = false
+                                                }
+                                            if (compact) Spacer(Modifier.weight(1f))
+                                            else
+                                                Box(Modifier.weight(1f).padding(end = 4.dp)) {
+                                                    ModelPicker(
+                                                        state.modelCatalog(chosenProvider),
+                                                        model,
+                                                        reasoning,
+                                                        defaultModel,
+                                                        defaultReasoning,
+                                                        inherit = inheritedAssistant != null,
+                                                        conversationDefault = inheritConversation,
+                                                        enabled =
+                                                            !state.busy && !readOnly && !noAgent,
+                                                        refresh = {
+                                                            vm.refreshModels(chosenProvider)
+                                                        },
+                                                        provider = chosenProvider,
+                                                        changeProvider = ::chooseProvider,
+                                                        onOpen = { writing = true },
+                                                        switching = switchingProvider,
+                                                        speed = speed,
+                                                        defaultSpeed = defaultSpeed,
+                                                        changeSpeed = { speed = it },
+                                                        onReasoningIntent =
+                                                            ::setResumeReasoningIntent,
+                                                        catalogs = state.modelCatalogs,
+                                                        savedProvider =
+                                                            editedProvider ?: currentProvider,
+                                                        refreshCatalog = {
+                                                            vm.refreshModels(
+                                                                it,
+                                                                availabilityOnly = true,
+                                                            )
+                                                        },
+                                                        openConnections =
+                                                            openConnections.takeIf {
+                                                                state.isOwner
+                                                            },
+                                                    ) { m, r ->
+                                                        model = m
+                                                        reasoning = r
                                                     }
                                                 }
-                                            }
+                                            if (!compact && (planAllowed || planRequested))
+                                                FilterChip(
+                                                    planRequested,
+                                                    { planning = !planning },
+                                                    label = { Text("Plan") },
+                                                    modifier =
+                                                        Modifier.padding(end = 4.dp)
+                                                            .testTag("plan-toggle"),
+                                                    enabled =
+                                                        !state.busy && (planAvailable || planning),
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            CairnIcons.Tasks,
+                                                            null,
+                                                            Modifier.size(16.dp),
+                                                        )
+                                                    },
+                                                )
+                                            val canSend =
+                                                !planBlocked &&
+                                                    !state.busy &&
+                                                    !readOnly &&
+                                                    !noAgent &&
+                                                    rejected.isEmpty() &&
+                                                    uploadProgress.isEmpty() &&
+                                                    (draft.isNotBlank() ||
+                                                        attachments.isNotEmpty()) &&
+                                                    (id == null || chat != null) &&
+                                                    live.error == null
+                                            // Without access a leftover draft cannot be sent, so
+                                            // stopping stays offered.
+                                            val hasDraft =
+                                                draft.isNotBlank() || attachments.isNotEmpty()
+                                            // During a reply, sending joins the agent's turn; the
+                                            // clock queues the message for the next one.
+                                            if (steers && editing == null && hasDraft && !readOnly)
+                                                RoundAction(
+                                                    "Envoyer après ce tour",
+                                                    CairnIcons.Clock,
+                                                    container =
+                                                        MaterialTheme.colorScheme.primaryContainer,
+                                                    content =
+                                                        MaterialTheme.colorScheme
+                                                            .onPrimaryContainer,
+                                                    outlined = false,
+                                                    size = 40.dp,
+                                                    enabled = canSend,
+                                                ) {
+                                                    send("queue")
+                                                }
+                                            if (
+                                                (chat?.execution?.stoppable == true ||
+                                                    chat?.wakeup != null) && (!hasDraft || readOnly)
+                                            )
+                                                RoundAction(
+                                                    "Arrêter",
+                                                    CairnIcons.StopSolid,
+                                                    content = signal.attention,
+                                                    size = 40.dp,
+                                                    enabled = !state.busy,
+                                                ) {
+                                                    stopping = true
+                                                }
+                                            else if (canFoldComposer && (compact || !hasDraft))
+                                                IconButton(
+                                                    onClick = {
+                                                        if (compact) {
+                                                            beginWriting()
+                                                            composerFocus.requestFocus()
+                                                        } else closeComposer()
+                                                    },
+                                                    modifier =
+                                                        Modifier.testTag("composer-disclosure"),
+                                                ) {
+                                                    Icon(
+                                                        CairnIcons.Down,
+                                                        if (compact) "Développer la saisie"
+                                                        else "Réduire la saisie",
+                                                        Modifier.size(20.dp)
+                                                            .rotate(if (compact) 180f else 0f),
+                                                    )
+                                                }
+                                            else
+                                                IconButton(
+                                                    onClick = {
+                                                        send(
+                                                            if (editing != null) editedMode
+                                                            else if (steers) "steer" else "queue"
+                                                        )
+                                                    },
+                                                    enabled = canSend,
+                                                    modifier =
+                                                        Modifier.size(48.dp)
+                                                            .testTag("conversation-send"),
+                                                ) {
+                                                    // Keep the native touch target generous while
+                                                    // the
+                                                    // visible
+                                                    // button stays discreet alongside the message
+                                                    // field.
+                                                    Surface(
+                                                        Modifier.size(40.dp)
+                                                            .testTag("conversation-send-face"),
+                                                        shape =
+                                                            androidx.compose.foundation.shape
+                                                                .CircleShape,
+                                                        color =
+                                                            if (canSend)
+                                                                MaterialTheme.colorScheme.primary
+                                                            else
+                                                                MaterialTheme.colorScheme.onSurface
+                                                                    .copy(alpha = 0.10f),
+                                                        contentColor =
+                                                            if (canSend)
+                                                                MaterialTheme.colorScheme.onPrimary
+                                                            else
+                                                                MaterialTheme.colorScheme.onSurface
+                                                                    .copy(alpha = 0.38f),
+                                                    ) {
+                                                        Box(
+                                                            Modifier.fillMaxSize(),
+                                                            contentAlignment = Alignment.Center,
+                                                        ) {
+                                                            Icon(
+                                                                if (editing != null)
+                                                                    Icons.Default.Check
+                                                                else if (
+                                                                    !steers && (active || held)
+                                                                )
+                                                                    Icons.Default.Add
+                                                                else CairnIcons.Up,
+                                                                if (editing != null) "Modifier"
+                                                                else if (steers)
+                                                                    "Envoyer maintenant"
+                                                                else if (active || held)
+                                                                    "Ajouter à la file"
+                                                                else "Envoyer",
+                                                                Modifier.size(18.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                        }
                                     }
                                 }
                             }
@@ -2849,9 +3085,6 @@ internal fun OpeningOutline(status: String, modifier: Modifier = Modifier) {
         )
     }
 }
-
-/** New rows of a conversation ease in; rows already shown never move or fade. */
-private val arrivalFade = tween<Float>(240, easing = FastOutSlowInEasing)
 
 private const val FIRST_MESSAGE_HANDOFF_MS = 5000L
 

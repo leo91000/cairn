@@ -221,6 +221,239 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
   })
 }
 
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`a reply joining an open conversation rises into place with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply } = window.chatRendering
+      const arrivals = () => document.getAnimations()
+        .map(animation => animation.effect)
+        .filter((effect): effect is KeyframeEffect => effect instanceof KeyframeEffect && effect.getTiming().duration === 420)
+      startConversation('Compare les trajets.')
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      // The rows the conversation opens with stay still.
+      const opening = arrivals().length
+      // Past the opening window, a reply joining the end arrives.
+      await new Promise(resolve => setTimeout(resolve, 800))
+      await streamReply('Le train reste le plus rapide.')
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const arrived = arrivals()
+      const target = arrived[0]?.target
+      return {
+        opening,
+        arrived: arrived.length,
+        easing: arrived[0]?.getTiming().easing ?? null,
+        settled: arrived[0]?.getKeyframes().at(-1)?.transform ?? null,
+        reply: target instanceof HTMLElement && !!target.textContent?.includes('Le train reste') && !target.textContent.includes('Compare'),
+      }
+    })
+    expect(result).toEqual(reducedMotion === 'reduce'
+      ? {
+          opening: 0,
+          arrived: 0,
+          easing: null,
+          settled: null,
+          reply: false,
+        }
+      : {
+          opening: 0,
+          arrived: 1,
+          easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+          settled: 'none',
+          reply: true,
+        })
+  })
+}
+
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`a message sent in an open conversation flies from the composer with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply, sendMessage } = window.chatRendering
+      startConversation('Compare les trajets.')
+      await streamReply('Le train reste le plus rapide.', true)
+      // Past the opening window, as a person writing their next message would be.
+      await new Promise(resolve => setTimeout(resolve, 800))
+      await sendMessage('later', 'Et le bus ?', innerHeight - 40)
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const bubble = document.querySelector<HTMLElement>('[data-message-id="later"]')!
+      const motions = bubble.getAnimations().map(animation => animation.effect as KeyframeEffect)
+      const departure = motions[0]?.getKeyframes()[0]
+      const distance = typeof departure?.transform === 'string' ? Number(/translateY\(([\d.]+)px\)/.exec(departure.transform)?.[1]) : null
+      const flying = motions.length
+      bubble.getAnimations().forEach(animation => animation.finish())
+      return {
+        motions: flying,
+        departure: typeof departure?.transform === 'string' ? departure.transform.replace(/translateY\([\d.]+px\)/, 'translateY(distance)') : null,
+        // It leaves from the composer's top and lands in its own place.
+        fromComposer: distance !== null && Math.abs(bubble.getBoundingClientRect().top + distance - (innerHeight - 40)) < 2,
+        timing: motions[0] ? { duration: motions[0].getTiming().duration, easing: motions[0].getTiming().easing } : null,
+        // The generic arrival (which blurs) leaves the flying bubble alone.
+        arrivals: motions.filter(motion => motion.getKeyframes().some(frame => frame.filter)).length,
+      }
+    })
+    await expect(page.locator('[data-message-id="later"]').getByTestId('message-delivered')).toHaveCount(0)
+    await expect(page.getByTestId('message-delivered')).toHaveCount(1)
+    expect(result).toEqual(reducedMotion === 'reduce'
+      ? {
+          motions: 0,
+          departure: null,
+          fromComposer: false,
+          timing: null,
+          arrivals: 0,
+        }
+      : {
+          motions: 1,
+          departure: 'translateY(distance) scale(0.96)',
+          fromComposer: true,
+          timing: { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+          arrivals: 0,
+        })
+  })
+
+  test(`a streaming reply ends on a caret that leaves once it is complete with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    const result = await page.evaluate(async () => {
+      const { startConversation, streamReply } = window.chatRendering
+      startConversation('Compare les trajets.')
+      const caret = (element: Element | null | undefined) => element ? getComputedStyle(element, '::after').content : null
+      await streamReply('Le train\n\n- reste\n- le plus')
+      const root = document.querySelector('.activity-message .markdown')!
+      const items = root.querySelectorAll('li')
+      const streaming = { paragraph: caret(root.querySelector('p')), first: caret(items[0]), last: caret(items[1]) }
+      const range = new Range()
+      range.selectNodeContents(root)
+      const copied = range.toString()
+      await streamReply('Le train\n\n- reste\n- le plus rapide.', true)
+      const completing = root.getAttribute('data-caret')
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return {
+        streaming,
+        copied,
+        completing,
+        completed: caret(root.querySelectorAll('li')[1]),
+        attribute: root.getAttribute('data-caret'),
+      }
+    })
+    expect(result).toEqual({
+      streaming: { paragraph: 'none', first: 'none', last: '""' },
+      copied: expect.stringMatching(/le plus\s*$/),
+      completing: reducedMotion === 'reduce' ? null : 'ending',
+      completed: 'none',
+      attribute: null,
+    })
+  })
+}
+
+test('unfolding the last group does not animate it as a new row', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.foldedTail())
+  const group = page.getByTestId('agent-actions')
+  await expect(group).toContainText('3 commands')
+  expect(await group.evaluate(element => element.getAnimations().length)).toBe(0)
+})
+
+test('unfolding calls in a retained group leaves its updated summary still', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.foldedTail(true))
+  const group = page.getByTestId('agent-actions')
+  await expect(group).toContainText('4 commands')
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  expect(await group.evaluate(element => element.getAnimations({ subtree: true }).length)).toBe(0)
+})
+
+test('fullscreen activity keeps its gutters clear of display cutouts', async ({ page, browserName }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Report', true))
+  await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
+  await page.setViewportSize({ width: 600, height: 390 })
+  const feed = page.locator('.activity-fullscreen-host .activity-conversation')
+  await expect(feed).toHaveCSS('padding-left', '7px')
+  if (browserName === 'chromium') {
+    const session = await page.context().newCDPSession(page)
+    await session.send('Emulation.setSafeAreaInsetsOverride', { insets: { left: 44, right: 20 } })
+    await expect(feed).toHaveCSS('padding-left', '44px')
+    await expect(feed).toHaveCSS('padding-right', '20px')
+  }
+
+  await page.setViewportSize({ width: 850, height: 390 })
+  await expect(feed).toHaveCSS('padding-right', '34px')
+  await expect(feed).toHaveCSS('padding-left', browserName === 'chromium' ? '44px' : '34px')
+})
+
+test('an outcome stays settled through fullscreen and a late publication', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Report', true))
+  await page.waitForTimeout(800)
+  await page.evaluate(() => window.chatRendering.streamReply('Report ready.', true))
+  const outcome = page.locator('.chat-outcome')
+  const animations = () => outcome.evaluate(element => element.getAnimations({ subtree: true }).length)
+  await expect(outcome.locator('.outcome-mark')).toHaveCount(1)
+  await expect.poll(animations).toBe(0)
+  await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
+  expect(await animations()).toBe(0)
+  await page.evaluate(() => window.chatRendering.publishReport())
+  await expect(page.locator('.artifact-rail')).toBeVisible()
+  expect(await animations()).toBe(0)
+})
+
+test('a report arrives once even when the answer later moves its rail', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Report'))
+  await page.waitForTimeout(800)
+  const rail = page.locator('.artifact-rail')
+  const animations = () => rail.evaluate(element => element.parentElement!.getAnimations({ subtree: true }).length)
+  await page.evaluate(() => window.chatRendering.publishReport())
+  expect(await animations()).toBe(1)
+  await expect.poll(animations).toBe(0)
+  await page.evaluate(() => window.chatRendering.streamReply('Here is the report.', true))
+  expect(await animations()).toBe(0)
+})
+
+test('one caret follows the final words at any list depth', async ({ page }) => {
+  const marks = await page.evaluate(async () => {
+    const { startConversation, streamReply } = window.chatRendering
+    startConversation('Lists')
+    const result = []
+    for (const text of ['- # Heading', '- one\n  - two\n    - three', '> - outer\n>   - inner', 'Example\n\n    code']) {
+      await streamReply(text)
+      result.push([...document.querySelectorAll('.markdown :is(p, li, h1)')]
+        .filter(element => getComputedStyle(element, '::after').content === '""')
+        .map(element => element.textContent?.trim()))
+    }
+
+    return result
+  })
+  expect(marks).toEqual([['Heading'], ['three'], ['inner'], []])
+})
+
+test('a row added to a streaming table fades in as it rises into place', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { startConversation, streamReply } = window.chatRendering
+    startConversation('Trains')
+    let text = '| Train | Durée |\n| --- | --- |\n| TGV | 2 h |\n'
+    await streamReply(text)
+    const root = document.querySelector('.activity-message .markdown')!
+    const first = root.querySelector('tbody tr')!
+    text += '| TER | 3 h |\n'
+    await streamReply(text)
+    const rows = root.querySelectorAll('tbody tr')
+    const added = rows[1]!.getAnimations().map(animation => animation.effect as KeyframeEffect)
+    return {
+      kept: rows[0] === first,
+      rows: rows.length,
+      steady: first.getAnimations().length,
+      added: added.map(effect => ({
+        from: { opacity: effect.getKeyframes()[0]!.opacity, transform: effect.getKeyframes()[0]!.transform },
+        duration: effect.getTiming().duration,
+      })),
+    }
+  })
+  expect(result).toEqual({
+    kept: true,
+    rows: 2,
+    steady: 0,
+    added: [{ from: { opacity: '0', transform: 'translateY(4px)' }, duration: 160 }],
+  })
+})
+
 test('streaming keeps selection within a growing paragraph and the scroll offset within a growing table', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 })
   const result = await page.evaluate(async () => {
@@ -2278,6 +2511,164 @@ test('interactive replies label disclosures around required fields', async ({ pa
   await disclosure.press('Enter')
   await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })
+
+test('a later turn leaves an interrupted command and its open sheet in place', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.interruptedCall())
+  await page.getByTestId('agent-actions').getByRole('button').first().click()
+  await page.getByTestId('agent-step').filter({ hasText: 'stopped' }).click()
+  const sheet = page.getByTestId('agent-step-sheet')
+  await expect(sheet).toContainText('Stopped · step 2 of 2')
+  await page.evaluate(() => window.chatRendering.interruptedCall(true))
+  await expect(sheet).toContainText('Stopped · step 2 of 2')
+  await expect(page.getByTestId('agent-step')).toHaveCount(2)
+  await expect(page.getByTestId('agent-actions-success')).toHaveCount(0)
+})
+
+test('an inactive agent’s last unfinished call is stopped in the page and the detail sheet', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.showSteps([{ id: 'check', status: 'running' }], false))
+  await page.getByTestId('agent-actions').getByRole('button').first().click()
+  const step = page.getByTestId('agent-step')
+  await expect(step).toHaveAccessibleName(/Run check, stopped/)
+  await step.click()
+  await expect(page.getByTestId('agent-step-sheet')).toContainText('Stopped · step 1 of 1')
+})
+
+/** The CSS animations and transitions running two frames later, by name and the step they move. */
+async function runningMotion() {
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  return document.getAnimations().map((animation) => {
+    const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null
+    const name = animation instanceof CSSAnimation ? animation.animationName.replace(/-\w+$/, '') : animation instanceof CSSTransition ? animation.transitionProperty : ''
+    const near = target?.closest('li')?.querySelector('[data-testid="agent-step"]')?.getAttribute('aria-label')?.split(',')[0] ?? ''
+    return `${name}${near ? `@${near}` : ''}`
+  }).sort()
+}
+
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`a pinned page does not replay hidden completions on reveal with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'running' },
+      { id: 'c', status: 'running' },
+    ], true))
+    await page.getByTestId('agent-actions').getByRole('button').first().click()
+    await expect(page.getByTestId('agent-step')).toHaveCount(1)
+    await page.waitForTimeout(600)
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'done' },
+    ], true))
+    await expect(page.getByTestId('agent-step')).toHaveCount(1)
+    await page.getByText('Newer steps (2)').click()
+    await expect(page.getByTestId('agent-step')).toHaveCount(3)
+    const marks = (await page.evaluate(runningMotion)).filter(name => /^step-(?:shake|pop)/.test(name))
+    expect(marks).toEqual([])
+  })
+
+  test(`agent steps move only for changes observed live with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    const moving = reducedMotion === 'no-preference'
+    const settle = () => page.waitForTimeout(600)
+
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'running' },
+    ]))
+    await page.getByTestId('agent-actions').getByRole('button').first().click()
+    // The timeline opens its height; the steps it opens on stay still.
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['grid-template-rows', 'opacity', 'rotate'] : [])
+    await settle()
+
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'running' },
+    ]))
+    // The failure is visible immediately. New calls wait behind the paging control.
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity', 'step-shake@Run b'] : [])
+    await expect(page.getByTestId('agent-step')).toHaveCount(2)
+    await settle()
+    await page.getByText('Newer steps (1)').click()
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['step-arrive@Run c', 'step-connector-draw@Run b'] : [])
+    await settle()
+
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'done' },
+    ]))
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['step-pop@Run c'] : [])
+    await settle()
+
+    // Folded, the summary crossfades in place when it changes.
+    await page.getByTestId('agent-actions').getByRole('button').first().click()
+    await expect(page.getByTestId('agent-actions').getByRole('button')).toHaveCount(1)
+    await settle()
+    const before = await page.getByTestId('agent-actions').boundingBox()
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'done' },
+      { id: 'd', status: 'done' },
+    ]))
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity'] : [])
+    await expect(page.getByTestId('agent-actions-summary')).toHaveCount(moving ? 2 : 1)
+    expect(await page.getByTestId('agent-actions').boundingBox()).toEqual(before)
+    await settle()
+    await expect(page.getByTestId('agent-actions-summary')).toHaveText(/4 steps/)
+  })
+
+  test(`an activity card opens in place and draws its diff share with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    const moving = reducedMotion === 'no-preference'
+
+    // Counts there from the start show at rest.
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'done',
+      added: 3,
+      removed: 1,
+    }))
+    const bar = page.getByTestId('diff-bar')
+    await expect(bar).toHaveAttribute('aria-hidden', 'true')
+    expect(await page.evaluate(runningMotion)).toEqual([])
+    expect(await bar.evaluate(element => (element.firstElementChild as HTMLElement).style.width)).toBe('75%')
+    await expect(page.getByText('+3')).toBeVisible()
+
+    // Counts that change while shown move the share.
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'done',
+      added: 1,
+      removed: 1,
+    }))
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['width'] : [])
+    await page.waitForTimeout(600)
+
+    await page.getByRole('button', { expanded: false }).first().click()
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['grid-template-rows', 'opacity', 'transform'] : [])
+  })
+
+  test(`a diff share appearing on a shown card grows in with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'running',
+      added: 0,
+      removed: 0,
+    }))
+    await expect(page.getByTestId('diff-bar')).toHaveCount(0)
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'done',
+      added: 2,
+      removed: 6,
+    }))
+    expect(await page.evaluate(runningMotion)).toEqual(reducedMotion === 'reduce' ? [] : ['diff-bar-grow'])
+  })
+}
 
 test('interactive replies explore maps, traces and state machines by keyboard, pointer and reduced motion', async ({ page }) => {
   await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })

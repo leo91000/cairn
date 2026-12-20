@@ -63,8 +63,9 @@ Le flux de révisions du même outil donne le texte et la position des ajouts.
 Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
 inachevés en fin de réponse. À la fin du flux il relit le texte original.
 Sur le web, la conversation défile sous la zone de saisie translucide, floutée
-et estompée vers le bas. Android garde la zone de saisie sous la liste, avec une
-ombre d’élévation : le contenu ne passe pas dessous et il n’y a pas de flou. Les actions de message restent
+et estompée vers le bas. Sur Android 12 et les versions suivantes, le bas du
+fil au repos défile sous la capsule avec un flou. Les versions antérieures
+gardent un fond opaque. Les actions de message restent
 accessibles au toucher. Le changement d’étape se fait en fondu.
 
 Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
@@ -817,15 +818,74 @@ Between steps the indicator says the agent is working, without repeating the las
 Its title sits centred on the halo; a detail line (the running command, or the lasting wait)
 opens under it without changing the row's height. While a reply streams the indicator
 steps aside (its row stays, invisible, when it carries the side-question action) and returns
-only after one quiet second. The indicator's row opens and closes its height (260 ms), new
-rows ease in (240 ms) while rows already shown never move, and a sent message keeps its row
-from send to delivery. A short conversation now starts at the top on both clients (a run's activity
-still sits at the bottom): a new conversation's first message rises from the composer to the
-top (520 ms) and the reply is written under it. Android opens a conversation it just created on
-the sent message instead of the loading outline and its "Connexion…" status. Step summaries say "Browsed files" / "A parcouru les
-fichiers" for file listings and drop the "1 step" / "1 étape" count. Reduced motion (web)
-and the system animation scale (Android) keep rows still. Public MCP and
-`cairn_installation` are unchanged: these are presentation-only changes.
+only after one quiet second. The indicator's row opens and closes its height (260 ms). A row
+joining the end of an open conversation rises 10 px from 98.5 % of its size as it fades in
+(420 ms, ease-out `cubic-bezier(0.16, 1, 0.3, 1)`; the web also brings it into focus from a
+3 px blur). Rows shown as the conversation opens (its first 700 ms; on Android also after a
+swipe to it or a return to the foreground), older pages, rows ahead of another row, rows
+reached later by scrolling and replaced rows neither move nor fade. A sent message keeps its
+row from send to delivery, its arrival continuing as it is delivered. The exclusivity
+suspension notice arrives the same way when it joins the end of the conversation, and a row
+joining just ahead of it still counts as the end.
+A short conversation now starts at the top on both clients (a run's activity still sits at
+the bottom): a new conversation's first message rises from the composer to the top (520 ms)
+and the reply is written under it. Android opens a conversation it just created on the sent
+message instead of the loading outline and its "Connexion…" status. Step summaries say
+"Browsed files" / "A parcouru les fichiers" for file listings and drop the "1 step" /
+"1 étape" count. Reduced motion (web) keeps rows still; on Android the system animator
+duration scale stretches or shortens their motion, and turning animations off keeps them
+still. Public MCP and `cairn_installation` are unchanged: these are presentation-only changes.
+
+In an idle conversation the composer rests on one line. Focusing the message or using
+the chevron reveals the model and Plan controls. Returning to the transcript folds the
+field without discarding text. New conversations, pending work, recovery and attachments
+retain their visible controls. The web blurs the feed behind the field with backdrop-filter.
+Android 12 and later blur the overlapping strip of history with RenderEffect. Older
+devices leave the background opaque. Both clients use the blue message surface, the
+agent’s initial, and show known step times. The web keeps copy and fork beside the
+reply heading and Android retains the native action row. The disclosure changes only
+presentation. Sending, steering, waiting, planning and selecting a model use the existing
+UI and tool contracts. Both clients track `conversation_composer_expanded` without
+message or agent data.
+
+Sending a message in an open conversation flies the new bubble from the composer's top to its
+place (rising and scaling 0.96→1, 420 ms, settle easing) instead of the generic arrival; a new
+conversation's first message keeps its rise. While a reply streams, a steady caret follows its
+last words (the last paragraph, list item or heading, never code or tables); it is not part of
+the text, so it is never selected or copied, and it fades over 160 ms once the reply is
+complete. A row added to a streamed table fades in as it rises 4 px/dp (160 ms). The web draws
+the caret with a CSS `::after`; Android draws it on the text view's canvas.
+
+Agent steps and activity cards animate only what changes live. Opening or closing the steps
+timeline or a card's details animates its height and fade (260 ms) with a rotating chevron. In
+an open timeline, the page stays pinned until the reader requests newer steps. When the
+new steps extend that page without replacing any rows, they rise and draw their connectors
+(420 ms). A visible step that fails shakes its mark twice (260 ms), and one that finishes
+pops its mark from 0.6 to 1 on the spring curve. Neither app replays a completion that
+happened on a different page.
+The folded summary crossfades in place. Diff counts carry a
+small green/coral bar of the added share that animates only when the counts change while shown.
+On the web the bar sits beside the card's header counts and grows in when counts first appear;
+on Android it sits beside DiffView's counts in the details and appears at its final width.
+
+Plans, subagents and waiting groups announce changes they show live. A step that finishes
+fills its segment from the left, pops its circle with a spring and then draws its check; a plan
+that completes crossfades its header list into a popping check. The plan bar's ring and a
+waiting group's k/n ring sweep to their new share (420 ms, settle easing); a subagent that
+reports back fades its colour and pops its pill or dot once (0.9→1).
+
+Both clients suppress animations of restored state during the first 700 ms and while catching up with
+history. A closing recovery notice immediately stops accepting cancellation. A web notice
+interrupted while opening closes from its current height. The question banner and recovery notice open and
+close their height with a fade and small rise, the question count crossfades and recovery
+attempts recolour; an outcome appearing live settles its warning once with a spring, its
+evidence opens and closes and its chevron turns; deliverables joining a rail arrive in a 60 ms
+cascade (fade, 8 px/dp rise, 0.97→1), while a new version keeps its card; a rail that first
+appears arrives with its row. On Android the read-only question notice's count changes in place.
+
+In all of these, states already finished when shown rest without replay. Reduced motion (web)
+turns the motion off; Android follows the system animator duration scale through Compose and
+snaps every change when it is 0. Public MCP and `cairn_installation` are unchanged.
 
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 

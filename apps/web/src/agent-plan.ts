@@ -13,6 +13,19 @@ export interface PlanStep {
   state: PlanStepState
 }
 
+/**
+ * Agents can omit steps on the next update. Keep equal labels distinct without
+ * tying the rest of the plan to absolute positions.
+ */
+export function keyedPlanSteps(steps: PlanStep[]) {
+  const occurrences = new Map<string, number>()
+  return steps.map((step) => {
+    const occurrence = occurrences.get(step.text) ?? 0
+    occurrences.set(step.text, occurrence + 1)
+    return { step, key: `${occurrence}:${step.text}` }
+  })
+}
+
 export interface AgentPlan {
   steps: PlanStep[]
   /** Why the agent chose this plan (Codex). */

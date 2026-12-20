@@ -79,7 +79,7 @@ export default defineConfig({
     { name: 'layout-webkit-plugins', testMatch: ['plugins.spec.ts', 'plugin-form-components.spec.ts', 'gmail-plugin.spec.ts'], use: { browserName: 'webkit', isMobile: true, hasTouch: true } },
     { name: 'journeys-onepassword', testMatch: 'onepassword.spec.ts' },
     { name: 'layout-webkit-onepassword', testMatch: 'onepassword.spec.ts', use: { browserName: 'webkit', isMobile: true, hasTouch: true } },
-    { name: 'journeys-live', testMatch: ['live.spec.ts', 'chat-rendering.spec.ts', 'questionnaire.spec.ts'] },
+    { name: 'journeys-live', testMatch: ['live.spec.ts', 'chat-rendering.spec.ts', 'questionnaire.spec.ts', 'moments.spec.ts'] },
     { name: 'layout-webkit-live', testMatch: ['live.spec.ts', 'chat-rendering.spec.ts', 'questionnaire.spec.ts'], use: { browserName: 'webkit' } },
     { name: 'journeys-deliverables', testMatch: 'deliverables.spec.ts' },
     { name: 'layout-webkit-deliverables', testMatch: 'deliverables.spec.ts', use: { browserName: 'webkit', hasTouch: true } },

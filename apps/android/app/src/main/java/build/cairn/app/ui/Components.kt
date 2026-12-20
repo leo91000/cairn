@@ -446,6 +446,23 @@ private fun openMarkdownLink(context: Context, link: String, openArtifact: (Stri
     }
 }
 
+/**
+ * Conflation can skip a restored version. Keep its revision on subsequent inputs until a render
+ * containing that history is actually displayed.
+ */
+internal data class MarkdownVersion(
+    val text: String,
+    val streaming: Boolean,
+    val history: Long = 0,
+) {
+    fun next(value: String, writing: Boolean, live: Boolean): MarkdownVersion {
+        if (value == text && writing == streaming) return this
+        return MarkdownVersion(value, writing, if (live) history else history + 1)
+    }
+
+    fun animatesFrom(previous: MarkdownVersion?) = previous != null && previous.history == history
+}
+
 @Composable
 fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false) {
     val openArtifact by rememberUpdatedState(LocalArtifactLinks.current)
@@ -492,8 +509,7 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
     val currentContent by rememberUpdatedState(content)
     val visible =
         remember(content, streaming) { if (streaming) streamingText(content) else content }
-    val currentVisible by rememberUpdatedState(visible)
-    val currentStreaming by rememberUpdatedState(streaming)
+    val liveMoments = LocalLiveMoments.current
     val syntax = rememberRuleSyntax()
     val renderer =
         remember(markwon, reply) { MarkdownBlocks(markwon, DiagramFonts.get(context), reply) }
@@ -501,23 +517,31 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
     val sourceViews = remember { mutableStateMapOf<String, Boolean>() }
     // A row scrolled into view must be measured at its real height at once: an estimated
     // placeholder resizes after rendering and moves the text the reader is looking at.
+    var input by remember(renderer) { mutableStateOf(MarkdownVersion(visible, streaming)) }
+    SideEffect { input = input.next(visible, streaming, liveMoments()) }
     var rendered by
-        remember(renderer) { mutableStateOf(visible.takeIf { it.length <= MARKDOWN_SYNC_RENDER }) }
-    var renderedLive by remember(renderer) { mutableStateOf(streaming) }
+        remember(renderer) {
+            mutableStateOf(input.takeIf { it.text.length <= MARKDOWN_SYNC_RENDER })
+        }
+    var animate by remember(renderer) { mutableStateOf(liveMoments()) }
     var blocks by
         remember(renderer) {
-            mutableStateOf(rendered?.let { renderer.render(it, streaming) }.orEmpty())
+            mutableStateOf(rendered?.let { renderer.render(it.text, it.streaming) }.orEmpty())
         }
     LaunchedEffect(renderer, rendering) {
         // Keep displaying the last complete render while working. Conflation applies
         // to whole texts, after the stream accumulator has accepted every delta.
-        snapshotFlow { currentVisible to currentStreaming }
+        snapshotFlow { input }
             .conflate()
-            .collect { (text, live) ->
-                if (text != rendered || live != renderedLive) {
-                    blocks = withContext(Dispatchers.Default) { renderer.render(text, live) }
-                    rendered = text
-                    renderedLive = live
+            .collect { version ->
+                if (version != rendered) {
+                    val next =
+                        withContext(Dispatchers.Default) {
+                            renderer.render(version.text, version.streaming)
+                        }
+                    animate = version.animatesFrom(rendered)
+                    blocks = next
+                    rendered = version
                 }
                 withFrameNanos {}
                 withFrameNanos {}
@@ -528,7 +552,7 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
     }
     val copyText = remember { { currentContent } }
     val growth =
-        if (streaming && reply)
+        if (streaming && reply && animate)
             Modifier.animateContentSize(androidx.compose.animation.core.tween(150))
         else Modifier
     Column(
@@ -610,12 +634,12 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
                                 linkColor,
                                 copyText,
                                 Modifier.fillMaxWidth().padding(16.dp),
-                                streaming,
+                                streaming && animate,
                             )
                         }
                     }
                 } else if (block.grid != null) {
-                    ReplyTable(block.grid, streaming) {
+                    ReplyTable(block.grid, streaming && animate) {
                         openMarkdownLink(context, it, openArtifact)
                     }
                 } else if (block.tableColumns > 0) {
@@ -652,6 +676,8 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
                         linkColor,
                         copyText,
                         streaming = streaming,
+                        animate = animate && liveMoments(),
+                        caret = streaming && index == blocks.lastIndex && block.endsInProse(),
                     )
                 }
             }
@@ -669,6 +695,8 @@ private fun MarkdownBlockView(
     modifier: Modifier = Modifier.fillMaxWidth(),
     streaming: Boolean = false,
     tableWidth: Int = 0,
+    animate: Boolean = true,
+    caret: Boolean = false,
 ) {
     val style =
         when {
@@ -685,6 +713,7 @@ private fun MarkdownBlockView(
             style.lineHeight.toPx()
         }
     val askAbout = LocalSideQuestionAsk.current
+    val live = LocalLiveMoments.current
     AndroidView(
         factory = { context ->
             MarkdownTextView(context, copyText).apply {
@@ -704,7 +733,10 @@ private fun MarkdownBlockView(
                 it.setLineSpacing(extra, 1f)
             it.setTextColor(color)
             it.setLinkTextColor(linkColor)
-            it.bind(markwon, block, streaming, tableWidth)
+            it.bind(markwon, block, streaming && animate, tableWidth)
+            // The caret follows the last words while the reply is written, and fades once the
+            // reply is complete.
+            it.showCaret(caret, fade = !streaming && live())
         },
     )
 }

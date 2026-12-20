@@ -515,6 +515,8 @@ class SubagentsTest {
                     )
                 )
                 .single()
+        val completed = first.withOpenedSteps(recorded).steps.single() as SubagentStep.Action
+        assertEquals(3000L, completed.activity.durationMs)
         assertEquals(listOf("pwd" to "Terminé"), first.commands())
         assertEquals(listOf("ls" to "Terminé"), second.commands())
     }

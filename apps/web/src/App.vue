@@ -878,10 +878,10 @@ function submitSnooze() {
               <a
                 :href="href"
                 data-responsive-nav="/chats"
-                class="press mb-2 flex h-9.5 items-center gap-2 rounded-[10px] bg-accent px-3 text-[13.5px] font-semibold text-surface shadow-[0_8px_18px_-10px_var(--color-accent)] focus-visible:inset-ring-2 focus-visible:inset-ring-surface"
+                class="press mb-2 flex h-9.5 items-center gap-2 rounded-xl border border-line bg-variant px-3 text-[13.5px] font-semibold text-ink hover:bg-hover focus-visible:inset-ring-2 focus-visible:inset-ring-accent"
                 @click="followNewConversation"
               >
-                <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-surface/30! bg-transparent! text-surface/80!">C</kbd>
+                <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-line! bg-transparent! text-muted!">C</kbd>
               </a>
             </RouterLink>
             <button

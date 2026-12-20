@@ -159,8 +159,10 @@ internal fun workingStep(
                 patience = patience,
             )
         }
-        latest.state == "En cours" && !latest.failed ->
-            WorkingStep(latest.title, latest.command.ifBlank { latest.subtitle }, since)
+        latest.isRunning() &&
+            turn.none {
+                it.id > latestEvent.id && it.chatId == latestEvent.chatId && it.endsPreviousCalls()
+            } -> WorkingStep(latest.title, latest.command.ifBlank { latest.subtitle }, since)
         else -> WorkingStep("$name travaille", "", since)
     }
 }

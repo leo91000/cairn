@@ -419,6 +419,7 @@ test('switching coding agents preserves one chat, context and provider selection
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const first = await workspace.api(`/api/chats/${chat.id}`)
   await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
   await picker.click()
@@ -438,7 +439,7 @@ test('switching coding agents preserves one chat, context and provider selection
   for (const width of [1440, 390, 320]) {
     await page.setViewportSize({ width, height: width === 320 ? 600 : 900 })
     await expectSingleScroll(page)
-    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeInViewport()
+    await expect(page.getByRole('button', { name: 'Collapse composer' })).toBeInViewport()
     await expect(picker).toBeInViewport()
     await page.screenshot({ path: testInfo.outputPath(`chat-provider-${width}.png`), animations: 'disabled' })
     await picker.click()
@@ -462,6 +463,7 @@ test('switching coding agents preserves one chat, context and provider selection
   expect(second.execution.workspace).toBe(first.execution.workspace)
   expect(second.execution.chatExecution.context).toContain('Preserve the existing design')
   await page.reload()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   await expect(picker).toHaveAccessibleName(/^Agent, model, reasoning and speed: Claude Code/)
   await picker.click()
   await expect(menu.getByRole('radio', { name: 'Claude Code', exact: true })).toHaveAttribute('aria-checked', 'true')
@@ -750,6 +752,7 @@ test('a plan turn proposes without changes and Implement continues the same chat
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
 
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   const toggle = page.getByRole('button', { name: 'Plan first' })
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-pressed', 'true')
@@ -910,6 +913,7 @@ for (const [status, content] of [['failed', 'Review is still incomplete'], ['can
       await expect(page.getByTestId('proposed-plan').filter({ hasText: content })).toBeVisible()
     else
       await expect(page.getByTestId('proposed-plan').first()).toBeVisible()
+    await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
     const toggle = page.getByRole('button', { name: 'Plan first' })
     if (await toggle.getAttribute('aria-pressed') !== 'true')
       await toggle.click()
@@ -1040,6 +1044,7 @@ test('an attachment-only Plan request keeps its badge after server history reloa
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await authenticateWorkspace(page)
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
   await page.getByRole('button', { name: 'Plan first', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
@@ -1054,8 +1059,10 @@ test('an attachment-only Plan request keeps its badge after server history reloa
   expect((await request).postDataJSON()).toMatchObject({ text: '', plan: true })
   const message = page.locator('.activity-message').filter({ has: page.locator('span.sr-only', { hasText: 'You' }) }).filter({ hasText: 'design-plan.txt' })
   await expect(message.getByText('Plan', { exact: true })).toBeVisible()
+  await expect(message.getByTestId('message-delivered')).toBeVisible()
   await page.reload()
   await expect(message.getByText('Plan', { exact: true })).toBeVisible()
+  await expect(message.getByTestId('message-delivered')).toBeVisible()
 })
 
 for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {

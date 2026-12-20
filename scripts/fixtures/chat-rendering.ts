@@ -1,3 +1,7 @@
+import type { ActivityArtifact } from '../../apps/web/src/activity'
+import type { SendingMessage } from '../../apps/web/src/chat-delivery'
+import type { Deliverable } from '../../packages/contracts/artifacts'
+import type { ChatEvent } from '../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import {
   createApp,
@@ -7,9 +11,13 @@ import {
   shallowRef,
 } from 'vue'
 import { activityEntries, ActivityGroups } from '../../apps/web/src/activity'
+import ActivityArtifactCard from '../../apps/web/src/components/ActivityArtifactCard.vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
+import AgentActions from '../../apps/web/src/components/AgentActions.vue'
 import Markdown from '../../apps/web/src/components/Markdown.vue'
-import { LiveTimeline } from '../../apps/web/src/live-timeline'
+import { launchMessage } from '../../apps/web/src/first-send'
+import { provideLiveMoments } from '../../apps/web/src/live-moments'
+import { LiveTimeline, unfoldEvents } from '../../apps/web/src/live-timeline'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import '../../apps/web/src/styles/index.css'
@@ -282,8 +290,31 @@ async function freshMarkdownHtml(content: string, compact = false) {
 }
 
 const reply = shallowRef<TimelineEntry>()
+const published = shallowRef<Deliverable[]>([])
 
-function startConversation(question: string) {
+async function publishReport() {
+  published.value = [{
+    id: 'report',
+    messageId: null,
+    chatId: 'measurement',
+    key: 'report',
+    version: 1,
+    title: 'Report',
+    name: 'report.md',
+    group: '',
+    kind: 'markdown',
+    mediaType: 'text/markdown',
+    size: 120,
+    createdAt: Date.now(),
+    url: '/files/report',
+    previewStatus: 'none',
+  }]
+  await nextTick()
+}
+
+const sending = shallowRef<SendingMessage[]>([])
+
+function startConversation(question: string, reportOutcome = false) {
   const root = document.getElementById('app')!
   root.style.cssText = 'height:100dvh;display:flex;flex-direction:column'
   const prompt = event(1, question, true)
@@ -301,9 +332,43 @@ function startConversation(question: string) {
       loading: false,
       trimmed: 0,
       chat: true,
-      compactToolbar: true,
+      compactToolbar: !reportOutcome,
+      outcome: reportOutcome
+        ? {
+            messageId: 'reply',
+            reportedAt: 1,
+            status: 'blocked',
+            reason: 'One test failed.',
+            evidence: [],
+          }
+        : null,
+      sending: sending.value,
+      deliverables: published.value,
     }),
   }).mount(root)
+}
+
+/** Sends a later message from a composer whose top is `composerTop`, as Chats.vue does. */
+async function sendMessage(id: string, text: string, composerTop: number) {
+  launchMessage(id, composerTop)
+  sending.value = [...sending.value, {
+    label: '',
+    message: {
+      id,
+      chatId: 'measurement',
+      revision: '',
+      text,
+      provider: '',
+      model: '',
+      reasoning: '',
+      speed: '',
+      mode: 'queue',
+      status: 'queued',
+      createdAt: Date.now(),
+      attachments: [],
+    },
+  }]
+  await nextTick()
 }
 
 async function streamReply(text: string, done = false) {
@@ -316,9 +381,220 @@ async function streamReply(text: string, done = false) {
   await nextTick()
 }
 
+/** A command the agent ran, or a change of [added] and [removed] lines. */
+interface StepFixture {
+  id: string
+  status: ActivityArtifact['status']
+  added?: number
+  removed?: number
+}
+
+function artifact({
+  id,
+  status,
+  added,
+  removed,
+}: StepFixture): ActivityArtifact {
+  const change = added !== undefined || removed !== undefined
+  return {
+    kind: change ? 'files' : 'command',
+    id,
+    time: 0,
+    title: change ? 'File changes' : `Run ${id}`,
+    subtitle: '',
+    status,
+    blocks: [],
+    files: change
+      ? [{
+          path: 'src/cart.ts',
+          kind: 'update',
+          added,
+          removed,
+        }]
+      : [],
+    tasks: [],
+    raw: '{}',
+    command: change ? undefined : `pnpm ${id}`,
+  }
+}
+
+const shownSteps = shallowRef<ActivityArtifact[]>()
+const shownCard = shallowRef<ActivityArtifact>()
+const cardExpanded = ref(false)
+
+/** The agent's steps between two messages; later calls change the steps shown. */
+async function showSteps(steps: StepFixture[], active = false) {
+  const first = !shownSteps.value
+  shownSteps.value = steps.map(artifact)
+  if (first) {
+    const root = document.querySelector<HTMLElement>('#app')!
+    root.replaceChildren()
+    createApp({ render: () => h(AgentActions, { artifacts: shownSteps.value!, active }) }).mount(root)
+  }
+
+  await nextTick()
+}
+
+/** An activity card of a subagent's steps; later calls change the call shown. */
+async function showCard(step: StepFixture) {
+  const first = !shownCard.value
+  shownCard.value = artifact(step)
+  if (first) {
+    const root = document.querySelector<HTMLElement>('#app')!
+    root.replaceChildren()
+    createApp({
+      render: () => h(ActivityArtifactCard, {
+        artifact: shownCard.value!,
+        active: false,
+        expanded: cardExpanded.value,
+        onToggle: () => { cardExpanded.value = !cardExpanded.value },
+      }),
+    }).mount(root)
+  }
+
+  await nextTick()
+}
+
+const nextTurn = ref(false)
+
+async function interruptedCall(resume = false) {
+  if (resume) {
+    nextTurn.value = true
+    await nextTick()
+    return
+  }
+
+  const root = document.getElementById('app')!
+  const groups = new ActivityGroups()
+  const events: ChatEvent[] = [
+    {
+      id: 1,
+      chatId: 'test',
+      createdAt: 1,
+      type: 'item.completed',
+      text: '',
+      payload: {
+        item: {
+          id: 'a',
+          type: 'command_execution',
+          command: 'echo done',
+          exit_code: 0,
+        },
+      },
+    },
+    {
+      id: 2,
+      chatId: 'test',
+      createdAt: 2,
+      type: 'item.started',
+      text: '',
+      payload: {
+        item: {
+          id: 'b',
+          type: 'command_execution',
+          command: 'pnpm test',
+          status: 'in_progress',
+        },
+      },
+    },
+    {
+      id: 3,
+      chatId: 'test',
+      createdAt: 3,
+      type: 'status',
+      text: 'cancelled',
+      timeline: true,
+    },
+    {
+      id: 4,
+      chatId: 'test',
+      createdAt: 4,
+      type: 'turn.started',
+      text: '',
+      timeline: true,
+    },
+  ]
+  createApp({
+    render() {
+      const entries = activityEntries(nextTurn.value ? events : events.slice(0, 3), true, groups)
+      const group = entries.find(entry => entry.kind === 'group')!
+      return h(AgentActions, { key: group.id, artifacts: group.artifacts, active: nextTurn.value })
+    },
+  }).mount(root)
+  await nextTick()
+}
+
+async function foldedTail(mixed = false) {
+  function command(id: number, failed = false): ChatEvent {
+    return {
+      id,
+      type: 'item.completed',
+      chatId: 'measurement',
+      createdAt: id,
+      text: '',
+      payload: {
+        item: {
+          id: String(id),
+          type: 'command_execution',
+          command: 'pnpm test',
+          exit_code: failed ? 1 : 0,
+          status: failed ? 'failed' : 'completed',
+        },
+      },
+    }
+  }
+
+  const folded: ChatEvent = {
+    id: 4,
+    type: 'activity.folded',
+    text: '',
+    createdAt: 4,
+    chatId: 'measurement',
+    payload: {
+      from: 2,
+      first: 2,
+      to: 4,
+      count: 3,
+      startedAt: 2,
+      kinds: { command_execution: 3 },
+    },
+  }
+  const calls = shallowRef(mixed ? [command(1, true), folded] : [folded])
+  const replay = ref(0)
+  const root = document.getElementById('app')!
+  createApp({
+    setup() {
+      if (mixed)
+        provideLiveMoments(() => 'measurement', () => false, () => replay.value)
+      return () => h(ActivityFeed, {
+        events: calls.value,
+        timeline: [],
+        active: false,
+        agent: 'Cairn',
+        task: 'Report',
+        more: false,
+        loading: false,
+        trimmed: 0,
+        chat: true,
+        compactToolbar: true,
+      })
+    },
+  }).mount(root)
+  await new Promise(resolve => setTimeout(resolve, 800))
+  replay.value++
+  calls.value = unfoldEvents(calls.value, 4, [2, 3, 4].map(id => command(id)))
+  await nextTick()
+}
+
 const harness = {
+  interruptedCall,
+  foldedTail,
+  showSteps,
+  showCard,
   startConversation,
+  publishReport,
   streamReply,
+  sendMessage,
   measure,
   scroll,
   algorithms,

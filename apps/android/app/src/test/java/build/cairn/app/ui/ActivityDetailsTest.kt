@@ -79,6 +79,37 @@ class ActivityDetailsTest {
     }
 
     @Test
+    fun anInterruptedCommandStaysStoppedAfterOpeningItsRecordedDetails() {
+        val started =
+            build("")
+                .copy(
+                    type = "item.started",
+                    payload =
+                        buildJsonObject {
+                            putJsonObject("item") {
+                                put("id", "build")
+                                put("type", "command_execution")
+                                put("status", "in_progress")
+                                put("command", "cargo build")
+                            }
+                        },
+                )
+        val summary =
+            presentActivity(started).copy(omitted = true, state = SubagentState.STOPPED.label)
+        val source = Source { started }
+        show(source, summary)
+        compose.waitUntil(5_000) {
+            compose
+                .onAllNodesWithText("Cette commande n’a produit aucune sortie.")
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("En attente du résultat…").assertDoesNotExist()
+        assertEquals(1, source.reads.get())
+        assertEquals(presentActivity(started).raw, summary.raw)
+    }
+
+    @Test
     fun aRunningCallReadsOneSnapshotAtATime() {
         val inFlight = AtomicInteger()
         val most = AtomicInteger()

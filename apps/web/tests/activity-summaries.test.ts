@@ -240,6 +240,42 @@ describe('summarized calls', () => {
     expect(whole.subagent).toMatchObject({ prompt: 'Short prompt in full', result: 'Done in full', state: 'done' })
   })
 
+  it('keeps stopped calls distinct when a retry reuses an ID without starting a turn', () => {
+    const item = { id: 'tool', type: 'command_execution', command: 'pnpm test' }
+    const start = event(1, { ...item, status: 'in_progress' }, 'item.started')
+    const attempt = {
+      ...event(2, {}),
+      type: 'status',
+      text: 'Preparing workspace',
+      payload: { attempt: true },
+      timeline: true,
+    }
+    const failed = { ...attempt, type: 'runner.failed', payload: {} }
+    expect(artifacts([start, failed])[0]).toMatchObject({ status: 'info', statusLabel: 'Stopped' })
+    const done = event(3, { ...item, status: 'completed', started_at: 10000 }, 'item.completed', 11000)
+    const calls = artifacts([start, attempt, done])
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toMatchObject({ status: 'info', statusLabel: 'Stopped', sourceIds: ['chat:1'] })
+    expect(calls[1]).toMatchObject({ status: 'done', durationMs: 1000, sourceIds: ['chat:3'] })
+  })
+
+  it('uses a reported command duration when no elapsed time is available', () => {
+    const item = {
+      id: 'tool',
+      type: 'command_execution',
+      status: 'completed',
+      duration_ms: 12000,
+    }
+    const done = event(2, item)
+    expect(artifacts([done])[0]?.durationMs).toBe(12000)
+    expect(artifacts([event(2, { ...item, started_at: 500 })])[0]?.durationMs).toBe(1500)
+    const start = event(1, { ...item, status: 'in_progress' }, 'item.started')
+    expect(artifacts([start])[0]?.durationMs).toBeUndefined()
+    expect(artifacts([start, done])[0]?.durationMs).toBe(1000)
+    expect(artifacts([event(2, { ...item, duration_ms: -1 })])[0]?.durationMs).toBeUndefined()
+    expect(done.payload?.item).toEqual(item)
+  })
+
   it('times a call from the first snapshot this reader saw when the page carries no start', () => {
     const started = event(1, {
       id: 'c',

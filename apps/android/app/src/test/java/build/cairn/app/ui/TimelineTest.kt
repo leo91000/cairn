@@ -473,6 +473,60 @@ class TimelineTest {
     }
 
     @Test
+    fun `a retry without a turn start keeps interrupted and reused command IDs separate`() {
+        val start = event(1, "item.started", "cmd")
+        val attempt =
+            event(2, "status")
+                .copy(
+                    timeline = true,
+                    text = "Preparing workspace",
+                    payload = buildJsonObject { put("attempt", true) },
+                )
+        val failed = attempt.copy(type = "runner.failed", payload = null)
+        val cache = ActivityPresentationCache()
+        val failure = timelineEntries(listOf(start, failed), chat = true).single()
+        assertEquals("Arrêté", cache.present(failure).single().state)
+        val done =
+            event(3, "item.completed", "cmd", status = "completed")
+                .copy(
+                    createdAt = 11000,
+                    payload =
+                        buildJsonObject {
+                            putJsonObject("item") {
+                                put("id", "cmd")
+                                put("type", "command_execution")
+                                put("status", "completed")
+                                put("started_at", 10000)
+                            }
+                        },
+                )
+        val row = timelineEntries(listOf(start, attempt, done), chat = true).single()
+        val calls = cache.present(row)
+        assertEquals(listOf("Arrêté", "Terminé"), calls.map { it.state })
+        assertEquals(listOf(listOf(1L), listOf(3L)), calls.map { it.sourceIds })
+        assertEquals(1000L, calls.last().durationMs)
+        assertEquals("", workingStep(listOf(start, attempt), "Cairn", 500L).detail)
+    }
+
+    @Test
+    fun `a live call keeps its start until a later completion snapshot`() {
+        val started = event(1, "item.started", "cmd", status = "in_progress").copy(createdAt = 1000)
+        val finished =
+            event(2, "item.completed", "cmd", status = "completed").copy(createdAt = 4000)
+        val entry = timelineEntries(listOf(started, finished), chat = true).single()
+        val cache = ActivityPresentationCache()
+        val presentation = cache.present(entry).single()
+        assertEquals(3000L, presentation.durationMs)
+        assertEquals(4000L, entry.events.single().createdAt)
+        assertEquals(finished.payload, entry.events.single().payload)
+        assertEquals(presentActivity(finished).raw, presentation.raw)
+
+        val revised =
+            timelineEntries(listOf(started.copy(createdAt = 500), finished), chat = true).single()
+        assertEquals(3500L, cache.present(revised).single().durationMs)
+    }
+
+    @Test
     fun `a folded command that was the only row of the first group keeps its key`() {
         val keys = TimelineKeys()
         val window =

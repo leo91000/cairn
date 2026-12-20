@@ -97,6 +97,7 @@ import LiveSessions from '../components/LiveSessions.vue'
 import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
+import MotionCollapse from '../components/MotionCollapse.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
@@ -112,7 +113,7 @@ import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { takeTransferredConversationText } from '../draft-transfer'
-import { launchFirstMessage } from '../first-send'
+import { launchMessage } from '../first-send'
 import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
@@ -120,6 +121,7 @@ import {
   Check,
   ChevronDown,
   ChevronLeft,
+  ChevronUp,
   Clock,
   CornerDownRight,
   FolderGit2,
@@ -146,6 +148,7 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { provideLiveMoments } from '../live-moments'
 import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
 import { questionAnswerText } from '../question-answer'
@@ -242,6 +245,12 @@ const {
   catchingUp,
 } = live
 const deliverables = computed(() => live.snapshot.value?.artifacts ?? [])
+// Questions, recoveries, outcomes and deliverables the conversation opens with are already there.
+const restoringMotion = provideLiveMoments(
+  () => streamPath.value,
+  () => !live.synced.value || catchingUp.value,
+  () => live.replayRevision.value,
+)
 const draft = ref('')
 const model = ref('')
 const reasoning = ref('')
@@ -748,6 +757,53 @@ const editedMode = computed(() => changesRunningAgent.value || steerBlocked.valu
 // queue paused after a successful turn, or holding messages, keeps holding what is added to it.
 const resumesOnSend = computed(() => resumesOnSendFor(detail.value, pending.value.length))
 const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
+// Keep controls visible for setup, pending work and recovery. Once the thread
+// settles, the same text field can fold without losing its draft or selection.
+const writing = ref(false)
+let readingRevision = 0
+const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
+  && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
+  && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planRequested.value
+  && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
+const compactComposer = computed(() => canFoldComposer.value && !writing.value)
+
+watch(streamPath, () => {
+  // History navigation can reuse the focused field across conversations.
+  writing.value = document.activeElement === composerForm.value?.querySelector('textarea')
+})
+
+function beginWriting() {
+  if (compactComposer.value)
+    analytics.track('conversation_composer_expanded')
+  writing.value = true
+}
+
+function toggleComposer() {
+  if (compactComposer.value) {
+    beginWriting()
+    textarea.value?.focus()
+  }
+  else {
+    dismissComposer()
+  }
+}
+
+function returnToReading(event: MouseEvent) {
+  // Close before a reply action can focus the field to hand it a new draft.
+  if (!dock.value || event.composedPath().includes(dock.value))
+    return
+  dismissComposer()
+}
+
+function dismissComposer() {
+  // Remember the dismissal even when pending work temporarily keeps the toolbar open.
+  readingRevision++
+  const focused = document.activeElement
+  if (focused instanceof HTMLTextAreaElement && composerForm.value?.contains(focused))
+    focused.blur()
+  writing.value = false
+}
+
 const conversationAssistant = computed(() => detail.value?.execution?.snapshot?.agent)
 const inheritConversation = computed(() => chosenProvider.value === conversationAssistant.value?.provider)
 const inheritedAssistant = computed(() => {
@@ -1047,6 +1103,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   submitting.value = true
   const origin = chatId.value
   const generation = compositionGeneration
+  const readingAtSend = readingRevision
   const currentComposition = () => generation === compositionGeneration && chatId.value === origin
   const direct = !editing.value && !held.value && (mode === 'steer' || (!responding.value && !pending.value.length))
   const resumes = !editing.value && resumesOnSend.value
@@ -1095,9 +1152,10 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     }
 
     if (direct) {
-      // A new conversation's first message rises from the composer to the top.
-      if (!target && composerForm.value)
-        launchFirstMessage(submission.message.id, composerForm.value.getBoundingClientRect().top)
+      // The message leaves from the composer: a new conversation's first message rises to the top,
+      // a later one flies to its place at the end of the conversation.
+      if (composerForm.value)
+        launchMessage(submission.message.id, composerForm.value.getBoundingClientRect().top, { first: !target })
       outgoing.value = {
         ...submission.message,
         chatId: chat.id,
@@ -1149,7 +1207,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       await router.push(chatPath(chat))
     }
 
-    if (generation === compositionGeneration)
+    // A slow upload or send must not take focus back from the transcript.
+    if (generation === compositionGeneration && readingRevision === readingAtSend)
       textarea.value?.focus()
   }
   catch (e) {
@@ -1679,6 +1738,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
 async function implementPlan(sourceId: string) {
   if (hasDraft.value || editing.value || active.value || pending.value.length || delivery.value.sending.length)
     return
+  writing.value = true
   planning.value = false
   await send('queue', { sourceId, revision: detail.value!.revision })
 }
@@ -1734,6 +1794,9 @@ function loadConversation(id: string | undefined, previousId: string | undefined
 watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
 
 function key(event: KeyboardEvent) {
+  if (event.key === 'Escape' && !event.isComposing)
+    dismissComposer()
+
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing)
     return
   // Touch keyboards keep Enter for newlines. The visible send button is always available.
@@ -1884,7 +1947,7 @@ function key(event: KeyboardEvent) {
     @close="technicalDetailsOpen = false"
   />
   <div class="flex h-full min-h-0 min-w-0 flex-1">
-    <div class="chat-page flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
+    <div :class="{ 'restoring-motion': restoringMotion }" class="chat-page flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
       <ChatSwitcher
         v-if="history"
         :chats="chats"
@@ -1957,10 +2020,10 @@ function key(event: KeyboardEvent) {
             <!-- When the row runs out of room the title (it has a tooltip), project and requester give
                  way; the status and context keep their width up to a share of the row, and the node
                  chip shrinks with the title once both are crowded. -->
+            <span v-if="headerProject" class="flex min-w-0 items-center gap-1.5"><Icon :name="FolderGit2" :size="13" class="shrink-0" /><span class="truncate max-w-48">{{ headerProject }}</span><span aria-hidden="true" class="text-muted/60">/</span></span>
             <h1 class="min-w-0 truncate text-base! font-semibold! leading-snug! tracking-tight! text-ink" :title="heading?.title || undefined">
               {{ heading?.title || 'New conversation' }}
             </h1>
-            <span v-if="headerProject" class="flex min-w-0 items-center gap-1.5"><Icon :name="FolderGit2" :size="13" class="shrink-0" /><span class="truncate max-w-48">{{ headerProject }}</span></span>
             <RouterLink
               v-if="heading?.requester"
               :to="chatPath({ id: heading.requester.chatId })"
@@ -2111,6 +2174,7 @@ function key(event: KeyboardEvent) {
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
           :aria-busy="!!route.params.id && !detail"
           aria-label="Chat workspace"
+          @click.capture="returnToReading"
         >
           <!-- A floating pill, as on Android: connection status never moves the conversation. -->
           <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-3 left-1/2 z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
@@ -2436,14 +2500,16 @@ function key(event: KeyboardEvent) {
                 </button>
               </template>
             </UiNotice>
-            <RecoveryNotice
-              v-if="recovery && !quota"
-              :recovery="recovery"
-              :busy="busy"
-              @cancel="action('stop')"
-            />
+            <MotionCollapse>
+              <RecoveryNotice
+                v-if="recovery && !quota"
+                :recovery="recovery"
+                :busy="busy"
+                @cancel="action('stop')"
+              />
+            </MotionCollapse>
             <UiNotice
-              v-else-if="waitNotice && !quota"
+              v-if="waitNotice && !quota && !recovery"
               role="status"
               class="mb-3"
               :tone="waitNotice.account ? 'warning' : 'info'"
@@ -2457,7 +2523,7 @@ function key(event: KeyboardEvent) {
                 Open Connections
               </RouterLink>
             </UiNotice>
-            <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-lg border border-line p-3 text-xs">
+            <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-lg border border-line bg-surface p-3 text-xs">
               <summary class="cursor-pointer font-semibold">
                 Delivery unconfirmed ({{ unconfirmed.length }})
               </summary>
@@ -2493,9 +2559,11 @@ function key(event: KeyboardEvent) {
                 </div>
               </div>
             </details>
-            <PlanBar v-if="currentPlan" :plan="currentPlan" />
+            <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
+            <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
             <SubagentBar
               v-if="subagentBar"
+              :key="streamPath"
               :agents="currentSubagents"
               :active="runActive"
               :selected="openedSubagent"
@@ -2503,6 +2571,7 @@ function key(event: KeyboardEvent) {
             />
             <form
               ref="composerForm"
+              :class="{ 'is-compact': compactComposer }"
               class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-focus-ring"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
@@ -2528,7 +2597,7 @@ function key(event: KeyboardEvent) {
                 />
                 <hr class="mx-3 border-line">
               </template>
-              <div class="px-3 pt-2 pb-2">
+              <div class="composer-body px-3 pt-2 pb-2">
                 <div v-if="dragging && !readOnly && !noAgent" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-accent bg-surface/95 text-sm font-semibold text-accent">
                   <Icon :name="Paperclip" :size="20" />Drop files here
                 </div>
@@ -2559,55 +2628,63 @@ function key(event: KeyboardEvent) {
                 >
                   {{ planUnavailableMessage }}
                 </p>
-                <SkillTextarea
-                  ref="textarea"
-                  v-model="draft"
-                  :skills="skills"
-                  aria-label="Message"
-                  :disabled="readOnly || noAgent"
-                  :placeholder="readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
-                  rows="2"
-                  maxlength="50000"
-                  @keydown="key"
-                  @skills-open="refreshSkills().catch(() => {})"
-                />
-                <div class="flex items-center justify-between gap-2 pt-2">
+                <div class="composer-entry">
+                  <SkillTextarea
+                    ref="textarea"
+                    v-model="draft"
+                    :compact="compactComposer"
+                    :skills="skills"
+                    aria-label="Message"
+                    :disabled="readOnly || noAgent"
+                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
+                    :rows="feedShown ? 1 : 2"
+                    maxlength="50000"
+                    @focus="beginWriting"
+                    @input="beginWriting"
+                    @click="beginWriting"
+                    @keydown="key"
+                    @skills-open="refreshSkills().catch(() => {})"
+                  />
+                </div>
+                <div class="composer-tools flex items-center justify-between gap-2 pt-2">
                   <div class="flex min-w-0 flex-1 items-center gap-1">
                     <AttachMenu
                       :trigger-class="iconButton"
                       :disabled="busy || readOnly || noAgent || attachments.length >= MAX_ATTACHMENTS"
                       @files="addFiles"
                     />
-                    <AssistantPicker
-                      ref="assistantPicker"
-                      v-model:provider="chosenProvider"
-                      v-model:model="model"
-                      v-model:reasoning="reasoning"
-                      v-model:speed="speed"
-                      :inherit="!!inheritedAssistant"
-                      :default-model="inheritedAssistant?.model || ''"
-                      :default-reasoning="inheritedAssistant?.reasoning || ''"
-                      :default-speed="inheritedAssistant?.speed || ''"
-                      :default-source="inheritConversation ? 'conversation' : 'agent'"
-                      :switching="switchingProvider"
-                      :saved-assistant="savedAssistant"
-                      :disabled="busy || readOnly || noAgent"
-                      @reasoning-choice="setResumeReasoningIntent"
-                    />
-                    <button
-                      v-if="planAllowed || planRequested"
-                      type="button"
-                      class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-sm font-medium disabled:opacity-50"
-                      :class="planRequested ? 'bg-soft text-accent' : 'text-muted hover:bg-hover'"
-                      :aria-pressed="planRequested"
-                      aria-label="Plan first"
-                      :title="planAllowed && planAvailable ? 'Plan first: the agent explores and proposes an approach without changing files, using the network from its shell or calling tools with external effects. Implement it afterwards in this conversation.' : planUnavailableMessage"
-                      :disabled="busy || ((!planAllowed || !planAvailable) && !planRequested)"
-                      data-testid="plan-toggle"
-                      @click="planning = !planning"
-                    >
-                      <Icon :name="NotebookPen" :size="15" />Plan
-                    </button>
+                    <div v-show="!compactComposer" class="contents" @click.capture="beginWriting">
+                      <AssistantPicker
+                        ref="assistantPicker"
+                        v-model:provider="chosenProvider"
+                        v-model:model="model"
+                        v-model:reasoning="reasoning"
+                        v-model:speed="speed"
+                        :inherit="!!inheritedAssistant"
+                        :default-model="inheritedAssistant?.model || ''"
+                        :default-reasoning="inheritedAssistant?.reasoning || ''"
+                        :default-speed="inheritedAssistant?.speed || ''"
+                        :default-source="inheritConversation ? 'conversation' : 'agent'"
+                        :switching="switchingProvider"
+                        :saved-assistant="savedAssistant"
+                        :disabled="busy || readOnly || noAgent"
+                        @reasoning-choice="setResumeReasoningIntent"
+                      />
+                      <button
+                        v-if="planAllowed || planRequested"
+                        type="button"
+                        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-sm font-medium disabled:opacity-50"
+                        :class="planRequested ? 'bg-soft text-accent' : 'text-muted hover:bg-hover'"
+                        :aria-pressed="planRequested"
+                        aria-label="Plan first"
+                        :title="planAllowed && planAvailable ? 'Plan first: the agent explores and proposes an approach without changing files, using the network from its shell or calling tools with external effects. Implement it afterwards in this conversation.' : planUnavailableMessage"
+                        :disabled="busy || ((!planAllowed || !planAvailable) && !planRequested)"
+                        data-testid="plan-toggle"
+                        @click="planning = !planning"
+                      >
+                        <Icon :name="NotebookPen" :size="15" />Plan
+                      </button>
+                    </div>
                   </div>
                   <!-- As on Android: during a reply, sending joins the agent's turn and the clock queues
                        the message for the next one; stop when the field is empty. Without access a
@@ -2625,7 +2702,17 @@ function key(event: KeyboardEvent) {
                       <Icon :name="Clock" :size="16" />
                     </button>
                     <button
-                      v-if="(canStopRun(detail?.execution) || detail?.wakeup) && !editing && (!hasDraft || readOnly)"
+                      v-if="canFoldComposer && (compactComposer || !hasDraft)"
+                      type="button"
+                      class="round-action text-muted hover:bg-hover"
+                      :aria-expanded="!compactComposer"
+                      :aria-label="compactComposer ? 'Expand composer' : 'Collapse composer'"
+                      @click="toggleComposer"
+                    >
+                      <Icon :name="compactComposer ? ChevronUp : ChevronDown" :size="19" />
+                    </button>
+                    <button
+                      v-else-if="(canStopRun(detail?.execution) || detail?.wakeup) && !editing && (!hasDraft || readOnly)"
                       type="button"
                       class="round-action border border-line text-coral"
                       :aria-label="scheduled ? 'Cancel scheduled wait' : 'Stop response'"
@@ -2663,6 +2750,7 @@ function key(event: KeyboardEvent) {
     </div>
     <aside v-if="subagentTeam && wide" class="w-100 shrink-0 border-l border-line" aria-label="Subagent activity">
       <SubagentPanel
+        :class="{ 'restoring-motion': restoringMotion }"
         :team="subagentTeam"
         :selected="openedSubagent!"
         :active="runActive"
@@ -2679,6 +2767,7 @@ function key(event: KeyboardEvent) {
     @close="closeSubagent"
   >
     <SubagentPanel
+      :class="{ 'restoring-motion': restoringMotion }"
       :team="subagentTeam"
       :selected="openedSubagent!"
       :active="runActive"

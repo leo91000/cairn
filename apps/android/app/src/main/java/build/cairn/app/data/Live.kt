@@ -148,6 +148,8 @@ data class LiveSnapshot(
     val loadOlder: () -> Unit = {},
     /** Changes when the stream replaces its events; pages loaded above them are dropped. */
     val epoch: Int = 0,
+    /** Survives conflation so a complete replay cannot look like a single live update. */
+    val replayRevision: Long = 0,
     /** A saved copy older than the server's conversation, shown until the stream completes it. */
     val stale: Boolean = false,
     /** Tells the stream whether the reader follows the latest output, from the reading position. */
@@ -471,6 +473,9 @@ private fun CairnApi.liveSnapshots(path: String, session: LiveSession): Flow<Liv
                 val forceRelay = relayRecovery
                 relayRecovery = false
                 val recent = cursor > 0 && session.followsLatest
+                // Every connection first confirms its cursor, even when the backlog
+                // fits in a single frame and the previous session was already synced.
+                var opening = true
                 frames(path, cursor, generation, snapshot.history, forceRelay, recent).collect {
                     frame ->
                     val batch = frame.batch
@@ -515,7 +520,11 @@ private fun CairnApi.liveSnapshots(path: String, session: LiveSession): Flow<Liv
                                 else !reset && snapshot.hasOlder,
                             position = if (reset) null else snapshot.position,
                             epoch = if (reset) snapshot.epoch + 1 else snapshot.epoch,
+                            replayRevision =
+                                if (opening || batch.more || reset) snapshot.replayRevision + 1
+                                else snapshot.replayRevision,
                         )
+                    opening = false
                     cursor = frame.cursor
                     if (!batch.more && !caughtUp) {
                         Performance.finish(catchup)

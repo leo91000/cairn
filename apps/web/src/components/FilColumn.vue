@@ -946,7 +946,7 @@ onBeforeUnmount(() => {
             :data-unread="isUnread(item) ? '' : undefined"
             :data-fil-nested="nested ? '' : undefined"
             class="group relative flex items-center rounded-lg"
-            :class="[current(item) ? 'bg-hover' : 'hover:bg-hover/70', nested && 'ml-[33px] rounded-l-none border-l border-line']"
+            :class="[current(item) ? 'bg-soft' : 'hover:bg-hover/70', nested && 'ml-[33px] rounded-l-none border-l border-line']"
           >
             <button
               type="button"

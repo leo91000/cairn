@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
@@ -11,8 +12,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -218,6 +222,7 @@ fun rememberLive(
             else -> value.copy(stale = true)
         }
     return visible.copy(
+        replayRevision = visible.replayRevision + pages.historyRevision,
         loadingOlder = loadingOlder,
         olderError = olderError,
         loadOlder = {
@@ -348,9 +353,10 @@ internal fun TimelineRow(
     implement: (() -> Unit)? = null,
     canImplement: Boolean = false,
     appendResults: ((String) -> Unit)? = null,
+    previousPublications: Set<String> = emptySet(),
     timelineKeys: TimelineKeys? = null,
 ) {
-    if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files)
+    if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files, previousPublications)
     else if (entry.agents.isNotEmpty()) SubagentTeam(entry.agents, active, identity = entry.key)
     else if (entry.message && entry.card != null)
         CompositionLocalProvider(LocalMarkdownRendering provides rendering) {
@@ -383,10 +389,17 @@ internal fun TimelineRow(
     else {
         val cache = remember(entry.key) { ActivityPresentationCache() }
         val presentations =
-            remember(entry.events, entry.sourceIds, entry.notices, entry.card) {
+            remember(
+                entry.events,
+                entry.sourceIds,
+                entry.callStarts,
+                entry.interruptedCalls,
+                entry.notices,
+                entry.card,
+            ) {
                 cache.present(entry)
             }
-        AgentActions(entry.key, presentations, hideRunning, timelineKeys)
+        AgentActions(entry.key, presentations, hideRunning, timelineKeys, active = active)
     }
 }
 
@@ -402,20 +415,26 @@ internal class ActivityPresentationCache {
                     return@map presentNotice(it, event).copy(eventId = event.id)
                 }
                 val sources = entry.sourceIds[event.id].orEmpty()
+                val start = entry.callStarts[event.id]
                 val cached =
                     previous[event.id]?.takeIf {
-                        it.first == event && it.second.sourceIds == sources
+                        it.first == event &&
+                            it.second.sourceIds == sources &&
+                            (start == null || it.second.startedAt == start)
                     }
                 val current =
                     cached
                         ?: (event to
-                            presentActivity(event)
+                            presentActivity(event, start)
                                 .copy(
                                     eventId = sources.lastOrNull() ?: event.id,
                                     sourceIds = sources,
                                 ))
                 next[event.id] = current
-                current.second
+                val action = current.second
+                if (event.id in entry.interruptedCalls && action.isRunning())
+                    action.copy(state = SubagentState.STOPPED.label)
+                else action
             }
         previous = next
 
@@ -467,14 +486,14 @@ fun MessageRow(
                 if (!user || content.isNotBlank() || attachments.isEmpty())
                     Surface(
                         color =
-                            if (user) MaterialTheme.colorScheme.surfaceContainerHigh
+                            if (user) MaterialTheme.colorScheme.primaryContainer
                             else androidx.compose.ui.graphics.Color.Transparent,
                         shape =
                             RoundedCornerShape(
-                                topStart = 16.dp,
-                                topEnd = 16.dp,
-                                bottomStart = 16.dp,
-                                bottomEnd = 4.dp,
+                                topStart = 20.dp,
+                                topEnd = 20.dp,
+                                bottomStart = 20.dp,
+                                bottomEnd = 5.dp,
                             ),
                         modifier = if (user) Modifier else Modifier.fillMaxWidth(),
                     ) {
@@ -489,14 +508,33 @@ fun MessageRow(
                             if (!user)
                                 Row(
                                     Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Box(
+                                        Modifier.size(24.dp)
+                                            .background(
+                                                MaterialTheme.colorScheme.primaryContainer,
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .clearAndSetSemantics {},
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            initial(agent),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
                                     Text(
                                         agent,
-                                        Modifier.weight(1f),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        Modifier.weight(1f, fill = false),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     val prefix = "event:$itemId:"
                                     val asked =
@@ -582,26 +620,47 @@ fun MessageRow(
                                     else Markdown(content, streaming, reply = true)
                                 }
                             if (user)
-                                Text(
+                                MessageCaption(
                                     caption,
+                                    planRequest,
+                                    replyKey != null,
                                     Modifier.align(Alignment.End),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color =
-                                        if (planRequest) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                         }
                     }
-                else
-                    Text(
-                        caption,
-                        style = MaterialTheme.typography.labelSmall,
-                        color =
-                            if (planRequest) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                else MessageCaption(caption, planRequest, replyKey != null)
             }
         }
+    }
+}
+
+@Composable
+private fun MessageCaption(
+    caption: String,
+    planRequest: Boolean,
+    delivered: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            caption,
+            Modifier.weight(1f, fill = false),
+            style = MaterialTheme.typography.labelSmall,
+            color =
+                if (planRequest) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (delivered)
+            Icon(
+                CairnIcons.Check,
+                "Message remis",
+                Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
     }
 }
 

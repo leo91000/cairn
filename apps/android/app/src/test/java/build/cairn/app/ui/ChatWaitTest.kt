@@ -247,6 +247,37 @@ class ChatWaitTest {
 
     private fun ChatWakeup.json() = wireJson.encodeToJsonElement(this).jsonObject
 
+    @Test
+    fun `moving a wait preserves timing and interruptions in the regrouped calls`() {
+        fun command(id: String, started: Boolean) =
+            event(
+                if (started) "item.started" else "item.completed",
+                buildJsonObject {
+                    putJsonObject("item") {
+                        put("id", id)
+                        put("type", "command_execution")
+                        put("command", "echo $id")
+                        put("status", if (started) "in_progress" else "completed")
+                    }
+                },
+            )
+        val events =
+            listOf(
+                command("a", false),
+                event("chat.wait", wakeup().json()),
+                command("b", true),
+                command("b", false),
+                command("c", true),
+                event("status", buildJsonObject {}, "cancelled").copy(timeline = true),
+            )
+        val entries = TimelineKeys().stabilize("chat", timelineEntries(events, chat = true))
+        val row = entries.single { it.key.startsWith("activity:") }
+        val calls = ActivityPresentationCache().present(row)
+        assertEquals(listOf("echo a", "echo b", "echo c"), calls.map { it.command })
+        assertEquals(60000L, calls[1].durationMs)
+        assertEquals("Arrêté", calls[2].state)
+    }
+
     private fun toolCall(
         tool: String,
         server: String,

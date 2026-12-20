@@ -1641,3 +1641,83 @@ isolatedWorkspaceTest('fork a conversation at a delivered message and continue i
   await expect(messages.filter({ hasText: later })).toBeVisible()
   await expect(messages.filter({ hasText: followup })).toHaveCount(0)
 })
+
+isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft while reading', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(60000)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile layout.')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const expand = page.getByRole('button', { name: 'Expand composer' })
+  const form = page.locator('.chat-composer')
+  await expect(expand).toBeVisible()
+  await expect.poll(() => form.evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(62)
+  await expect(page.locator('.chat-dock')).toHaveCSS('background-image', 'none')
+  await expect.poll(() => form.evaluate(el => getComputedStyle(el).backdropFilter)).toContain('blur')
+  await expect(input).toHaveCSS('padding-top', '10px')
+  await expect(input).toHaveCSS('line-height', '24px')
+  // A tap above the text baseline still belongs to the field.
+  await form.click({ position: { x: 150, y: 10 } })
+  await expect(input).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Collapse composer' })).toBeVisible()
+  await expect.poll(() => form.evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThan(80)
+  await input.fill('Check the keyboard too.')
+  await page.locator('.user-bubble').first().click()
+  await expect(expand).toBeVisible()
+  await expand.click()
+  await expect(input).toBeFocused()
+  await expect(input).toHaveValue('Check the keyboard too.')
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+  await input.press('Escape')
+  await expect(input).not.toBeFocused()
+  await expect(expand).toBeVisible()
+  await input.focus()
+  await page.keyboard.insertText(' More')
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+  await expectSingleScroll(page)
+})
+
+for (const dismissal of ['Escape', 'transcript click'] as const) {
+  isolatedWorkspaceTest(`a slow send does not reopen the floating composer after dismissal by ${dismissal}`, async ({ page, workspace }) => {
+    await useRelayForHttpMocks(page)
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile layout.')
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const input = page.getByRole('textbox', { name: 'Message', exact: true })
+    const expand = page.getByRole('button', { name: 'Expand composer' })
+    await expect(expand).toBeVisible()
+
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const messages = `**/api/chats/${chat.id}/messages`
+    await page.route(messages, async (route) => {
+      await gate
+      await route.continue()
+    })
+    await input.fill('Check the keyboard too.')
+    const pending = page.waitForRequest(messages)
+    try {
+      if (dismissal === 'Escape')
+        await input.press('Control+Enter')
+      else
+        await page.getByRole('button', { name: 'Send', exact: true }).click()
+      await pending
+      if (dismissal === 'Escape')
+        await input.press('Escape')
+      else
+        await page.locator('.user-bubble').first().click()
+      await expect(input).not.toBeFocused()
+    }
+    finally { release() }
+
+    await expect(input).toHaveValue('')
+    await expect(expand).toBeVisible({ timeout: 15000 })
+    await expect(input).not.toBeFocused()
+  })
+}

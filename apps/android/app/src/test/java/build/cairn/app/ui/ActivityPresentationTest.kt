@@ -7,6 +7,27 @@ import org.junit.Test
 
 class ActivityPresentationTest {
     @Test
+    fun `a completed command reports its duration without inventing a start in the source`() {
+        val item = buildJsonObject {
+            put("type", "command_execution")
+            put("command", "pnpm check")
+            put("status", "completed")
+            put("duration_ms", 12000)
+        }
+        val event =
+            ChatEvent(
+                id = 1,
+                createdAt = 20000,
+                type = "item.completed",
+                text = "",
+                payload = buildJsonObject { put("item", item) },
+            )
+        assertEquals(12000L, presentActivity(event).durationMs)
+        assertEquals(3000L, presentActivity(event, 17000L).durationMs)
+        assertEquals(item, presentActivity(event).item)
+    }
+
+    @Test
     fun `event-shaped diagnostic JSON remains process output`() {
         for (text in
             listOf(

@@ -21,6 +21,7 @@ import {
   subagentElapsed,
   subagentLabels,
   subagentState,
+  useSubagentSettling,
 } from '../subagents'
 import SubagentMark from './SubagentMark.vue'
 
@@ -32,9 +33,17 @@ const now = ref(Date.now())
 const timer = setInterval(() => now.value = Date.now(), 1000)
 onBeforeUnmount(() => clearInterval(timer))
 
+// The dots only show beside the composer on wider screens; on phones they rest.
+const phoneQuery = globalThis.matchMedia?.('(width <= 640px)')
+const phone = ref(phoneQuery?.matches ?? false)
+const followPhone = (event: MediaQueryListEvent) => phone.value = event.matches
+phoneQuery?.addEventListener('change', followPhone)
+onBeforeUnmount(() => phoneQuery?.removeEventListener('change', followPhone))
+
 const delegated = inject(delegatedChatsKey, null)
 const state = (agent: ActivityArtifact) => subagentState(agent, props.active, delegated?.value)
 const running = computed(() => props.agents.filter(agent => state(agent) === 'running'))
+const settling = useSubagentSettling(() => props.agents, state, () => !phone.value)
 const first = computed(() => running.value[0] ?? props.agents[0])
 
 // A queued message can appear between press and release and move these buttons. The browser
@@ -223,7 +232,14 @@ function openFromClick(id: string, event: MouseEvent) {
       >
         <SubagentMark :agent="agent" :size="20" />
         <span class="max-w-40 truncate">{{ agent.title }}</span>
-        <span class="size-1.5 shrink-0 rounded-full" :class="dots[state(agent)]" aria-hidden="true" />
+        <span
+          class="size-1.5 shrink-0 rounded-full transition-colors duration-(--duration-base) motion-reduce:transition-none"
+          :class="[dots[state(agent)], { 'subagent-settle': settling.has(agent.id) }]"
+          aria-hidden="true"
+          data-testid="subagent-dot"
+          @animationend="settling.settle(agent.id)"
+          @animationcancel="$event.animationName === 'subagent-settle' && settling.settle(agent.id)"
+        />
         <span v-if="state(agent) === 'running'" class="tabular-nums text-muted" aria-hidden="true">{{ subagentElapsed(agent, active, now) }}</span>
       </button>
     </div>
