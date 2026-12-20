@@ -143,6 +143,20 @@ pub(super) fn workload_cgroup() -> Result<String> {
     Ok(slice_cgroup(&slice))
 }
 
+pub(super) fn attempt_slice(attempt: &str) -> Result<String> {
+    // Each hyphen in a slice name creates another systemd ancestor. Keep the
+    // workload slice as the direct parent, including for custom supervisors.
+    let id = uuid::Uuid::parse_str(attempt).map_err(|_| Error::bad("Invalid UUID"))?;
+    let workloads = workload_slice()?;
+    let stem = workloads.trim_end_matches(".slice");
+    Ok(format!("{stem}-{}.slice", id.simple()))
+}
+
+pub(super) fn attempt_cgroup(attempt: &str) -> Result<String> {
+    let parent = slice_cgroup(&attempt_slice(attempt)?);
+    Ok(format!("{parent}/{}", unit(attempt)?))
+}
+
 fn slice_cgroup(slice: &str) -> String {
     let name = slice.strip_suffix(".slice").unwrap_or(slice);
     let mut path = String::new();
@@ -459,7 +473,46 @@ fn guardian_unit(attempt: &str) -> Result<String> {
 pub async fn stop(attempt: &str) -> Result<()> {
     stop_workload(attempt).await?;
     let _ = output("/usr/bin/systemctl", &["stop", &guardian_unit(attempt)?]).await?;
+    stop_attempt_slice(attempt).await
+}
+
+// An implicit systemd slice can stay active after its service is collected.
+// Retire it after fencing the service, including during startup recovery.
+// Attempts from the previous layout have no slice to retire.
+async fn stop_attempt_slice(attempt: &str) -> Result<()> {
+    let slice = attempt_slice(attempt)?;
+    let group = Path::new("/sys/fs/cgroup").join(slice_cgroup(&slice).trim_start_matches('/'));
+    if !attempt_slice_ready_for_removal(&group).await? {
+        return Ok(());
+    }
+
+    let stopped = output("/usr/bin/systemctl", &["stop", "--", &slice]).await?;
+    if !stopped.status.success() && tokio::fs::try_exists(&group).await? {
+        return Err(Error::unavailable(
+            "Could not stop the native attempt slice.",
+        ));
+    }
     Ok(())
+}
+
+async fn attempt_slice_ready_for_removal(group: &Path) -> Result<bool> {
+    // A concurrent cancellation can complete between the two reads.
+    let observed = tokio::try_join!(
+        tokio::fs::read_to_string(group.join("cgroup.events")),
+        tokio::fs::read_to_string(group.join("cgroup.stat")),
+    );
+    let (events, stats) = match observed {
+        Ok(values) => values,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    // Stopping a slice stops all descendants. Never stop an unexpected unit.
+    if !events.lines().any(|line| line == "populated 0")
+        || !stats.lines().any(|line| line == "nr_descendants 0")
+    {
+        return Err(Error::unavailable("Native attempt slice is not empty."));
+    }
+    Ok(true)
 }
 
 pub async fn start_guardian(attempt: &str, lease: &Path) -> Result<()> {
@@ -657,7 +710,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     for limit in io_properties(launch.workspace, super::io_sharing::ATTEMPT)? {
         property(limit);
     }
-    property(format!("Slice={}", workload_slice()?));
+    property(format!("Slice={}", attempt_slice(launch.id)?));
     if !administrator {
         property(format!("RootDirectory={}", path_property(launch.root)?));
     } else {
@@ -1040,9 +1093,7 @@ async fn request_freezer_state(unit: &str, paused: bool) -> Result<()> {
 /// alone is insufficient: report paused only once systemd confirms the state.
 pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
     let unit = unit(attempt)?;
-    let group = Path::new("/sys/fs/cgroup")
-        .join(workload_cgroup()?.trim_start_matches('/'))
-        .join(&unit);
+    let group = Path::new("/sys/fs/cgroup").join(attempt_cgroup(attempt)?.trim_start_matches('/'));
     request_freezer_state(&unit, paused).await?;
 
     confirm_freezer_state(
@@ -1082,6 +1133,44 @@ mod slice_path_tests {
             slice_cgroup("custom_node-workloads.slice"),
             "/custom_node.slice/custom_node-workloads.slice"
         );
+    }
+
+    #[test]
+    fn attempt_slice_is_one_level_above_the_unchanged_service() {
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let slice = attempt_slice(id).unwrap();
+        let workloads = workload_slice().unwrap();
+        let stem = workloads.strip_suffix(".slice").unwrap();
+        assert_eq!(
+            slice,
+            format!("{stem}-0123456789abcdef0123456789abcdef.slice")
+        );
+        let root = workload_cgroup().unwrap();
+        let service = format!("cairn-native-{id}.service");
+        assert_eq!(
+            attempt_cgroup(id).unwrap(),
+            format!("{root}/{slice}/{service}")
+        );
+        assert!(attempt_slice("not-an-attempt").is_err());
+    }
+
+    #[tokio::test]
+    async fn only_an_empty_attempt_slice_can_be_retired() {
+        let group = tempfile::tempdir().unwrap();
+        assert!(!attempt_slice_ready_for_removal(group.path()).await.unwrap());
+
+        let events = group.path().join("cgroup.events");
+        let stats = group.path().join("cgroup.stat");
+        std::fs::write(&events, "populated 1\n").unwrap();
+        std::fs::write(&stats, "nr_descendants 0\n").unwrap();
+        assert!(attempt_slice_ready_for_removal(group.path()).await.is_err());
+
+        std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+        std::fs::write(&stats, "nr_descendants 1\n").unwrap();
+        assert!(attempt_slice_ready_for_removal(group.path()).await.is_err());
+
+        std::fs::write(&stats, "nr_descendants 0\nnr_dying_descendants 1\n").unwrap();
+        assert!(attempt_slice_ready_for_removal(group.path()).await.unwrap());
     }
 }
 

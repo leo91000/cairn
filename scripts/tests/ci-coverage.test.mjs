@@ -639,7 +639,7 @@ describe('parallel CI coverage', () => {
     expect(consumer.run).not.toMatch(/(?:--filter|--ignore|\s-k\s)/)
     expect(steps.filter(step => step.run?.includes('node scripts/ci/ci-diagnostic-native-build.mjs'))).toHaveLength(1)
     const preparationTests = readFileSync(new URL('./test_native_local_runtime.py', import.meta.url), 'utf8')
-    expect(preparationTests.match(/^\s+def test_/gm)).toHaveLength(4)
+    expect(preparationTests.match(/^\s+def test_/gm)).toHaveLength(6)
   })
 
   it('isolates each diagnostic job even when legacy independent inputs are populated', () => {
