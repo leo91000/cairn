@@ -30,7 +30,7 @@ import {
   UPLOADER_SHA,
 } from '../ci/ci-backend-durable.mjs'
 
-function fixture(t, mode = 'success', periodicDelayMs = 0) {
+function fixture(t, mode = 'success', { periodicDelayMs = 0, readinessDelayMs = 0, uploadMs = 1000 } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-durable-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const output = path.join(root, 'proof')
@@ -42,7 +42,14 @@ function fixture(t, mode = 'success', periodicDelayMs = 0) {
   writeFileSync(uploader, `
     import fs from 'node:fs';
     const mode=${JSON.stringify(mode)};
-    const hang=()=>{fs.writeFileSync(${JSON.stringify(path.join(root, 'hanging-uploader'))},JSON.stringify({pid:process.pid,start:fs.readFileSync('/proc/self/stat','utf8').split(') ')[1].split(' ')[19]}));process.on('SIGTERM',()=>{});setInterval(()=>{},1000)};
+    const hang=()=>{
+      const marker=${JSON.stringify(path.join(root, 'hanging-uploader'))};
+      const start=fs.readFileSync('/proc/self/stat','utf8').split(') ')[1].split(' ')[19];
+      process.on('SIGTERM',()=>{});
+      setInterval(()=>{},1000);
+      fs.writeFileSync(marker+'.tmp',JSON.stringify({pid:process.pid,start}));
+      fs.renameSync(marker+'.tmp',marker);
+    };
     if(mode==='before-admission'){setInterval(()=>{},1000);await new Promise(()=>{})}
     if(mode==='hang'){hang()}
     else if(mode==='failure'){console.error(process.env.ACTIONS_RUNTIME_TOKEN);process.exit(7)}
@@ -52,7 +59,11 @@ function fixture(t, mode = 'success', periodicDelayMs = 0) {
       const data=fs.readFileSync(file);
       if(${periodicDelayMs}>0&&JSON.parse(data).acquisition==='periodic') await new Promise(resolve=>setTimeout(resolve,${periodicDelayMs}));
       if(mode==='periodic-failure'&&JSON.parse(data).acquisition==='periodic'){console.error(process.env.ACTIONS_RUNTIME_TOKEN);process.exit(7)}
-      if(mode===JSON.parse(data).acquisition+'-hang'){hang();await new Promise(()=>{})}
+      if(mode===JSON.parse(data).acquisition+'-hang'){
+        if(${readinessDelayMs}>0) await new Promise(resolve=>setTimeout(resolve,${readinessDelayMs}));
+        hang();
+        await new Promise(()=>{});
+      }
       // The publisher closes the immutable snapshot before starting this uploader.
       // Link it into the sink atomically while rejecting duplicate names.
       fs.linkSync(file, ${JSON.stringify(sink)}+'/'+process.env.INPUT_NAME+'.json');
@@ -70,7 +81,6 @@ function fixture(t, mode = 'success', periodicDelayMs = 0) {
     GITHUB_RUN_ATTEMPT: '1',
     INPUT_PRIVATE: 'private-input-fixture',
   }
-  const uploadMs = 1000
   const closeMs = 50
   const firstCheckpointMs = 30
   const checkpointMs = 35
@@ -296,7 +306,7 @@ it('preserves individual fixture outcomes while always running cleanup', async (
 // A 250 ms upload fits its individual bound, but five cannot fit the old
 // one-second window even without contention. Exercise both publisher timings.
 it.each([0, 250])('commits source/clock/startup before the real child, checkpoints a never-exiting child, and keeps timeout nonzero (periodic upload delay %i ms)', async (periodicDelayMs, t) => {
-  const f = fixture(t, 'success', periodicDelayMs)
+  const f = fixture(t, 'success', { periodicDelayMs })
   const publish = f.options.publish
   let sampledWorkload = false
   f.options.publish = async (payload, options) => {
@@ -467,7 +477,15 @@ it.each(['hang', 'before-admission'])('bounds each uploader by the actual remain
 
 for (const mode of ['hang', 'periodic-hang', 'finished-hang']) {
   it(`cancels the credentialed uploader during ${mode} without leaking a helper or returning success`, async (t) => {
-    const f = fixture(t, mode)
+    // Exceed the ordinary one-second upload budget without consuming the
+    // allowance for startup, containment and earlier uploads.
+    const readinessDelayMs = mode === 'finished-hang' ? 1100 : 0
+    const readinessMs = 3000 + readinessDelayMs
+    const cancellationMs = 1000
+    const f = fixture(t, mode, {
+      readinessDelayMs,
+      uploadMs: readinessMs + cancellationMs,
+    })
     f.receipt.clock.startedAt = Date.now() - 27 * 60000
     f.env.CI_JOB_STARTED_AT = f.receipt.clock.startedAt / 1000
     const signal = new AbortController()
@@ -478,13 +496,22 @@ for (const mode of ['hang', 'periodic-hang', 'finished-hang']) {
     })
     await withCleanup(async () => {
       const marker = path.join(f.root, 'hanging-uploader')
-      // The final publisher follows the startup upload, containment startup and
-      // command completion; one upload's bound cannot cover that whole path.
-      await vi.waitFor(() => assert.ok(existsSync(marker)), { timeout: 3000, interval: 10 })
+      await vi.waitFor(() => assert.ok(existsSync(marker)), { timeout: readinessMs, interval: 10 })
+      const { pid, start } = JSON.parse(readFileSync(marker, 'utf8'))
+      const uploader = { pid, startTicks: start }
+      assert.ok(isLive(uploader), 'Uploader must be alive at cancellation')
+
+      // A periodic abort can precede containment startup. Bound uploader
+      // retirement independently and still require it at guard return.
       signal.abort()
-      assert.equal(await result, 130)
-      const pid = JSON.parse(readFileSync(marker, 'utf8'))
-      assert.ok(!isLive({ pid: pid.pid, startTicks: pid.start }))
+      await Promise.all([
+        vi.waitFor(() => assert.ok(!isLive(uploader)), { timeout: cancellationMs, interval: 10 }),
+        result.then((status) => {
+          assert.equal(status, 130)
+          assert.ok(!isLive(uploader))
+        }),
+      ])
+
       const proof = readProof(path.join(f.output, 'latest.json'))
       assert.equal(proof.samples.at(-1).processCount, 0)
     }, async () => {
