@@ -2807,6 +2807,57 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
     assert!(controller.active.lock().await.contains_key(&id));
 }
 
+async fn active_log(controller: &Controller) -> String {
+    let attempt = crate::config::id();
+    controller.active.lock().await.insert(
+        attempt.clone(),
+        Attempt {
+            live_access: Arc::default(),
+            run: crate::config::id(),
+            expires: None,
+            stop: CancellationToken::new(),
+            started: true,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &attempt,
+            )),
+        },
+    );
+    let log = controller.file(&attempt, "log");
+    atomic_write(&log, b"").await.unwrap();
+    attempt
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_reserves_its_diagnostic_before_retirement() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    let mut shutdown = controller.shutdown_attempts().await;
+    let (stopping, diagnostic) = shutdown.pop().unwrap();
+    assert_eq!(stopping, id);
+
+    // The supervisor retires before shutdown gets admission to stop the unit.
+    controller.active.lock().await.remove(&id);
+    controller.log_changes.notify(&id);
+    let frame = stream.next().await.unwrap().unwrap();
+    assert_eq!(frame, b"{\"type\":\"heartbeat\"}\n".as_slice());
+
+    controller
+        .record_stop(&id, "controller_shutdown", Value::Null)
+        .await;
+    drop(diagnostic);
+    for kind in ["log", "end"] {
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+    }
+    assert!(stream.next().await.is_none());
+}
+
 async fn cursor_body(controller: &Controller, id: &str, offset: u64) -> Body {
     let request = Request::builder()
         .uri(format!("/runs/{id}/logs?cursor=1&offset={offset}"))
@@ -2958,24 +3009,8 @@ async fn native_logs_keep_quiet_attempts_alive_without_splitting_json_records() 
     use futures_util::StreamExt;
 
     let (_fixture, controller) = fixture().await;
-    let attempt = crate::config::id();
-    controller.active.lock().await.insert(
-        attempt.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: crate::config::id(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
-    );
+    let attempt = active_log(&controller).await;
     let log = controller.file(&attempt, "log");
-    atomic_write(&log, b"").await.unwrap();
     let request = Request::builder()
         .method("GET")
         .uri(format!("/runs/{attempt}/logs"))

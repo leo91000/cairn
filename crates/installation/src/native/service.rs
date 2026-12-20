@@ -1572,6 +1572,17 @@ impl Controller {
         Ok(())
     }
 
+    async fn shutdown_attempts(&self) -> Vec<(String, PendingWrite)> {
+        // Shutdown requests can wait for admission before recording their
+        // diagnostic. Reserve it while retirement is still excluded.
+        self.active
+            .lock()
+            .await
+            .keys()
+            .map(|id| (id.clone(), self.log_changes.begin_write(id)))
+            .collect()
+    }
+
     async fn watch_lease(&self, id: &str, stop: CancellationToken) {
         loop {
             tokio::select! {
@@ -2979,11 +2990,13 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         () = stop.cancelled() => None,
         result = &mut server => { stop.cancel(); Some(result) }
     };
-    let active: Vec<_> = controller.active.lock().await.keys().cloned().collect();
     let mut stopping = tokio::task::JoinSet::new();
-    for id in active {
+    for (id, diagnostic) in controller.shutdown_attempts().await {
         let controller = controller.clone();
-        stopping.spawn(async move { controller.stop_attempt(&id).await });
+        stopping.spawn(async move {
+            let _diagnostic = diagnostic;
+            controller.stop_attempt(&id).await
+        });
     }
     let drained = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(result) = stopping.join_next().await {
