@@ -209,15 +209,20 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             if let Some(offset) = crate::runner::logs::offset(request.uri().query())? {
                 let path = controller.file(id, "log");
                 let (controller, id) = (controller.clone(), (*id).to_owned());
-                return crate::runner::logs::response(path, offset, move || {
-                    let (controller, id) = (controller.clone(), id.clone());
-                    async move {
-                        controller
-                            .active
-                            .try_lock()
-                            .is_ok_and(|active| !active.contains_key(&id))
-                    }
-                })
+                return crate::runner::logs::response(
+                    path,
+                    offset,
+                    crate::runner::prefix::requested(request.headers()),
+                    move || {
+                        let (controller, id) = (controller.clone(), id.clone());
+                        async move {
+                            controller
+                                .active
+                                .try_lock()
+                                .is_ok_and(|active| !active.contains_key(&id))
+                        }
+                    },
+                )
                 .await;
             }
             let (mut writer, reader) = tokio::io::duplex(65536);
