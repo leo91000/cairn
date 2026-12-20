@@ -2,13 +2,38 @@ import type { Renderer } from 'marked'
 import type { Deliverable } from '../../../packages/contracts/artifacts'
 import { apiResourceUrl } from './api'
 import { beaconOrigin, installationSubdomains } from './beacon-location'
-import { artifactLink, artifactUrl } from './deliverables'
+import { artifactIcon, artifactLink, artifactUrl } from './deliverables'
+import { CircleAlert, Maximize2 } from './icons'
+import { DURATION } from './motion'
+import { iconBase } from './ui'
 
 export type ArtifactResolver = (id: string, source: 'reference' | 'url') => Deliverable | undefined
 
+// A streamed reply is parsed repeatedly. Keep its first layout even if the
+// thumbnail arrives later, and reproduce the same DOM for already playing media.
+export class MarkdownPreviews {
+  failed = new Set<string>()
+  ready = new Set<string>()
+  sizes = new Map<string, { width: number, ratio: number }>()
+
+  size(item: Deliverable) {
+    const url = artifactUrl(item)
+    const previous = this.sizes.get(url)
+    if (previous)
+      return previous
+
+    const { width, height } = item
+    const known = width && width > 0 && height && height > 0
+    const ratio = known ? width / height : 16 / 9
+    const size = { width: Math.min(known ? width : Infinity, 384 * ratio), ratio }
+    this.sizes.set(url, size)
+    return size
+  }
+}
+
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
-export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
+export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
   const marker = `data-media-${crypto.randomUUID()}`
   const references: { destination: string, alt: string }[] = []
   const image = renderer.image.bind(renderer)
@@ -24,18 +49,18 @@ export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
     for (const placeholder of container.querySelectorAll(`span[${marker}]`))
       placeholder.textContent = references[Number(placeholder.getAttribute(marker))]!.alt
     beforePreviews()
-    prepareImages(container, failedPreviews, resolve)
+    prepareImages(container, previews, resolve)
     if (!references.length)
       return
     for (const placeholder of container.querySelectorAll(`span[${marker}]`)) {
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
-      showArtifact(placeholder, alt, id ? resolve?.(id, 'reference') : undefined, failedPreviews)
+      showArtifact(placeholder, alt, id ? resolve?.(id, 'reference') : undefined, previews)
     }
   }
 }
 
-function showArtifact(placeholder: Element, alt: string, item: Deliverable | undefined, failedPreviews: Set<string>) {
+function showArtifact(placeholder: Element, alt: string, item: Deliverable | undefined, previews: MarkdownPreviews) {
   if (!item || (item.kind !== 'image' && item.kind !== 'video')) {
     placeholder.replaceWith(unavailable(alt))
     return
@@ -46,13 +71,19 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
   link.href = artifactUrl(item)
   link.target = '_blank'
   link.rel = 'noopener noreferrer'
-  link.className = 'inline-block max-w-full'
+  const frame = document.createElement('span')
+  frame.className = 'artifact-frame'
+  const { width, ratio } = previews.size(item)
+  frame.style.width = `${width}px`
+  frame.style.aspectRatio = String(ratio)
+
   const media = document.createElement(item.kind === 'image' ? 'img' : 'video')
-  media.className = 'block max-h-96 max-w-full rounded-lg object-contain'
-  if (media instanceof HTMLImageElement) {
+  const image = media instanceof HTMLImageElement
+  const src = artifactUrl(item, image && item.previewStatus === 'ready' ? 'preview' : undefined)
+  if (image) {
     media.alt = label
     media.loading = 'lazy'
-    link.append(media)
+    link.append(frame)
     placeholder.replaceWith(link)
   }
   else {
@@ -62,29 +93,88 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     media.setAttribute('aria-label', label)
     if (item.previewStatus === 'ready')
       media.poster = artifactUrl(item, 'preview')
-    link.textContent = `Open video · ${label}`
-    placeholder.replaceWith(media, link)
+    const expand = document.createElement('i')
+    expand.className = `${iconBase} ${Maximize2} size-3.5`
+    expand.setAttribute('aria-hidden', 'true')
+    const caption = document.createElement('span')
+    caption.className = 'truncate'
+    caption.textContent = `Open video · ${label}`
+    link.className = 'artifact-open'
+    link.append(expand, caption)
+    placeholder.replaceWith(frame)
+
+    // Fade the action without changing DOM attributes. Streamed Markdown
+    // compares nodes for equality to preserve the playing video.
+    let fade: Animation | undefined
+    media.addEventListener('play', () => {
+      fade?.cancel()
+      fade = link.animate(
+        [{ opacity: 1, visibility: 'visible' }, { opacity: 0, visibility: 'hidden' }],
+        { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : DURATION.quick, fill: 'forwards' },
+      )
+    })
+    for (const event of ['pause', 'ended', 'error'])
+      media.addEventListener(event, () => fade?.cancel())
   }
 
-  const src = artifactUrl(item, item.kind === 'image' && item.previewStatus === 'ready' ? 'preview' : undefined)
+  const icon = document.createElement('i')
+  icon.setAttribute('aria-hidden', 'true')
   const fallback = () => {
-    failedPreviews.add(src)
-    media.remove()
-    link.textContent = `Preview unavailable · Open ${label}`
+    previews.failed.add(src)
+    frame.dataset.state = 'error'
+    const badge = document.createElement('span')
+    badge.className = 'grid size-8 shrink-0 place-items-center rounded-full bg-danger-surface text-danger'
+    icon.className = `${iconBase} ${CircleAlert} size-5`
+    badge.append(icon)
+    const message = document.createElement('span')
+    message.className = 'artifact-error'
+    message.append(badge, 'Preview unavailable')
+    link.setAttribute('aria-label', `Preview unavailable · Open ${label}`)
+    if (image) {
+      const action = document.createElement('span')
+      action.className = 'max-w-full truncate text-accent underline'
+      action.textContent = `Open ${label}`
+      message.append(action)
+    }
+    else {
+      message.append(link)
+    }
+
+    frame.replaceChildren(message)
   }
 
-  if (failedPreviews.has(src)) {
+  if (previews.failed.has(src)) {
     fallback()
     return
   }
 
-  media.addEventListener('error', () => {
-    // Reconciliation can discard a duplicate video in the inert document.
-    // Its load error says nothing about the video kept in the reply.
-    if (media instanceof HTMLVideoElement && !media.isConnected)
-      return
+  frame.append(media)
+  if (!previews.ready.has(src)) {
+    const loader = document.createElement('span')
+    loader.className = 'artifact-loader'
+    loader.setAttribute('role', 'status')
+    loader.setAttribute('aria-label', `Loading ${label}`)
+    icon.className = `${iconBase} ${artifactIcon(item)}`
+    loader.append(icon)
+    frame.append(loader)
+    media.addEventListener(image ? 'load' : 'loadedmetadata', () => {
+      if (!media.isConnected)
+        return
+      previews.ready.add(src)
+      loader.remove()
+      frame.dataset.state = 'ready'
+    }, { once: true })
+  }
 
-    fallback()
+  if (!image)
+    frame.append(link)
+
+  frame.dataset.state = previews.ready.has(src) ? 'ready' : 'loading'
+  // Reconciliation discards duplicate players in the inert document. Their
+  // cancelled loads must not mark the visible player as unavailable.
+  media.addEventListener('error', () => {
+    if (media.isConnected)
+      fallback()
   }, { once: true })
   media.src = src
 }
@@ -96,7 +186,7 @@ function unavailable(alt: string) {
   return message
 }
 
-function prepareImages(container: HTMLElement, failedPreviews: Set<string>, resolve?: ArtifactResolver) {
+function prepareImages(container: HTMLElement, previews: MarkdownPreviews, resolve?: ArtifactResolver) {
   for (const image of container.querySelectorAll<HTMLImageElement>('img[src]')) {
     const src = apiResourceUrl(image.getAttribute('src')!)
     let url: URL
@@ -116,7 +206,7 @@ function prepareImages(container: HTMLElement, failedPreviews: Set<string>, reso
       if (local || sibling) {
         const target = artifactLink(url.href, window.location.origin)
         const item = target ? resolve?.(target.id, 'url') : undefined
-        showArtifact(image, image.alt, target && item?.chatId === target.chatId ? item : undefined, failedPreviews)
+        showArtifact(image, image.alt, target && item?.chatId === target.chatId ? item : undefined, previews)
         continue
       }
     }
@@ -127,7 +217,7 @@ function prepareImages(container: HTMLElement, failedPreviews: Set<string>, reso
     }
 
     const fallback = () => {
-      failedPreviews.add(url.href)
+      previews.failed.add(url.href)
       const label = image.alt || 'Open image'
       if (image.closest('a')) {
         image.replaceWith(label)
@@ -142,7 +232,7 @@ function prepareImages(container: HTMLElement, failedPreviews: Set<string>, reso
       image.replaceWith(link)
     }
 
-    if (failedPreviews.has(url.href)) {
+    if (previews.failed.has(url.href)) {
       fallback()
       continue
     }

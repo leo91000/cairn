@@ -21,6 +21,137 @@
   color: light-dark(#3f397e, var(--dark-text));
 }
 
+/* Only the frame participates in layout, even before a lazy request starts. */
+.artifact-frame {
+  position: relative;
+  display: block;
+  max-width: 100%;
+  min-width: min(100%, 160px);
+  min-height: 92px;
+  max-height: 384px;
+  overflow: hidden;
+  border-radius: var(--radius);
+  background: var(--color-inset);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+
+.artifact-frame > :is(img, video),
+.artifact-loader,
+.artifact-error {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.artifact-frame > img { object-fit: scale-down; }
+
+.artifact-frame:has(.artifact-open) { min-height: 136px; }
+
+.markdown .artifact-frame a.artifact-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 20px);
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: var(--color-brand);
+  color: var(--color-on-brand);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  text-decoration: none;
+  pointer-events: auto;
+}
+
+.markdown .artifact-frame > a.artifact-open {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  background: rgb(15 15 20 / 78%);
+  color: white;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 18%);
+}
+
+.markdown .artifact-frame a.artifact-open:hover {
+  background: var(--color-brand-hover);
+  color: var(--color-on-brand);
+}
+
+.artifact-error .artifact-open { margin-top: 6px; }
+
+.artifact-loader,
+.artifact-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 550;
+  color: var(--color-ink);
+  text-decoration: none;
+  pointer-events: none;
+}
+
+.artifact-loader {
+  color: var(--color-accent);
+  background: radial-gradient(ellipse at center, var(--color-soft), transparent 78%);
+}
+
+.artifact-loader .ui-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.artifact-loader::after {
+  content: '';
+  position: absolute;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-top-color: currentColor;
+  border-right-color: var(--color-sky-ink);
+}
+
+.artifact-frame[data-state="loading"] > :is(img, video) { opacity: 0; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .artifact-loader::after {
+    animation: artifact-orbit 1.1s linear infinite;
+  }
+
+  .artifact-loader::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 30%, color-mix(in srgb, var(--color-surface) 60%, transparent), transparent 70%);
+    animation: artifact-sweep 2.2s ease-in-out infinite;
+  }
+
+  .artifact-frame[data-state="ready"] > :is(img, video),
+  .artifact-error {
+    animation: artifact-reveal var(--duration-slow) var(--ease-settle);
+  }
+}
+
+@keyframes artifact-orbit {
+  to { transform: rotate(1turn); }
+}
+
+@keyframes artifact-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
+@keyframes artifact-reveal {
+  from { opacity: 0; transform: scale(1.025); }
+}
+
 .markdown-table {
   margin: 16px 0;
   overflow-x: auto;
@@ -123,7 +254,7 @@
   width: 35%;
 }
 
-.activity-message .markdown a:not(.reply-source) {
+.activity-message .markdown a:not(.reply-source, .artifact-open) {
   color: var(--color-accent);
   text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
   text-underline-offset: 3px;
