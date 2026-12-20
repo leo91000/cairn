@@ -128,6 +128,31 @@ impl Error {
         }
     }
 
+    /// Keep filesystem diagnostics on the server, including for private run paths.
+    pub(crate) fn io_at<'a>(
+        operation: &'static str,
+        path: &'a std::path::Path,
+    ) -> impl FnOnce(std::io::Error) -> Self + 'a {
+        move |error| {
+            classify_io(Some(error.kind()))
+                .unwrap_or_else(|| Self::internal(format_args!("{operation} {path:?}: {error}")))
+        }
+    }
+
+    pub(crate) fn io_between<'a>(
+        operation: &'static str,
+        source: &'a std::path::Path,
+        target: &'a std::path::Path,
+    ) -> impl FnOnce(std::io::Error) -> Self + 'a {
+        move |error| {
+            classify_io(Some(error.kind())).unwrap_or_else(|| {
+                Self::internal(format_args!(
+                    "{operation} {source:?} to {target:?}: {error}"
+                ))
+            })
+        }
+    }
+
     pub fn internal(error: impl std::fmt::Display) -> Self {
         tracing::error!(error = %error, "backend operation failed");
         Self::new(500, "An internal error occurred. Check the server logs.")
@@ -191,17 +216,20 @@ fn native_io_error(kind: Option<std::io::ErrorKind>, native: bool) -> Option<Err
     Some(Error::coded(409, NATIVE_DISK_IO_FAILURE, message))
 }
 
+fn classify_io(kind: Option<std::io::ErrorKind>) -> Option<Error> {
+    let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
+    native_io_error(kind, native)
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
-        native_io_error(Some(error.kind()), native).unwrap_or_else(|| Self::internal(error))
+        classify_io(Some(error.kind())).unwrap_or_else(|| Self::internal(error))
     }
 }
 
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
-        let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
-        native_io_error(error.io_error_kind(), native).unwrap_or_else(|| Self::internal(error))
+        classify_io(error.io_error_kind()).unwrap_or_else(|| Self::internal(error))
     }
 }
 

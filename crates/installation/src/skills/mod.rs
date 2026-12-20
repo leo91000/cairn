@@ -157,7 +157,11 @@ pub async fn workspace(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     let actual = fs::canonicalize(path)
         .await
         .map_err(|_| Error::bad("Project directory does not exist or is not accessible."))?;
-    if !fs::metadata(&actual).await?.is_dir() {
+    if !fs::metadata(&actual)
+        .await
+        .map_err(Error::io_at("inspect workspace directory", &actual))?
+        .is_dir()
+    {
         return Err(Error::bad(
             "Project directory does not exist or is not accessible.",
         ));
@@ -176,8 +180,12 @@ pub async fn workspace(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
 
 pub async fn private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path).await?;
-    fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+    fs::create_dir_all(path)
+        .await
+        .map_err(Error::io_at("create private directory", path))?;
+    fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .await
+        .map_err(Error::io_at("set private directory permissions", path))?;
     Ok(())
 }
 
@@ -188,11 +196,18 @@ pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
+        .await
+        .map_err(Error::io_at("create temporary file", &temporary))?;
+    file.write_all(bytes)
+        .await
+        .map_err(Error::io_at("write temporary file", &temporary))?;
+    file.sync_all()
+        .await
+        .map_err(Error::io_at("sync temporary file", &temporary))?;
     drop(file);
-    fs::rename(&temporary, path).await?;
+    fs::rename(&temporary, path)
+        .await
+        .map_err(Error::io_between("publish file", &temporary, path))?;
     Ok(())
 }
 

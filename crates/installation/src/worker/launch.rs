@@ -1344,11 +1344,6 @@ impl Execution<'_> {
                     None
                 };
             let environment_expiry = if receipt.is_some() {
-                let path = s
-                    .config
-                    .data_dir
-                    .join("runner-plans")
-                    .join(format!("{}.json", self.attempt_id));
                 // The runner identity may predate this provider turn.
                 let runner = self
                     .checkpoint
@@ -1357,8 +1352,8 @@ impl Execution<'_> {
                     .runner_id()
                     .map(str::to_owned)
                     .ok_or_else(|| Error::conflict("Missing environment identity."))?;
-                let path = path.with_file_name(format!("{runner}.json"));
-                let plan: Value = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+                let path = nodes::workspace::runner_plan_path(s, &runner);
+                let plan = nodes::workspace::read_runner_plan(&path).await?;
                 plan["expires"]
                     .as_i64()
                     .ok_or_else(|| Error::conflict("Missing environment deadline."))?
