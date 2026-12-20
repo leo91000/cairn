@@ -760,6 +760,7 @@ const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
 // Keep controls visible for setup, pending work and recovery. Once the thread
 // settles, the same text field can fold without losing its draft or selection.
 const writing = ref(false)
+let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
   && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planRequested.value
@@ -791,6 +792,7 @@ function returnToReading(event: MouseEvent) {
   // Close before a reply action can focus the field to hand it a new draft.
   if (!dock.value || event.composedPath().includes(dock.value))
     return
+  readingRevision++
   const focused = document.activeElement
   if (focused instanceof HTMLTextAreaElement && composerForm.value?.contains(focused))
     focused.blur()
@@ -1096,6 +1098,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   submitting.value = true
   const origin = chatId.value
   const generation = compositionGeneration
+  const readingAtSend = readingRevision
   const currentComposition = () => generation === compositionGeneration && chatId.value === origin
   const direct = !editing.value && !held.value && (mode === 'steer' || (!responding.value && !pending.value.length))
   const resumes = !editing.value && resumesOnSend.value
@@ -1199,7 +1202,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       await router.push(chatPath(chat))
     }
 
-    if (generation === compositionGeneration)
+    // A slow upload or send must not take focus back from the transcript.
+    if (generation === compositionGeneration && readingRevision === readingAtSend)
       textarea.value?.focus()
   }
   catch (e) {

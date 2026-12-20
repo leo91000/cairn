@@ -1679,3 +1679,36 @@ isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft 
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
   await expectSingleScroll(page)
 })
+
+isolatedWorkspaceTest('a slow send does not reopen the floating composer after returning to the transcript', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile layout.')
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const expand = page.getByRole('button', { name: 'Expand composer' })
+  await expect(expand).toBeVisible()
+
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const messages = `**/api/chats/${chat.id}/messages`
+  await page.route(messages, async (route) => {
+    await gate
+    await route.continue()
+  })
+  await input.fill('Check the keyboard too.')
+  const pending = page.waitForRequest(messages)
+  try {
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await pending
+    await page.locator('.user-bubble').first().click()
+  }
+  finally { release() }
+
+  await expect(input).toHaveValue('')
+  await expect(expand).toBeVisible({ timeout: 15000 })
+  await expect(input).not.toBeFocused()
+})
