@@ -201,6 +201,14 @@ def fixture_pool_pressure(state, api, run, *, timeout=60):
             api('/node-budget', budget)
 
 
+def default_io_caps(group, device, mib):
+    for line in (group / 'io.max').read_text().splitlines():
+        if line.startswith(f'{os.major(device)}:{os.minor(device)} '):
+            caps = dict(field.split('=') for field in line.split()[1:])
+            return caps.get('rbps') == caps.get('wbps') == str(mib * 1024**2)
+    return False
+
+
 class FixturePool:
     """Save each mount's writeback share, even across a forced controller stop."""
 
@@ -216,11 +224,16 @@ class FixturePool:
         device = self.path.stat().st_dev
         assert os.major(device) == 7 and self.path.is_mount()
         bdi = self.devices / f'7:{os.minor(device)}' / 'bdi'
+        queue = bdi.parent / 'queue'
+        self.queue = {path: path.read_text().strip() for path in
+                      (queue / 'max_sectors_kb', queue / 'scheduler') if path.exists()}
         self.settings = {path: path.read_text().strip() for path in
                          (bdi / 'strict_limit', bdi / 'max_ratio_fine') if path.exists()}
 
     def unmount(self):
         if self.mounted:
+            for path, value in self.queue.items():
+                assert path.read_text().strip() == value, 'Controller changed the loop queue.'
             for path, value in self.settings.items():
                 if path.read_text().strip() != value:
                     path.write_text(value)
@@ -975,10 +988,12 @@ def main():
             if long:
                 if not connector_reference:
                     namespace = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
-                    io = (Path('/sys/fs/cgroup') / namespace.lstrip('/') / 'io.max').read_text()
+                    group = Path('/sys/fs/cgroup') / namespace.lstrip('/')
                     device = (state / 'native-data').stat().st_dev
-                    line = next(value for value in io.splitlines() if value.startswith(f'{os.major(device)}:{os.minor(device)} '))
-                    assert 'rbps=67108864' in line and 'wbps=67108864' in line, 'Missing native IO rate caps.'
+                    # Check the actual kernel settings at both levels. After
+                    # startup IO subsides, even a direct loop must relinquish a burst.
+                    eventually(lambda: default_io_caps(group, device, 64) and
+                               default_io_caps(group.parent, device, 256), timeout=5)
                     # The candidate controller bounds the pool's dirty pages so a
                     # whole-pool syncfs never waits for gigabytes of other attempts'
                     # writes. The connector reference runs the reference binary.
@@ -1548,10 +1563,20 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', 'cairn-native-guardian-' + guardian + '.service')
             fenced(run, guardian)
             crashed = start(run)
+            group = command('systemctl', 'show', f'cairn-native-{crashed}.service',
+                            '--property=ControlGroup', '--value').stdout.strip()
+            assert group.endswith(f'/cairn-native-{crashed}.service')
+            slice_group = (Path('/sys/fs/cgroup') / group.lstrip('/')).parent
+            device = (state / 'native-data').stat().st_dev
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', supervisor)
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=ActiveState', '--value').stdout.strip() not in ('active', 'activating'))
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=LoadState', '--value').stdout.strip() == 'not-found')
+            # A hard kill cannot run the governor's destructor. Simulate its
+            # surviving kernel override on the fixture's own workload slice.
+            (slice_group / 'io.max').write_text(f'{os.major(device)}:{os.minor(device)} rbps=536870912')
+            assert not default_io_caps(slice_group, device, 256)
             start_controller()
+            assert default_io_caps(slice_group, device, 256), 'Stale slice IO burst survived restart.'
             fenced(run, crashed)
             final = start(run, long=False)
             fenced(run, final)

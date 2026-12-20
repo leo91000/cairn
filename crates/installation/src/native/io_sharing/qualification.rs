@@ -1,0 +1,94 @@
+//! Real cgroup v2 qualification for a disposable VM with a fast direct loop.
+use super::*;
+use std::process::Command;
+
+fn wait_for(timeout: Duration, condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < timeout, "IO limits did not converge");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable cairnlab VM with a direct loop mounted at /pool"]
+fn active_burst_yields_to_a_small_reader_and_survives_reload() {
+    assert!(
+        fs::read_to_string("/proc/cmdline")
+            .unwrap()
+            .split_whitespace()
+            .any(|arg| arg == "cairnlab=1")
+    );
+    let mount = fs::File::open("/pool").unwrap();
+    let dev = mount.metadata().unwrap().dev();
+    assert_eq!(libc::major(dev), 7);
+    let id = device(dev);
+    let share = format!("/sys/dev/block/{id}/bdi/max_ratio_fine");
+    let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();
+    let slice = Path::new("/sys/fs/cgroup/cairn-io-qualification");
+    fs::create_dir(slice).unwrap();
+    fs::write(slice.join("cgroup.subtree_control"), "+io").unwrap();
+    let service = |digit| {
+        let path = slice.join(format!(
+            "cairn-native-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}.service"
+        ));
+        fs::create_dir(&path).unwrap();
+        set(&path, &id, [0; 2], [ATTEMPT; 2]).unwrap();
+        path
+    };
+    let reader = service('a');
+    let peer = service('b');
+    set(slice, &id, [0; 2], [SLICE; 2]).unwrap();
+    let limits = |group: &Path| {
+        counters(&group.join("io.max"), &id, BANDWIDTH)
+            .unwrap()
+            .unwrap()
+    };
+    let defaults = || limits(slice) == [SLICE; 2] && limits(&reader) == [ATTEMPT; 2];
+    let boosted = || limits(slice)[0] > SLICE && limits(&reader)[0] > SLICE;
+    assert!(defaults());
+
+    let mut file = tempfile::NamedTempFile::new_in("/pool").unwrap();
+    file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
+    file.as_file().sync_all().unwrap();
+    let governor = start(&mount, slice.to_owned(), ratio).unwrap();
+    let mut load = Command::new("/bin/bash")
+        .args([
+            "-ec",
+            r#"echo $$ > "$1/cgroup.procs"
+            for i in {1..1024}; do dd if="$2" iflag=direct bs=1M of=/dev/null status=none; done"#,
+            "reader",
+        ])
+        .arg(&reader)
+        .arg(file.path())
+        .spawn()
+        .unwrap();
+    wait_for(Duration::from_secs(5), boosted);
+
+    // Reassert the systemd budget while the service is still consuming it.
+    set(slice, &id, limits(slice), [SLICE; 2]).unwrap();
+    wait_for(Duration::from_millis(500), defaults);
+    wait_for(Duration::from_secs(5), boosted);
+
+    let read = Command::new("/bin/bash")
+        .args([
+            "-ec",
+            r#"echo $$ > "$1/cgroup.procs"
+            exec dd if="$2" iflag=direct bs=4096 count=1 of=/dev/null status=none"#,
+            "peer",
+        ])
+        .arg(&peer)
+        .arg(file.path())
+        .status()
+        .unwrap();
+    assert!(read.success());
+    wait_for(Duration::from_millis(500), defaults);
+    wait_for(Duration::from_secs(5), boosted);
+    drop(governor);
+    assert!(defaults());
+    fs::write(reader.join("cgroup.kill"), "1").unwrap();
+    load.wait().unwrap();
+    for path in [reader.as_path(), peer.as_path(), slice] {
+        wait_for(Duration::from_secs(2), || fs::remove_dir(path).is_ok());
+    }
+}

@@ -393,11 +393,26 @@ de fichiers, et un pool plein doit encore pouvoir écrire ses reçus de nettoyag
 Les historiques et artefacts conservés par le manager ne sont pas déplacés dans
 ce pool. Les cgroups bornent CPU/RAM/processus et les débits IO, pas les octets
 occupés. Le contrôleur vérifie aussi que les quotas sont effectivement actifs.
-Au démarrage, il borne aussi strictement les
+
+Systemd limite chaque sens à 64 MiB/s par exécution et 256 MiB/s pour l’ensemble.
+Sur un loop en accès direct avec une borne stricte de pages sales et un disque
+de support non rotatif identifié (entier ou partition, sans empilement), le
+contrôleur peut relever automatiquement les plafonds des sens sollicités
+d’une exécution seule. Il essaie d’abord 256 MiB/s et double selon l’usage,
+jusqu’à 8 GiB/s. Les limites restent finies dans `io.max`. Il échantillonne
+`io.stat` et les compteurs bloc toutes les 100 ms environ. Une autre exécution
+active dans les 300 dernières ms, du trafic extérieur important, une file
+chargée ou la perte des observations ramènent les limites à leur valeur de
+protection. Une saturation à faible débit suspend les essais pendant 30 s.
+Ce mécanisme réactif peut occasionner des pointes transitoires de latence.
+Sur les autres topologies, les plafonds systemd restent fixes. Aucun réglage
+manuel ni test de débit au démarrage n’est nécessaire.
+
+Au démarrage, le contrôleur borne aussi strictement les
 pages sales du périphérique du pool à 256 MiB (`max_bytes` puis `strict_limit`
 dans `/sys/dev/block/<majeur:mineur>/bdi`, Linux 6.2+). Un `syncfs` du pool attend
-en effet les écritures de toutes les conversations, chacune à son débit plafonné
-de 64 MiB/s. Avec cette borne, une écriture tamponnée avance à ce débit au lieu
+en effet les écritures de toutes les conversations, chacune à son débit plafonné.
+Avec cette borne, une écriture tamponnée avance à ce débit au lieu
 d’accumuler des gigaoctets en mémoire. Le noyau convertit `max_bytes` en part du
 seuil global de pages sales ; la valeur relue varie donc avec la mémoire
 disponible. Une borne stricte existante plus basse est conservée. Sur une
@@ -578,3 +593,18 @@ contrôle ciblé `ci.yaml` avec `ci-diagnostic=storage`, `validation-only=true` 
 `backend-only=false` donne un retour de développement sur les quotas et images.
 Il ne remplace pas les qualifications complètes `node-checks`, `native-runtime`,
 VM/Firecracker, ni la validation du head final avant merge.
+
+### Qualification du partage IO
+
+Exécuter le test Rust ignoré
+`native::io_sharing::qualification::active_burst_yields_to_a_small_reader_and_survives_reload`
+uniquement dans une VM jetable démarrée avec `cairnlab=1`. Utiliser le lanceur
+de tests backend pour construire le binaire de test de la bibliothèque.
+Préparer dans la VM Bash, GNU dd, un noyau avec `cgroup.kill`, le contrôleur
+IO activé à la racine de cgroup v2 et un pool XFS sur loop direct monté en
+`/pool` avec une borne stricte de pages sales de 256 MiB. Le disque non rotatif
+doit pouvoir dépasser 256 MiB/s. Le test exige une hausse effective des deux
+plafonds de lecture, puis leur retour aux valeurs de protection après une
+réapplication du budget, une lecture concurrente de 4 KiB et l’arrêt du
+contrôleur. La qualification systemd séparée vérifie aussi la reprise après
+perte du superviseur et la conservation des réglages de file.

@@ -1,0 +1,717 @@
+//! Temporarily lend idle bandwidth to one busy attempt.
+//! systemd retains the conservative configuration on both units. Only the
+//! running kernel cgroups change, never the loop or backing disk's queue.
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Error, Result, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const MIB: u64 = 1 << 20;
+pub(super) const ATTEMPT: u64 = 64 * MIB;
+pub(super) const SLICE: u64 = 256 * MIB;
+const MAX: u64 = 8192 * MIB;
+const SAMPLE: Duration = Duration::from_millis(100);
+const ACTIVE: Duration = Duration::from_millis(300);
+
+fn device(id: u64) -> String {
+    format!("{}:{}", libc::major(id), libc::minor(id))
+}
+
+struct Pool {
+    id: String,
+    block: PathBuf,
+    disk: PathBuf,
+    ratio: u64,
+}
+
+impl Pool {
+    fn open(mount: &fs::File, ratio: u64) -> Result<Self> {
+        let id = device(mount.metadata()?.dev());
+        Self::open_in(id, Path::new("/sys/dev/block"), ratio)
+    }
+
+    fn open_in(id: String, sys: &Path, ratio: u64) -> Result<Self> {
+        let block = sys.join(&id);
+        let backing = fs::read_to_string(block.join("loop/backing_file"))?;
+        let image = Path::new(backing.trim_end_matches('\n'));
+        if !image.is_absolute() {
+            return Err(Error::other("unknown native backing file"));
+        }
+        let file = fs::symlink_metadata(image)?;
+        let mut disk = sys.join(device(file.dev())).canonicalize()?;
+        if disk.join("partition").try_exists()? {
+            disk.pop();
+        }
+        if !file.is_file()
+            || disk.join("loop").try_exists()?
+            || disk.join("slaves").read_dir()?.next().is_some()
+            || fs::read_to_string(disk.join("queue/rotational"))?.trim() != "0"
+        {
+            return Err(Error::other("unsupported native backing disk"));
+        }
+        let pool = Self {
+            id,
+            block,
+            disk,
+            ratio,
+        };
+        pool.stats()?;
+        Ok(pool)
+    }
+
+    fn stats(&self) -> Result<[Stats; 2]> {
+        let ratio = fs::read_to_string(self.block.join("bdi/max_ratio_fine"))?;
+        if ratio.trim().parse::<u64>().ok() != Some(self.ratio)
+            || fs::read_to_string(self.block.join("loop/dio"))?.trim() != "1"
+            || fs::read_to_string(self.block.join("bdi/strict_limit"))?.trim() != "1"
+        {
+            return Err(Error::other(
+                "native direct IO or writeback bound unavailable",
+            ));
+        }
+        Ok([Stats::read(&self.block)?, Stats::read(&self.disk)?])
+    }
+}
+
+#[derive(Default, Copy, Clone)]
+struct Stats {
+    bytes: u64,
+    operations: u64,
+    millis: u64,
+    pending: u64,
+    busy: u64,
+}
+
+impl Stats {
+    fn read(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path.join("stat"))?;
+        let mut fields = text.split_whitespace();
+        let mut values = [0u64; 10];
+        for field in &mut values {
+            *field = fields
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| Error::other("invalid block stats"))?;
+        }
+        Ok(Self {
+            bytes: values[2].saturating_add(values[6]).saturating_mul(512),
+            operations: values[0].saturating_add(values[4]),
+            millis: values[3].saturating_add(values[7]),
+            pending: values[8],
+            busy: values[9],
+        })
+    }
+
+    // Reject a congested queue even when no requests have completed yet.
+    fn quiet_bytes(self, previous: Self) -> Option<u64> {
+        let operations = self.operations.checked_sub(previous.operations)?;
+        let millis = self.millis.checked_sub(previous.millis)?;
+        let busy = self.busy.checked_sub(previous.busy)?;
+        let bytes = self.bytes.checked_sub(previous.bytes)?;
+        // Writeback can complete a large batch in a short part of a window.
+        let latency = if busy < 40 { 15 } else { 2 };
+        (self.pending <= 8 && millis <= operations.saturating_mul(latency)).then_some(bytes)
+    }
+
+    fn saturated(self, previous: Self) -> bool {
+        self.busy.saturating_sub(previous.busy) > 75
+            && self.bytes.saturating_sub(previous.bytes) < 32 * MIB
+    }
+}
+
+type Pair = [u64; 2];
+
+fn counters(path: &Path, id: &str, names: [&str; 2]) -> Result<Option<Pair>> {
+    let text = fs::read_to_string(path)?;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some(id) {
+            continue;
+        }
+        if fields.clone().next().is_none() {
+            return Ok(None);
+        }
+        let value = |name| {
+            fields
+                .clone()
+                .filter_map(|s| s.split_once('='))
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, n)| {
+                    if n == "max" && names == BANDWIDTH {
+                        Some(u64::MAX)
+                    } else {
+                        n.parse().ok()
+                    }
+                })
+                .ok_or_else(|| Error::other("invalid native IO counters"))
+        };
+        return Ok(Some([value(names[0])?, value(names[1])?]));
+    }
+    Ok(None)
+}
+
+const BANDWIDTH: [&str; 2] = ["rbps", "wbps"];
+
+// One io.max command for both directions. Omit settings we aren't changing.
+fn set(path: &Path, id: &str, previous: Pair, next: Pair) -> Result<()> {
+    if previous == next {
+        return Ok(());
+    }
+    let mut command = id.to_owned();
+    for (i, name) in BANDWIDTH.iter().enumerate() {
+        if previous[i] != next[i] {
+            command.push_str(&format!(" {name}={}", next[i]));
+        }
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("io.max"))?
+        .write_all(command.as_bytes())
+}
+
+fn change(path: &Path, id: &str, previous: Pair, next: Pair) -> Result<()> {
+    if counters(&path.join("io.max"), id, BANDWIDTH)? != Some(previous) {
+        return Err(Error::other("native IO caps changed"));
+    }
+    set(path, id, previous, next)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Loan {
+    path: PathBuf,
+    rates: Pair,
+}
+
+impl Loan {
+    fn caps(&self, base: u64) -> Pair {
+        self.rates.map(|rate| rate.max(base))
+    }
+}
+
+#[derive(Default)]
+struct Demand {
+    bytes: Pair,
+    last: [Option<Instant>; 2],
+}
+
+#[derive(Default)]
+struct Policy {
+    attempts: HashMap<PathBuf, Demand>,
+    previous: Option<([Stats; 2], Instant)>,
+    retry: Option<Instant>,
+}
+
+impl Policy {
+    fn sample(
+        &mut self,
+        slice: &Path,
+        pool: &Pool,
+        current: Option<&Loan>,
+    ) -> Result<Option<Loan>> {
+        let stats = pool.stats()?;
+        self.decide(slice, &pool.id, current, stats, Instant::now())
+    }
+
+    fn decide(
+        &mut self,
+        slice: &Path,
+        id: &str,
+        current: Option<&Loan>,
+        stats: [Stats; 2],
+        now: Instant,
+    ) -> Result<Option<Loan>> {
+        let previous = self.previous.replace((stats, now));
+        // io.stat at the service root includes all delegated Docker leaves.
+        // Count even a single 4 KiB operation as an active peer.
+        let mut busy = None;
+        let mut active = 0;
+        let mut attempts = HashMap::new();
+        for entry in slice.read_dir()? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let attempt = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("cairn-native-"))
+                .and_then(|s| s.strip_suffix(".service"))
+                .ok_or_else(|| Error::other("unexpected native workload group"))?;
+            super::systemd::unit(attempt).map_err(|_| Error::other("invalid attempt group"))?;
+
+            let path = entry.path();
+            let bytes =
+                counters(&path.join("io.stat"), id, ["rbytes", "wbytes"])?.unwrap_or_default();
+            let mut demand = self.attempts.remove(&path).unwrap_or_default();
+            let difference = |i: usize| {
+                bytes[i]
+                    .checked_sub(demand.bytes[i])
+                    .ok_or_else(|| Error::other("native IO counters reset"))
+            };
+            let delta = [difference(0)?, difference(1)?];
+            for (last, transferred) in demand.last.iter_mut().zip(delta) {
+                if transferred > 0 {
+                    *last = Some(now);
+                }
+            }
+            let recent = demand
+                .last
+                .map(|t| t.is_some_and(|last| now.duration_since(last) < ACTIVE));
+            if recent.contains(&true) {
+                active += 1;
+                busy = Some((path.clone(), delta, recent));
+            }
+            demand.bytes = bytes;
+            attempts.insert(path, demand);
+        }
+        self.attempts = attempts;
+        let Some((prev, time)) = previous else {
+            return Ok(None);
+        };
+        let elapsed = now.duration_since(time);
+        let quiet = stats[0]
+            .quiet_bytes(prev[0])
+            .zip(stats[1].quiet_bytes(prev[1]));
+        if active != 1 || elapsed > SAMPLE * 2 || self.retry.is_some_and(|t| t > now) {
+            return Ok(None);
+        }
+        if stats[0].saturated(prev[0]) || stats[1].saturated(prev[1]) {
+            // A slow device can look fast until its short burst is exhausted.
+            self.retry = Some(now + Duration::from_secs(30));
+            return Ok(None);
+        }
+        let Some((pool_bytes, disk_bytes)) = quiet else {
+            self.retry = Some(now + Duration::from_secs(1));
+            return Ok(None);
+        };
+        // The two block layers are sampled sequentially. Allow a few requests
+        // in transit, but yield to substantial activity outside this attempt.
+        let (path, delta, recent) = busy.expect("one active attempt");
+        let used = delta[0].saturating_add(delta[1]);
+        if disk_bytes > pool_bytes.saturating_add(4 * MIB)
+            || pool_bytes > used.saturating_add(4 * MIB)
+            || (used > 0 && (pool_bytes == 0 || disk_bytes == 0))
+        {
+            return Ok(None);
+        }
+        let previous = match current {
+            Some(loan) if loan.path == path => loan.rates,
+            Some(_) => return Ok(None),
+            None => [ATTEMPT; 2],
+        };
+        // A copy needs both directions. Bridge short gaps in alternating IO
+        // and throttled writeback, but grow each limit only on observed use.
+        let rates = std::array::from_fn(|i| {
+            let rate = previous[i];
+            if delta[i] == 0 && recent[i] {
+                return rate;
+            }
+            let speed = delta[i].min(pool_bytes).min(disk_bytes) as f64 / elapsed.as_secs_f64();
+            if speed < ATTEMPT as f64 * 0.6 {
+                ATTEMPT
+            } else if speed >= rate as f64 * 0.7 {
+                (rate * 2).clamp(SLICE, MAX)
+            } else if speed < rate as f64 * 0.3 {
+                rate / 2
+            } else {
+                rate
+            }
+        });
+        Ok((rates != [ATTEMPT; 2]).then_some(Loan { path, rates }))
+    }
+}
+
+struct Governor {
+    pool: Pool,
+    slice: PathBuf,
+    loan: Option<Loan>,
+    // Track these separately. A failure updating the parent must undo
+    // both the new child limit and the previous parent limit.
+    parent: Pair,
+}
+
+impl Governor {
+    fn restore(&mut self) -> Result<()> {
+        let Some(loan) = &self.loan else {
+            return Ok(());
+        };
+        let id = &self.pool.id;
+        let reset = |path: &Path, applied: Pair, base| -> Result<()> {
+            if applied != [base; 2]
+                && path.try_exists()?
+                && let Some(limits) = counters(&path.join("io.max"), id, BANDWIDTH)?
+            {
+                let next = std::array::from_fn(|i| {
+                    if limits[i] == applied[i] {
+                        base
+                    } else {
+                        limits[i]
+                    }
+                });
+                set(path, id, limits, next)?;
+            }
+            Ok(())
+        };
+        let parent = reset(&self.slice, self.parent, SLICE);
+        let child = reset(&loan.path, loan.caps(ATTEMPT), ATTEMPT);
+        parent.and(child)?;
+        self.parent = [SLICE; 2];
+        self.loan = None;
+        Ok(())
+    }
+
+    fn apply(&mut self, next: Loan) -> Result<()> {
+        let child = self
+            .loan
+            .as_ref()
+            .map_or([ATTEMPT; 2], |loan| loan.caps(ATTEMPT));
+        let id = &self.pool.id;
+        let parent = next.caps(SLICE);
+        change(&next.path, id, child, next.caps(ATTEMPT))?;
+        self.loan = Some(next);
+        change(&self.slice, id, self.parent, parent)?;
+        self.parent = parent;
+        Ok(())
+    }
+
+    fn tick(&mut self, policy: &mut Policy) -> Result<()> {
+        match policy.sample(&self.slice, &self.pool, self.loan.as_ref())? {
+            Some(next) => self.apply(next),
+            None => self.restore(),
+        }
+    }
+}
+
+impl Drop for Governor {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            tracing::warn!(%error, "Cannot restore native IO caps");
+        }
+    }
+}
+
+pub(super) struct Monitor(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+        if let Some(worker) = self.1.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {
+    let mut governor = Governor {
+        pool: Pool::open(mount, ratio)?,
+        slice,
+        loan: None,
+        parent: [SLICE; 2],
+    };
+    let (stop, receiver) = mpsc::channel();
+    let worker = thread::Builder::new()
+        .name("native-io".into())
+        .spawn(move || {
+            let mut policy = Policy::default();
+            while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(SAMPLE) {
+                if let Err(error) = governor.tick(&mut policy) {
+                    tracing::warn!(%error, "Using conservative native IO caps");
+                    // Retry a failed restore before allowing another increase.
+                    // Back off even after successful cleanup on persistent errors.
+                    loop {
+                        let restored = governor.restore().is_ok();
+                        if !matches!(
+                            receiver.recv_timeout(Duration::from_secs(1)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            return;
+                        }
+                        if restored {
+                            break;
+                        }
+                    }
+                    policy = Policy::default();
+                }
+            }
+        })?;
+    Ok(Monitor(stop, Some(worker)))
+}
+
+#[cfg(test)]
+mod qualification;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "7:1";
+
+    fn service(slice: &Path, digit: char) -> PathBuf {
+        let path = slice.join(format!(
+            "cairn-native-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}.service"
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("io.stat"),
+            format!("7:11 rbytes=999 wbytes=0\n{ID}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn caps(path: &Path, read: u64, write: u64) {
+        fs::write(
+            path.join("io.max"),
+            format!("{ID} rbps={read} wbps={write} riops=max wiops=max"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn only_direct_loops_on_a_known_nonrotating_disk_are_eligible() {
+        let sys = tempfile::tempdir().unwrap();
+        let image = sys.path().join("image");
+        fs::write(&image, []).unwrap();
+        let id = device(image.metadata().unwrap().dev());
+        let block = sys.path().join("7:99999999");
+        let disk = sys.path().join("disk");
+        for path in ["loop", "bdi"] {
+            fs::create_dir_all(block.join(path)).unwrap();
+        }
+        for path in ["slaves", "queue", "part"] {
+            fs::create_dir_all(disk.join(path)).unwrap();
+        }
+        fs::write(disk.join("part/partition"), "1").unwrap();
+        std::os::unix::fs::symlink(disk.join("part"), sys.path().join(id)).unwrap();
+        for path in [&block, &disk] {
+            fs::write(path.join("stat"), "1 0 2 0 0 0 0 0 0 0").unwrap();
+        }
+        fs::write(block.join("bdi/strict_limit"), "1").unwrap();
+        fs::write(disk.join("queue/rotational"), "0").unwrap();
+        let open = || Pool::open_in("7:99999999".into(), sys.path(), 10);
+        assert!(open().is_err());
+        fs::write(block.join("loop/backing_file"), image.to_str().unwrap()).unwrap();
+        fs::write(block.join("loop/dio"), "0").unwrap();
+        assert!(open().is_err());
+        fs::write(block.join("loop/dio"), "1").unwrap();
+        assert!(open().is_err());
+        let share = block.join("bdi/max_ratio_fine");
+        fs::write(&share, "10").unwrap();
+        let pool = open().unwrap();
+        assert_eq!(pool.disk, disk.canonicalize().unwrap());
+        fs::write(&share, "20").unwrap();
+        assert!(pool.stats().is_err());
+        fs::write(&share, "10").unwrap();
+        fs::write(disk.join("queue/rotational"), "1").unwrap();
+        assert!(open().is_err());
+        fs::write(disk.join("queue/rotational"), "0").unwrap();
+        fs::write(disk.join("slaves/other"), []).unwrap();
+        assert!(open().is_err());
+    }
+
+    #[test]
+    fn lend_only_to_one_busy_direction_and_yield_to_even_a_small_peer() {
+        let root = tempfile::tempdir().unwrap();
+        let slice = root.path();
+        let writer = service(slice, 'a');
+        let reader = service(slice, 'b');
+        fs::create_dir(writer.join("runner")).unwrap();
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut sample = |tick, current: Option<&Loan>| {
+            let bytes = u64::from(tick) * 6 * MIB;
+            let stats = Stats {
+                bytes,
+                ..Stats::default()
+            };
+            fs::write(
+                writer.join("io.stat"),
+                format!("{ID} wbytes={bytes} rios=0 rbytes=0"),
+            )
+            .unwrap();
+            policy
+                .decide(slice, ID, current, [stats; 2], start + SAMPLE * tick)
+                .unwrap()
+        };
+        assert_eq!(sample(0, None), None);
+        let loan = sample(1, None).unwrap();
+        assert_eq!(loan.caps(ATTEMPT), [ATTEMPT, SLICE]);
+        assert_eq!(loan.caps(SLICE), [SLICE; 2]);
+        fs::write(reader.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
+        assert_eq!(sample(2, Some(&loan)), None);
+        assert_eq!(sample(4, None), None);
+        assert_eq!(sample(5, None), Some(loan));
+    }
+
+    #[test]
+    fn copy_needs_progress_at_both_layers_and_grows_in_both_directions() {
+        let root = tempfile::tempdir().unwrap();
+        let child = service(root.path(), 'a');
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut sample = |tick, bytes, transferred, current: Option<&Loan>| {
+            fs::write(
+                child.join("io.stat"),
+                format!("{ID} rbytes={bytes} wbytes={bytes}"),
+            )
+            .unwrap();
+            let fast = Stats {
+                bytes: 2 * bytes,
+                ..Stats::default()
+            };
+            let backing = Stats {
+                bytes: transferred,
+                pending: 1,
+                ..Stats::default()
+            };
+            policy
+                .decide(
+                    root.path(),
+                    ID,
+                    current,
+                    [fast, backing],
+                    start + SAMPLE * tick,
+                )
+                .unwrap()
+        };
+        assert_eq!(sample(0, 0, 0, None), None);
+        assert_eq!(sample(1, 6 * MIB, 0, None), None);
+        let loan = sample(2, 12 * MIB, 12 * MIB, None).unwrap();
+        assert_eq!(loan.rates, [SLICE; 2]);
+        let next = sample(3, 36 * MIB, 60 * MIB, Some(&loan)).unwrap();
+        assert_eq!(next.caps(SLICE), [2 * SLICE; 2]);
+    }
+
+    #[test]
+    fn slow_backing_disk_blocks_growth_even_after_a_quiet_window() {
+        let root = tempfile::tempdir().unwrap();
+        let child = service(root.path(), 'a');
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        for tick in 0..4 {
+            let bytes = u64::from(tick) * 6 * MIB;
+            fs::write(
+                child.join("io.stat"),
+                format!("{ID} rbytes={bytes} wbytes=0"),
+            )
+            .unwrap();
+            let fast = Stats {
+                bytes,
+                ..Stats::default()
+            };
+            let slow = Stats {
+                busy: if tick == 0 { 0 } else { 96 },
+                ..fast
+            };
+            assert_eq!(
+                policy
+                    .decide(root.path(), ID, None, [fast, slow], start + SAMPLE * tick)
+                    .unwrap(),
+                None
+            );
+        }
+        let empty = Stats::default();
+        assert!(
+            Stats {
+                pending: 9,
+                ..empty
+            }
+            .quiet_bytes(empty)
+            .is_none()
+        );
+        assert!(
+            Stats {
+                operations: 10,
+                millis: 60,
+                busy: 65,
+                ..empty
+            }
+            .quiet_bytes(empty)
+            .is_none()
+        );
+        assert!(empty.quiet_bytes(Stats { bytes: 42, ..empty }).is_none());
+    }
+
+    #[test]
+    fn partial_update_restores_both_levels_and_respects_operator_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let slice = root.path();
+        let path = service(slice, 'a');
+        let pool = Pool {
+            id: ID.into(),
+            block: PathBuf::new(),
+            disk: PathBuf::new(),
+            ratio: 10,
+        };
+        let old = 512 * MIB;
+        let mut governor = Governor {
+            pool,
+            slice: slice.to_owned(),
+            loan: Some(Loan {
+                path: path.clone(),
+                rates: [old, ATTEMPT],
+            }),
+            parent: [old, SLICE],
+        };
+        caps(&path, old, ATTEMPT);
+        // Model a failed parent write after the child has been raised.
+        assert!(
+            governor
+                .apply(Loan {
+                    path: path.clone(),
+                    rates: [old * 2, ATTEMPT]
+                })
+                .is_err()
+        );
+        assert!(
+            fs::read_to_string(path.join("io.max"))
+                .unwrap()
+                .starts_with("7:1 rbps=1073741824")
+        );
+        // Regular files record commands. Supply the kernel's readbacks.
+        caps(slice, old, SLICE / 2);
+        caps(&path, old * 2, ATTEMPT);
+        governor.restore().unwrap();
+        assert!(
+            fs::read_to_string(slice.join("io.max"))
+                .unwrap()
+                .starts_with("7:1 rbps=268435456")
+        );
+        assert!(
+            fs::read_to_string(path.join("io.max"))
+                .unwrap()
+                .starts_with("7:1 rbps=67108864")
+        );
+
+        caps(slice, SLICE, SLICE);
+        caps(&path, ATTEMPT, ATTEMPT);
+        governor
+            .apply(Loan {
+                path: path.clone(),
+                rates: [old, ATTEMPT],
+            })
+            .unwrap();
+        caps(&path, ATTEMPT / 2, ATTEMPT);
+        caps(slice, SLICE, SLICE);
+        // systemd reasserted the parent. The operator narrowed the child.
+        assert!(
+            governor
+                .apply(Loan {
+                    path: path.clone(),
+                    rates: [old, ATTEMPT]
+                })
+                .is_err()
+        );
+        drop(governor);
+        assert_eq!(
+            counters(&path.join("io.max"), ID, BANDWIDTH).unwrap(),
+            Some([ATTEMPT / 2, ATTEMPT])
+        );
+    }
+}

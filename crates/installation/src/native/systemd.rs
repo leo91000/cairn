@@ -176,7 +176,7 @@ pub(super) async fn apply_budget(budget: &crate::microvm::budget::Budget) -> Res
     let pool = super::workspace::data_root(&super::state_dir());
 
     let mut properties = budget_properties(budget);
-    properties.extend(io_properties(&pool, 256 * 1_048_576)?);
+    properties.extend(io_properties(&pool, super::io_sharing::SLICE)?);
     let mut args = vec!["set-property", "--runtime", &slice];
     args.extend(properties.iter().map(String::as_str));
     if !output("/usr/bin/systemctl", &args).await?.status.success() {
@@ -227,12 +227,8 @@ pub(super) async fn wait_started(
     }).await.map_err(|_| Error::timeout("Native workload startup was not confirmed."))?
 }
 
-/// Each attempt's read/write ceiling on the shared data pool.
-const ATTEMPT_IO_BYTES_PER_SECOND: u64 = 64 * 1_048_576;
-
-/// Dirty pages the data pool may hold: about four seconds of one attempt's
-/// write ceiling.
-const POOL_DIRTY_BYTES: u64 = 4 * ATTEMPT_IO_BYTES_PER_SECOND;
+/// Independent of the rate temporarily granted to an idle pool's only user.
+const POOL_DIRTY_BYTES: u64 = 256 * 1_048_576;
 
 /// Close, recovery and base seeding call syncfs on the whole shared pool. That
 /// call waits for every attempt's dirty pages, written back at the owning
@@ -251,13 +247,14 @@ pub(super) fn bound_pool_writeback(pool: &std::fs::File) -> Option<Writeback> {
         bound_writeback_in(Path::new("/sys"), metadata.dev(), POOL_DIRTY_BYTES)
     });
 
-    result.unwrap_or_else(|error| {
-        tracing::warn!(%error, "Cannot bound native data pool writeback");
-        None
-    })
+    result
+        .inspect_err(|error| {
+            tracing::warn!(%error, "Cannot bound native data pool writeback");
+        })
+        .ok()
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Settings {
     strict: u64,
     ratio: u64,
@@ -295,8 +292,17 @@ pub(super) struct Writeback {
     applied: Settings,
 }
 
+impl Writeback {
+    pub(super) fn ratio(&self) -> u64 {
+        self.applied.ratio
+    }
+}
+
 impl Drop for Writeback {
     fn drop(&mut self) {
+        if self.original == self.applied {
+            return;
+        }
         let result = Settings::read(&self.bdi).and_then(|current| {
             if current == self.applied {
                 self.original.restore(&self.bdi)?;
@@ -309,7 +315,7 @@ impl Drop for Writeback {
     }
 }
 
-fn bound_writeback_in(sys: &Path, device: u64, bytes: u64) -> std::io::Result<Option<Writeback>> {
+fn bound_writeback_in(sys: &Path, device: u64, bytes: u64) -> std::io::Result<Writeback> {
     let block =
         sys.join("dev/block")
             .join(format!("{}:{}", libc::major(device), libc::minor(device)));
@@ -328,7 +334,11 @@ fn bound_writeback_in(sys: &Path, device: u64, bytes: u64) -> std::io::Result<Op
     let original = Settings::read(&bdi)?;
     let current = attribute(&bdi, "max_bytes")?;
     if original.strict == 1 && current <= bytes {
-        return Ok(None);
+        return Ok(Writeback {
+            bdi,
+            applied: original.clone(),
+            original,
+        });
     }
 
     // Enable strict mode only after setting the bound. Never create a knob.
@@ -340,11 +350,11 @@ fn bound_writeback_in(sys: &Path, device: u64, bytes: u64) -> std::io::Result<Op
                 tracing::warn!(%error, "Cannot roll back native data pool writeback");
             }
         })?;
-    Ok(Some(Writeback {
+    Ok(Writeback {
         bdi,
         original,
         applied,
-    }))
+    })
 }
 
 fn write_knob(path: &Path, value: u64) -> std::io::Result<()> {
@@ -637,7 +647,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     ));
     property(format!("CPUQuota={}%", cpu * 100));
     property(format!("MemoryMax={}M", memory));
-    for limit in io_properties(launch.workspace, ATTEMPT_IO_BYTES_PER_SECOND)? {
+    for limit in io_properties(launch.workspace, super::io_sharing::ATTEMPT)? {
         property(limit);
     }
     property(format!("Slice={}", workload_slice()?));
@@ -1105,9 +1115,7 @@ mod tests {
         for (limit, strict) in [(23879987200, 0), (1073741824, 1), (244205971, 0)] {
             let bdi = fake_bdi(sys.path(), limit, strict);
             let original = Settings::read(&bdi).unwrap();
-            let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES)
-                .unwrap()
-                .unwrap();
+            let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
             assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 268435456);
             assert_eq!(attribute(&bdi, "strict_limit").unwrap(), 1);
             drop(guard);
@@ -1115,11 +1123,9 @@ mod tests {
         }
 
         let bdi = fake_bdi(sys.path(), 134217728, 1);
-        assert!(
-            bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES)
-                .unwrap()
-                .is_none()
-        );
+        let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
+        assert_eq!(guard.ratio(), 1_000_000);
+        drop(guard);
         assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 134217728);
 
         let bdi = fake_bdi(sys.path(), 1073741824, 0);
