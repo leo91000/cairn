@@ -266,7 +266,12 @@ export function chatFixture() {
         data = data.toReversed()
       const start = Number(params.cursor || 0)
       const end = start + (params.limit || 50)
-      emit({ id: request.id, result: { data: data.slice(start, end), nextCursor: end < data.length ? `${end}` : null, itemsRevision: thread.fixtureHeaderRevision || itemsRevision() } })
+      const page = { data: data.slice(start, end), nextCursor: end < data.length ? `${end}` : null, itemsRevision: thread.fixtureHeaderRevision || itemsRevision() }
+      if (thread.fixtureMissingCursor === method)
+        delete page.nextCursor
+      if (thread.fixtureConflictingRevision && method === 'thread/items/list')
+        page.itemsRevision = 'changed'
+      emit({ id: request.id, result: page })
     }
 
     if (method === 'turn/start' || method === 'turn/steer') {

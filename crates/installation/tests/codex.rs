@@ -2112,6 +2112,10 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
     for case in [
         "present",
         "recovered-plan",
+        "thread/items/list",
+        "thread/turns/list",
+        "item-revision",
+        "empty-turn",
         "conflicting",
         "completed",
         "absent",
@@ -2143,6 +2147,13 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
             ],
         });
         match case {
+            "thread/items/list" | "thread/turns/list" => {
+                history["fixtureMissingCursor"] = case.into();
+            }
+            "item-revision" => history["fixtureConflictingRevision"] = true.into(),
+            "empty-turn" => history["turns"].as_array_mut().unwrap().push(json!({
+                "id": "current", "status": "interrupted", "items": [],
+            })),
             "conflicting" => {
                 history["turns"][0]["items"]
                     .as_array_mut()

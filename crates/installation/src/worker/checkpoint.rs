@@ -742,7 +742,8 @@ impl RunCheckpoint {
                 AND json_extract(state,'$.pausedNativeInput.messageId') = ?3
               )
               OR (
-                json_extract(state,'$.nativeRecoveryTurn') IS NOT NULL
+                (json_extract(state,'$.nativeRecoveryTurn') IS NOT NULL
+                 OR json_extract(state,'$.nativeHistory.messageId') = ?3)
                 AND COALESCE(json_extract(state,'$.nativeSteeringReady'), 0) = 0
               ), 0) FROM conversation_checkpoints WHERE chat_id=?1",
             )?

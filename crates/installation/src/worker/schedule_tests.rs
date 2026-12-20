@@ -5881,12 +5881,12 @@ async fn dispatched_wakeup_preserves_the_claim_and_stop_wins_before_history() {
 
 #[tokio::test]
 async fn history_recovery_keeps_quota_rotation_bound_to_the_original_input() {
-    for wake in [false, true] {
+    for (wake, paused_first) in [(false, false), (true, false), (false, true)] {
         let (_root, service, _, id, _) = fixture().await;
         service
             .store
             .transaction(move |db| {
-                let deadline = now() + 120_000;
+                let deadline = (!paused_first).then(|| now() + 120_000);
                 db.change_run(
                     &id,
                     crate::runs::RunChanges {
@@ -5905,11 +5905,28 @@ async fn history_recovery_keeps_quota_rotation_bound_to_the_original_input() {
                     "remainingMs": 120_000, "nativeResumeQuotaRequired": wake,
                     "nativeResume": { "state": "dispatched", "deadline": deadline },
                     "nativeRecoveryTurn": "first",
+                    "pausedNativeInput": paused_first.then(|| json!({
+                        "messageId": "input", "awaitingDispatch": false,
+                    })),
                 }))?;
                 let run = db.run(&id)?.unwrap();
                 assert!(saved.prepare_native_history(&run));
-                saved.record_native_dispatch(Some("input".into()), "turn".into(), Some(deadline));
+                saved.store_in(db, &id)?;
+                assert!(RunCheckpoint::held_steering_blocked_in(
+                    db,
+                    &id,
+                    Some("input"),
+                    now()
+                )?);
+                saved.record_native_dispatch(Some("input".into()), "turn".into(), deadline);
                 saved.acknowledge_native_input();
+                saved.store_in(db, &id)?;
+                assert!(!RunCheckpoint::held_steering_blocked_in(
+                    db,
+                    &id,
+                    Some("input"),
+                    now()
+                )?);
                 saved.provider_failure_attempt = Some("attempt".into());
                 saved.controller_turn_id = Some("turn".into());
                 saved.provider_failed = Some(true);
@@ -5928,8 +5945,16 @@ async fn history_recovery_keeps_quota_rotation_bound_to_the_original_input() {
                 } else {
                     assert_eq!(
                         next.native_resume,
-                        Some(crate::worker::checkpoint::NativeResume::Preparing { deadline })
+                        deadline.map(|deadline| {
+                            crate::worker::checkpoint::NativeResume::Preparing { deadline }
+                        })
                     );
+                    assert!(RunCheckpoint::held_steering_blocked_in(
+                        db,
+                        &id,
+                        Some("input"),
+                        now()
+                    )?);
                     let mut plan =
                         json!({ "sessionId": "saved-session", "execution": run["chatExecution"] });
                     next.native_history.unwrap().configure(&run, &mut plan)?;

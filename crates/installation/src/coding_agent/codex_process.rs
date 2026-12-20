@@ -980,7 +980,11 @@ impl Chat<'_> {
     }
 
     /// Every turn of a paginated thread, newest first, without its items.
-    async fn list_turns(&mut self, revision: &Value) -> Result<(Vec<Value>, bool)> {
+    async fn list_turns(
+        &mut self,
+        revision: &Value,
+        reconcile: bool,
+    ) -> Result<(Vec<Value>, bool)> {
         let mut unchanged = revision.is_string();
         let mut turns = Vec::new();
         let mut cursor = Value::Null;
@@ -996,6 +1000,9 @@ impl Chat<'_> {
                 params["cursor"] = cursor;
             }
             let page = self.request("thread/turns/list", params).await?;
+            if reconcile && page.get("nextCursor").is_none() {
+                return Err(uncertain_input());
+            }
             unchanged &= page["itemsRevision"] == *revision;
             let data = page["data"].as_array().cloned().ok_or_else(|| {
                 Error::bad_gateway("Codex returned invalid conversation history.")
@@ -1017,7 +1024,7 @@ impl Chat<'_> {
     // output. Summary view omits steered user messages, whose client IDs are necessary to
     // avoid delivering them twice after restart. One item per request made every resume
     // wait for thousands of guest round trips before the turn could start.
-    async fn load_items(&mut self, turns: &mut Vec<Value>, reconcile: bool) -> Result<()> {
+    async fn load_items(&mut self, turns: &mut Vec<Value>, revision: Option<&Value>) -> Result<()> {
         let mut indices: HashMap<String, usize> = turns
             .iter()
             .enumerate()
@@ -1034,6 +1041,16 @@ impl Chat<'_> {
                 "cursor": cursor,
             });
             let page = self.request("thread/items/list", params).await?;
+            // Require explicit end-of-scan. An omitted cursor or a conflicting
+            // optional revision cannot establish that the input was absent.
+            if let Some(expected) = revision
+                && (page.get("nextCursor").is_none()
+                    || page
+                        .get("itemsRevision")
+                        .is_some_and(|value| value != expected))
+            {
+                return Err(uncertain_input());
+            }
             let entries = page["data"]
                 .as_array()
                 .ok_or_else(|| Error::bad_gateway("Codex returned invalid conversation items."))?;
@@ -1068,7 +1085,7 @@ impl Chat<'_> {
                 previous_item_turn = Some(index);
 
                 let item = &entry["item"];
-                if reconcile
+                if revision.is_some()
                     && (text(item, "type").is_empty()
                         || (item["type"] != "userMessage" && !item["clientId"].is_null()))
                 {
@@ -1115,12 +1132,13 @@ impl Chat<'_> {
         }
 
         if resume && paginated {
-            let (mut turns, unchanged) = self.list_turns(&result["itemsRevision"]).await?;
+            let reconcile = plan["reconcileNativeInput"] == true;
+            let (mut turns, unchanged) =
+                self.list_turns(&result["itemsRevision"], reconcile).await?;
             if track && unchanged && self.restore_receipts(plan, result, &turns)? {
                 return Ok((Vec::new(), true));
             }
 
-            let reconcile = plan["reconcileNativeInput"] == true;
             if reconcile {
                 let mut ids = HashSet::new();
                 if !unchanged
@@ -1140,7 +1158,8 @@ impl Chat<'_> {
                 }
             }
 
-            self.load_items(&mut turns, reconcile).await?;
+            self.load_items(&mut turns, reconcile.then_some(&result["itemsRevision"]))
+                .await?;
             if reconcile {
                 // Item pages have no revision of their own. Bracket the full
                 // scan with persisted revision reads on the same thread.
@@ -1828,6 +1847,7 @@ fn verify_dispatched_input(plan: &Value, turns: &[Value]) -> Result<()> {
     for turn in turns.iter().rev() {
         let items = turn["items"].as_array().ok_or_else(uncertain_input)?;
         let mut continuation = false;
+        ambiguous |= !items.iter().any(|item| item["type"] == "userMessage");
         let later = matched;
         for item in items.iter().filter(|item| item["type"] == "userMessage") {
             let id = text(item, "clientId");

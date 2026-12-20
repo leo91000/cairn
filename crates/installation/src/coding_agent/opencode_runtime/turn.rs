@@ -636,6 +636,28 @@ impl Turn<'_> {
     async fn recover(&mut self) -> Result<Recovery> {
         let path = format!("/api/session/{}/inbox", self.session);
         let rows = self.server.inbox(&self.session).await?;
+        let reconcile = self.plan["reconcileNativeInput"] == true;
+        if reconcile {
+            // Validate before filtering notices or collecting user IDs into
+            // a set. Either operation could hide a conflicting delivery.
+            let mut ids = HashSet::new();
+            for row in &rows {
+                if !valid_id(&row.id, "msg_")
+                    || !ids.insert(&row.id)
+                    || !matches!(row.kind.as_str(), "user" | "synthetic")
+                    || (row.kind != "user"
+                        && self
+                            .receipt
+                            .submissions
+                            .iter()
+                            .any(|(_, wire)| wire == &row.id))
+                {
+                    return Err(Error::conflict(
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+                    ));
+                }
+            }
+        }
         let notice = rows
             .iter()
             .find(|row| row.kind == "synthetic")
@@ -733,7 +755,6 @@ impl Turn<'_> {
             }
         }
 
-        let reconcile = self.plan["reconcileNativeInput"] == true;
         if reconcile
             && (self.plan["requireNativeInput"] == true
                 || self.receipt.delivered.contains(&self.receipt.message_id))

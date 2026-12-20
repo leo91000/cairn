@@ -2708,12 +2708,20 @@ async fn dispatched_native_input_requires_a_readable_transcript_before_reusing_a
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let original = history[session]["pending"]["id"].clone();
-    history[session]["pending"] = Value::Null;
     input["sessionId"] = session.into();
     input["execution"]["recovery"] = true.into();
     input["reconcileNativeInput"] = true.into();
     input["opencodeConfig"] = json!({});
 
+    for kind in ["synthetic", "unknown"] {
+        history[session]["pending"]["type"] = kind.into();
+        std::fs::write(&path, history.to_string()).unwrap();
+        assert!(run(&service, input.clone()).await.0.is_err());
+        let unchanged: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(unchanged[session]["pending"], history[session]["pending"]);
+        assert_eq!(unchanged[session]["messages"], history[session]["messages"]);
+    }
+    history[session]["pending"] = Value::Null;
     for row in [
         json!({"type": "user"}),
         json!({"type": "assistant", "id": original}),
