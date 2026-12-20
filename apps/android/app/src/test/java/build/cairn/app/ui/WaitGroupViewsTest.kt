@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import android.provider.Settings
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,9 +12,13 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.data.ChatWakeup
 import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -419,6 +424,87 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("Actions #222").assertDoesNotExist()
         compose.onNodeWithTag("wait-summary").performClick()
         compose.onNodeWithText("Actions #222").assertIsDisplayed()
+    }
+
+    /** The same wait once the next delegated task finished too: 2 of its 3 conditions met. */
+    private val progressed =
+        wakeup(
+            group("all", task(failedTask), checks, task(nextTask)),
+            buildJsonObject { put("observation", finished(failedTask, "failed")) },
+            buildJsonObject { put("nextCheckAt", now + 18_000) },
+            buildJsonObject { put("observation", finished(nextTask, "succeeded")) },
+        )
+
+    @Composable
+    private fun Waiting(wakeup: ChatWakeup) {
+        CairnTheme("light") {
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                CompositionLocalProvider(
+                    LocalLiveWait provides LiveWait(wakeup, paused = false, openChat = {})
+                ) {
+                    Column(Modifier.padding(16.dp)) { WaitCard(ActivityWait(wakeup)) }
+                }
+            }
+        }
+    }
+
+    private fun ring() =
+        compose
+            .onNodeWithTag("wait-ring", useUnmergedTree = true)
+            .captureToImage()
+            .asAndroidBitmap()
+
+    /** Applies a change, then shows its first frames: enough for an instant change to show. */
+    private fun frames() {
+        compose.waitForIdle()
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+    }
+
+    @Test
+    fun `the group's ring sweeps to its new share as a result arrives`() {
+        var wake by mutableStateOf(pending)
+        compose.setContent { Waiting(wake) }
+        compose.onNodeWithText("1/3").assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+
+        wake = progressed
+        frames()
+        compose.onNodeWithText("2/3").assertIsDisplayed()
+        val moving = ring()
+        compose.mainClock.advanceTimeBy(2_000)
+
+        assertFalse(moving.sameAs(ring()))
+    }
+
+    @Test
+    fun `a ring shown at rest stays still`() {
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Waiting(progressed) }
+        frames()
+        val shown = ring()
+        compose.mainClock.advanceTimeBy(2_000)
+        assertTrue(shown.sameAs(ring()))
+    }
+
+    @Test
+    fun `with animations off the ring takes its new share at once`() {
+        val resolver =
+            ApplicationProvider.getApplicationContext<android.content.Context>().contentResolver
+        Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        try {
+            var wake by mutableStateOf(pending)
+            compose.setContent { Waiting(wake) }
+            compose.mainClock.autoAdvance = false
+
+            wake = progressed
+            frames()
+            val first = ring()
+            compose.mainClock.advanceTimeBy(2_000)
+
+            assertTrue(first.sameAs(ring()))
+        } finally {
+            Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }
     }
 
     private fun shot(name: String) {

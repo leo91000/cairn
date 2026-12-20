@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -20,11 +21,13 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.ChatEvent
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -610,6 +613,96 @@ class SubagentViewsTest {
             assertEquals(8, list.firstVisibleItemScrollOffset)
             assertEquals(original, list.layoutInfo.visibleItemsInfo.first().key)
         }
+    }
+
+    /** The team once the webhooks subagent reported a failure. */
+    private val reported =
+        fixtureEntries(
+                events +
+                    subagent("item.completed", "Webhooks") {
+                        put("status", "failed")
+                        put("result", "The handler panicked.")
+                    },
+                chat = true,
+            )
+            .single()
+            .agents
+
+    @Composable
+    private fun Reporting(agents: List<Subagent>) {
+        CairnTheme("light") {
+            Column(Modifier.background(MaterialTheme.colorScheme.background)) {
+                SubagentTeam(agents, active = true, identity = "team")
+                SubagentBar(agents, active = true) {}
+            }
+        }
+    }
+
+    /** The webhooks subagent's pill in the team and its dot in the bar, as shown now. */
+    private fun marks() =
+        listOf("subagent-pill", "subagent-dot").associateWith {
+            compose
+                .onAllNodesWithTag(it, useUnmergedTree = true)[0]
+                .captureToImage()
+                .asAndroidBitmap()
+        }
+
+    /** Applies a change, then shows its first frames: enough for an instant change to show. */
+    private fun frames() {
+        compose.waitForIdle()
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+    }
+
+    @Test
+    @Config(qualifiers = "w720dp-h900dp-xhdpi")
+    fun `a subagent that reports back while shown pops its pill and dot once`() {
+        var agents by mutableStateOf(team)
+        compose.setContent { Reporting(agents) }
+        compose.mainClock.autoAdvance = false
+
+        agents = reported
+        frames()
+        val moving = marks()
+        compose.mainClock.advanceTimeBy(2_000)
+        val rest = marks()
+
+        moving.forEach { (mark, now) -> assertFalse(mark, now.sameAs(rest.getValue(mark))) }
+    }
+
+    @Test
+    @Config(qualifiers = "w720dp-h900dp-xhdpi")
+    fun `a subagent shown finished rests and animations off keep a report still`() {
+        val resolver =
+            ApplicationProvider.getApplicationContext<android.content.Context>().contentResolver
+        Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        try {
+            var agents by mutableStateOf(team)
+            compose.setContent { Reporting(agents) }
+            compose.mainClock.autoAdvance = false
+
+            agents = reported
+            frames()
+            val first = marks()
+            compose.mainClock.advanceTimeBy(2_000)
+
+            marks().forEach { (mark, later) ->
+                assertTrue(mark, first.getValue(mark).sameAs(later))
+            }
+        } finally {
+            Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w720dp-h900dp-xhdpi")
+    fun `a subagent already finished when shown does not pop`() {
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Reporting(reported) }
+        frames()
+        val first = marks()
+        compose.mainClock.advanceTimeBy(2_000)
+
+        marks().forEach { (mark, later) -> assertTrue(mark, first.getValue(mark).sameAs(later)) }
     }
 
     private fun capture(name: String) {

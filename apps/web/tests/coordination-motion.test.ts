@@ -150,7 +150,7 @@ describe('plan steps', () => {
     const html = await serverRender('PlanSteps', { steps: [step('Read', 'done'), step('Write', 'active')] })
 
     expect(html).toContain('data-testid="plan-step-check"')
-    expect(html).toContain('d="M20 6 9 17l-5-5"')
+    expect(html).toContain('d="m4 12 5 5L20 6"')
     expect(html).not.toContain('plan-step-finishing')
   })
 

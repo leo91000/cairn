@@ -5,9 +5,12 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -30,14 +33,20 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathMeasure
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -50,6 +59,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 private fun steps(count: Int) = if (count == 1) "1 étape" else "$count étapes"
 
@@ -66,19 +76,61 @@ private fun pulse(): Float {
     return value
 }
 
+/**
+ * The check of a finished step, drawn up to [drawn] of its length: the short stroke, then the long
+ * one, as [CairnIcons.Check] draws it.
+ */
+@Composable
+private fun CheckMark(drawn: () -> Float, color: Color, modifier: Modifier) {
+    val path = remember { Path() }
+    val part = remember { Path() }
+    val measure = remember { PathMeasure() }
+    Canvas(modifier) {
+        val unit = size.minDimension / 24f
+        path.reset()
+        path.moveTo(5f * unit, 12.5f * unit)
+        path.lineTo(10f * unit, 17.5f * unit)
+        path.lineTo(19f * unit, 7f * unit)
+        measure.setPath(path, false)
+        part.reset()
+        measure.getSegment(0f, measure.length * drawn().coerceIn(0f, 1f), part, true)
+        drawPath(
+            part,
+            color,
+            style = Stroke(2.2f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+    }
+}
+
 /** A step's mark: done, in progress, dropped or still to do. */
 @Composable
 private fun StepMark(state: PlanStepState) {
     val modifier = Modifier.size(18.dp)
+    // A step finished while shown pops its circle, then draws its check. One shown finished
+    // rests drawn.
+    val changedFrom = liveChangeFrom(state)
+    val finishing = state == PlanStepState.DONE && changedFrom != null
+    val still = animationsOff()
+    val pop = remember(state) { Animatable(if (finishing && !still) 0.6f else 1f) }
+    val drawn = remember(state) { Animatable(if (finishing && !still) 0f else 1f) }
+    LaunchedEffect(pop, drawn) {
+        launch { pop.animateTo(1f, popSpec()) }
+        drawn.animateTo(1f, settleSpec(MARK_DELAY_MS))
+    }
     when (state) {
         PlanStepState.DONE ->
-            Box(modifier.clip(CircleShape).background(signal.success), Alignment.Center) {
-                Icon(
-                    CairnIcons.Check,
-                    null,
-                    Modifier.size(11.dp),
-                    tint = MaterialTheme.colorScheme.surface,
-                )
+            Box(
+                modifier
+                    .graphicsLayer {
+                        scaleX = pop.value
+                        scaleY = pop.value
+                    }
+                    .clip(CircleShape)
+                    .background(signal.success)
+                    .testTag("plan-step-check"),
+                Alignment.Center,
+            ) {
+                CheckMark({ drawn.value }, MaterialTheme.colorScheme.surface, Modifier.size(11.dp))
             }
         PlanStepState.ACTIVE -> {
             val scale = pulse()
@@ -127,46 +179,49 @@ private fun StepMark(state: PlanStepState) {
 @Composable
 internal fun PlanSteps(steps: List<PlanStep>) {
     Column {
-        steps.forEach { step ->
-            Row(
-                Modifier.fillMaxWidth().padding(vertical = 6.dp).testTag("plan-step").semantics(
-                    mergeDescendants = true
-                ) {
-                    stateDescription = step.state.label
-                },
-                verticalAlignment = Alignment.Top,
-            ) {
-                Box(Modifier.padding(top = 1.dp)) { StepMark(step.state) }
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        step.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight =
-                            if (step.state == PlanStepState.ACTIVE) FontWeight.SemiBold else null,
-                        color =
-                            when (step.state) {
-                                PlanStepState.DONE,
-                                PlanStepState.CANCELLED ->
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                else -> MaterialTheme.colorScheme.onSurface
-                            },
-                        textDecoration =
-                            if (step.state == PlanStepState.CANCELLED) TextDecoration.LineThrough
-                            else null,
-                    )
-                    if (
-                        step.state == PlanStepState.ACTIVE &&
-                            step.activeText.isNotBlank() &&
-                            step.activeText != step.text
-                    )
-                        Text(
-                            step.activeText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                }
-            }
+        steps.forEachIndexed { index, step ->
+            // A step keeps its mark while it stays at its place, as on the web.
+            key(index, step.text) { PlanStepRow(step) }
+        }
+    }
+}
+
+@Composable
+private fun PlanStepRow(step: PlanStep) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp).testTag("plan-step").semantics(
+            mergeDescendants = true
+        ) {
+            stateDescription = step.state.label
+        },
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(Modifier.padding(top = 1.dp)) { StepMark(step.state) }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                step.text,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (step.state == PlanStepState.ACTIVE) FontWeight.SemiBold else null,
+                color =
+                    when (step.state) {
+                        PlanStepState.DONE,
+                        PlanStepState.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                textDecoration =
+                    if (step.state == PlanStepState.CANCELLED) TextDecoration.LineThrough else null,
+            )
+            if (
+                step.state == PlanStepState.ACTIVE &&
+                    step.activeText.isNotBlank() &&
+                    step.activeText != step.text
+            )
+                Text(
+                    step.activeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
         }
     }
 }
@@ -176,22 +231,43 @@ internal fun PlanSteps(steps: List<PlanStep>) {
 internal fun PlanSegments(steps: List<PlanStep>, modifier: Modifier = Modifier) {
     val alpha = if (steps.any { it.state == PlanStepState.ACTIVE }) pulse() else 1f
     Row(modifier.clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        steps.forEach { step ->
-            Box(
-                Modifier.weight(1f)
-                    .height(5.dp)
-                    .alpha(if (step.state == PlanStepState.ACTIVE) alpha else 1f)
-                    .clip(CircleShape)
-                    .background(
+        steps.forEachIndexed { index, step ->
+            key(index) {
+                // A step finished while shown fills its segment from the left; the other
+                // changes of colour fade. Segments shown at rest stay still.
+                val fill by
+                    animateFloatAsState(
+                        if (step.state == PlanStepState.DONE) 1f else 0f,
+                        stateSpec(settleSpec()),
+                        label = "segment fill",
+                    )
+                val track by
+                    animateColorAsState(
                         when (step.state) {
-                            PlanStepState.DONE -> signal.success
+                            PlanStepState.DONE,
+                            PlanStepState.PENDING -> MaterialTheme.colorScheme.surfaceVariant
                             PlanStepState.ACTIVE -> MaterialTheme.colorScheme.primary
                             PlanStepState.CANCELLED ->
                                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                            PlanStepState.PENDING -> MaterialTheme.colorScheme.surfaceVariant
-                        }
+                        },
+                        stateSpec(stateChangeSpec()),
+                        label = "segment",
                     )
-            )
+                val done = signal.success
+                Box(
+                    Modifier.weight(1f).height(5.dp).clip(CircleShape).drawBehind {
+                        drawRect(
+                            track,
+                            alpha = if (step.state == PlanStepState.ACTIVE) alpha else 1f,
+                        )
+                        drawRoundRect(
+                            done,
+                            size = Size(size.width * fill, size.height),
+                            cornerRadius = CornerRadius(size.height / 2),
+                        )
+                    }
+                )
+            }
         }
     }
 }
@@ -200,8 +276,14 @@ internal fun PlanSegments(steps: List<PlanStep>, modifier: Modifier = Modifier) 
 private fun PlanRing(progress: PlanProgress, size: Dp = 22.dp) {
     val done = signal.success
     val rest = MaterialTheme.colorScheme.surfaceVariant
-    val sweep = if (progress.total == 0) 0f else 360f * progress.done / progress.total
-    Canvas(Modifier.size(size).clearAndSetSemantics {}) {
+    // The ring sweeps to its new share when a step finishes; one shown at rest does not.
+    val sweep by
+        animateFloatAsState(
+            if (progress.total == 0) 0f else 360f * progress.done / progress.total,
+            stateSpec(settleSpec()),
+            label = "plan ring",
+        )
+    Canvas(Modifier.size(size).clearAndSetSemantics {}.testTag("plan-ring")) {
         val stroke = 4.dp.toPx()
         val inset = stroke / 2
         val arc = Size(this.size.width - stroke, this.size.height - stroke)
@@ -223,6 +305,51 @@ private fun Explanation(text: String) {
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+}
+
+/**
+ * The plan's mark: its list, which a plan completed while shown crossfades into a popping check.
+ */
+@Composable
+private fun PlanMark(finished: Boolean) {
+    val complete by
+        animateFloatAsState(if (finished) 1f else 0f, stateSpec(popSpec()), label = "plan mark")
+    val container by
+        animateColorAsState(
+            if (finished) MaterialTheme.colorScheme.surfaceVariant
+            else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+            stateSpec(stateChangeSpec()),
+            label = "plan mark container",
+        )
+    Box(
+        Modifier.size(30.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .drawBehind { drawRect(container) }
+            .testTag("plan-mark"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            CairnIcons.Tasks,
+            null,
+            Modifier.size(15.dp).graphicsLayer {
+                val shown = 1f - complete.coerceIn(0f, 1f)
+                alpha = shown
+                scaleX = 0.6f + 0.4f * shown
+                scaleY = 0.6f + 0.4f * shown
+            },
+            tint = MaterialTheme.colorScheme.primary,
+        )
+        Icon(
+            CairnIcons.Check,
+            null,
+            Modifier.size(15.dp).graphicsLayer {
+                alpha = complete.coerceIn(0f, 1f)
+                scaleX = 0.6f + 0.4f * complete
+                scaleY = 0.6f + 0.4f * complete
+            },
+            tint = signal.success,
+        )
+    }
 }
 
 /**
@@ -260,23 +387,7 @@ internal fun PlanCard(plan: AgentPlan, live: Boolean) {
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        Modifier.size(30.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (finished) MaterialTheme.colorScheme.surfaceVariant
-                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            if (finished) CairnIcons.Check else CairnIcons.Tasks,
-                            null,
-                            Modifier.size(15.dp),
-                            tint =
-                                if (finished) signal.success else MaterialTheme.colorScheme.primary,
-                        )
-                    }
+                    PlanMark(finished)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(

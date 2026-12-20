@@ -46,7 +46,7 @@ const finishing = useLiveChanges(
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
-        ><path d="M20 6 9 17l-5-5" pathLength="1" @animationend="finishing.settle(key(step, index))" /></svg>
+        ><path d="m4 12 5 5L20 6" pathLength="1" @animationend="finishing.settle(key(step, index))" /></svg>
       </span>
       <span v-else-if="step.state === 'active'" class="mt-0.5 grid size-4.5 shrink-0 place-items-center rounded-full border-2 border-accent" aria-hidden="true"><span class="subagent-pulse size-2 rounded-full bg-accent" /></span>
       <span v-else-if="step.state === 'cancelled'" class="mt-0.5 grid size-4.5 shrink-0 place-items-center rounded-full bg-variant text-subtle" aria-hidden="true"><Icon :name="X" :size="10" /></span>

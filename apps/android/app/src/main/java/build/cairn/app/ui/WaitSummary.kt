@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -145,11 +146,19 @@ internal fun WaitSummary(
         ) {
             if (members.isNotEmpty()) {
                 val count = members.size - remaining.size
+                // The ring sweeps to its new share as each result arrives; one shown at rest
+                // does not.
+                val share by
+                    animateFloatAsState(
+                        count.toFloat() / members.size,
+                        stateSpec(settleSpec()),
+                        label = "wait ring",
+                    )
                 Box(contentAlignment = Alignment.Center) {
                     if (members.size < 100)
                         CircularProgressIndicator(
-                            progress = { count.toFloat() / members.size },
-                            modifier = Modifier.size(44.dp),
+                            progress = { share },
+                            modifier = Modifier.size(44.dp).testTag("wait-ring"),
                             strokeWidth = 3.dp,
                             gapSize = 0.dp,
                             trackColor = MaterialTheme.colorScheme.outlineVariant,
