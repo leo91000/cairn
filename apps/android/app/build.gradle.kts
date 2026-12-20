@@ -203,6 +203,8 @@ dependencies {
 tasks.withType<Test>().configureEach {
     maxHeapSize = "512m"
     maxParallelForks = 1
+    // Recycle the worker before Robolectric's SDKs and UI fixtures fill the heap.
+    forkEvery = 64
 
     providers.environmentVariable("CAIRN_ROBOLECTRIC_REPOSITORY_URL").orNull?.let {
         systemProperty("robolectric.dependency.repo.url", it)
