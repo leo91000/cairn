@@ -1067,10 +1067,14 @@ impl Chat<'_> {
                 };
                 previous_item_turn = Some(index);
 
-                if reconcile && text(&entry["item"], "type").is_empty() {
+                let item = &entry["item"];
+                if reconcile
+                    && (text(item, "type").is_empty()
+                        || (item["type"] != "userMessage" && !item["clientId"].is_null()))
+                {
                     return Err(uncertain_input());
                 }
-                keep_item(&mut turns[index], &entry["item"])?;
+                keep_item(&mut turns[index], item)?;
             }
             cursor = page["nextCursor"].clone();
             if cursor.is_null() {
@@ -1248,14 +1252,29 @@ impl Chat<'_> {
             if previous["status"] == "completed" {
                 // Native history can place the initial request block after its first
                 // output. Subsequent user blocks change only the items that follow them.
-                self.proposal_request = previous["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| item["type"] == "userMessage")
-                    .filter_map(|item| item["clientId"].as_str())
-                    .find(|id| !id.starts_with(OPERATIONAL_ID))
-                    .map(str::to_owned);
+                self.proposal_request =
+                    if reconcile && accepted.is_some_and(|turn| turn["id"] != previous["id"]) {
+                        // A completed synthetic turn can begin with a plan. Its
+                        // owner is the last real input before this turn. Replay
+                        // any subsequent steering in native item order below.
+                        turns
+                            .iter()
+                            .skip(1)
+                            .flat_map(|turn| turn["items"].as_array().into_iter().flatten().rev())
+                            .filter(|item| item["type"] == "userMessage")
+                            .filter_map(|item| item["clientId"].as_str())
+                            .find(|id| !id.starts_with(OPERATIONAL_ID))
+                            .map(str::to_owned)
+                    } else {
+                        previous["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| item["type"] == "userMessage")
+                            .filter_map(|item| item["clientId"].as_str())
+                            .find(|id| !id.starts_with(OPERATIONAL_ID))
+                            .map(str::to_owned)
+                    };
                 for item in previous["items"].as_array().into_iter().flatten() {
                     self.item(item.clone(), "item.completed").await?;
                 }

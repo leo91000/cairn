@@ -4302,6 +4302,22 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
         assert!(!super::super::retry::schedule_in(
             db, "run", &mut previously_dispatched, &state, &run, cause.clone()
         )?);
+        let mut history = previously_dispatched.clone();
+        let mut bound = run.clone();
+        bound["snapshot"]["agent"]["provider"] = "codex".into();
+        history.provider_failed = None;
+        history.native_history = history.native_history_for(&bound);
+        history.provider_failed = Some(true);
+        assert!(history.native_history.is_some());
+        assert!(super::super::retry::schedule_in(
+            db, "run", &mut history, &state, &bound, cause.clone()
+        )?);
+        assert!(history.preparing_native_history());
+        assert!(history.native_replay_refused());
+        assert!(history.wait_launch_claimed(&bound));
+        assert_eq!(history.native_resume, Some(NativeResume::Preparing { deadline }));
+        assert_eq!(history.native_resume_quota_required, Some(true));
+
         assert!(super::super::retry::schedule_in(db, "run", &mut saved, &state, &run, cause)?);
         assert_eq!(saved.native_resume, Some(NativeResume::Preparing { deadline }));
         assert_eq!(saved.native_resume_quota_required, Some(true));

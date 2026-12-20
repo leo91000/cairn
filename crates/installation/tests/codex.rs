@@ -2111,6 +2111,8 @@ async fn parallel_capacity_prefers_usage_and_lowering_limits_does_not_stop_runs(
 async fn dispatched_native_input_is_reconciled_before_turn_start() {
     for case in [
         "present",
+        "recovered-plan",
+        "conflicting",
         "completed",
         "absent",
         "duplicate",
@@ -2141,6 +2143,28 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
             ],
         });
         match case {
+            "conflicting" => {
+                history["turns"][0]["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "type": "agentMessage", "clientId": "input",
+                    }));
+            }
+            "recovered-plan" => {
+                let mut interrupted = turn;
+                interrupted["items"].as_array_mut().unwrap().push(json!({
+                    "type": "userMessage", "clientId": "clarification",
+                }));
+                history["turns"] = json!([interrupted, {
+                    "id": "resumed", "status": "completed",
+                    "items": [
+                        { "type": "plan", "id": "proposal", "text": "Steps" },
+                        { "type": "userMessage", "clientId": "cairn-runtime-resume:input:attempt" },
+                        { "type": "userMessage", "clientId": "later" },
+                    ],
+                }]);
+            }
             "unrelated" => {
                 let later = history["turns"][0].clone();
                 history["turns"] = json!([turn, later]);
@@ -2162,12 +2186,13 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
             "output": root.path().join("reply.md"), "inputDirectory": root.path(),
             "writableRoots": [], "reconcileNativeInput": true,
             "requireNativeInput": case == "acknowledged",
+            "planning": case == "recovered-plan",
             "execution": {
                 "messageId": "input", "text": "Pending request",
                 "attachments": [], "recovery": true,
             },
         });
-        let (events, _receiver) = tokio::sync::mpsc::channel(64);
+        let (events, mut replay) = tokio::sync::mpsc::channel(64);
         let result = chat_process::run(
             &config,
             &home,
@@ -2178,6 +2203,18 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
         .await;
         let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let turns = saved["turns"].as_array().unwrap();
+        if case == "recovered-plan" {
+            result.unwrap();
+            assert_eq!(saved["turns"], history["turns"]);
+            let mut request = Value::Null;
+            while let Some(event) = replay.recv().await {
+                if event["item"]["type"] == "proposed_plan" && event["type"] == "item.completed" {
+                    request = event["item"]["request_id"].clone();
+                }
+            }
+            assert_eq!(request, "clarification");
+            continue;
+        }
         if !matches!(case, "present" | "absent" | "completed") {
             assert!(result.is_err(), "{case}");
             assert_eq!(saved["turns"], history["turns"], "{case}");
