@@ -387,6 +387,14 @@ internal fun StepRow(
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         }
     val detail = (fold as? Opened.Failed)?.message ?: step.detail
+    val duration =
+        step.items
+            .singleOrNull()
+            ?.durationMs
+            ?.takeIf { it > 0 }
+            ?.let {
+                if (it < 1000) "<1 s" else liveElapsed(1, it + 1)
+            }
     val status =
         when {
             fold == Opened.Loading -> "chargement…"
@@ -413,7 +421,7 @@ internal fun StepRow(
                 .testTag("agent-step")
                 .semantics {
                     contentDescription =
-                        listOf(step.title, status, detail)
+                        listOfNotNull(step.title, status, detail, duration)
                             .filter { it.isNotBlank() }
                             .joinToString(", ")
                 },
@@ -472,18 +480,14 @@ internal fun StepRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    step.items
-                        .singleOrNull()
-                        ?.durationMs
-                        ?.takeIf { it > 0 }
-                        ?.let {
-                            Text(
-                                if (it < 1000) "<1 s" else liveElapsed(1, it + 1),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                        }
+                    if (duration != null) {
+                        Text(
+                            duration,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
                     if (status.isNotBlank())
                         Text(
                             status,

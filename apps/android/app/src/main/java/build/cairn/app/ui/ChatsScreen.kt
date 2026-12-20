@@ -661,7 +661,8 @@ internal fun ChatPage(
         if (mention == null || mention.start == dismissedMention) emptyList()
         else matchSkills(skillOptions, mention.query)
     val showSkills =
-        mention != null &&
+        writing &&
+            mention != null &&
             mention.start != dismissedMention &&
             (suggestions.isNotEmpty() || mention.query.firstOrNull()?.isDigit() != true)
     BackHandler(selected && showSkills) { dismissedMention = mention?.start }
@@ -1044,6 +1045,7 @@ internal fun ChatPage(
             return
         val sourceId = entry.proposalSourceId ?: return
         val revision = chat?.revision ?: return
+        writing = true
         planning = false
         send(
             "queue",
@@ -2643,6 +2645,7 @@ internal fun ChatPage(
                                                         },
                                                         provider = chosenProvider,
                                                         changeProvider = ::chooseProvider,
+                                                        onOpen = { writing = true },
                                                         switching = switchingProvider,
                                                         speed = speed,
                                                         defaultSpeed = defaultSpeed,

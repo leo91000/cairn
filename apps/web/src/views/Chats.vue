@@ -1729,6 +1729,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
 async function implementPlan(sourceId: string) {
   if (hasDraft.value || editing.value || active.value || pending.value.length || delivery.value.sending.length)
     return
+  writing.value = true
   planning.value = false
   await send('queue', { sourceId, revision: detail.value!.revision })
 }
@@ -2646,7 +2647,7 @@ function key(event: KeyboardEvent) {
                       :disabled="busy || readOnly || noAgent || attachments.length >= MAX_ATTACHMENTS"
                       @files="addFiles"
                     />
-                    <div v-show="!compactComposer" class="contents">
+                    <div v-show="!compactComposer" class="contents" @click.capture="beginWriting">
                       <AssistantPicker
                         ref="assistantPicker"
                         v-model:provider="chosenProvider"

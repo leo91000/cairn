@@ -63,8 +63,9 @@ Le flux de révisions du même outil donne le texte et la position des ajouts.
 Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
 inachevés en fin de réponse. À la fin du flux il relit le texte original.
 Sur le web, la conversation défile sous la zone de saisie translucide, floutée
-et estompée vers le bas. Android garde la zone de saisie sous la liste, avec une
-ombre d’élévation : le contenu ne passe pas dessous et il n’y a pas de flou. Les actions de message restent
+et estompée vers le bas. Sur Android 12 et les versions suivantes, le bas du
+fil au repos défile sous la capsule avec un flou. Les versions antérieures
+gardent un fond opaque. Les actions de message restent
 accessibles au toucher. Le changement d’étape se fait en fondu.
 
 Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,

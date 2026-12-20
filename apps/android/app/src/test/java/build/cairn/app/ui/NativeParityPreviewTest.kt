@@ -347,6 +347,17 @@ class NativeParityPreviewTest {
                             .assertIsDisplayed()
                             .performClick()
                         compose.onNode(hasSetTextAction()).assertTextContains("Tester sur mobile")
+                        compose.onNode(hasSetTextAction()).performTextReplacement("$")
+                        compose.onNodeWithTag("skill-suggestions").assertIsDisplayed()
+                        compose.onNodeWithTag("conversation-history").performTouchInput {
+                            click(centerLeft)
+                        }
+                        compose.onNodeWithTag("skill-suggestions").assertDoesNotExist()
+                        compose.onNodeWithContentDescription("Développer la saisie").performClick()
+                        compose.onNodeWithTag("skill-suggestions").assertIsDisplayed()
+                        compose
+                            .onNode(hasSetTextAction())
+                            .performTextReplacement("Tester sur mobile")
                         // Compact presentation must retain access to every file and the native
                         // viewer.
                         compose.onNodeWithTag("conversation-files").performScrollToIndex(2)

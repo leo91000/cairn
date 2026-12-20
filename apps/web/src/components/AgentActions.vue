@@ -242,7 +242,7 @@ function stepState(step: (typeof steps.value)[number]) {
             <button
               class="flex w-full rounded-xl text-left hover:bg-hover/60"
               data-testid="agent-step"
-              :aria-label="[step.title, status(step), step.detail].filter(Boolean).join(', ')"
+              :aria-label="[step.title, status(step), step.detail, duration(step)].filter(Boolean).join(', ')"
               :aria-expanded="step.items[0]!.folded ? false : undefined"
               :aria-busy="unfolding.get(step.id) === '' ? true : undefined"
               @click="openStep(index)"

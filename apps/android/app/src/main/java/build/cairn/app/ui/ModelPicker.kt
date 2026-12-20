@@ -265,6 +265,7 @@ internal fun ModelPicker(
     requireConnection: Boolean = false,
     refreshCatalog: (suspend (String) -> ModelCatalog?)? = null,
     openConnections: (() -> Unit)? = null,
+    onOpen: () -> Unit = {},
     change: (String, String) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
@@ -394,10 +395,12 @@ internal fun ModelPicker(
     Box(modifier) {
         if (field)
             FieldTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary) {
+                onOpen()
                 open = true
             }
         else
             PillTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary) {
+                onOpen()
                 open = true
             }
     }
