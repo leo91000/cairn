@@ -404,6 +404,8 @@ jusqu’à 8 GiB/s. Les limites restent finies dans `io.max`. Il échantillonne
 active dans les 300 dernières ms, du trafic extérieur important, une file
 chargée ou la perte des observations ramènent les limites à leur valeur de
 protection. Une saturation à faible débit suspend les essais pendant 30 s.
+Si le disque traite de nombreuses petites requêtes avec une faible latence,
+le contrôleur réévalue le débit après 300 ms sans raccourcir une pause en cours.
 Ce mécanisme réactif peut occasionner des pointes transitoires de latence.
 Sur les autres topologies, les plafonds systemd restent fixes. Aucun réglage
 manuel ni test de débit au démarrage n’est nécessaire.

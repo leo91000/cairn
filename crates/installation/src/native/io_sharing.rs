@@ -174,6 +174,26 @@ impl Stats {
         let bytes = self.bytes.saturating_sub(previous.bytes);
         busy > elapsed.mul_f64(0.75) && (bytes as f64) < (320 * MIB) as f64 * elapsed.as_secs_f64()
     }
+
+    fn cooldown(self, previous: Self, elapsed: Duration) -> Option<Duration> {
+        if !self.saturated(previous, elapsed) {
+            return None;
+        }
+        // A stream of fast small requests can keep the disk busy at low
+        // bandwidth. Yield immediately, but don't infer slow bulk transfers.
+        let ops = self.operations.checked_sub(previous.operations)?;
+        let millis = self.millis.checked_sub(previous.millis)?;
+        let bytes = self.bytes.checked_sub(previous.bytes)?;
+        let fast_small = self.pending <= 8
+            && ops as f64 >= 8_000.0 * elapsed.as_secs_f64()
+            && bytes <= ops.saturating_mul(16 * 1024)
+            && millis.saturating_mul(4) < ops;
+        Some(if fast_small {
+            ACTIVE
+        } else {
+            Duration::from_secs(30)
+        })
+    }
 }
 
 type Pair = [u64; 2];
@@ -286,13 +306,13 @@ impl Policy {
         let previous = self.previous.replace((stats, now));
         // Disk pressure can coincide with a peer arriving, a service being
         // collected, or a shorter retry. Remember it independently of demand.
-        if let Some((prev, time)) = previous
-            && stats
-                .iter()
-                .zip(prev)
-                .any(|(current, old)| current.saturated(old, now.duration_since(time)))
-        {
-            self.retry = Some(now + Duration::from_secs(30));
+        if let Some((prev, time)) = previous {
+            let elapsed = now.duration_since(time);
+            for (current, old) in stats.iter().zip(prev) {
+                if let Some(delay) = current.cooldown(old, elapsed) {
+                    self.retry = self.retry.max(Some(now + delay));
+                }
+            }
         }
 
         // io.stat at the service root includes all delegated Docker leaves.
@@ -690,6 +710,50 @@ mod tests {
                 .saturated(Stats::default(), elapsed)
             );
         }
+    }
+
+    #[test]
+    fn fast_small_io_protects_peers_without_delaying_the_next_bulk_transfer() {
+        let root = tempfile::tempdir().unwrap();
+        let reader = service(root.path(), 'a');
+        let start = Instant::now();
+        let mut policy = Policy {
+            previous: Some(([Stats::default(); 2], start)),
+            ..Policy::default()
+        };
+        // One 100 ms window from the interactive reader qualification.
+        let small = Stats {
+            bytes: 12_877_824,
+            operations: 3144,
+            millis: 94,
+            pending: 1,
+            busy: 94,
+        };
+        let mut sample = |tick, stats: Stats| {
+            fs::write(
+                reader.join("io.stat"),
+                format!("{ID} rbytes={} wbytes=0", stats.bytes),
+            )
+            .unwrap();
+            policy
+                .decide(root.path(), ID, None, [stats; 2], start + SAMPLE * tick)
+                .unwrap()
+        };
+        assert_eq!(sample(1, small), None);
+        let mut bulk = small;
+        for tick in 2..=4 {
+            bulk.bytes += 6 * MIB;
+            bulk.operations += 6;
+            assert_eq!(sample(tick, bulk).is_some(), tick == 4);
+        }
+        let slow = Stats {
+            millis: 1500,
+            ..small
+        };
+        assert_eq!(
+            slow.cooldown(Stats::default(), SAMPLE),
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[test]
