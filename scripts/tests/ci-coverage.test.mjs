@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import process from 'node:process'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
@@ -15,7 +15,6 @@ import { nextestArtifact } from '../ci/install-nextest-ci.mjs'
 const quality = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
 const storage = parse(readFileSync(new URL('../../.github/workflows/ci-storage.yaml', import.meta.url), 'utf8'))
 const android = parse(readFileSync(new URL('../../.github/workflows/android.yaml', import.meta.url), 'utf8'))
-const pr = parse(readFileSync(new URL('../../.github/workflows/pr.yaml', import.meta.url), 'utf8'))
 const webkitRegression = parse(readFileSync(new URL('../../.github/workflows/webkit-dependency-regression.yaml', import.meta.url), 'utf8'))
 
 describe('parallel CI coverage', () => {
@@ -46,10 +45,9 @@ describe('parallel CI coverage', () => {
     }
   })
 
-  it('runs the dedicated WebKit regression for edits to its Playwright image check', () => {
+  it('keeps the Playwright image check in the manual WebKit regression', () => {
     const imageCheck = './.github/actions/check-playwright-image'
     expect(webkitRegression.jobs.webkit.steps.some(step => step.uses === imageCheck)).toBe(true)
-    expect(webkitRegression.on.pull_request.paths).toContain(`${imageCheck.slice(2)}/action.yaml`)
   })
 
   it('keeps opt-in VM qualification in a local Docker store without release effects', () => {
@@ -131,14 +129,29 @@ describe('parallel CI coverage', () => {
     }
   })
 
-  it('keeps full qualification off PRs and branch pushes while preserving nightly and tag checks', () => {
-    for (const workflow of [quality, android]) {
-      expect(workflow.on.pull_request).toBeUndefined()
-      expect(workflow.on.push).toEqual({ tags: ['v*'] })
-      expect(workflow.on.schedule).toHaveLength(1)
-      expect(workflow.on.workflow_dispatch).toBeDefined()
-    }
+  it('allows automatic workflows only for version tags and the daily engine watch', () => {
+    const directory = new URL('../../.github/workflows/', import.meta.url)
+    const files = readdirSync(directory).filter(file => /\.ya?ml$/i.test(file))
+    const triggers = Object.fromEntries(files.map((file) => {
+      const workflow = parse(readFileSync(new URL(file, directory), 'utf8'))
+      return [file, Object.keys(workflow.on).sort()]
+    }))
 
+    expect(triggers).toEqual({
+      'android.yaml': ['push', 'workflow_dispatch'],
+      'ci.yaml': ['push', 'workflow_dispatch'],
+      'ci-storage.yaml': ['workflow_call'],
+      'cli-watch.yaml': ['schedule', 'workflow_dispatch'],
+      'firecracker-discard.yaml': ['workflow_dispatch'],
+      'nested-android.yaml': ['workflow_dispatch'],
+      'webkit-dependency-regression.yaml': ['workflow_dispatch'],
+    })
+
+    for (const workflow of [quality, android])
+      expect(workflow.on.push).toEqual({ tags: ['v*'] })
+  })
+
+  it('runs quality and contract checks in full qualification', () => {
     expect(quality.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr quality')).toBe(true)
     expect(quality.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr contracts')).toBe(true)
   })
@@ -503,25 +516,6 @@ describe('parallel CI coverage', () => {
       // Without selected migration, reuse retains the trusted prior exact-tree proof.
       expect(canPromote('none', 'skipped', 'true')).toBe(true)
     }
-  })
-
-  it('keeps mandatory PR jobs limited to quality and selected contract and Android checks', () => {
-    expect(pr.permissions).toEqual({ contents: 'read' })
-    expect(pr.on).toEqual({ pull_request: null, push: { branches: ['main'] } })
-    expect(Object.keys(pr.jobs).sort()).toEqual(['android', 'contracts', 'quality', 'required', 'scope'])
-    expect(Object.keys(pr.jobs.scope.outputs).sort()).toEqual(['android', 'contracts'])
-    expect(pr.jobs.required).toMatchObject({
-      name: 'PR validation required',
-      needs: ['scope', 'quality', 'contracts', 'android'],
-      if: 'always()',
-    })
-    for (const name of ['contracts', 'android']) {
-      expect(pr.jobs[name].needs).toBe('scope')
-      expect(pr.jobs[name].if).toBe(`needs.scope.outputs.${name} == 'true'`)
-      expect(pr.jobs[name].steps.some(step => step.run === `pnpm validate:pr ${name}`)).toBe(true)
-    }
-
-    expect(pr.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr quality')).toBe(true)
   })
 
   it('keeps every split validation in the image publication gate', () => {
@@ -901,14 +895,8 @@ describe('parallel CI coverage', () => {
     }
   })
 
-  it('sets up the shared Robolectric SDK cache before both Android unit-test commands', () => {
+  it('sets up the shared Robolectric SDK cache before Android unit tests', () => {
     const setupAction = './.github/actions/setup-robolectric'
-    const prSteps = pr.jobs.android.steps
-    const prSetup = prSteps.findIndex(step => step.uses === setupAction)
-    expect(prSetup).toBeGreaterThan(-1)
-    expect(prSteps[prSetup].if).toBeUndefined()
-    expect(prSetup).toBeLessThan(prSteps.findIndex(step => step.run === 'pnpm validate:pr android'))
-
     const fullSteps = android.jobs.check.steps
     const fullSetup = fullSteps.findIndex(step => step.uses === setupAction)
     expect(fullSetup).toBeGreaterThan(-1)

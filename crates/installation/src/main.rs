@@ -595,6 +595,7 @@ where
     let s = service.clone();
     let closing = async move {
         stop.cancelled().await;
+        s.worker.drain_native_deliveries().await;
         s.shutdown.cancel();
         // Keep the authenticated node relay listening while workers cancel
         // their exact turns, drain their output and fence the environments.

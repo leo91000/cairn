@@ -1,8 +1,7 @@
-> Current policy: PRs run targeted unit/lint checks; full device, release and
-> publication qualification runs nightly, manually and on version tags. Local
-> validation before merge is mandatory; see [PR validation](../../docs/agents/pr-validation.md).
+> Run affected checks locally before merge. See [PR validation](../../docs/agents/pr-validation.md).
+> The full Android workflow runs on version tags and manual dispatch.
 
-The PR and full Android workflows share a cache for Robolectric's instrumented
+The Android workflow caches Robolectric's instrumented
 SDKs. Cold caches and missing jars are filled on demand from Google's Maven
 Central mirror. Robolectric validates the downloads with SHA-512 checksums.
 When updating Robolectric or changing the SDKs used by unit tests, update the
