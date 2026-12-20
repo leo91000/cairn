@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
@@ -764,6 +765,9 @@ internal fun ChatPage(
             require(!plan || (planAllowed && planAvailable)) {
                 "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
             }
+            val responding = active || delivery.sending.isNotEmpty()
+            val direct =
+                editing == null && !held && (mode == "steer" || (!responding && pending.isEmpty()))
             val chatId =
                 id
                     ?: createdId
@@ -771,7 +775,22 @@ internal fun ChatPage(
                             CreateChatInput(agentId = agent, projectId = project.ifEmpty { null })
                         )
                         .id
-                        .also { createdId = it }
+                        .also {
+                            createdId = it
+                            Analytics.track(
+                                "conversation_created",
+                                mapOf(
+                                    "coding_agent" to chosenProvider,
+                                    "has_model" to model.isNotEmpty(),
+                                    "has_reasoning" to reasoning.isNotEmpty(),
+                                    "has_speed" to speed.isNotEmpty(),
+                                    "plan_mode" to plan,
+                                    "attachment_count" to attachments.size,
+                                    "project_count" to if (project.isNotEmpty()) 1 else 0,
+                                    "source" to "composer",
+                                ),
+                            )
+                        }
             for (entry in attachments.toList()) if (
                 entry.localPath != null && entry.attachment.chatId != chatId
             ) {
@@ -839,7 +858,7 @@ internal fun ChatPage(
             val resumes = editing == null && resumesOnSend
             try {
                 val edited = editing
-                if (edited == null)
+                if (edited == null) {
                     api.sendChatMessage(
                         SendChatMessageInput(
                             chatId = chatId,
@@ -858,7 +877,17 @@ internal fun ChatPage(
                                 ),
                         )
                     )
-                else
+                    Analytics.track(
+                        "conversation_message_sent",
+                        mapOf(
+                            "coding_agent" to chosenProvider,
+                            "mode" to if (direct && mode != "steer") "send" else mode,
+                            "plan_mode" to plan,
+                            "attachment_count" to attachments.size,
+                            "plan_approval" to (planApproval != null),
+                        ),
+                    )
+                } else
                     api.editChatMessage(
                         EditChatMessageInput(chatId = chatId, messageId = edited, message = content)
                     )
@@ -1032,6 +1061,7 @@ internal fun ChatPage(
     fun setPaused(current: Chat, paused: Boolean) {
         vm.perform {
             api.setChatPaused(SetChatPausedInput(chatId = current.id, paused = paused))
+            Analytics.track("conversation_queue_toggled", mapOf("paused" to paused))
         }
     }
     fun togglePause(current: Chat) = setPaused(current, !current.paused)
@@ -1050,6 +1080,7 @@ internal fun ChatPage(
                     api.resumeChatWait(
                         ResumeChatWaitInput(chatId = current.id, wakeupId = wakeupId)
                     )
+                    Analytics.track("conversation_wait_resumed")
                 }
         }
     }
@@ -1548,6 +1579,7 @@ internal fun ChatPage(
                             chat?.let { current ->
                                 vm.perform {
                                     api.stopChat(ChatInput(chatId = current.id))
+                                    Analytics.track("conversation_run_stopped")
                                 }
                             }
                         },
@@ -1903,6 +1935,7 @@ internal fun ChatPage(
                                                                                     model,
                                                                                     savedAgent
                                                                                         .model,
+                                                                                    chosenProvider,
                                                                                 )
                                                                             val selectedModelChanged =
                                                                                 model
@@ -1987,6 +2020,15 @@ internal fun ChatPage(
                                                                                     ?.messageId,
                                                                             selection = selection,
                                                                         )
+                                                                    )
+                                                                    Analytics.track(
+                                                                        "conversation_run_retried",
+                                                                        mapOf(
+                                                                            "switch_engine" to
+                                                                                false,
+                                                                            "coding_agent" to
+                                                                                chosenProvider,
+                                                                        ),
                                                                     )
                                                                 }
                                                                 api.request(
@@ -2685,6 +2727,7 @@ internal fun ChatPage(
                                                 requestId = request,
                                             )
                                         )
+                                    Analytics.track("conversation_forked")
                                     if (proposal != null && vm.canSaveChatDraft(fork.id))
                                         vm.chatDrafts.putIfAbsent(
                                             fork.id,
@@ -2752,6 +2795,7 @@ internal fun ChatPage(
                 ) {
                     vm.perform {
                         api.stopChat(ChatInput(chatId = chat.id))
+                        Analytics.track("conversation_run_stopped")
                         stopping = false
                     }
                 }

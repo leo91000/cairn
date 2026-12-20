@@ -5,6 +5,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.contracts.ChatPlanSettings
 import build.cairn.contracts.GetChatPlanSettingsInput
@@ -17,7 +18,14 @@ import kotlinx.coroutines.launch
 internal fun ChatPlanSettings(vm: CairnViewModel) {
     ChatPlanSettings(
         load = { vm.api.getChatPlanSettings(GetChatPlanSettingsInput()) },
-        save = { vm.api.saveChatPlanSettings(it) },
+        save = {
+            vm.api.saveChatPlanSettings(it).also { saved ->
+                Analytics.track(
+                    "installation_settings_saved",
+                    mapOf("section" to "plan", "enabled" to saved.enabled),
+                )
+            }
+        },
     )
 }
 

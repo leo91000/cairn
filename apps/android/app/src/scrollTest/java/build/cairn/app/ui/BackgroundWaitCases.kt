@@ -366,9 +366,9 @@ abstract class BackgroundWaitCases {
             }
             openResumeModelPicker()
             compose
-                .onNode(hasText("Modèle de la conversation") and isSelectable())
+                .onNode(hasText("GPT-6 Sol") and isSelectable())
                 .assertIsSelected()
-                .assert(hasText("GPT-6 Sol", substring = true))
+                .assert(hasText("Défaut conversation", substring = true))
             compose.onNodeWithText("GPT-6 Luna").performScrollTo().performClick()
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Faible"))
             compose.onNodeWithText("Terminé").performClick()
@@ -536,13 +536,11 @@ abstract class BackgroundWaitCases {
                     .isNotEmpty()
             }
             openResumeModelPicker()
-            val inheritedEffort = compose.onNodeWithTag("reasoning-default")
-            inheritedEffort.assertIsSelected()
-            inheritedEffort.assert(hasText("Par défaut · Moyen", substring = true))
+            compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Moyen"))
             compose
                 .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
                 .performClick()
-            inheritedEffort.assertIsSelected()
+            compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Moyen"))
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
@@ -584,21 +582,16 @@ abstract class BackgroundWaitCases {
                     .isNotEmpty()
             }
             openResumeModelPicker()
-            compose
-                .onNode(
-                    hasText("GPT-6 Sol", substring = false) and
-                        hasClickAction() and
-                        hasAnyAncestor(hasTestTag("model-settings-sheet"))
-                )
-                .performScrollTo()
-                .performClick()
-            val defaultEffort = compose.onNodeWithTag("reasoning-default")
-            defaultEffort.assert(hasText("Par défaut · Moyen", substring = true))
-            defaultEffort.performClick()
+            compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+                SemanticsActions.SetProgress
+            ) {
+                it(1f)
+            }
+            compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Moyen"))
             compose
                 .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
                 .performClick()
-            defaultEffort.assertIsSelected()
+            compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Moyen"))
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
@@ -637,14 +630,6 @@ abstract class BackgroundWaitCases {
                     .isNotEmpty()
             }
             openResumeModelPicker()
-            compose
-                .onNode(
-                    hasText("GPT-6 Sol", substring = false) and
-                        hasClickAction() and
-                        hasAnyAncestor(hasTestTag("model-settings-sheet"))
-                )
-                .performScrollTo()
-                .performClick()
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
                 SemanticsActions.SetProgress
             ) {
@@ -693,19 +678,16 @@ abstract class BackgroundWaitCases {
                     .isNotEmpty()
             }
             openResumeModelPicker()
-            compose
-                .onNode(
-                    hasText("GPT-6 Sol", substring = false) and
-                        hasClickAction() and
-                        hasAnyAncestor(hasTestTag("model-settings-sheet"))
-                )
-                .performScrollTo()
-                .performClick()
-            compose.onNodeWithTag("reasoning-default").performClick()
-            compose
-                .onNode(hasText("Modèle de la conversation") and isSelectable())
-                .performScrollTo()
-                .performClick()
+            compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+                SemanticsActions.SetProgress
+            ) {
+                it(1f)
+            }
+            compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+                SemanticsActions.SetProgress
+            ) {
+                it(2f)
+            }
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
@@ -776,9 +758,7 @@ abstract class BackgroundWaitCases {
         conversation("failed", quota = true, resumeBlankModelSpeedOnly = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
             openResumeModelPicker()
-            compose
-                .onNode(hasText("Modèle de la conversation") and isSelectable())
-                .assertIsSelected()
+            compose.onNode(hasText("GPT-6 Sol") and isSelectable()).assertIsSelected()
             compose
                 .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
                 .performClick()
@@ -806,9 +786,7 @@ abstract class BackgroundWaitCases {
         conversation("failed", quota = true, resumeBlankModelReasoning = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
             openResumeModelPicker()
-            compose
-                .onNode(hasText("Modèle de la conversation") and isSelectable())
-                .assertIsSelected()
+            compose.onNode(hasText("GPT-6 Sol") and isSelectable()).assertIsSelected()
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
                 SemanticsActions.SetProgress
             ) {

@@ -17,8 +17,8 @@ use axum::{
 };
 use cairn_beacon::html::escape_html;
 use cairn_beacon::{
-    AccountPushSender, EmailSender, FcmPushSender, OAuthProvider, OAuthProviders, Relay,
-    TrustedProxies, WebPushSender, router_with_installation_hosts,
+    AccountPushSender, EmailSender, FcmPushSender, OAuthProvider, OAuthProviders, PostHog, Relay,
+    TrustedProxies, WebPushSender, router_with_posthog,
 };
 use reqwest::Client;
 use serde_json::json;
@@ -348,13 +348,19 @@ async fn run() -> Result<(), String> {
     let health_pool = pool.clone();
     let readiness = Arc::new(AtomicBool::new(false));
     let health_readiness = readiness.clone();
+    let posthog = PostHog::from_env(loopback)?;
+    if let Some(host) = posthog.host() {
+        hosts.reserve_endpoint(host);
+    }
+
     let commit = env::var("APP_COMMIT").unwrap_or_else(|_| "development".into());
     let runtime_id = env::var("APP_RUNTIME_ID").unwrap_or_else(|_| commit.clone());
     let shell = Arc::new(
-        hosts.shell(
+        hosts.shell_with_posthog(
             &tokio::fs::read_to_string(web.join("beacon.html"))
                 .await
                 .map_err(|_| "Could not read the Beacon browser shell")?,
+            posthog.public_key(),
         ),
     );
     let shell_page = get(move || {
@@ -366,7 +372,7 @@ async fn run() -> Result<(), String> {
             )
         }
     });
-    let mut app = router_with_installation_hosts(
+    let mut app = router_with_posthog(
         pool.clone(),
         Arc::new(sender),
         hosts.clone(),
@@ -374,6 +380,7 @@ async fn run() -> Result<(), String> {
         relay.clone(),
         proxies,
         push,
+        posthog.clone(),
     )
     .await
     .map_err(|_| "Beacon database migration failed")?
@@ -504,6 +511,7 @@ async fn run() -> Result<(), String> {
     maintenance.abort();
     webhook_maintenance.abort();
     stun.abort();
+    posthog.flush().await;
     result
 }
 

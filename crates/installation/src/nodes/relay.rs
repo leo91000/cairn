@@ -492,7 +492,7 @@ async fn call_controller(
             &bytes,
         )
         .await?;
-    master
+    let request = master
         .controller
         .request(
             method.parse().map_err(Error::internal)?,
@@ -500,7 +500,13 @@ async fn call_controller(
         )
         .bearer_auth(runner_token)
         .header("content-type", "application/json")
-        .body(bytes)
+        .body(bytes);
+    let request = if command["logPrefix"] == true {
+        request.header("accept", crate::runner::prefix::CONTENT_TYPE)
+    } else {
+        request
+    };
+    request
         .send()
         .await
         .map_err(|_| Error::unavailable("Local VM controller unavailable."))
@@ -729,6 +735,47 @@ mod tests {
         assert!(route("GET", &format!("{pause}/extra")).is_err());
         stop.cancel();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursor_compression_requires_an_opt_in_from_the_manager() {
+        use crate::runner::prefix;
+        use axum::{Router, http::HeaderMap, routing::get};
+
+        let app = Router::new().route(
+            "/runs/{id}/logs",
+            get(|headers: HeaderMap| async move {
+                if prefix::requested(&headers) {
+                    "prefix"
+                } else {
+                    "legacy"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let master = Master {
+            client: &http,
+            controller: &http,
+            url: &url,
+            token: "fixture",
+        };
+        let mut command = json!({
+            "method": "GET",
+            "path": format!("/runs/{}/logs?cursor=1&offset=0", crate::config::id()),
+            "body": "",
+        });
+        for expected in ["legacy", "prefix"] {
+            let response =
+                call_controller(&master, &url, "fixture", &command, &Executor::default())
+                    .await
+                    .unwrap();
+            assert_eq!(response.text().await.unwrap(), expected);
+            command["logPrefix"] = true.into();
+        }
+        server.abort();
     }
 
     #[tokio::test]

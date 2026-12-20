@@ -53,6 +53,7 @@ function pageSetup() {
     '../agent-page-meta': agentPageMeta,
     '../plugin-grants': pluginGrants,
     '../agent-use': agentUse,
+    '../analytics': { analytics: { track() {} } },
     '../discard-navigation': discardNavigation,
     '../navigation-focus': navigationFocus,
     '../sticky-save-bar': stickySaveBar,

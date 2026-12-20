@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AgentInput
 import build.cairn.contracts.CreateProjectInput
@@ -196,8 +197,13 @@ fun ResourcesScreen(
             { deleting = null },
         ) {
             vm.perform {
-                if (kind == "projects") api.deleteProject(ProjectInput(id))
-                else delete("/$kind/${segment(id)}")
+                if (kind == "projects") {
+                    api.deleteProject(ProjectInput(id))
+                    Analytics.track("project_deleted")
+                } else {
+                    delete("/$kind/${segment(id)}")
+                    if (kind == "agents") Analytics.track("agent_deleted")
+                }
                 deleting = null
             }
         }
@@ -290,33 +296,50 @@ internal fun ProjectEditor(
                             if (route == "/projects/import")
                                 wireJson.encodeToJsonElement(
                                     api.importProject(
-                                        wireJson.decodeFromJsonElement<ImportProjectInput>(payload)
-                                    )
+                                            wireJson.decodeFromJsonElement<ImportProjectInput>(
+                                                payload
+                                            )
+                                        )
+                                        .also {
+                                            Analytics.track(
+                                                "project_created",
+                                                mapOf("source" to "plugin"),
+                                            )
+                                        }
                                 )
                             else {
                                 val saved =
                                     if (method == "PUT")
                                         api.replaceProject(
-                                            ReplaceProjectInput(
-                                                saving.id,
-                                                revision,
-                                                currentSettings(),
+                                                ReplaceProjectInput(
+                                                    saving.id,
+                                                    revision,
+                                                    currentSettings(),
+                                                )
                                             )
-                                        )
+                                            .also { Analytics.track("project_updated") }
                                     else {
                                         val original = JsonObject(payload.jsonObject - "creationId")
                                         api.createProject(
-                                            CreateProjectInput(
-                                                creationId =
-                                                    payload.jsonObject["creationId"]
-                                                        ?.jsonPrimitive
-                                                        ?.content,
-                                                settings =
-                                                    wireJson.decodeFromJsonElement<ProjectSettings>(
-                                                        original
-                                                    ),
+                                                CreateProjectInput(
+                                                    creationId =
+                                                        payload.jsonObject["creationId"]
+                                                            ?.jsonPrimitive
+                                                            ?.content,
+                                                    settings =
+                                                        wireJson.decodeFromJsonElement<
+                                                            ProjectSettings
+                                                        >(
+                                                            original
+                                                        ),
+                                                )
                                             )
-                                        )
+                                            .also {
+                                                Analytics.track(
+                                                    "project_created",
+                                                    mapOf("source" to "manual"),
+                                                )
+                                            }
                                     }
                                 revision = saved.revision
                                 wireJson.encodeToJsonElement(saved)

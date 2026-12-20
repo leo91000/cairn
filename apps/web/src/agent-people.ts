@@ -6,6 +6,7 @@ import { grantAgentAccount } from '../../../packages/contracts/generated/grantAg
 import { listAgentAccounts } from '../../../packages/contracts/generated/listAgentAccounts'
 import { revokeAgentAccount } from '../../../packages/contracts/generated/revokeAgentAccount'
 import { accessRows, withAccess } from './agent-use'
+import { analytics } from './analytics'
 import { api, state } from './api'
 
 // Members come from the Beacon, which owns the installation's sharing; the installation
@@ -86,6 +87,7 @@ export function useAgentPeople(agentId: Ref<string | null>) {
     try {
       const input = { agentId: agent, accountId }
       const output = allow ? await grantAgentAccount(api, input) : await revokeAgentAccount(api, input)
+      analytics.track('agent_member_access_updated', { granted: allow })
       if (agentId.value === agent)
         allowed.value = withAccess(allowed.value, accountId, output.accounts)
     }

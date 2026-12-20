@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.analytics.Analytics
 import build.cairn.contracts.*
 import java.util.Base64
 import kotlinx.serialization.json.JsonObject
@@ -202,20 +203,39 @@ suspend fun CairnApi.applyDraftSkillChanges(
         else change
     }
     return editSkillFiles(
-        EditSkillFilesInput(
-            scope = scope,
-            name = name,
-            base = base,
-            changes = prepared.map { it.toContract() },
+            EditSkillFilesInput(
+                scope = scope,
+                name = name,
+                base = base,
+                changes = prepared.map { it.toContract() },
+            )
         )
-    )
+        .also { result ->
+            Analytics.track(
+                if (base == null) "skill_created" else "skill_updated",
+                mapOf(
+                    "scope" to if (scope == "global") "global" else "project",
+                    "file_count" to result.files.size,
+                ),
+            )
+        }
 }
 
 /** Imports from a staged archive; a chosen folder reuses the same upload. */
 suspend fun CairnApi.importSkill(scope: String, upload: String, path: String? = null): SkillImport =
     importSkill(
-        ImportSkillInput.A(scope = scope, upload = upload, path = path?.takeIf { it.isNotBlank() })
-    )
+            ImportSkillInput.A(
+                scope = scope,
+                upload = upload,
+                path = path?.takeIf { it.isNotBlank() },
+            )
+        )
+        .also {
+            Analytics.track(
+                "skill_imported",
+                mapOf("scope" to if (scope == "global") "global" else "project"),
+            )
+        }
 
 suspend fun CairnApi.skillSource(scope: String, name: String): SkillSourceStatus =
     getSkillSourceStatus(SkillInput(scope = scope, name = name))

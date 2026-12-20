@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -33,13 +34,20 @@ internal fun ArtifactSharingDialog(vm: CairnViewModel, artifact: Deliverable, cl
             current =
                 if (visibility == null) vm.api.get<Deliverable>("$path?metadata=1")
                 else
-                    wireJson.decodeFromString<Deliverable>(
-                        vm.api.request(
-                            "PUT",
-                            "$path/visibility",
-                            buildJsonObject { put("visibility", visibility) },
+                    wireJson
+                        .decodeFromString<Deliverable>(
+                            vm.api.request(
+                                "PUT",
+                                "$path/visibility",
+                                buildJsonObject { put("visibility", visibility) },
+                            )
                         )
-                    )
+                        .also {
+                            Analytics.track(
+                                "artifact_visibility_changed",
+                                mapOf("visibility" to visibility),
+                            )
+                        }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -300,10 +300,19 @@ impl InstallationHosts {
     }
 
     pub fn shell(&self, html: &str) -> String {
+        self.shell_with_posthog(html, None)
+    }
+
+    pub fn shell_with_posthog(&self, html: &str, posthog_key: Option<&str>) -> String {
+        let posthog = posthog_key
+            .filter(|value| !value.is_empty())
+            .map(|value| format!(" data-posthog-key=\"{}\"", escape_html(value)))
+            .unwrap_or_default();
+
         html.replacen(
             "id=\"app\"",
             &format!(
-                "id=\"app\" data-beacon-origin=\"{}\" data-beacon-subdomains=\"{}\"",
+                "id=\"app\" data-beacon-origin=\"{}\" data-beacon-subdomains=\"{}\"{posthog}",
                 escape_html(&self.origin),
                 self.enabled,
             ),

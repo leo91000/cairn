@@ -368,16 +368,21 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             if let Some(offset) = super::logs::offset(request.uri().query())? {
                 let path = broker.state_file(id, "log");
                 let id = (*id).to_owned();
-                return super::logs::response(path, offset, move || {
-                    let (broker, id) = (broker.clone(), id.clone());
-                    async move {
-                        broker.state_file(&id, "exit").exists()
-                            && broker
-                                .active
-                                .try_lock()
-                                .is_ok_and(|active| !active.contains_key(&id))
-                    }
-                })
+                return super::logs::response(
+                    path,
+                    offset,
+                    crate::runner::prefix::requested(request.headers()),
+                    move || {
+                        let (broker, id) = (broker.clone(), id.clone());
+                        async move {
+                            broker.state_file(&id, "exit").exists()
+                                && broker
+                                    .active
+                                    .try_lock()
+                                    .is_ok_and(|active| !active.contains_key(&id))
+                        }
+                    },
+                )
                 .await;
             }
             Ok(logs(broker, (*id).to_owned()))

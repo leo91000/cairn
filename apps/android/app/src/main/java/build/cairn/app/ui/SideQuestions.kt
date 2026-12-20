@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatSideQuestion
@@ -537,6 +538,13 @@ internal fun ColumnScope.SideQuestionPanel(
                                         replyEventId = draft.replyEventId?.toString().orEmpty(),
                                     ),
                             )
+                        )
+                        Analytics.track(
+                            "conversation_side_question_asked",
+                            mapOf(
+                                "coding_agent" to chat.provider,
+                                "has_selection" to draft.quote.isNotEmpty(),
+                            ),
                         )
                         side.submitted(draft, id)
                     }

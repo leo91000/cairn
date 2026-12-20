@@ -242,6 +242,7 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         push: None,
         push_receipts: Arc::default(),
         push_pool: relay.app.pool.clone(),
+        posthog: crate::PostHog::disabled(),
     };
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     let headers = relay

@@ -85,7 +85,7 @@ pub(super) async fn prepare_for_identity_admitted(
     )
     .await?;
     observation.phase(super::bootstrap::Phase::StagingOwnership);
-    super::workspace::own_tree(source, identity.uid(), identity.gid()).await?;
+    super::workspace::own_tree(source, identity.uid(), identity.gid())?;
     Ok(bindings)
 }
 

@@ -75,8 +75,16 @@ pub(super) async fn claim_code(
     consume_limit(&service.pool, &format!("claim-code:{account}"), 10).await?;
 
     let code = random_token();
-    query("INSERT INTO installation_claim_codes (digest, account_id, expires_at) VALUES ($1, $2, now() + interval '10 minutes')")
-        .bind(digest(&code)).bind(account).execute(&service.pool).await?;
+    let analytics_opt_out = !crate::posthog::analytics_allowed(&headers);
+    query("INSERT INTO installation_claim_codes (digest, account_id, expires_at, analytics_opt_out) VALUES ($1, $2, now() + interval '10 minutes', $3)")
+        .bind(digest(&code)).bind(&account).bind(analytics_opt_out).execute(&service.pool).await?;
+
+    service.posthog.capture(
+        &headers,
+        &account,
+        "installation_claim_code_created",
+        json!({}),
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -122,7 +130,7 @@ pub(super) async fn rename(
     )
     .bind(name)
     .bind(installation)
-    .bind(owner)
+    .bind(&owner)
     .fetch_optional(&service.pool)
     .await?;
     let Some((id, name)) = updated else {
@@ -131,6 +139,10 @@ pub(super) async fn rename(
             "Installation not found",
         ));
     };
+
+    service
+        .posthog
+        .capture(&headers, &owner, "installation_renamed", json!({}));
 
     Ok(Json(json!({
         "id": id,
@@ -169,7 +181,7 @@ pub(super) async fn set_subdomain(
     let result = query("UPDATE installations SET slug = $1 WHERE id = $2 AND owner_id = $3")
         .bind(&input.slug)
         .bind(&installation)
-        .bind(owner)
+        .bind(&owner)
         .execute(&service.pool)
         .await;
     match result {
@@ -188,7 +200,15 @@ pub(super) async fn set_subdomain(
             StatusCode::NOT_FOUND,
             "Installation not found",
         )),
-        Ok(_) => Ok(Json(json!({ "slug": input.slug }))),
+        Ok(_) => {
+            service.posthog.capture(
+                &headers,
+                &owner,
+                "installation_subdomain_updated",
+                json!({}),
+            );
+            Ok(Json(json!({ "slug": input.slug })))
+        }
     }
 }
 
@@ -206,9 +226,9 @@ pub(super) async fn claim(
     let name = claim_name(&input.name, input.protocol)?;
 
     let mut transaction = service.pool.begin().await?;
-    let owner: Option<(String,)> = query_as("DELETE FROM installation_claim_codes WHERE digest = $1 AND expires_at > now() RETURNING account_id")
+    let owner: Option<(String, bool)> = query_as("DELETE FROM installation_claim_codes WHERE digest = $1 AND expires_at > now() RETURNING account_id, analytics_opt_out")
         .bind(digest(&input.code)).fetch_optional(&mut *transaction).await?;
-    let Some((owner,)) = owner else {
+    let Some((owner, analytics_opt_out)) = owner else {
         return Err(ApiError::Http(
             StatusCode::UNAUTHORIZED,
             "Invalid or expired claim code",
@@ -229,6 +249,13 @@ pub(super) async fn claim(
     )
     .await?;
     transaction.commit().await?;
+    if !analytics_opt_out {
+        service.posthog.capture_system(
+            &owner,
+            "installation_claimed",
+            json!({ "flow": "claim_code" }),
+        );
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -294,6 +321,9 @@ pub(super) async fn forget(
     .await?;
     transaction.commit().await?;
     service.relay.revoke_access(&installation, None);
+    service
+        .posthog
+        .capture(&headers, &owner, "installation_forgotten", json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -310,6 +340,9 @@ pub(super) async fn detach(
     transaction.commit().await?;
 
     service.relay.revoke_access(&installation, None);
+    service
+        .posthog
+        .capture(&headers, &owner, "installation_detached", json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -635,8 +668,9 @@ pub(super) async fn approve_device(
         StatusCode::BAD_REQUEST,
         "Review the installation before confirming its claim",
     ))?;
-    let approved: Option<(String,)> = query_as("UPDATE installation_device_claims SET approved_by = $1 WHERE user_digest = $2 AND reviewed_by = $1 AND confirmation_digest = $3 AND approved_by IS NULL AND expires_at > now() RETURNING installation_id")
-        .bind(account).bind(digest(&code)).bind(digest(&confirmation)).fetch_optional(&service.pool).await?;
+    let analytics_opt_out = !crate::posthog::analytics_allowed(&headers);
+    let approved: Option<(String,)> = query_as("UPDATE installation_device_claims SET approved_by = $1, analytics_opt_out = $4 WHERE user_digest = $2 AND reviewed_by = $1 AND confirmation_digest = $3 AND approved_by IS NULL AND expires_at > now() RETURNING installation_id")
+        .bind(account).bind(digest(&code)).bind(digest(&confirmation)).bind(analytics_opt_out).fetch_optional(&service.pool).await?;
     let Some((installation,)) = approved else {
         return Err(ApiError::Http(
             StatusCode::NOT_FOUND,
@@ -686,9 +720,9 @@ pub(super) async fn poll_device(
             return Err(invalid());
         }
     }
-    let row: Option<(Option<String>, String)> = query_as("SELECT approved_by, installation_name FROM installation_device_claims WHERE device_digest = $1 AND expires_at > now() FOR UPDATE")
+    let row: Option<(Option<String>, String, bool)> = query_as("SELECT approved_by, installation_name, analytics_opt_out FROM installation_device_claims WHERE device_digest = $1 AND expires_at > now() FOR UPDATE")
         .bind(&device_digest).fetch_optional(&mut *transaction).await?;
-    let Some((approved, name)) = row else {
+    let Some((approved, name, analytics_opt_out)) = row else {
         return Err(invalid());
     };
     let Some(owner) = approved else {
@@ -721,6 +755,13 @@ pub(super) async fn poll_device(
     )
     .await?;
     transaction.commit().await?;
+    if !analytics_opt_out {
+        service.posthog.capture_system(
+            &owner,
+            "installation_claimed",
+            json!({ "flow": "device", "recovering": recovering }),
+        );
+    }
     Ok((
         StatusCode::OK,
         Json(json!({

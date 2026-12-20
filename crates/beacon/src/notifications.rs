@@ -198,6 +198,12 @@ pub(super) async fn subscribe(
 
     let id = digest(&input.endpoint);
     register_device(&service, &headers, &account, &id, input).await?;
+    service.posthog.capture(
+        &headers,
+        &account,
+        "notification_device_registered",
+        json!({ "channel": "web_push" }),
+    );
     Ok(Json(json!({ "id": id })))
 }
 
@@ -241,6 +247,12 @@ pub(super) async fn subscribe_android(
         },
     };
     register_device(&service, &headers, &account, &id, subscription).await?;
+    service.posthog.capture(
+        &headers,
+        &account,
+        "notification_device_registered",
+        json!({ "channel": "android_fcm" }),
+    );
     Ok(Json(json!({ "id": id })))
 }
 
@@ -385,11 +397,19 @@ pub(super) async fn unsubscribe(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let account = installations::account(&service, &headers, &Method::DELETE).await?;
-    query("DELETE FROM notification_devices WHERE id = $1 AND account_id = $2")
+    let deleted = query("DELETE FROM notification_devices WHERE id = $1 AND account_id = $2")
         .bind(id)
-        .bind(account)
+        .bind(&account)
         .execute(&service.pool)
         .await?;
+    if deleted.rows_affected() > 0 {
+        service.posthog.capture(
+            &headers,
+            &account,
+            "notification_device_unregistered",
+            json!({}),
+        );
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

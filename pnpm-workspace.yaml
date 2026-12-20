@@ -7,5 +7,6 @@ packages:
 
 allowBuilds:
   '@ast-grep/lang-rust': true
+  core-js: false
   esbuild: true
   simple-git-hooks: false
