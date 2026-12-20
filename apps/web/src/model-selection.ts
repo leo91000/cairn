@@ -5,7 +5,7 @@ function stripContextVariant(value: string): string {
   const lower = value.toLowerCase()
   if (lower.endsWith(']')) {
     const open = lower.lastIndexOf('[')
-    if (open > 0 && open < lower.length - 1)
+    if (open > 0 && open < lower.length - 2)
       return lower.slice(0, open)
   }
 

@@ -106,15 +106,15 @@ internal fun providerLabel(value: String) = codingAgent(value).label
 
 private fun deProvider(value: String): String {
     val label = providerLabel(value)
-    return if (label.firstOrNull()?.lowercaseChar() in "aeiouyàâéèêëîïôùûü") "d’$label"
-    else "de $label"
+    val first = label.firstOrNull()?.lowercaseChar()
+    return if (first != null && first in "aeiouyàâéèêëîïôùûü") "d’$label" else "de $label"
 }
 
 private fun stripContextVariant(value: String): String {
     val lower = value.lowercase()
     if (lower.endsWith(']')) {
         val open = lower.lastIndexOf('[')
-        if (open > 0 && open < lower.length - 1) return lower.substring(0, open)
+        if (open > 0 && open < lower.length - 2) return lower.substring(0, open)
     }
     return lower
 }
@@ -755,8 +755,10 @@ internal fun ModelPicker(
                         badge = if (!hasInheritedModelBadge) "Recommandé" else "",
                         reasoning = reasoningFor,
                     ) {
-                        onReasoningIntent(ResumeReasoningIntent.Untouched)
-                        change("", "")
+                        if (model.isNotBlank()) {
+                            onReasoningIntent(ResumeReasoningIntent.Untouched)
+                            change("", "")
+                        }
                     }
                 models.forEach { item ->
                     val isDefaultChoice = item == defaultEntry
