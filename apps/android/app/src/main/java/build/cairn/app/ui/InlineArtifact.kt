@@ -99,6 +99,7 @@ internal data class MessageFiles(
     val vm: CairnViewModel,
     val chatId: String,
     val items: List<Deliverable>,
+    val selected: Boolean,
     val pauseFollow: () -> Unit,
 )
 
@@ -191,7 +192,7 @@ private fun InlinePage(files: MessageFiles, file: Deliverable, alt: String, open
             }
         }
     }
-    InlineHtmlPreview(html, alt, failed, files.pauseFollow, open)
+    InlineHtmlPreview(html, alt, failed, files.selected, files.pauseFollow, open)
 }
 
 @Composable
@@ -199,10 +200,12 @@ internal fun InlineHtmlPreview(
     html: String?,
     alt: String,
     failed: Boolean,
+    selected: Boolean,
     pauseFollow: () -> Unit,
     open: () -> Unit,
 ) {
-    var running by remember(html) { mutableStateOf(false) }
+    // The pager retains neighbouring chats. Dispose their renderer and its run state.
+    var running by remember(html, selected) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = open, modifier = Modifier.weight(1f)) {
@@ -210,6 +213,7 @@ internal fun InlineHtmlPreview(
             }
             if (html != null)
                 TextButton(
+                    enabled = selected,
                     onClick = {
                         pauseFollow()
                         running = !running
@@ -218,16 +222,17 @@ internal fun InlineHtmlPreview(
                                 "artifact_opened",
                                 mapOf("kind" to "code", "surface" to "inline"),
                             )
-                    }
+                    },
                 ) {
                     Text(if (running) "Arrêter" else "Exécuter le HTML")
                 }
         }
         html?.let {
             Box(Modifier.fillMaxWidth().height(320.dp)) {
-                InertWebPage(it, alt, interactive = running) { page ->
-                    page(Modifier.onFocusChanged { focus -> if (focus.hasFocus) pauseFollow() })
-                }
+                if (selected)
+                    InertWebPage(it, alt, interactive = running) { page ->
+                        page(Modifier.onFocusChanged { focus -> if (focus.hasFocus) pauseFollow() })
+                    }
             }
         }
     }

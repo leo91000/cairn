@@ -1166,7 +1166,13 @@ internal fun ChatPage(
             latestArtifacts(live.state?.artifacts.orEmpty()).asReversed()
         }
     val messageFiles = chat?.let {
-        MessageFiles(vm, it.id, live.state?.artifacts.orEmpty(), followGesture::pauseForPage)
+        MessageFiles(
+            vm,
+            it.id,
+            live.state?.artifacts.orEmpty(),
+            selected,
+            followGesture::pauseForPage,
+        )
     }
     CompositionLocalProvider(
         LocalLiveMoments provides isLive,

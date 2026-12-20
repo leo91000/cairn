@@ -420,7 +420,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     }
     let agent = crate::auth::digest(&format!("agent:{cid}"));
     db.0.execute(
-        "DELETE FROM kv WHERE key >= 'reply-notebook:' AND key < 'reply-notebook;' \\
+        "DELETE FROM kv WHERE key >= 'reply-notebook:' AND key < 'reply-notebook;' \
          AND (instr(key, ?1) > 0 OR instr(key, ?2) > 0)",
         rusqlite::params![format!(":private:{agent}:"), format!(":receipt:{agent}:")],
     )?;
@@ -565,7 +565,11 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                let note = format!("reply-notebook:elsewhere:private:{}:block", crate::auth::digest("agent:chat"));
                 let keys = [
+                    note.as_str(),
+                    "reply-notebook:chat:revision",
+                    "reply-proposal:chat:proposal",
                     "turn-speed:run",
                     "turn-returned:run",
                     "turn-settled:run",
@@ -587,7 +591,9 @@ mod tests {
                 }))?;
                 db.set("message-returned:returned", &json!("alice"), None)?;
                 db.set("message-returned:elsewhere", &json!("alice"), None)?;
+                db.set("reply-notebook:elsewhere:revision", &json!(3), None)?;
                 forget(db, "chat", "run")?;
+                assert_eq!(db.kv("reply-notebook:elsewhere:revision")?, Some(json!(3)));
                 for key in keys {
                     assert!(db.kv(key)?.is_none(), "{key}");
                 }
