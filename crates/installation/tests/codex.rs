@@ -2106,3 +2106,125 @@ async fn parallel_capacity_prefers_usage_and_lowering_limits_does_not_stop_runs(
         service.accounts.release(&service, &lease).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn dispatched_native_input_is_reconciled_before_turn_start() {
+    for case in [
+        "present",
+        "completed",
+        "absent",
+        "duplicate",
+        "unrelated",
+        "unreadable",
+        "changed",
+        "wrong-thread",
+        "acknowledged",
+    ] {
+        let root = TempDir::new().unwrap();
+        let config = config(&root);
+        let home = codex_home(&config);
+        let file = home.join("fixture-conversation.json");
+        let mut history = json!({
+            "id": "fixture-chat",
+            "historyMode": "paginated",
+            "turns": [{
+                "id": "earlier", "status": "completed",
+                "items": [{ "type": "userMessage", "clientId": "previous" }],
+            }],
+        });
+        let turn = json!({
+            "id": "current",
+            "status": if case == "completed" { "completed" } else { "interrupted" },
+            "items": [
+                { "type": "userMessage", "clientId": "input" },
+                { "type": "agentMessage", "id": "answer", "text": "Already finished" },
+            ],
+        });
+        match case {
+            "unrelated" => {
+                let later = history["turns"][0].clone();
+                history["turns"] = json!([turn, later]);
+            }
+            "duplicate" => {
+                history["turns"][0]["items"][0]["clientId"] = "input".into();
+                history["turns"].as_array_mut().unwrap().push(turn);
+            }
+            "present" | "completed" => history["turns"].as_array_mut().unwrap().push(turn),
+            "unreadable" => history["turns"][0]["items"][0] = json!({}),
+            "changed" => history["fixtureHeaderRevision"] = "changed".into(),
+            "wrong-thread" => history["id"] = "unrelated".into(),
+            _ => {}
+        }
+        std::fs::write(&file, history.to_string()).unwrap();
+        let mut plan = json!({
+            "backend": "native", "args": [], "cwd": root.path(),
+            "model": "fixture", "sandbox": "yolo", "sessionId": "fixture-chat",
+            "output": root.path().join("reply.md"), "inputDirectory": root.path(),
+            "writableRoots": [], "reconcileNativeInput": true,
+            "requireNativeInput": case == "acknowledged",
+            "execution": {
+                "messageId": "input", "text": "Pending request",
+                "attachments": [], "recovery": true,
+            },
+        });
+        let (events, _receiver) = tokio::sync::mpsc::channel(64);
+        let result = chat_process::run(
+            &config,
+            &home,
+            plan.clone(),
+            events,
+            CancellationToken::new(),
+        )
+        .await;
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let turns = saved["turns"].as_array().unwrap();
+        if !matches!(case, "present" | "absent" | "completed") {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(saved["turns"], history["turns"], "{case}");
+            continue;
+        }
+        result.unwrap();
+        if case == "completed" {
+            assert_eq!(saved["turns"], history["turns"]);
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("reply.md")).unwrap(),
+                "Already finished"
+            );
+            continue;
+        }
+        assert_eq!(turns.len(), history["turns"].as_array().unwrap().len() + 1);
+        let input = &turns.last().unwrap()["items"][0];
+        if case == "present" {
+            assert!(
+                input["clientId"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("cairn-runtime-resume:")
+            );
+            assert!(
+                !input["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Pending request")
+            );
+
+            // The operational request is identifiable on the next recovery.
+            plan["execution"]["messageId"] = "later".into();
+            let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+            chat_process::run(&config, &home, plan, events, CancellationToken::new())
+                .await
+                .unwrap();
+            let mut delivered = 0;
+            while let Some(event) = receiver.recv().await {
+                if event["type"] == "chat.delivered" {
+                    assert_ne!(event["messageId"], input["clientId"]);
+                    delivered += usize::from(event["messageId"] == "later");
+                }
+            }
+            assert_eq!(delivered, 1);
+        } else {
+            assert_eq!(input["clientId"], "input");
+            assert_eq!(input["content"][0]["text"], "Pending request");
+        }
+    }
+}

@@ -57,6 +57,40 @@ pub(crate) struct PausedNativeInput {
     awaiting_dispatch: bool,
 }
 
+/// A fenced dispatch can authorize a history check, never a blind resend.
+/// Keep this binding across placement failures and repeated manager restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct NativeHistory {
+    message_id: String,
+    session_id: String,
+    provider: crate::provider::Provider,
+    require_saved: bool,
+}
+
+impl NativeHistory {
+    pub(super) fn matches(&self, run: &Value) -> bool {
+        run["chatExecution"]["messageId"] == self.message_id
+            && run["chatExecution"]["operation"].is_null()
+            && run["sessionId"] == self.session_id
+            && crate::provider::Provider::of_run(run).ok() == Some(self.provider)
+    }
+
+    pub(super) fn configure(&self, run: &Value, plan: &mut Value) -> Result<()> {
+        if !self.matches(run) || plan["sessionId"] != self.session_id {
+            return Err(crate::error::Error::conflict(
+                NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
+        plan["execution"]["recovery"] = true.into();
+        plan["reconcileNativeInput"] = true.into();
+        if self.require_saved {
+            plan["requireNativeInput"] = true.into();
+        }
+        Ok(())
+    }
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -166,6 +200,8 @@ pub struct RunCheckpoint {
     /// Retained native continuation for this checkpoint's current environment and input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_resume: Option<NativeResume>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_history: Option<NativeHistory>,
     /// Automatic wakeups require fresh project headroom before they dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_resume_quota_required: Option<bool>,
@@ -941,6 +977,14 @@ impl RunCheckpoint {
             if !unsent && self.native_recovery_turn.as_deref() != Some(&receipt.turn_id) {
                 return;
             }
+            // A pause receipt proves that the wrapper stopped, not that
+            // the provider accepted its input. Preserve that distinction.
+            if !unsent
+                && self.native_resume == dispatched
+                && let Some(history) = self.native_history_for(run)
+            {
+                self.native_history = Some(history);
+            }
             self.native_resume = deadline.map(|deadline| NativeResume::Preparing { deadline });
             self.native_recovery_turn = None;
             self.native_steering_ready = None;
@@ -1260,7 +1304,86 @@ impl RunCheckpoint {
         Ok(true)
     }
 
+    pub(super) fn native_history_for(&self, run: &Value) -> Option<NativeHistory> {
+        use crate::provider::Provider;
+        let Some(NativeResume::Dispatched { deadline }) = self.native_resume else {
+            return None;
+        };
+        let Ok(provider @ (Provider::Codex | Provider::Opencode)) = Provider::of_run(run) else {
+            return None;
+        };
+        let session = run["sessionId"].as_str().filter(|id| !id.is_empty())?;
+        let message = self.launched_turn.as_deref().filter(|id| !id.is_empty())?;
+        if !self.launched()
+            || !self.isolated()
+            || !self.managed()
+            || !self.native_execution(run)
+            || self
+                .native_recovery_turn
+                .as_deref()
+                .is_none_or(str::is_empty)
+            || self.runner_id().is_none()
+            || self.provider_failed()
+            || self.completed()
+            || self.start_rejected == Some(true)
+            || run["chatExecution"]["messageId"] != message
+            || !run["chatExecution"]["operation"].is_null()
+            || self
+                .native_history
+                .as_ref()
+                .is_some_and(|history| !history.matches(run))
+            || (deadline.is_none()
+                && !(self.resumes_paused_native_input(run)
+                    && run["chatExecution"]["recovery"] == true))
+        {
+            return None;
+        }
+
+        let require_saved = self.native_steering_ready == Some(true)
+            || (self.native_history.is_none() && self.resumes_paused_native_input(run))
+            || self
+                .native_history
+                .as_ref()
+                .is_some_and(|history| history.require_saved);
+        Some(NativeHistory {
+            message_id: message.to_owned(),
+            session_id: session.to_owned(),
+            provider,
+            require_saved,
+        })
+    }
+
+    pub(super) fn prepare_native_history(&mut self, run: &Value) -> bool {
+        let Some(NativeResume::Dispatched { deadline }) = self.native_resume else {
+            return false;
+        };
+        let Some(history) = self.native_history_for(run) else {
+            return false;
+        };
+        self.native_history = Some(history);
+        self.native_resume = deadline.map(|deadline| NativeResume::Preparing { deadline });
+        self.native_recovery_turn = None;
+        self.native_steering_ready = None;
+        true
+    }
+
+    pub(super) fn preparing_native_history(&self) -> bool {
+        self.native_history.is_some()
+            && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
+    }
+
+    pub(super) fn acknowledge_native_input(&mut self) {
+        self.native_steering_ready = Some(true);
+        if let Some(history) = &mut self.native_history {
+            history.require_saved = true;
+        }
+    }
+
     pub(crate) fn native_replay_refused(&self) -> bool {
+        self.native_history.is_some() || self.native_dispatch_unconfirmed()
+    }
+
+    fn native_dispatch_unconfirmed(&self) -> bool {
         matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))
             && !self
                 .confirmed_provider_failure()
@@ -1268,7 +1391,7 @@ impl RunCheckpoint {
     }
 
     pub(crate) fn native_resume_uncertain(&self) -> bool {
-        self.native_replay_refused() && !self.completed()
+        self.native_dispatch_unconfirmed() && !self.completed()
     }
 
     pub(crate) fn native_replay_refused_in(db: &Db<'_>, run_id: &str) -> Result<bool> {

@@ -5740,3 +5740,189 @@ async fn an_admission_prepared_before_merge_cannot_register_after_resume() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing() {
+    let (_root, service, _, id, _) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            let deadline = now() + 120_000;
+            db.change_run(
+                &id,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Running),
+                    session_id: Some(Some("saved-session".into())),
+                    boundary: Some(json!({
+                        "chatExecution": { "messageId": "input", "recovery": true },
+                    })),
+                    ..Default::default()
+                },
+            )?;
+            let saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "native", "isolated": true },
+                "runnerId": "attempt", "launched": true, "launchedTurn": "input",
+                "nativeResume": { "state": "dispatched", "deadline": deadline },
+                "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
+            }))?;
+            saved.store_in(db, &id)?;
+            super::super::restore_after_restart(db)?;
+            assert!(db.run_state(&id)?.unwrap().recovery_pending);
+            let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+            let ready = finish_recovery(db, &id, Some(&saved))?;
+            let state = db.run_state(&id)?.unwrap();
+            assert!(ready, "{:?}", state.error);
+            assert_eq!(state.status, RunStatus::Queued);
+            assert!(!state.recovery_pending);
+            let next = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert!(next.native_replay_refused());
+            assert_eq!(next.controller_recoveries(), 1);
+            assert_eq!(
+                next.native_resume,
+                Some(crate::worker::checkpoint::NativeResume::Preparing { deadline })
+            );
+            let history = next.native_history.as_ref().unwrap();
+            let run = db.run(&id)?.unwrap();
+            let mut plan =
+                json!({ "sessionId": "saved-session", "execution": run["chatExecution"] });
+            history.configure(&run, &mut plan)?;
+            assert_eq!(plan["reconcileNativeInput"], true);
+            assert_eq!(plan["execution"]["recovery"], true);
+            assert!(plan["requireNativeInput"].is_null());
+            plan["sessionId"] = "other".into();
+            assert!(history.configure(&run, &mut plan).is_err());
+            crate::chats::pause_in(db, &id, true)?;
+            assert!(!eligible_run(db, &id)?);
+            crate::chats::pause_in(db, &id, false)?;
+            assert!(eligible_run(db, &id)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn dispatched_wakeup_preserves_the_claim_and_stop_wins_before_history() {
+    for stop in [true, false] {
+        let (_root, service, _, id, _) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                let time = now();
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        recovery_pending: Some(true),
+                        cancel_requested_at: stop.then_some(Some(time)),
+                        session_id: Some(Some("saved-session".into())),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "wake", "recovery": false },
+                            "waitInputId": "wake",
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "launched": true, "launchedTurn": "wake",
+                    "nativeResume": { "state": "dispatched", "deadline": time + 60_000 },
+                    "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
+                    "nativeSteeringReady": true, "nativeResumeQuotaRequired": true,
+                }))?;
+                saved.store_in(db, &id)?;
+                let run = db.run(&id)?.unwrap();
+                assert!(saved.wait_launch_claimed(&run));
+                assert_eq!(finish_recovery(db, &id, Some(&saved))?, !stop);
+                let mut next = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert!(next.wait_launch_claimed(&run));
+                assert!(next.native_replay_refused());
+                if stop {
+                    assert!(next.native_history.is_none());
+                    assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Cancelled);
+                } else {
+                    assert_eq!(next.native_resume_quota_required, Some(true));
+                    next.record_native_dispatch(
+                        Some("wake".into()),
+                        "replacement".into(),
+                        Some(time + 60_000),
+                    );
+                    assert!(next.prepare_native_history(&run));
+                    let mut plan =
+                        json!({ "sessionId": "saved-session", "execution": run["chatExecution"] });
+                    next.native_history.unwrap().configure(&run, &mut plan)?;
+                    assert_eq!(plan["requireNativeInput"], true);
+                    assert_eq!(plan["execution"]["recovery"], true);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
+async fn history_recovery_keeps_quota_rotation_bound_to_the_original_input() {
+    for wake in [false, true] {
+        let (_root, service, _, id, _) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                let deadline = now() + 120_000;
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        session_id: Some(Some("saved-session".into())),
+                        recovery_pending: Some(true),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "input", "recovery": true },
+                            "waitInputId": wake.then_some("input"),
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
+                    "remainingMs": 120_000, "nativeResumeQuotaRequired": wake,
+                    "nativeResume": { "state": "dispatched", "deadline": deadline },
+                    "nativeRecoveryTurn": "first",
+                }))?;
+                let run = db.run(&id)?.unwrap();
+                assert!(saved.prepare_native_history(&run));
+                saved.record_native_dispatch(Some("input".into()), "turn".into(), Some(deadline));
+                saved.acknowledge_native_input();
+                saved.provider_failure_attempt = Some("attempt".into());
+                saved.controller_turn_id = Some("turn".into());
+                saved.provider_failed = Some(true);
+                saved.codex_quota = Some(true);
+                saved.turn_failure_confirmed = Some(true);
+                saved.terminal_code = Some(Some(0));
+                saved.store_in(db, &id)?;
+                assert!(saved.confirmed_codex_quota());
+                assert_eq!(finish_recovery(db, &id, Some(&saved))?, !wake);
+
+                let next = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert!(next.native_replay_refused());
+                if wake {
+                    assert!(next.wait_launch_claimed(&run));
+                    assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Interrupted);
+                } else {
+                    assert_eq!(
+                        next.native_resume,
+                        Some(crate::worker::checkpoint::NativeResume::Preparing { deadline })
+                    );
+                    let mut plan =
+                        json!({ "sessionId": "saved-session", "execution": run["chatExecution"] });
+                    next.native_history.unwrap().configure(&run, &mut plan)?;
+                    assert_eq!(plan["requireNativeInput"], true);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}

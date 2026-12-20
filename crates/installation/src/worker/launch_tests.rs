@@ -811,6 +811,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             );
         }
         let mut launch = Launch {
+            delivery: None,
             native: None,
             binary: String::new(),
             args: Vec::new(),
@@ -3266,6 +3267,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     // prepared a workspace. The nonexistent binary must never be spawned.
     for _ in 0..2 {
         let launch = Launch {
+            delivery: None,
             native: None,
             binary: "/nonexistent-revoked-agent".into(),
             args: vec![],
@@ -4372,6 +4374,7 @@ async fn check_accepted_relay(backend: &str) {
         .await
         .unwrap();
     let mut launch = Launch {
+        delivery: None,
         native: None,
         binary: String::new(),
         args: vec![],

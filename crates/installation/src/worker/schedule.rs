@@ -428,7 +428,15 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
     {
         return Ok(false);
     }
-    if RunCheckpoint::load_in(db, id)?
+    let checkpoint = RunCheckpoint::load_in(db, id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.native_history.is_some())
+        && crate::chats::conversation(db, id)?.paused
+    {
+        return Ok(false);
+    }
+    if checkpoint
         .and_then(|checkpoint| checkpoint.capacity_retry_at)
         .is_some_and(|deadline| deadline > now())
     {
@@ -988,8 +996,10 @@ fn recovery_cannot_replay(
     run: &Value,
 ) -> bool {
     checkpoint.is_some_and(|saved| {
+        let can_check_history = saved.preparing_native_history()
+            || (saved.native_resume_uncertain() && saved.native_history_for(run).is_some());
         recovery_deadline.is_some_and(|deadline| now() >= deadline)
-            || saved.wait_launch_claimed(run)
+            || (saved.wait_launch_claimed(run) && !can_check_history)
             || saved
                 .native_resume
                 .is_some_and(super::checkpoint::NativeResume::preparation_expired)
@@ -1001,10 +1011,11 @@ fn recovery_cannot_replay(
                 && saved.confirmed_provider_failure().is_none())
             || (saved.managed() && saved.completed() && saved.terminal_code() == Some(0))
             || saved.settled().is_some()
-            || (saved
-                .native_resume
-                .and_then(super::checkpoint::NativeResume::failure)
-                .is_some()
+            || (!can_check_history
+                && saved
+                    .native_resume
+                    .and_then(super::checkpoint::NativeResume::failure)
+                    .is_some()
                 && saved.confirmed_provider_failure().is_none()
                 && !provider_recovery_authorized(saved, state))
             || controller_budget_exhausted(
@@ -1779,6 +1790,30 @@ fn finish_recovery_in(
         )?;
         return Ok(false);
     }
+    // A restart may race the retained relay even before it marks the input
+    // as recovery. Only a fenced, still queued claim may consult its session.
+    let mut prepared = None;
+    if current.status == RunStatus::Queued
+        && current.recovery_pending
+        && !detaching
+        && let Some(saved) = checkpoint.filter(|c| {
+            c.native_resume_uncertain()
+                && c.settled().is_none()
+                && c.terminal_code() != Some(0)
+                && c.output_error().is_none()
+                && c.finalization_error().is_none()
+                && c.supervision_error().is_none()
+                && c.pending_native_cleanup().is_none()
+        })
+        && let Some(run) = db.run(id)?
+    {
+        let mut next = saved.clone();
+        if next.prepare_native_history(&run) {
+            next.store_in(db, id)?;
+            prepared = Some(next);
+        }
+    }
+    let checkpoint = prepared.as_ref().or(checkpoint);
     if let Some(checkpoint) = checkpoint {
         // A controller can report a failed physical close only during DELETE,
         // after the provider outcome was tentatively settled. Preserve explicit
@@ -1948,7 +1983,9 @@ fn finish_recovery_in(
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
-        if checkpoint.wait_launch_claimed(&record.boundary) {
+        if checkpoint.wait_launch_claimed(&record.boundary)
+            && !checkpoint.preparing_native_history()
+        {
             let settled = Settled::failure(
                 RunStatus::Interrupted,
                 "The wait continuation was interrupted before completion was confirmed. Check its effects before repeating any work.",
@@ -2013,9 +2050,21 @@ fn finish_recovery_in(
         next.controller_turn_id = None;
         next.turn_failure_confirmed = None;
         next.held_environment = None;
-        next.native_resume = None;
+        if next.native_history.is_some() {
+            if let Some(super::checkpoint::NativeResume::Dispatched { deadline }) =
+                next.native_resume
+            {
+                if next.native_steering_ready == Some(true) {
+                    next.acknowledge_native_input();
+                }
+                next.native_resume = deadline
+                    .map(|deadline| super::checkpoint::NativeResume::Preparing { deadline });
+            }
+        } else {
+            next.native_resume = None;
+            next.native_resume_quota_required = None;
+        }
         next.native_recovery_turn = None;
-        next.native_resume_quota_required = None;
         next.native_steering_ready = None;
         next.last_error = None;
         next.store_in(db, id)?;

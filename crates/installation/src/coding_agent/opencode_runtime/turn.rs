@@ -733,6 +733,30 @@ impl Turn<'_> {
             }
         }
 
+        let reconcile = self.plan["reconcileNativeInput"] == true;
+        if reconcile
+            && (self.plan["requireNativeInput"] == true
+                || self.receipt.delivered.contains(&self.receipt.message_id))
+            && !self
+                .receipt
+                .submissions
+                .iter()
+                .any(|(id, wire)| *id == self.receipt.message_id && received.contains(wire))
+        {
+            return Err(Error::conflict(
+                crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
+        if reconcile
+            && !self.receipt.submissions.iter().any(|(id, wire)| {
+                *id == self.receipt.message_id && (received.contains(wire) || queued.contains(wire))
+            })
+            && self.receipt.submissions.len() != 1
+        {
+            return Err(Error::conflict(
+                crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
         let mut wake = None;
         self.receipt.submissions.retain(|(id, wire)| {
             if queued.contains(wire) && !received.contains(wire) {
@@ -780,7 +804,7 @@ impl Turn<'_> {
                 let steered = self.receipt.submissions.iter().any(|(id, _)| {
                     id != &self.receipt.message_id && !self.receipt.operational_notices.contains(id)
                 });
-                if !steered {
+                if !steered && !reconcile {
                     return Ok(Recovery::Submit);
                 }
             }
@@ -1230,6 +1254,9 @@ impl Turn<'_> {
     // V2 returns a newest-first transcript without parent IDs. Pair the
     // latest answer with the user immediately preceding it in transcript order.
     async fn messages(&self, queued: &HashSet<String>) -> Result<Vec<Value>> {
+        let reconcile = self.plan["reconcileNativeInput"] == true;
+        let mut seen_users = HashSet::new();
+        let mut cursors = HashSet::new();
         let mut remaining = self
             .receipt
             .submissions
@@ -1258,9 +1285,34 @@ impl Turn<'_> {
                 limit = 1;
                 continue;
             };
+            let uncertain =
+                || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
+            if reconcile {
+                let cursor = &page["cursor"]["next"];
+                if !page["cursor"].is_object()
+                    || (!cursor.is_null()
+                        && (cursor.as_str().is_none_or(str::is_empty)
+                            || !cursors.insert(cursor.clone())))
+                {
+                    return Err(uncertain());
+                }
+            }
             let messages = page["data"]
                 .as_array_mut()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
+            if reconcile {
+                for row in messages.iter() {
+                    let id = text(row, "id");
+                    if text(row, "type").is_empty()
+                        || (row["type"] == "user"
+                            && (!valid_id(id, "msg_") || !seen_users.insert(id.to_owned())))
+                        || (row["type"] != "user"
+                            && self.receipt.submissions.iter().any(|(_, wire)| wire == id))
+                    {
+                        return Err(uncertain());
+                    }
+                }
+            }
             // Overlapping prompts can be promoted in reverse order. Stop
             // only after every submitted user row or a historical boundary
             // (a POST recorded in the receipt might never have arrived).
@@ -1286,7 +1338,10 @@ impl Turn<'_> {
             let Some(cursor) = page["cursor"]["next"].as_str() else {
                 break;
             };
-            if remaining.is_empty() || historical || empty {
+            if empty && reconcile {
+                return Err(uncertain());
+            }
+            if remaining.is_empty() || (historical && !reconcile) || empty {
                 break;
             }
             if rows.len() >= 2000 {
@@ -1534,6 +1589,23 @@ async fn execute(
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("opencode-receipt.json");
     let saved = Receipt::read(&receipt_path, &plan).await?;
+    if plan["reconcileNativeInput"] == true {
+        // Only a session-bound receipt can map the Cairn input to the
+        // idempotency key persisted before POST. Never invent a new key.
+        let uncertain =
+            || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
+        let receipt = saved.as_ref().ok_or_else(uncertain)?;
+        let mut keys = receipt.submissions.iter().filter(|(id, _)| id == initial);
+        let (_, wire) = keys.next().ok_or_else(uncertain)?;
+        if keys.next().is_some()
+            || !valid_id(wire, "msg_")
+            || receipt.session_id.is_none()
+            || receipt.session_id.as_deref() != plan["sessionId"].as_str()
+            || receipt.fingerprints.get(wire) != Some(&fingerprint(&plan["execution"]))
+        {
+            return Err(uncertain());
+        }
+    }
     if let Some(receipt) = saved
         .as_ref()
         .filter(|r| r.complete && r.delivered.contains(initial))
@@ -1711,7 +1783,13 @@ async fn execute(
         Recovery::Resumed => {}
         Recovery::Submit => {
             let mut message = crate::chats::execution_text(&plan);
-            if plan["execution"]["recovery"] == true {
+            if plan["reconcileNativeInput"] == true {
+                if !turn.retries.contains_key(initial) {
+                    return Err(Error::conflict(
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+                    ));
+                }
+            } else if plan["execution"]["recovery"] == true {
                 message = format!(
                     "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
                 );

@@ -445,7 +445,11 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
     assert_eq!(queued["type"], "user");
     input["sessionId"] = session.clone();
     input["execution"]["recovery"] = true.into();
+    input["reconcileNativeInput"] = true.into();
     input["opencodeConfig"] = json!({});
+    let mut changed = input.clone();
+    changed["execution"]["text"] = "changed".into();
+    assert!(run(&s, changed).await.0.is_err());
     run(&s, input).await.0.unwrap();
 
     let after: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
@@ -2680,4 +2684,50 @@ async fn auto_models_follow_the_connection_order_and_fall_back_when_one_is_exhau
         )
         .await;
     assert!(pinned.unwrap_err().is_conflict());
+}
+
+#[tokio::test]
+async fn dispatched_native_input_requires_a_readable_transcript_before_reusing_a_missing_key() {
+    let root = TempDir::new().unwrap();
+    let service = service(&root).await;
+    connect(&service).await;
+    let mut input = plan(&root, "Run this once");
+    input["opencodeConfig"] = json!({ "fixtureStopAfterEnqueue": true });
+    let (result, events) = run(&service, input.clone()).await;
+    assert!(result.unwrap_err().message.contains("503"));
+
+    let session = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .as_str()
+        .unwrap();
+    let path = Provider::Opencode
+        .driver()
+        .home(&service, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let original = history[session]["pending"]["id"].clone();
+    history[session]["pending"] = Value::Null;
+    input["sessionId"] = session.into();
+    input["execution"]["recovery"] = true.into();
+    input["reconcileNativeInput"] = true.into();
+    input["opencodeConfig"] = json!({});
+
+    for row in [
+        json!({"type": "user"}),
+        json!({"type": "assistant", "id": original}),
+    ] {
+        history[session]["messages"] = json!([row]);
+        std::fs::write(&path, history.to_string()).unwrap();
+        assert!(run(&service, input.clone()).await.0.is_err());
+        let unchanged: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(unchanged[session]["messages"], history[session]["messages"]);
+    }
+    history[session]["messages"] = json!([]);
+    std::fs::write(&path, history.to_string()).unwrap();
+    run(&service, input).await.0.unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(after[session]["messages"][0]["id"], original);
+    assert_eq!(after[session]["messages"][0]["text"], "Run this once");
 }
