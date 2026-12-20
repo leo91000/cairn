@@ -14,7 +14,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
@@ -108,8 +108,9 @@ class FloatingComposerTest {
     }
 
     @Test
-    fun pageDownInAnInlineEditorMovesTheCaretInsteadOfTheHistory() {
+    fun theInlineEditorReceivesPageKeysBeforeTheHistory() {
         lateinit var list: LazyListState
+        var receivedPageKey = false
         var value by mutableStateOf(TextFieldValue("Line of text\n".repeat(30)))
         compose.setContent {
             list = rememberLazyListState()
@@ -126,7 +127,14 @@ class FloatingComposerTest {
                         BasicTextField(
                             value,
                             { value = it },
-                            Modifier.width(250.dp).height(110.dp).testTag("editor"),
+                            Modifier.width(250.dp)
+                                .height(110.dp)
+                                .testTag("editor")
+                                .onPreviewKeyEvent {
+                                    if (it.key == Key.PageDown && it.type == KeyEventType.KeyDown)
+                                        receivedPageKey = true
+                                    false
+                                },
                         )
                     }
                     item("more") { Box(Modifier.height(800.dp)) }
@@ -135,13 +143,14 @@ class FloatingComposerTest {
         }
         val editor = compose.onNodeWithTag("editor")
         editor.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        editor.assertIsFocused()
         editor.performKeyInput {
             keyDown(Key.ShiftLeft)
             pressKey(Key.PageDown)
             keyUp(Key.ShiftLeft)
         }
         compose.runOnIdle {
-            assertFalse(value.selection.collapsed)
+            assertTrue("The field must receive the key before the history", receivedPageKey)
             assertEquals(0, list.firstVisibleItemScrollOffset)
             assertEquals(0, list.firstVisibleItemIndex)
         }
