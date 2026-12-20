@@ -76,6 +76,10 @@ impl Sides {
         }
     }
 
+    pub fn has_answers(&self) -> bool {
+        !self.results.1.is_empty()
+    }
+
     /// Publishes the side answers that finished.
     pub async fn settle(&mut self) -> Result<()> {
         while let Ok((id, answer)) = self.results.1.try_recv() {

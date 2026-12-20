@@ -2493,6 +2493,63 @@ async fn headless_fragments_flush_before_tools_and_unexpected_eof() {
 }
 
 #[tokio::test]
+async fn headless_stop_keeps_the_tail_when_a_steer_blocks() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-block-steer");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let mut started = Some(started);
+    let running = run_cancellable(&s, input, cancel.clone(), 32, |event| {
+        if event["type"] == "item.started"
+            && let Some(started) = started.take()
+        {
+            started.send(()).unwrap();
+        }
+    });
+    let steer = async {
+        ready.await.unwrap();
+        // Let the pending suffix reach the adapter. The cumulative text
+        // exceeds the optional JSON budget even after the timer fires.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        write_inbox(
+            &root,
+            &json!([{ "id": "steer", "text": "🌱".repeat(45_000) }]),
+        );
+        let path = root.path().join("result.antigravity-receipt.json");
+        loop {
+            let receipt: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if receipt["submissions"][1] == "steer" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let ((result, events), ()) = tokio::join!(running, async {
+        tokio::time::timeout(Duration::from_secs(20), steer)
+            .await
+            .unwrap();
+    });
+
+    assert!(result.is_err());
+    let tail = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.updated" && text(&event["item"], "text").ends_with(" partial")
+        })
+        .unwrap();
+    assert_eq!(text(&events[tail]["item"], "text").len(), 1_334_008);
+    let stop = events
+        .iter()
+        .position(|event| event["type"] == "antigravity.stop_disposition")
+        .unwrap();
+    assert!(tail < stop);
+}
+
+#[tokio::test]
 async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;

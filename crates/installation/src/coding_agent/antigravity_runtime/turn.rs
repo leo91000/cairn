@@ -922,7 +922,11 @@ impl Turn<'_> {
 
     async fn poll_inbox(&mut self, errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> Result<()> {
         let directory = Path::new(text(self.plan, "inputDirectory"));
-        let Some(bytes) = crate::chat_inbox::read(directory, LIMIT).await? else {
+        let inbox = tokio::select! {
+            result = crate::chat_inbox::read(directory, LIMIT) => result?,
+            () = self.cancel.cancelled(), if self.pending_headless_preview.is_some() => return Ok(()),
+        };
+        let Some(bytes) = inbox else {
             return Ok(());
         };
         let Ok(messages) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
@@ -963,6 +967,9 @@ impl Turn<'_> {
             if matches!(self.transport, Transport::Acp(_)) && !self.unanswered.is_empty() {
                 continue;
             }
+            // A blocked stdin write can outlast the cancellation deadline and
+            // drop the whole turn before its error path can send pending text.
+            self.publish_headless_preview(true).await?;
             self.submit(id, text(&message, "text"), &message["attachments"], errors)
                 .await?;
         }
@@ -2464,7 +2471,10 @@ async fn drive(
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
-                turn.sides.settle().await?;
+                if turn.sides.has_answers() {
+                    turn.publish_headless_preview(true).await?;
+                    turn.sides.settle().await?;
+                }
             }
             line = lines.recv() => {
                 let Some(line) = line.transpose()? else {

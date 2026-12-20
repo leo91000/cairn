@@ -625,6 +625,14 @@ async function print() {
         text_delta: delta,
       },
     })
+    if (content.includes('fixture:agy-block-steer')) {
+      process.stdin.pause()
+      fragment('\0'.repeat(1_334_000))
+      fragment(' partial')
+      await new Promise(resolve => setTimeout(resolve, 30000))
+      return
+    }
+
     let response
     if (content.includes('fixture:agy-fragments')) {
       for (let i = 0; i < 6000; i++)
