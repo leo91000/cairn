@@ -1654,7 +1654,13 @@ internal fun ChatPage(
                                 }
                             if (sideChat != null && sideStatus != null)
                                 SideQuestionButton(sideChat, side, status = sideStatus)
-                            if (subagentBar) SubagentBar(currentSubagents, active, openSubagent)
+                            if (subagentBar)
+                                SubagentBar(
+                                    currentSubagents,
+                                    active,
+                                    groupable = canGroupSubagents(currentSubagents, subagentTeams),
+                                    open = openSubagent,
+                                )
                         },
                         files = publishedFiles,
                         timeline = timeline,

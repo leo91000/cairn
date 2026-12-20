@@ -535,6 +535,42 @@ test('a delegated team row opens its child conversation directly', async ({ page
   await expectChatReady(page)
 })
 
+test('a phone panel can open the second delegated task directly', async ({ page, workspace }) => {
+  const parent = await workspace.api('/api/chats', 'POST', {})
+  const first = await workspace.api('/api/chats', 'POST', {})
+  const second = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${parent.id}/messages`, 'POST', { id: randomUUID(), text: 'Start both reviews.' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${parent.id}`)).execution?.status).toBe('succeeded')
+
+  try {
+    for (const [child, title] of [[first, 'Keyboard review'], [second, 'Panel review']] as const) {
+      await workspace.api(`/api/chats/${child.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
+      workspace.service.store.event(parent.id, 'chat.delegated', '', {
+        chatId: child.id,
+        title,
+        agentId: child.agentId,
+        agentName: 'Reviewer',
+        provider: 'codex',
+        task: title,
+      })
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(workspacePath(`/chats/${parent.id}`))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+    const bar = page.getByTestId('subagent-bar')
+    await expect(bar.getByRole('button', { name: /^Keyboard review,/ })).toBeVisible()
+    await bar.getByRole('button', { name: /^Panel review,/ }).click()
+    await expect(page).toHaveURL(workspacePath(`/chats/${second.id}`))
+    await expect(bar).toHaveCount(0)
+  }
+  finally {
+    for (const child of [first, second])
+      await workspace.api(`/api/chats/${child.id}/stop`, 'POST', {})
+  }
+})
+
 test('subagents show as a team with their own steps and report', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {

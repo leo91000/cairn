@@ -187,6 +187,18 @@ export function currentSubagents(entries: { kind: string }[]): ActivityArtifact[
   return subagentTeams(entries).flat().filter(agent => current.has(agent.id) || (agent.subagent?.state === 'running' && !agent.subagent.delegation))
 }
 
+/** One button works only when the activity tabs can reach every member. */
+export function canGroupSubagents(agents: ActivityArtifact[], teams: ActivityArtifact[][]) {
+  if (agents.length <= 1)
+    return true
+  if (agents.some(agent => agent.subagent?.delegation))
+    return false
+
+  const team = teams.find(members => members.some(agent => agent.id === agents[0]!.id))
+  const ids = new Set(team?.map(agent => agent.id))
+  return agents.every(agent => ids.has(agent.id))
+}
+
 /** The bar replaces the explicit background wait only if it represents every awaited task. */
 export function waitingForSubagents(taskIds: string[], agents: ActivityArtifact[]) {
   return taskIds.length > 0 && taskIds.every(id => id.length > 0 && agents.some(agent => agent.subagent?.taskId === id))

@@ -61,9 +61,10 @@ la carte reste fixe quand le fil défile. Sur un écran plus petit ou en plein
 Material flottante et animée.
 
 Les deux clients affichent le projet, les sous-agents actifs et les trois
-artifacts les plus récents, avec accès à la galerie complète. Sur Android,
-chaque tâche déléguée reste accessible séparément dans le panneau, même sur
-téléphone, car elle ouvre sa propre conversation. Le propriétaire
+artifacts les plus récents, avec accès à la galerie complète. Sur téléphone,
+les deux clients regroupent les sous-agents uniquement si les onglets donnent
+accès à toute l’équipe. Les tâches déléguées et les équipes distinctes gardent
+des accès individuels. Le propriétaire
 peut ouvrir les réglages de la node depuis le panneau et demander un déplacement
 si une destination est disponible. La liste des messages est repliée par défaut.
 Elle regroupe les messages par jour, du plus récent au plus ancien. Le filtre

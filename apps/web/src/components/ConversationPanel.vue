@@ -31,6 +31,7 @@ const props = defineProps<{
   node?: InstanceType<typeof NodeExecution>
   sideQuestions: SideQuestionIndicator | null
   agents: ActivityArtifact[]
+  groupable: boolean
   active: boolean
   selected?: string | null
   project?: string | null
@@ -75,7 +76,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex min-h-0 flex-col text-ink" @keydown.esc.stop="emit('close')">
+  <div class="flex min-h-0 flex-col text-ink" @keydown.esc.stop.prevent="emit('close')">
     <div class="flex h-15 shrink-0 items-center justify-between pl-5 pr-2">
       <strong class="flex items-center gap-2.5 text-base font-semibold">
         <Icon :name="PanelRight" class="text-muted" :size="17" />Conversation
@@ -129,6 +130,7 @@ onMounted(() => {
       <SubagentBar
         v-if="agents.length"
         :agents="agents"
+        :groupable="groupable"
         :active="active"
         :selected="selected"
         @open="(id, opener) => emit('openAgent', id, opener)"

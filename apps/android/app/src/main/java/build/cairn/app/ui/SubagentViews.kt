@@ -381,7 +381,12 @@ private fun SubagentRow(agent: Subagent, active: Boolean, now: Long, open: () ->
 
 /** Entry points to the current request's subagents in the conversation panel. */
 @Composable
-internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String) -> Unit) {
+internal fun SubagentBar(
+    agents: List<Subagent>,
+    active: Boolean,
+    groupable: Boolean = true,
+    open: (String) -> Unit,
+) {
     val running = agents.filter { it.state(active) == SubagentState.RUNNING }
     val first = running.firstOrNull() ?: agents.firstOrNull() ?: return
     val now = rememberNow(running.size)
@@ -394,14 +399,12 @@ internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String)
     ) {
         // Measure the space inside the sheet, after its width cap and insets.
         val wide = maxWidth >= 480.dp
-        // Delegations open separate conversations and cannot share activity tabs.
-        val needsSeparateLinks = agents.size > 1 && agents.any { it.delegation != null }
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-            if (wide || needsSeparateLinks)
+            if (wide || !groupable)
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,

@@ -171,6 +171,7 @@ import {
   resumeSelectionSpeed,
 } from '../speeds'
 import {
+  canGroupSubagents,
   delegatedChatsKey,
   indexDelegatedChats,
   openSubagentKey,
@@ -710,6 +711,7 @@ const panelProps = computed(() => ({
   sideQuestions: sideQuestionIndicator.value,
   onAskSide: () => sideQuestions.value?.openDefault(),
   agents: subagentBar.value ? currentSubagents.value : [],
+  groupable: canGroupSubagents(currentSubagents.value, activity.value?.teams ?? []),
   active: runActive.value,
   selected: openedSubagent.value,
   onOpenAgent: openSubagent,
