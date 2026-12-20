@@ -142,13 +142,14 @@ fn segment(value: &str) -> bool {
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<String> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(Error::io_at("inspect plugin file", path))?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(Error::bad(
             "Plugin files must be regular files within size limits.",
         ));
     }
-    std::fs::read_to_string(path).map_err(Into::into)
+    std::fs::read_to_string(path).map_err(Error::io_at("read plugin file", path))
 }
 
 /// Reads one installed version. Its directory names must match the manifest.
@@ -166,7 +167,12 @@ fn read_version_at(root: &Path, id: &str, version: &str) -> Result<Package> {
     }
     let json = directory.join("manifest.json");
     let toml = directory.join("manifest.toml");
-    let (format, path) = match (json.try_exists()?, toml.try_exists()?) {
+    let (format, path) = match (
+        json.try_exists()
+            .map_err(Error::io_at("check plugin manifest", &json))?,
+        toml.try_exists()
+            .map_err(Error::io_at("check plugin manifest", &toml))?,
+    ) {
         (true, false) => ("json", json),
         (false, true) => ("toml", toml),
         _ => {
@@ -215,8 +221,10 @@ pub(crate) fn upgrade_package(
 /// and oversized packages are refused rather than skipped.
 fn read_modules(directory: &Path, prefix: &str, source: &mut Sources) -> Result<()> {
     let invalid = || Error::bad("Plugin files must be like lib/name.luau, without links.");
-    let mut entries = std::fs::read_dir(directory)?
-        .collect::<std::io::Result<Vec<_>>>()?
+    let mut entries = std::fs::read_dir(directory)
+        .map_err(Error::io_at("open plugin directory", directory))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(Error::io_at("read plugin directory", directory))?
         .into_iter()
         .map(|entry| entry.path())
         .collect::<Vec<_>>();
@@ -227,7 +235,8 @@ fn read_modules(directory: &Path, prefix: &str, source: &mut Sources) -> Result<
             .and_then(|name| name.to_str())
             .ok_or_else(invalid)?;
         let relative = format!("{prefix}{name}");
-        let metadata = std::fs::symlink_metadata(&path)?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(Error::io_at("inspect plugin entry", &path))?;
         if metadata.is_dir() {
             if prefix.matches('/').count() >= 3 {
                 return Err(invalid());

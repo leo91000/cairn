@@ -1,4 +1,4 @@
-//! Bounded reads of the atomically replaced chat inbox, before JSON decoding.
+//! Atomic publication and bounded reads of the chat inbox.
 use crate::error::{Error, Result};
 use std::path::Path;
 
@@ -7,6 +7,53 @@ pub(crate) const ADAPTER_LIMIT: usize = 2_000_000;
 pub(crate) const TRANSPORT_LIMIT: usize = 16_000_000;
 
 use crate::run_output::NATIVE_ATTEMPT_ENV;
+
+// Stage outside chat-input (also exported separately) but on the same filesystem.
+// The manager filters these run-root entries before inventory or transfer, even
+// while an uncommitted steering claim is waiting for the database writer.
+const STAGING_PREFIX: &str = ".cairn-pending-input-";
+
+pub(crate) fn is_staged_input(relative: &Path) -> bool {
+    relative
+        .as_os_str()
+        .as_encoded_bytes()
+        .starts_with(STAGING_PREFIX.as_bytes())
+        && relative.parent() == Some(Path::new(""))
+}
+
+pub(crate) async fn stage(run: &Path, bytes: Vec<u8>) -> Result<tempfile::NamedTempFile> {
+    let run = run.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+
+        let mut file = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempfile_in(&run)
+            .map_err(Error::io_at("stage chat input", &run))?;
+        file.write_all(&bytes)
+            .map_err(|error| Error::io_at("write staged chat input", file.path())(error))?;
+        file.as_file()
+            .sync_all()
+            .map_err(Error::io_at("sync staged chat input", file.path()))?;
+        Ok(file)
+    })
+    .await
+    .map_err(Error::internal)?
+}
+
+pub(crate) async fn publish(run: &Path, target: &Path, bytes: Vec<u8>) -> Result<()> {
+    // Cancellation while staging must not publish the file later.
+    let staged = stage(run, bytes).await?;
+    let target = target.to_owned();
+    tokio::task::spawn_blocking(move || {
+        staged
+            .persist(&target)
+            .map_err(|error| Error::io_at("publish chat input", &target)(error.error))?;
+        Ok(())
+    })
+    .await
+    .map_err(Error::internal)?
+}
 
 pub(crate) fn recovery_name(attempt: &str) -> Result<String> {
     crate::validation::uuid(attempt)?;

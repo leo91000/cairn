@@ -56,20 +56,33 @@ pub(super) async fn copy_tree(source: &Path, target: &Path, reject_symlinks: boo
     }
     let mut queue = vec![(source.to_owned(), target.to_owned())];
     while let Some((source, target)) = queue.pop() {
-        let metadata = tokio::fs::symlink_metadata(&source).await?;
+        let metadata = tokio::fs::symlink_metadata(&source)
+            .await
+            .map_err(Error::io_at("inspect workspace source", &source))?;
         if metadata.is_symlink() {
             if reject_symlinks {
                 return Err(Error::bad(
                     "Selected skill resources must not contain symbolic links.",
                 ));
             }
-            tokio::fs::symlink(tokio::fs::read_link(&source).await?, target).await?;
+            let link = tokio::fs::read_link(&source)
+                .await
+                .map_err(Error::io_at("read workspace link", &source))?;
+            tokio::fs::symlink(link, &target)
+                .await
+                .map_err(Error::io_at("create workspace link", &target))?;
             continue;
         }
         if metadata.is_dir() {
             private_dir(&target).await?;
-            let mut entries = tokio::fs::read_dir(&source).await?;
-            while let Some(entry) = entries.next_entry().await? {
+            let mut entries = tokio::fs::read_dir(&source)
+                .await
+                .map_err(Error::io_at("open workspace directory", &source))?;
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(Error::io_at("read workspace directory", &source))?
+            {
                 queue.push((entry.path(), target.join(entry.file_name())));
             }
             continue;
@@ -79,7 +92,9 @@ pub(super) async fn copy_tree(source: &Path, target: &Path, reject_symlinks: boo
                 "Only regular files can be copied into an execution workspace.",
             ));
         }
-        tokio::fs::copy(source, target).await?;
+        tokio::fs::copy(&source, &target)
+            .await
+            .map_err(Error::io_between("copy workspace file", &source, &target))?;
     }
     Ok(())
 }
@@ -87,9 +102,13 @@ pub(super) async fn copy_tree(source: &Path, target: &Path, reject_symlinks: boo
 /// Removes a file, symlink or directory tree.
 pub(super) async fn remove(path: &Path, is_dir: bool) -> Result<()> {
     if is_dir {
-        tokio::fs::remove_dir_all(path).await?;
+        tokio::fs::remove_dir_all(path)
+            .await
+            .map_err(Error::io_at("remove workspace directory", path))?;
     } else {
-        tokio::fs::remove_file(path).await?;
+        tokio::fs::remove_file(path)
+            .await
+            .map_err(Error::io_at("remove workspace file", path))?;
     }
     Ok(())
 }
@@ -204,7 +223,9 @@ pub(super) async fn prepare_project(
         WorkspaceKind::Clone
     } else {
         if target == root {
-            tokio::fs::remove_dir(&root).await?;
+            tokio::fs::remove_dir(root)
+                .await
+                .map_err(Error::io_at("remove workspace root", root))?;
         }
         context.recheck().await?;
         add_worktree(run, project, &source, &target, generation).await?;
@@ -240,7 +261,9 @@ async fn strip_private_state(checkout: &Path) -> Result<()> {
         .await
         .is_ok_and(|m| m.is_symlink())
     {
-        tokio::fs::remove_file(agents).await?;
+        tokio::fs::remove_file(&agents)
+            .await
+            .map_err(Error::io_at("remove workspace link", &agents))?;
     }
     for relative in PRIVATE_STATE {
         let item = checkout.join(relative);
@@ -324,7 +347,9 @@ async fn seed_with(
     }
     let staging = root.join(format!(".prepare-{}", text(project, "id")));
     if staging.exists() {
-        tokio::fs::remove_dir_all(&staging).await?;
+        tokio::fs::remove_dir_all(&staging)
+            .await
+            .map_err(Error::io_at("clear project staging directory", &staging))?;
     }
     private_dir(&staging).await?;
     let prepared =
@@ -333,7 +358,15 @@ async fn seed_with(
     strip_private_state(&prepared.path).await?;
     entry.revision = prepared.revision;
     context.recheck().await?;
-    tokio::fs::rename(&prepared.path, &destination).await?;
-    tokio::fs::remove_dir(&staging).await?;
+    tokio::fs::rename(&prepared.path, &destination)
+        .await
+        .map_err(Error::io_between(
+            "publish project seed",
+            &prepared.path,
+            &destination,
+        ))?;
+    tokio::fs::remove_dir(&staging)
+        .await
+        .map_err(Error::io_at("remove project staging directory", &staging))?;
     Ok(entry)
 }

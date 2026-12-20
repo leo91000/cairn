@@ -74,7 +74,8 @@ pub(super) fn staging_inventory_with(
         {
             continue;
         }
-        let metadata = std::fs::symlink_metadata(&path)?;
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(Error::io_at("inspect seed entry", &path))?;
         if !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink() {
             continue;
         }
@@ -94,11 +95,17 @@ pub(super) fn staging_inventory_with(
             .saturating_add(ENTRY_ALLOCATION)
             .saturating_add(length);
         if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                pending.push(entry?.path());
+            for entry in
+                std::fs::read_dir(&path).map_err(Error::io_at("open seed directory", &path))?
+            {
+                pending.push(
+                    entry
+                        .map_err(Error::io_at("read seed directory", &path))?
+                        .path(),
+                );
             }
         } else if metadata.is_symlink() {
-            seed_link(std::fs::read_link(path)?)?;
+            seed_link(std::fs::read_link(&path).map_err(Error::io_at("read seed link", &path))?)?;
         }
     }
     Ok((bytes, entries + 1))
@@ -129,11 +136,19 @@ pub async fn send_filtered(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     include: impl Fn(&Path) -> bool + Send,
 ) -> Result<()> {
-    let root = tokio::fs::canonicalize(root).await?;
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(Error::io_at("resolve seed root", root))?;
     let mut directories = vec![root.clone()];
     while let Some(directory) = directories.pop() {
-        let mut entries = tokio::fs::read_dir(&directory).await?;
-        while let Some(entry) = entries.next_entry().await? {
+        let mut entries = tokio::fs::read_dir(&directory)
+            .await
+            .map_err(Error::io_at("open seed directory", &directory))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(Error::io_at("read seed directory", &directory))?
+        {
             let path = entry.path();
             let relative = path.strip_prefix(&root).map_err(Error::internal)?;
             if !include(relative) {
@@ -142,11 +157,17 @@ pub async fn send_filtered(
             let Some(relative) = seed_path(relative)? else {
                 continue;
             };
-            let metadata = tokio::fs::symlink_metadata(&path).await?;
+            let metadata = tokio::fs::symlink_metadata(&path)
+                .await
+                .map_err(Error::io_at("inspect seed entry", &path))?;
             let kind = metadata.file_type();
             let mode = metadata.permissions().mode() & 0o777;
             if kind.is_symlink() {
-                let target = seed_link(tokio::fs::read_link(&path).await?)?;
+                let target = seed_link(
+                    tokio::fs::read_link(&path)
+                        .await
+                        .map_err(Error::io_at("read seed link", &path))?,
+                )?;
                 let link = Entry::Link {
                     path: relative,
                     target,
@@ -177,8 +198,13 @@ async fn send_file(
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .await?;
-    let size = file.metadata().await?.len();
+        .await
+        .map_err(Error::io_at("open seed file", path))?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(Error::io_at("inspect seed file", path))?
+        .len();
     let header = Entry::File {
         path: relative,
         size,
@@ -189,7 +215,10 @@ async fn send_file(
     let mut buffer = vec![0; CHUNK];
     while left > 0 {
         let limit = left.min(buffer.len() as u64) as usize;
-        let count = file.read(&mut buffer[..limit]).await?;
+        let count = file
+            .read(&mut buffer[..limit])
+            .await
+            .map_err(Error::io_at("read seed file", path))?;
         if count == 0 {
             return Err(Error::conflict("Workspace changed during transfer."));
         }
