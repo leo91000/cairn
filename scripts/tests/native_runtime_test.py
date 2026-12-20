@@ -217,6 +217,7 @@ class FixturePool:
         self.devices = devices
         self.mounted = False
         self.settings = {}
+        self.queue = {}
 
     def mount(self, image):
         command('mount', '-o', 'loop,prjquota', str(image), str(self.path))
@@ -232,15 +233,17 @@ class FixturePool:
 
     def unmount(self):
         if self.mounted:
-            unchanged = all(path.exists() and path.read_text().strip() == value
-                            for path, value in self.queue.items())
-            for path, value in self.settings.items():
-                if path.read_text().strip() != value:
-                    path.write_text(value)
-            command('umount', str(self.path))
-            self.mounted = False
-            self.settings.clear()
-            assert unchanged, 'Controller changed the loop queue.'
+            try:
+                for path, value in self.queue.items():
+                    assert path.read_text().strip() == value, 'Controller changed the loop queue.'
+            finally:
+                for path, value in self.settings.items():
+                    if path.read_text().strip() != value:
+                        path.write_text(value)
+                command('umount', str(self.path))
+                self.mounted = False
+                self.settings.clear()
+                self.queue.clear()
 
 
 @contextmanager
