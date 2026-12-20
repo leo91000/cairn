@@ -2431,6 +2431,15 @@ async fn drive_acp(
     }
 }
 
+// A fixed cadence spends the whole allowance early in a paced reply.
+// Double the interval across twelve equal portions of the budget. The
+// last portion still permits progress every 205 s, within the ten-minute
+// stalled-turn window. Forced boundaries never wait for this timer.
+fn headless_preview_interval(bytes: usize) -> Duration {
+    let stage = (bytes * 12 / HEADLESS_PREVIEW_BUDGET).min(11);
+    SNAPSHOT_INTERVAL * (1 << stage)
+}
+
 async fn drive(
     turn: &mut Turn<'_>,
     child: &mut Child,
@@ -2441,7 +2450,6 @@ async fn drive(
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     let mut previews = tokio::time::interval(SNAPSHOT_INTERVAL);
-    previews.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stdout_complete = true;
     let mut remaining = lines.max_capacity();
     loop {
@@ -2467,6 +2475,7 @@ async fn drive(
             _ = previews.tick(), if !stopping && turn.pending_headless_preview.is_some()
                 && turn.headless_preview_bytes < HEADLESS_PREVIEW_BUDGET => {
                 turn.publish_headless_preview(false).await?;
+                previews.reset_after(headless_preview_interval(turn.headless_preview_bytes));
             }
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
@@ -2646,6 +2655,34 @@ mod tests {
         let (result, ()) = tokio::join!(prepare_before_stop(&cancel, preparing), stop);
 
         assert_eq!(result.unwrap_err().message, STOPPED);
+    }
+
+    #[test]
+    fn paced_headless_text_keeps_updating_beyond_the_fixed_cadence_cutoff() {
+        // Charge every snapshot including its envelope. At a fixed 100 ms
+        // cadence the 8 MB allowance runs out before the halfway point.
+        for spacing_ms in [250, 1_000, 5_000] {
+            let spacing = Duration::from_millis(spacing_ms);
+            let mut next = Duration::ZERO;
+            let mut bytes = 0;
+            let mut last = 1;
+            let mut longest_gap = Duration::ZERO;
+            for step in 2..=800 {
+                let elapsed = spacing * step;
+                if elapsed < next {
+                    continue;
+                }
+
+                bytes += 100 * step as usize + 128;
+                longest_gap = longest_gap.max(spacing * (step - last));
+                last = step;
+                next = elapsed + headless_preview_interval(bytes);
+            }
+
+            assert!(bytes < HEADLESS_PREVIEW_BUDGET);
+            assert!(last > 750);
+            assert!(longest_gap < Duration::from_secs(120));
+        }
     }
 
     #[test]
