@@ -63,6 +63,25 @@ impl Db<'_> {
         Ok(self.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversation_engine_switches WHERE chat_id=? AND is_current=1 AND (current_expires_at IS NULL OR current_expires_at>?)"))?.query_row(params![chat,now()],row).optional()?)
     }
 
+    pub(super) fn due_engine_switches(&self, at: i64) -> Result<Vec<EngineSwitch>> {
+        // Keep switches on the outside of the SQLite join. Otherwise the ordering
+        // index can make SQLite walk every conversation even with no switches.
+        let mut statement = self.0.prepare_cached(&format!(
+            "SELECT {COLUMNS}
+             FROM conversation_engine_switches AS s
+             CROSS JOIN conversations AS c ON c.id = s.chat_id
+             WHERE s.is_current = 1 AND s.pending = 1
+               AND (s.current_expires_at IS NULL OR s.current_expires_at > ?1)
+               AND (s.retry_at IS NULL OR s.retry_at <= ?1)
+               AND c.lifecycle = 'active'
+             ORDER BY c.persisted_at DESC, c.id"
+        ))?;
+
+        Ok(statement
+            .query_map([at], row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn engine_switch_receipt(&self, chat: &str, request: &str) -> Result<Option<EngineSwitch>> {
         Ok(self.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversation_engine_switches WHERE chat_id=? AND request_id=? AND (receipt_expires_at>? OR (is_current=1 AND (current_expires_at IS NULL OR current_expires_at>?)))"))?.query_row(params![chat,request,now(),now()],row).optional()?)
     }
