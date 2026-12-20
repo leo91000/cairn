@@ -154,6 +154,42 @@ fn claim_paid_retry(
     Ok(!expired)
 }
 
+#[derive(Default)]
+struct SnapshotBatch {
+    snapshots: Vec<super::super::checkpoint::TextSnapshot>,
+    #[cfg(test)]
+    frames: Vec<output::Output>,
+}
+
+impl SnapshotBatch {
+    fn push(&mut self, execution: &Execution<'_>, event: &Value, _frame: output::Output) {
+        self.snapshots.push(output::redact_snapshot(
+            &execution.id,
+            event,
+            &execution.sensitive.snapshot(),
+        ));
+        #[cfg(test)]
+        self.frames.push(_frame);
+    }
+
+    async fn publish(&mut self, execution: &Execution<'_>) -> Result<()> {
+        let snapshots = std::mem::take(&mut self.snapshots);
+        crate::performance::wait(
+            "persist_output",
+            execution.checkpoint.record_text_snapshots(snapshots),
+        )
+        .await?;
+
+        #[cfg(test)]
+        if let Some(probe) = &execution.output_probe {
+            for frame in self.frames.drain(..) {
+                probe.recorded(&frame);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -1720,6 +1756,10 @@ impl Execution<'_> {
         let s = self.s;
         let cancel = self.cancel;
         let mut exit = Exit::default();
+        let mut events = output::Queue {
+            receiver: events,
+            pending: None,
+        };
         let mut open = true;
         let mut activity = Activity::new(&self.id, &self.attempt_id, "worker", self.provider);
         let mut heartbeat = crate::performance::heartbeat();
@@ -1845,7 +1885,7 @@ impl Execution<'_> {
                         }
                         // A frame can reach the queue just as the timeout fires.
                         for _ in 0..events.len() {
-                            let Ok(output) = events.try_recv() else { break };
+                            let Some(output) = events.try_recv() else { break };
                             exit.exhausted |= self.record_relay_output(
                                 &output, attempt, log_total, &mut activity,
                             ).await?;
@@ -1896,9 +1936,9 @@ impl Execution<'_> {
                 }
                 event = events.recv(), if open => match event {
                     Some(output) => {
-                        exit.exhausted |= self.record_relay_output(
-                            &output, attempt, log_total, &mut activity,
-                        ).await?;
+                        exit.exhausted |= Box::pin(self.record_ready_output(
+                            output, &mut events, attempt, log_total, &mut activity,
+                        )).await?;
                     }
                     None => open = false,
                 },
@@ -1928,13 +1968,76 @@ impl Execution<'_> {
         Ok(exit)
     }
 
-    async fn record_relay_output(
+    async fn record_ready_output(
         &mut self,
-        output: &output::Output,
+        output: output::Output,
+        events: &mut output::Queue<'_>,
         attempt: output::Attempt,
         log_total: &mut usize,
         activity: &mut Activity,
     ) -> Result<bool> {
+        // Only drain frames already queued at entry. Bound both writer occupancy
+        // and time spent refreshing credentials before publishing the first frame.
+        const MAX_FRAMES: usize = 8;
+        const MAX_BYTES: usize = 128 * 1024;
+        let available = events.len().min(MAX_FRAMES - 1);
+        let mut bytes = output.raw.len();
+        let first = (available > 0 && bytes < MAX_BYTES && !self.cancel.is_cancelled())
+            .then(|| output.text_snapshot())
+            .flatten();
+        let Some(first) = first else {
+            return self
+                .record_relay_output(&output, attempt, log_total, activity)
+                .await;
+        };
+
+        self.begin_output(&output, activity).await?;
+        activity.observe(&first);
+        let mut batch = SnapshotBatch::default();
+        batch.push(self, &first, output);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(4);
+        for _ in 0..available {
+            if self.cancel.is_cancelled()
+                || self.s.shutdown.is_cancelled()
+                || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            let Some(next) = events.try_recv() else { break };
+            bytes += next.raw.len();
+            let Some(event) = (bytes <= MAX_BYTES).then(|| next.text_snapshot()).flatten() else {
+                events.pending = Some(next);
+                break;
+            };
+            {
+                // A credential read can already hold an open file from a
+                // generation about to rotate. Publish the prefix on timeout,
+                // but always finish that same read before redacting this frame.
+                let refresh = self.begin_output(&next, activity);
+                tokio::pin!(refresh);
+                match tokio::time::timeout_at(deadline, &mut refresh).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        batch.publish(self).await?;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        batch.publish(self).await?;
+                        refresh.await?;
+                    }
+                }
+            }
+
+            activity.observe(&event);
+            batch.push(self, &event, next);
+        }
+
+        batch.publish(self).await?;
+        Ok(false)
+    }
+
+    async fn begin_output(&self, output: &output::Output, activity: &mut Activity) -> Result<()> {
         use output::OutputKind;
 
         let queue_ms = output.received.elapsed().as_millis() as u64;
@@ -1953,6 +2056,17 @@ impl Execution<'_> {
         if let Some(probe) = &self.output_probe {
             probe.before_record(output)?;
         }
+        Ok(())
+    }
+
+    async fn record_relay_output(
+        &mut self,
+        output: &output::Output,
+        attempt: output::Attempt,
+        log_total: &mut usize,
+        activity: &mut Activity,
+    ) -> Result<bool> {
+        self.begin_output(output, activity).await?;
         let exhausted = crate::performance::wait(
             "persist_output",
             // The relay polls several output paths in one select. Keep the
@@ -1976,13 +2090,10 @@ impl Execution<'_> {
     }
 
     /// Account credentials may rotate while the process runs.
-    pub(super) async fn refresh_redactions(&mut self) -> Result<()> {
+    pub(super) async fn refresh_redactions(&self) -> Result<()> {
         #[cfg(test)]
         if let Some(probe) = &self.output_probe {
-            probe.refresh().await;
-            if probe.supplies_flood_marker() {
-                self.sensitive.extend(["rotated-test-secret".into()]);
-            }
+            probe.refresh(self.sensitive).await;
         }
         let Some(account) = self.account.as_ref() else {
             return Ok(());
