@@ -1563,6 +1563,8 @@ internal fun ChatPage(
                         )
                         ActionIcon("Masquer l’erreur", CairnIcons.Close) { errorDismissed = true }
                     }
+                // A recovery the conversation opens with is already there.
+                val recoveryMoments = rememberMomentsOpening(chat?.id)
                 if (quota == null)
                     ChatRunWaitingNotice(
                         chat?.execution,
@@ -1577,6 +1579,7 @@ internal fun ChatPage(
                                 }
                             }
                         },
+                        live = recoveryMoments.live(),
                     )
                 if (gallery) {
                     ModalBottomSheet(
@@ -2112,7 +2115,17 @@ internal fun ChatPage(
                                                         arrivals,
                                                     )
                                                 ) {
-                                                    AttentionOutcome(outcome, current.agentName)
+                                                    AttentionOutcome(
+                                                        outcome,
+                                                        current.agentName,
+                                                        arriving =
+                                                            remember {
+                                                                arrivals.startedAt(
+                                                                    "outcome:${outcome.messageId}:${outcome.reportedAt}",
+                                                                    ARRIVAL_MS.toLong(),
+                                                                ) != null
+                                                            },
+                                                    )
                                                 }
                                             }
                                         }
@@ -2246,38 +2259,11 @@ internal fun ChatPage(
                                 openedSubagent = null
                             }
                         }
-                        if (questions.isNotEmpty() && readOnly)
-                            Notice(
-                                "${questions.size} ${if (questions.size == 1) "question attend" else "questions attendent"} une personne ayant accès à cet agent.",
-                                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                icon = CairnIcons.Hourglass,
-                            )
-                        else if (questions.isNotEmpty())
-                            Surface(
-                                onClick = { asking = questions.first() },
-                                modifier =
-                                    Modifier.fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                color = signal.attentionSoft,
-                            ) {
-                                Row(
-                                    Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
-                                        Modifier.size(8.dp)
-                                            .clip(androidx.compose.foundation.shape.CircleShape)
-                                            .background(signal.attention)
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        "${questions.size} ${if (questions.size == 1) "question" else "questions"} · Répondre",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                }
-                            }
+                        // Questions the conversation opens with are already there.
+                        val questionMoments = rememberMomentsOpening(chat?.id)
+                        QuestionBanner(questions, readOnly, questionMoments.live()) {
+                            asking = it
+                        }
                         if (!fullscreen && noAgent)
                             Notice(
                                 "Vous pouvez lire toutes les conversations de l’installation. Pour en démarrer une, demandez l’accès à un agent au propriétaire de l’installation.",

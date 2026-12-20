@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -51,12 +52,16 @@ internal fun ChatRunWaitingNotice(
     canManage: Boolean = true,
     busy: Boolean = false,
     cancelRetry: (() -> Unit)? = null,
+    /** The recovery started or ended while the conversation was open, so it opens or closes. */
+    live: Boolean = false,
 ) {
     val now = retryNow(execution)
-    if (execution != null && retryNotice(execution, now) != null) {
-        RecoveryNotice(execution, now, busy, cancelRetry)
-        return
-    }
+    val recovering = execution != null && retryNotice(execution, now) != null
+    // A leaving notice keeps showing its last attempt while it closes.
+    val shown = rememberLast(execution?.takeIf { recovering })
+    Moment(recovering, live) { shown?.let { RecoveryNotice(it, now, busy, cancelRetry) } }
+    if (recovering) return
+
     chatWaitNotice(execution, now)?.let { ChatWaitingNotice(it, openConnections, canManage) }
 }
 
@@ -171,12 +176,17 @@ internal fun RecoveryNotice(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         repeat(retry.limit) { index ->
-                            val color =
-                                when {
-                                    index + 1 == retry.attempt -> accent
-                                    index + 1 < retry.attempt -> accent.copy(alpha = 0.4f)
-                                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                }
+                            // A new attempt recolours its segment in place.
+                            val color by
+                                animateColorAsState(
+                                    when {
+                                        index + 1 == retry.attempt -> accent
+                                        index + 1 < retry.attempt -> accent.copy(alpha = 0.4f)
+                                        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                    },
+                                    momentSpec(),
+                                    label = "recovery attempt",
+                                )
                             Surface(
                                 Modifier.weight(1f).height(5.dp),
                                 color = color,

@@ -6,12 +6,24 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -336,3 +348,62 @@ internal fun QuestionDialog(
 }
 
 /** Who and where, chosen directly on screen instead of through drop-down menus. */
+
+/**
+ * The pending questions of a conversation, above the composer. The banner opens when a question
+ * arrives [live] and closes once none is left; its count crossfades. What the conversation opens
+ * with is already there.
+ */
+@Composable
+internal fun QuestionBanner(
+    questions: List<ChatQuestion>,
+    readOnly: Boolean,
+    live: Boolean,
+    answer: (ChatQuestion) -> Unit,
+) {
+    // A leaving banner keeps its last count while it closes.
+    val count = rememberLast(questions.size.takeIf { it > 0 }) ?: 0
+    val moving = live && !animationsOff()
+    Moment(questions.isNotEmpty(), live) {
+        if (readOnly)
+            Notice(
+                "$count ${if (count == 1) "question attend" else "questions attendent"} une personne ayant accès à cet agent.",
+                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                icon = CairnIcons.Hourglass,
+            )
+        else
+            Surface(
+                onClick = { questions.firstOrNull()?.let(answer) },
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .testTag("question-banner"),
+                shape = RoundedCornerShape(18.dp),
+                color = signal.attentionSoft,
+            ) {
+                Row(
+                    Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(signal.attention))
+                    Spacer(Modifier.width(10.dp))
+                    AnimatedContent(
+                        count,
+                        transitionSpec = {
+                            if (moving)
+                                fadeIn(tween(MOMENT_QUICK_MS, easing = ArrivalEasing)) togetherWith
+                                    fadeOut(tween(MOMENT_QUICK_MS, easing = ArrivalEasing))
+                            else EnterTransition.None togetherWith ExitTransition.None
+                        },
+                        label = "question count",
+                    ) { shown ->
+                        Text(
+                            "$shown ${if (shown == 1) "question" else "questions"} · Répondre",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+    }
+}

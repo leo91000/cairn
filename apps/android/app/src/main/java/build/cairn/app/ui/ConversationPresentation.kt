@@ -2,6 +2,7 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,6 +14,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -282,9 +284,12 @@ internal fun AttentionOutcome(
     outcome: TaskOutcome,
     agent: String,
     actions: (@Composable () -> Unit)? = null,
+    /** The card appeared while the conversation was open, so its warning settles once. */
+    arriving: Boolean = false,
 ) {
     var expanded by
         rememberSaveable(outcome.messageId, outcome.reportedAt) { mutableStateOf(false) }
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, momentSpec(), label = "evidence")
     val color = MaterialTheme.colorScheme.error
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -293,7 +298,12 @@ internal fun AttentionOutcome(
     ) {
         Column(Modifier.padding(horizontal = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Info, null, Modifier.size(16.dp), tint = color)
+                Icon(
+                    Icons.Default.Info,
+                    null,
+                    Modifier.size(16.dp).markArrival(arriving).testTag("outcome-mark"),
+                    tint = color,
+                )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     outcomeLabel(outcome),
@@ -304,25 +314,29 @@ internal fun AttentionOutcome(
                 TextButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "Masquer" else "Détails")
                     Icon(
-                        if (expanded) CairnIcons.Down else CairnIcons.Right,
+                        CairnIcons.Right,
                         null,
-                        Modifier.size(16.dp),
+                        Modifier.size(16.dp).rotate(turn).testTag("outcome-chevron"),
                     )
                 }
             }
             Markdown(outcome.reason)
             actions?.invoke()
-            if (expanded) {
-                outcome.evidence.forEach { evidence ->
-                    HorizontalDivider(Modifier.padding(vertical = 12.dp))
-                    Markdown(evidence)
+            // The reader opens and closes the evidence, so it always moves unless animations are
+            // off.
+            Moment(expanded, live = true) {
+                Column {
+                    outcome.evidence.forEach { evidence ->
+                        HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                        Markdown(evidence)
+                    }
+                    Text(
+                        "Rapporté par $agent · ${date(outcome.reportedAt)}",
+                        Modifier.padding(vertical = 12.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    "Rapporté par $agent · ${date(outcome.reportedAt)}",
-                    Modifier.padding(vertical = 12.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
