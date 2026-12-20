@@ -654,14 +654,15 @@ fn supervise(
     for stream in &output {
         nonblocking(stream.as_raw_fd())?;
     }
-    let mut descriptors = std::iter::once(control.as_raw_fd())
-        .chain(output.iter().map(AsRawFd::as_raw_fd))
-        .map(|fd| libc::pollfd {
-            fd,
+    let mut descriptors = vec![
+        libc::pollfd {
+            fd: -1,
             events: libc::POLLIN,
             revents: 0,
-        })
-        .collect::<Vec<_>>();
+        };
+        1 + output.len()
+    ];
+    descriptors[0].fd = control.as_raw_fd();
 
     let mut known = HashMap::new();
     let mut tail = Tail::default();
@@ -839,6 +840,11 @@ fn supervise(
         if stopped {
             descriptors[0].fd = -1;
         }
+        // A job can reopen a pipe via /proc/self/fd after closing every writer.
+        // Retry EOF pipes once per pass so a persistent HUP cannot spin.
+        for (pipe, stream) in descriptors[1..].iter_mut().zip(&output) {
+            pipe.fd = stream.as_raw_fd();
+        }
         wait_for_control(&mut descriptors, &mut tail)?;
     }
 }
@@ -989,7 +995,7 @@ fn drain(pipe: &mut libc::pollfd, tail: &mut Tail) -> io::Result<()> {
             continue;
         }
         if count == 0 {
-            // HUP may arrive with more than a batch queued. Retire only at EOF.
+            // HUP may arrive with more than a batch queued. Skip only at EOF until the next pass.
             pipe.fd = -1;
             return Ok(());
         }
@@ -1747,6 +1753,19 @@ mod tests {
         assert_eq!(result.exit_code, Some(0));
         assert!(result.log_truncated);
         assert_eq!(result.log_tail, "\0".repeat(LOG_LIMIT - 5) + "final");
+    }
+
+    #[test]
+    fn job_can_reopen_a_pipe_after_eof() {
+        let (child, control) = launch(
+            "exec 3</proc/self/fd/1; exec >&-; sleep 0.15; \
+             exec >/proc/self/fd/3; head -c 2097152 /dev/zero; printf reopened",
+            5000,
+        );
+        let result = receipt(child, control);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.log_truncated);
+        assert!(result.log_tail.ends_with("reopened"));
     }
 
     #[test]
