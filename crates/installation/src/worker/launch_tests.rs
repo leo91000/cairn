@@ -811,6 +811,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             );
         }
         let mut launch = Launch {
+            delivery: None,
             native: None,
             binary: String::new(),
             args: Vec::new(),
@@ -1008,8 +1009,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             service
                 .store
                 .transaction(move |db| {
-                    // A restart has the recorded quota wait or dispatch marker.
-                    // Neither state authorizes a launch in a replacement environment.
+                    // A lost reply while the hold still owns the attempt
+                    // cannot authorize a replacement. Restart recovery first
+                    // retires the hold and fences the original controller.
                     saved.store_in(db, &id)?;
                     assert!(!super::super::schedule::finish_recovery(
                         db,
@@ -3266,6 +3268,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     // prepared a workspace. The nonexistent binary must never be spawned.
     for _ in 0..2 {
         let launch = Launch {
+            delivery: None,
             native: None,
             binary: "/nonexistent-revoked-agent".into(),
             args: vec![],
@@ -4372,6 +4375,7 @@ async fn check_accepted_relay(backend: &str) {
         .await
         .unwrap();
     let mut launch = Launch {
+        delivery: None,
         native: None,
         binary: String::new(),
         args: vec![],

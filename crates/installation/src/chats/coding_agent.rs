@@ -40,6 +40,7 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
         || !run["cancelRequestedAt"].is_null()
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::wait_launch_claimed_in(db, run)?
+        || RunCheckpoint::native_replay_refused_in(db, text(run, "chatId"))?
     {
         return Ok(false);
     }
@@ -462,6 +463,7 @@ async fn advance(
             }
             if RunCheckpoint::antigravity_replay_refused_in(db, &run)?
                 || RunCheckpoint::wait_launch_claimed_in(db, &run)?
+                || RunCheckpoint::native_replay_refused_in(db, &id)?
             {
                 return cancel_in(db, &id);
             }

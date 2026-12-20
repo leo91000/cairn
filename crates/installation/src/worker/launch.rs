@@ -263,11 +263,13 @@ impl NativeTurn {
 
 #[derive(Default)]
 struct RelayControl {
+    delivery: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
     native: Option<NativeTurn>,
     retained_stop: Option<reqwest::RequestBuilder>,
 }
 
 struct Launch {
+    delivery: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
     native: Option<NativeTurn>,
     binary: String,
     args: Vec<String>,
@@ -1236,6 +1238,7 @@ impl Execution<'_> {
             home,
         );
         let mut launch = Launch {
+            delivery: None,
             native: window.native.clone(),
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),

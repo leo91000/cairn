@@ -61,6 +61,7 @@ pub struct Worker {
     initialized: OnceCell<()>,
     maintenance: AtomicI64,
     tasks: TaskTracker,
+    native_deliveries: TaskTracker,
 }
 
 /// The account lease and a short guard until VM placement becomes durable.
@@ -262,6 +263,28 @@ impl Worker {
             self.notify();
         }
         Ok(json!({ "paused": !release, "activeRuns": active_runs }))
+    }
+
+    // Acquire before publishing Dispatched. Closing first prevents a new
+    // delivery from slipping between the empty observation and cancellation.
+    async fn native_delivery(
+        &self,
+        shutdown: &CancellationToken,
+    ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
+        let delivery = self.native_deliveries.token();
+        if self.native_deliveries.is_closed() {
+            drop(delivery);
+            shutdown.cancelled().await;
+            return Err(Error::conflict("Execution stopped before launch."));
+        }
+        Ok(delivery)
+    }
+
+    pub async fn drain_native_deliveries(&self) {
+        self.native_deliveries.close();
+        // Leave time for the existing bounded pause and fence while the
+        // authenticated relay is still serving.
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.native_deliveries.wait()).await;
     }
 
     pub async fn close(&self) {
@@ -589,6 +612,36 @@ async fn observe_background_jobs(s: Arc<Service>) {
 mod tests {
     use super::*;
     use crate::validation::text;
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_for_each_delivery_and_closes_admission() {
+        let worker = Worker::default();
+        let shutdown = CancellationToken::new();
+        let first = worker.native_delivery(&shutdown).await.unwrap();
+        let second = worker.native_delivery(&shutdown).await.unwrap();
+        let drain = worker.drain_native_deliveries();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        let late = worker.native_delivery(&shutdown);
+        tokio::pin!(late);
+        assert!(futures_util::poll!(&mut late).is_pending());
+        drop(second);
+        drain.await;
+        shutdown.cancel();
+        assert!(late.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_bounds_a_lost_acknowledgement() {
+        let worker = Worker::default();
+        let shutdown = CancellationToken::new();
+        let _lost = worker.native_delivery(&shutdown).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), worker.drain_native_deliveries())
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn restart_recovers_unbound_managed_retries_before_admission() {

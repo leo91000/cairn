@@ -8,6 +8,11 @@ Explicit cancellations stay stopped. Failed and cancelled runs with retained his
 
 ## Native turns during planned restarts
 
+On SIGTERM the manager closes native continuation admission and gives all
+in-flight deliveries a shared two seconds to acknowledge or refuse the input.
+Stop and node maintenance can still interrupt them. Reaching the deadline
+leaves the launch claim intact.
+
 During worker shutdown or node maintenance, the worker asks the controller to
 stop the active provider turn while the relay is still connected. It drains the
 output and saves the matching stop receipt before the environment is fenced.
@@ -21,6 +26,27 @@ deliveries still require confirmation. A crash, a lost node, an older controller
 or a forced stop can leave a dispatched continuation without proof. In that case
 Cairn asks for a new message when it cannot establish a safe continuation. A
 scheduled wakeup already dispatched remains subject to its own replay guard.
+
+## Dispatched native continuations
+
+After fencing the previous attempt, the worker can bind an unresolved claim
+to its original provider, session and message. A replacement goes through
+normal node, account, budget and permission checks. The adapter checks the
+session on that node before sending input. Stop cancels recovery and queue
+pause holds it. A wakeup retains its claim and the worker reauthorizes its
+private observation at launch.
+
+Codex reads every page of the saved thread at a stable revision. One exact
+user-message client ID lets it restore a finished reply or continue from
+history without resending the request or attachments. An identified history
+without that ID allows delivery with the original ID only if no prior
+acknowledgement requires its presence. OpenCode needs a saved submission
+receipt matching the session, input and original prompt key. It checks the
+inbox and transcript and can reuse only that key for a missing prompt.
+
+Ambiguous evidence, a missing session or an unsupported adapter leaves the
+input protected against replay. Check partial output before sending a new
+message. A delivery receipt cannot establish which external actions finished.
 
 ## Process and container ownership
 
