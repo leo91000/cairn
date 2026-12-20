@@ -33,10 +33,17 @@ const now = ref(Date.now())
 const timer = setInterval(() => now.value = Date.now(), 1000)
 onBeforeUnmount(() => clearInterval(timer))
 
+// The dots only show beside the composer on wider screens; on phones they rest.
+const phoneQuery = globalThis.matchMedia?.('(width <= 640px)')
+const phone = ref(phoneQuery?.matches ?? false)
+const followPhone = (event: MediaQueryListEvent) => phone.value = event.matches
+phoneQuery?.addEventListener('change', followPhone)
+onBeforeUnmount(() => phoneQuery?.removeEventListener('change', followPhone))
+
 const delegated = inject(delegatedChatsKey, null)
 const state = (agent: ActivityArtifact) => subagentState(agent, props.active, delegated?.value)
 const running = computed(() => props.agents.filter(agent => state(agent) === 'running'))
-const settling = useSubagentSettling(() => props.agents, state)
+const settling = useSubagentSettling(() => props.agents, state, () => !phone.value)
 const first = computed(() => running.value[0] ?? props.agents[0])
 
 // A queued message can appear between press and release and move these buttons. The browser
