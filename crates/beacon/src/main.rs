@@ -197,6 +197,12 @@ async fn run() -> Result<(), String> {
         _ => return Err("CAIRN_BEACON_INSTALLATION_SUBDOMAINS must be true or false".into()),
     };
     let mut hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
+    let usercontent = match env::var("CAIRN_BEACON_USERCONTENT_ORIGIN") {
+        Ok(value) if !value.is_empty() => {
+            Some(cairn_beacon::UserContent::new(&value, &origin, subdomains)?)
+        }
+        _ => None,
+    };
 
     let endpoint = env::var("CAIRN_BEACON_EMAIL_ENDPOINT")
         .unwrap_or_else(|_| "https://api.resend.com/emails".into());
@@ -355,14 +361,16 @@ async fn run() -> Result<(), String> {
 
     let commit = env::var("APP_COMMIT").unwrap_or_else(|_| "development".into());
     let runtime_id = env::var("APP_RUNTIME_ID").unwrap_or_else(|_| commit.clone());
-    let shell = Arc::new(
-        hosts.shell_with_posthog(
-            &tokio::fs::read_to_string(web.join("beacon.html"))
-                .await
-                .map_err(|_| "Could not read the Beacon browser shell")?,
-            posthog.public_key(),
-        ),
+    let shell = hosts.shell_with_posthog(
+        &tokio::fs::read_to_string(web.join("beacon.html"))
+            .await
+            .map_err(|_| "Could not read the Beacon browser shell")?,
+        posthog.public_key(),
     );
+    let shell = Arc::new(match &usercontent {
+        Some(content) => content.shell(&shell),
+        None => shell,
+    });
     let shell_page = get(move || {
         let shell = shell.clone();
         async move {
@@ -440,6 +448,11 @@ async fn run() -> Result<(), String> {
     }
 
     app = cairn_beacon::observe_performance_uploads(hosts.layer(app, pool.clone()));
+
+    // Outermost: the user content host never reaches Beacon routes or the host guard.
+    if let Some(content) = usercontent {
+        app = content.layer(app);
+    }
 
     let listener = tokio::net::TcpListener::bind(address)
         .await

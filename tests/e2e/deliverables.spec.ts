@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
+import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -235,6 +236,100 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   expect(download.headers()['content-disposition']).toContain('attachment;')
 })
 
+test('HTML pages run with scripts and forms on the user content origin when Beacon names one', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, publish } = await deliverableChat(workspace)
+  // A second Beacon whose origin is this workspace serves the real loader.
+  const port = test.info().project.name.includes('webkit') ? 4472 : 4471
+  const usercontent = `http://127.0.0.1:${port}`
+  const fixture = await beaconRelayFixture(port)
+  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
+  const schema = `usercontent_${randomUUID().replaceAll('-', '')}`
+  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+  const isolated = new URL(database)
+  isolated.searchParams.set('options', `-c search_path=${schema}`)
+  const beacon = fixture.beacon(isolated.toString(), {
+    CAIRN_BEACON_ORIGIN: new URL(workspace.url).origin,
+    CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent,
+  })
+  try {
+    await fixture.waitForBeacon(beacon)
+    await htmlPageJourney()
+  }
+  finally {
+    await fixture.close()
+    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+  }
+
+  async function htmlPageJourney() {
+  // Chromium's local network checks block a loopback frame from this page; fetch the
+  // real loader, with its headers, outside the browser instead.
+    const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
+    await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
+    await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
+      '<!doctype html><html><head><style>',
+      '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
+      'h1 { color: rgb(0, 128, 0) }',
+      '</style></head><body><h1>Interactive</h1>',
+      '<form onsubmit="event.preventDefault(); document.body.dataset.submitted = \'yes\'"><button>Submit answer</button></form>',
+      '<a href="#notes">Notes</a>',
+      '<button onclick="location.reload()">Restart</button>',
+      '<a href="https://elsewhere.test/">Source site</a>',
+      '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
+      '</body></html>',
+    ].join('')))
+    await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
+      if (route.request().resourceType() !== 'document')
+        return route.fallback()
+      const response = await route.fetch()
+      const body = (await response.text()).replace('id="app"', `id="app" data-usercontent-origin="${usercontent}"`)
+      await route.fulfill({ response, body })
+    })
+
+    await page.goto(workspacePath('/'))
+    await authenticateWorkspace(page)
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
+    const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+    const iframe = viewer.locator('iframe[title="Interactive page"]')
+    await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/\\?frame=[0-9a-f-]{36}$`))
+    await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
+    const frame = viewer.frameLocator('iframe[title="Interactive page"]')
+    await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+    await expect(frame.locator('body')).toHaveAttribute('data-runs', '1')
+    await frame.getByRole('button', { name: 'Submit answer' }).click()
+    await expect(frame.locator('body')).toHaveAttribute('data-submitted', 'yes')
+    // The page's own anchors keep working, and a reload from one still renders it.
+    await frame.getByRole('link', { name: 'Notes' }).click()
+    await frame.getByRole('button', { name: 'Restart' }).click()
+    await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
+    await expect(frame.getByRole('heading', { name: 'Interactive' })).toBeVisible()
+
+    // A site the page links to runs in the same frame but never gets the deliverable.
+    await page.context().route('https://elsewhere.test/', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><h1>Elsewhere</h1><script>
+        addEventListener('message', event => { if (event.data?.html) document.body.dataset.leaked = 'yes' })
+        for (const frame of ['', 'guess', new URLSearchParams(location.search).get('frame')])
+          parent.postMessage({ type: 'cairn:deliverable-ready', frame }, '*')
+      </script>`,
+    }))
+    await frame.getByRole('link', { name: 'Source site' }).click()
+    await expect(frame.getByRole('heading', { name: 'Elsewhere' })).toBeVisible()
+    await page.waitForTimeout(1000)
+    await expect(frame.locator('body')).not.toHaveAttribute('data-leaked')
+
+    // An unreachable user content domain falls back to the script-less preview.
+    await page.context().unroute(loader)
+    await page.context().route(loader, route => route.abort())
+    await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
+    await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+    await expect(frame.locator('body')).not.toHaveAttribute('data-runs')
+  }
+})
+
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
@@ -242,7 +337,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
   await publish('Launch draft', 'draft.html', 'code', encode('<p>Draft</p>'), 'launch', 1)
   await publish('Launch page', 'launch.html', 'code', encode([
-    '<!doctype html><html><head><style>h1 { color: rgb(0, 128, 0) }</style></head><body>',
+    '<!doctype html><html><head><style><!-- /* reset */*{box-sizing:border-box} @property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; } h1 { color: rgb(0, 128, 0) } @media (width < 100000px) { h1 { font-style: italic } } @media (width<100000px){h1{font-weight:700}}</style></head><body>',
     '<h1>Launch ready</h1><img alt="Tracker" src="https://example.test/pixel.png">',
     '<a href="https://example.test/escape">External link</a>',
     '<meta http-equiv="refresh" content="0;url=https://example.test/refresh">',
@@ -283,6 +378,8 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'Open Launch page', exact: true }).click()
   const frame = viewer.frameLocator('iframe[title="Launch page"]')
   await expect(frame.getByRole('heading', { name: 'Launch ready' })).toHaveCSS('color', 'rgb(0, 128, 0)')
+  await expect(frame.getByRole('heading', { name: 'Launch ready' })).toHaveCSS('font-style', 'italic')
+  await expect(frame.getByRole('heading', { name: 'Launch ready' })).toHaveCSS('font-weight', '700')
   await expect(viewer.locator('iframe')).toHaveAttribute('sandbox', '')
   expect(await frame.locator('body').evaluate(element => element.ownerDocument.compatMode)).toBe('CSS1Compat')
   await expect(frame.locator('body')).not.toHaveAttribute('data-ran', 'yes')

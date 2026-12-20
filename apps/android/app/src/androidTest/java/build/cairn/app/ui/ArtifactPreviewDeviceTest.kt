@@ -372,6 +372,28 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    fun interactiveHtmlRunsInAnOpaqueOriginAndReloads() {
+        compose.setContent {
+            InertWebPage(
+                "<!doctype html><style>html,body{margin:0;height:100%}</style><body><script>" +
+                    "let ok = origin === 'null';" +
+                    "try { localStorage.length; ok = false } catch (e) {}" +
+                    "try { document.cookie = 'probe=1'; if (document.cookie) ok = false } catch (e) {}" +
+                    "if (!ok) document.body.style.background = 'red';" +
+                    "else if (window.name === 'reloaded') document.body.style.background = 'lime';" +
+                    "else { window.name = 'reloaded'; document.body.style.background = 'blue';" +
+                    " location.hash = 'notes';" +
+                    " location.reload() }" +
+                    "</script>",
+                "page.html",
+                interactive = true,
+            )
+        }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) || screenContains(Color.RED) }
+        assertFalse(screenContains(Color.RED))
+    }
+
+    @Test
     fun hidingControlsKeepsTheBottomOfATallImageInView() {
         val file = File(compose.activity.cacheDir, "tall.svg")
         file.writeText(
