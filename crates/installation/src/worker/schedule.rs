@@ -1798,6 +1798,7 @@ fn finish_recovery_in(
         && !detaching
         && let Some(saved) = checkpoint.filter(|c| {
             c.native_resume_uncertain()
+                && c.held_environment.is_none()
                 && c.settled().is_none()
                 && c.terminal_code() != Some(0)
                 && c.output_error().is_none()

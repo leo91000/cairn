@@ -5780,11 +5780,15 @@ async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing(
                 "runnerId": "attempt", "launched": true, "launchedTurn": "input",
                 "nativeResume": { "state": "dispatched", "deadline": deadline },
                 "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
+                "heldEnvironment": {
+                    "attempt": "attempt", "generation": "generation", "expiresAt": deadline,
+                },
             }))?;
             saved.store_in(db, &id)?;
             super::super::restore_after_restart(db)?;
             assert!(db.run_state(&id)?.unwrap().recovery_pending);
             let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert!(saved.held_environment.is_none());
             let ready = finish_recovery(db, &id, Some(&saved))?;
             let state = db.run_state(&id)?.unwrap();
             assert!(ready, "{:?}", state.error);

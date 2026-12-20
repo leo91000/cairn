@@ -1009,8 +1009,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             service
                 .store
                 .transaction(move |db| {
-                    // A restart has the recorded quota wait or dispatch marker.
-                    // Neither state authorizes a launch in a replacement environment.
+                    // A lost reply while the hold still owns the attempt
+                    // cannot authorize a replacement. Restart recovery first
+                    // retires the hold and fences the original controller.
                     saved.store_in(db, &id)?;
                     assert!(!super::super::schedule::finish_recovery(
                         db,
