@@ -784,7 +784,7 @@ function toggleComposer() {
     textarea.value?.focus()
   }
   else {
-    writing.value = false
+    dismissComposer()
   }
 }
 
@@ -792,6 +792,11 @@ function returnToReading(event: MouseEvent) {
   // Close before a reply action can focus the field to hand it a new draft.
   if (!dock.value || event.composedPath().includes(dock.value))
     return
+  dismissComposer()
+}
+
+function dismissComposer() {
+  // Remember the dismissal even when pending work temporarily keeps the toolbar open.
   readingRevision++
   const focused = document.activeElement
   if (focused instanceof HTMLTextAreaElement && composerForm.value?.contains(focused))
@@ -1789,11 +1794,8 @@ function loadConversation(id: string | undefined, previousId: string | undefined
 watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
 
 function key(event: KeyboardEvent) {
-  if (event.key === 'Escape' && canFoldComposer.value && !event.isComposing) {
-    if (event.target instanceof HTMLTextAreaElement)
-      event.target.blur()
-    writing.value = false
-  }
+  if (event.key === 'Escape' && !event.isComposing)
+    dismissComposer()
 
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing)
     return
