@@ -381,10 +381,16 @@ test('fullscreen activity keeps its gutters clear of display cutouts', async ({ 
 test('an outcome stays settled through fullscreen and a late publication', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report', true))
   await page.waitForTimeout(800)
-  await page.evaluate(() => window.chatRendering.streamReply('Report ready.', true))
+
+  // The mark can disappear at animation end before Playwright's next round trip.
+  const initialMarkCount = await page.evaluate(async () => {
+    await window.chatRendering.streamReply('Report ready.', true)
+    return document.querySelectorAll('.chat-outcome .outcome-mark').length
+  })
+  expect(initialMarkCount).toBe(1)
+
   const outcome = page.locator('.chat-outcome')
   const animations = () => outcome.evaluate(element => element.getAnimations({ subtree: true }).length)
-  await expect(outcome.locator('.outcome-mark')).toHaveCount(1)
   await expect.poll(animations).toBe(0)
   await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
   expect(await animations()).toBe(0)
