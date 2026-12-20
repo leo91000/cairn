@@ -59,7 +59,9 @@ import androidx.core.graphics.createBitmap
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.DeleteChatArtifactsInput
+import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -798,6 +800,10 @@ internal data class ImageActions(
     val dismiss: () -> Unit,
 )
 
+private const val SOURCE_BYTES = 1024 * 1024
+private const val MARKDOWN_BYTES = 2 * 1024 * 1024
+private const val HTML_BYTES = 25 * 1024 * 1024
+
 /** The body of a downloaded file: native image, PDF and media views, text, tables and pages. */
 @Composable
 internal fun FileContent(
@@ -874,21 +880,32 @@ internal fun FileContent(
         kind in listOf("markdown", "code") ||
             mime.startsWith("text/") ||
             mime == "application/json" -> {
-            var loaded by remember(current) { mutableStateOf<String?>(null) }
-            LaunchedEffect(current) {
-                loaded =
-                    withContext(Dispatchers.IO) {
-                        current.inputStream().bufferedReader().use { reader ->
-                            val chars = CharArray(1024 * 1024)
-                            val count = reader.read(chars)
-                            if (count < 0) "" else String(chars, 0, count)
-                        }
-                    }
-            }
-            val text = loaded ?: return
-            // Do not create a renderer for an empty placeholder or an adjacent page.
             val page = kind == "code" && extension in listOf("html", "htm")
             if (page && !active) return
+            val markdown = kind == "markdown" || mime.contains("markdown")
+            val textLimit = if (runPages && kind == "markdown") MARKDOWN_BYTES else SOURCE_BYTES
+            val pageLimit = if (runPages) HTML_BYTES else SOURCE_BYTES
+            val size = remember(current) { current.length() }
+            val truncated = size > textLimit
+            var loaded by remember(current, textLimit) { mutableStateOf<String?>(null) }
+            var unavailable by remember(current, textLimit) { mutableStateOf(false) }
+            LaunchedEffect(current, textLimit) {
+                // Keep only the excerpt in memory. Interactive pages stream from the cached file.
+                loaded =
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val bytes = ByteArray(minOf(size, textLimit.toLong()).toInt())
+                            DataInputStream(current.inputStream()).use { it.readFully(bytes) }
+                            bytes.decodeToString()
+                        }
+                    } catch (_: IOException) {
+                        unavailable = true
+                        null
+                    }
+            }
+            if (unavailable)
+                Text("Aperçu indisponible. Rouvrez le fichier.", Modifier.padding(20.dp))
+            val text = loaded ?: return
             val table = kind == "code" && extension in listOf("csv", "tsv")
             var source by remember(current) { mutableStateOf(false) }
             Column(Modifier.fillMaxSize()) {
@@ -901,26 +918,21 @@ internal fun FileContent(
                             modifier = Modifier.padding(horizontal = 20.dp),
                         )
                         // Match the rule editor's safe limit for plain-text clipboard transactions.
-                        if (
-                            page &&
-                                source &&
-                                text.length <= 320_000 &&
-                                current.length() <= 1024 * 1024
-                        )
+                        if (page && source && text.length <= 320_000 && !truncated)
                             CopyButton("Copier la source", text, sensitive = true)
                     }
                 if (page && !source) {
-                    if (current.length() > 1024 * 1024)
+                    if (size > pageLimit)
                         Text(
-                            "Page trop volumineuse. Consultez la source ou enregistrez le fichier.",
+                            "Page trop volumineuse pour un aperçu (maximum ${fileSize(pageLimit.toLong())}). Consultez la source ou enregistrez le fichier.",
                             Modifier.padding(20.dp),
                         )
-                    else InertWebPage(text, name, interactive = runPages)
+                    else InertWebPage(text, name, interactivePage = current.takeIf { runPages })
                 } else if (page) {
                     val chunks = remember(text) { htmlSourceChunks(text) }
-                    if (current.length() > 1024 * 1024)
+                    if (truncated)
                         Text(
-                            "Aperçu limité à 1 Mo. Enregistrez le fichier pour lire la suite.",
+                            "Aperçu limité à ${fileSize(textLimit.toLong())}. Enregistrez le fichier pour lire la suite.",
                             Modifier.padding(horizontal = 20.dp),
                         )
                     else if (text.length > 320_000)
@@ -950,7 +962,7 @@ internal fun FileContent(
                                     )
                                 }
                             )
-                        else if (kind == "markdown" || mime.contains("markdown")) Markdown(text)
+                        else if (markdown) Markdown(text)
                         else if (mime == "application/json" || name.endsWith(".json", true)) {
                             if (text.length <= 500_000) ResultContent(text)
                             else
@@ -959,8 +971,10 @@ internal fun FileContent(
                                 )
                             Disclosure("Voir la source JSON") { Code(text) }
                         } else Code(text)
-                        if (current.length() > 1024 * 1024)
-                            Text("Aperçu limité à 1 Mo. Enregistrez le fichier pour lire la suite.")
+                        if (truncated)
+                            Text(
+                                "Aperçu limité à ${fileSize(textLimit.toLong())}. Enregistrez le fichier pour lire la suite."
+                            )
                     }
             }
         }

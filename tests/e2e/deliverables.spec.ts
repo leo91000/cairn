@@ -276,7 +276,8 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
     await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
     await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
-      '<!doctype html><html><head><style>',
+      '<!doctype html><html><head>',
+      `<!--${'x'.repeat(2_800_000)}--><style>`,
       '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
       'h1 { color: rgb(0, 128, 0) }',
       '</style></head><body><h1>Interactive</h1>',
@@ -332,6 +333,8 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.context().unroute(loader)
     await page.context().route(loader, route => route.abort())
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await expect(viewer.getByText('Showing a source excerpt.', { exact: false })).toBeVisible()
+    await expect(viewer.locator('pre code')).not.toContainText('<h1>Interactive</h1>')
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')

@@ -170,8 +170,10 @@ class ArtifactPreviewsTest {
 
     @Test
     fun htmlDeliverablesRunScriptsInAnIsolatedPage() {
+        val file = File(compose.activity.cacheDir, "page.html")
+        file.writeText("<script>document.title = 'ran'</script>")
         compose.setContent {
-            InertWebPage("<script>document.title = 'ran'</script>", "page.html", interactive = true)
+            InertWebPage("", "page.html", interactivePage = file)
         }
         compose.waitForIdle()
         val web = findWebView(compose.activity.window.decorView)!!
@@ -222,6 +224,26 @@ class ArtifactPreviewsTest {
                 .responseHeaders
                 .containsKey("Content-Security-Policy")
         )
+    }
+
+    @Test
+    fun oversizedHtmlDoesNotStartAWebView() {
+        val file = File(compose.activity.cacheDir, "oversized.htm")
+        RandomAccessFile(file, "rw").use { it.setLength(25L * 1024 * 1024 + 1) }
+        try {
+            compose.setContent {
+                FileContent(file, file.name, "text/html", "code", true, {}, runPages = true)
+            }
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Page trop volumineuse", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            assertNull(findWebView(compose.activity.window.decorView))
+        } finally {
+            file.delete()
+        }
     }
 
     @Test

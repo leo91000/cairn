@@ -41,6 +41,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
+import java.io.File
+import java.io.IOException
 import kotlin.math.roundToInt
 import org.xmlpull.v1.XmlPullParser
 
@@ -242,7 +244,7 @@ private fun isInteractivePage(url: android.net.Uri) =
     url.buildUpon().fragment(null).build().toString() == INTERACTIVE_PAGE_URL
 
 /** The interactive page's own document, served with [INTERACTIVE_PAGE_POLICY]. */
-internal fun interactivePageResponse(html: String) =
+private fun interactivePageResponse(file: File) =
     WebResourceResponse(
         "text/html",
         "utf-8",
@@ -252,23 +254,29 @@ internal fun interactivePageResponse(html: String) =
             "Content-Security-Policy" to INTERACTIVE_PAGE_POLICY,
             "Cache-Control" to "no-store",
         ),
-        html.byteInputStream(),
+        try {
+            file.inputStream()
+        } catch (_: IOException) {
+            // The cache may have been cleared between the initial load and a reload.
+            null
+        },
     )
 
 /**
- * Renders untrusted HTML without network, file or content access. With [interactive], scripts run
- * and HTTPS resources load under [INTERACTIVE_PAGE_POLICY], in an opaque origin without JavaScript
- * bridge, storage or top-level navigation; a reload serves the same page again.
+ * Renders untrusted HTML without network, file or content access. With [interactivePage], scripts
+ * run and HTTPS resources load under [INTERACTIVE_PAGE_POLICY], in an opaque origin without
+ * JavaScript bridge, storage or top-level navigation; a reload serves the same page again.
  */
 @Composable
 internal fun InertWebPage(
     html: String,
     description: String,
     onInterrupted: () -> Unit = {},
-    interactive: Boolean = false,
+    interactivePage: File? = null,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
-    key(html, interactive) {
+    val interactive = interactivePage != null
+    key(html, interactivePage) {
         val notifyInterruption by rememberUpdatedState(onInterrupted)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
@@ -326,12 +334,12 @@ internal fun InertWebPage(
                                         // A POST form skips shouldOverrideUrlLoading: never let a
                                         // page load anything else as the main frame.
                                         if (
-                                            interactive &&
+                                            interactivePage != null &&
                                                 request.isForMainFrame &&
                                                 request.method == "GET" &&
                                                 isInteractivePage(request.url)
                                         )
-                                            interactivePageResponse(html)
+                                            interactivePageResponse(interactivePage)
                                         else if (
                                             request.url.scheme == "data" ||
                                                 (interactive &&
