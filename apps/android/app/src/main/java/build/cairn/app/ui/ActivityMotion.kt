@@ -130,6 +130,7 @@ internal class StepMotion(steps: List<AgentStep>) {
     fun observe(
         steps: List<AgentStep>,
         open: Boolean,
+        animate: Boolean,
         hiddenRunning: Set<String> = emptySet(),
     ): Map<String, StepMarks> {
         val next = steps.map { StepSnapshot(it.id, it.phase) }
@@ -137,10 +138,10 @@ internal class StepMotion(steps: List<AgentStep>) {
         hidden = hiddenRunning
         seen = next
 
-        // Opening or folding the timeline leaves every step at rest.
+        // A page can already be open when the conversation finishes restoring.
         val opening = open && !wasOpen
         wasOpen = open
-        if (!open || opening) {
+        if (!open || opening || !animate) {
             marks.clear()
             return emptyMap()
         }

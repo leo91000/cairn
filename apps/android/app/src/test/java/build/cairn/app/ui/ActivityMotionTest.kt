@@ -179,7 +179,14 @@ class ActivityMotionTest {
 
     @Test
     fun aStepJoiningAnOpenTimelineArrivesAndDrawsItsConnector() {
-        showSteps(command(1), command(2))
+        var now = 0L
+        val opening = MomentsOpening { now }
+        steps = listOf(command(1), command(2))
+        compose.setContent {
+            CompositionLocalProvider(LocalLiveMoments provides opening::live) {
+                Fixture { AgentActions("group", steps, hideRunning = false) }
+            }
+        }
         open()
         val rest = node("agent-step", 1).top()
         val drawn = node("agent-step-connector", 0).height()
@@ -194,6 +201,8 @@ class ActivityMotionTest {
                 .fetchSemanticsNodes()
                 .size,
         )
+        // No intervening render after the opening grace period. The tap is the first live update.
+        now = OPENING_GRACE_MS
         compose.onNodeWithText("Suivantes (1)").performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(32)

@@ -437,7 +437,12 @@ internal fun AgentActions(
                 if (hideRunning)
                     presentations.filter { it.isRunning() }.mapTo(mutableSetOf()) { it.stepId }
                 else emptySet()
-            motion.observe(page, open = expanded && moving && live(), hiddenRunning = hidden)
+            motion.observe(
+                page,
+                open = expanded,
+                animate = moving && live(),
+                hiddenRunning = hidden,
+            )
         }
     val turn by animateFloatAsState(if (expanded) 180f else 0f, settle(moving), label = "chevron")
     val shape = RoundedCornerShape(18.dp)
