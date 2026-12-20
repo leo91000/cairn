@@ -1104,11 +1104,7 @@ pub(super) async fn native_finish(
 
 const SIGNAL_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-const CAIRN_SYMBOL_SVG: &str = "<svg viewBox='0 0 24 24' width='24' height='24' aria-hidden='true'>\
-<g class='stone'><rect x='6.2' y='11.4' width='11.6' height='4.4' rx='2.2'/><rect x='2.8' y='17.6' width='18.4' height='4.6' rx='2.3'/></g>\
-<path class='spark-fill' d='M12 2.6 14.8 5.4 12 8.2 9.2 5.4Z' stroke-width='1' stroke-linejoin='round'/>\
-<path class='spark-stroke' d='M6.9 2.2a6 6 0 0 0 0 6.4M17.1 2.2a6 6 0 0 1 0 6.4' fill='none' stroke-width='1.7' stroke-linecap='round'/>\
-</svg>";
+const CAIRN_SYMBOL_SVG: &str = include_str!("ember.svg");
 
 fn signal_oauth_html(lang: &str, title: &str, body: &str) -> String {
     let title = crate::html::escape_html(title);
@@ -1117,12 +1113,11 @@ fn signal_oauth_html(lang: &str, title: &str, body: &str) -> String {
          <meta name='viewport' content='width=device-width,initial-scale=1'>\
          <title>{title}</title>\
          <style>\
-         :root{{color-scheme:light dark;--bg:#f4f2ec;--card:#fff;--inset:#f9f8f4;--line:#e3dfd5;--ink:#16151d;--muted:#6d6a78;--primary:#14365a;--primary-h:#204b78;--warn:#7a5710;--warn-bg:#fff3c7;--warn-line:#ead48b;--ok:#12806f;--ok-bg:#e1f4f0;--stone:#14365a;--spark:#b8650a;--shadow:0 14px 40px -18px rgba(22,21,29,.16)}}\
-         @media(prefers-color-scheme:dark){{:root{{--bg:#0f0f14;--card:#17171e;--inset:#131319;--line:#2a2a35;--ink:#f3f2f7;--muted:#9d9bab;--primary:#2f6ec7;--primary-h:#3a7bd5;--warn:#f3cf7a;--warn-bg:#322a1b;--warn-line:#4d3f24;--ok:#4fc7a8;--ok-bg:#162e29;--stone:#dce6f2;--spark:#f2a93b;--shadow:0 22px 54px -20px rgba(0,0,0,.7)}}}}\
+         :root{{color-scheme:light dark;--bg:#f4f2ec;--card:#fff;--inset:#f9f8f4;--line:#e3dfd5;--ink:#16151d;--muted:#6d6a78;--primary:#14365a;--primary-h:#204b78;--warn:#7a5710;--warn-bg:#fff3c7;--warn-line:#ead48b;--ok:#12806f;--ok-bg:#e1f4f0;--shadow:0 14px 40px -18px rgba(22,21,29,.16)}}\
+         @media(prefers-color-scheme:dark){{:root{{--bg:#0f0f14;--card:#17171e;--inset:#131319;--line:#2a2a35;--ink:#f3f2f7;--muted:#9d9bab;--primary:#2f6ec7;--primary-h:#3a7bd5;--warn:#f3cf7a;--warn-bg:#322a1b;--warn-line:#4d3f24;--ok:#4fc7a8;--ok-bg:#162e29;--shadow:0 22px 54px -20px rgba(0,0,0,.7)}}}}\
          *{{box-sizing:border-box;margin:0;padding:0}}\
          body{{min-height:100dvh;display:grid;place-items:center;padding:24px 16px;background:radial-gradient(620px 360px at 50% 12%,rgba(47,110,199,.12),transparent 70%),radial-gradient(400px 240px at 58% 8%,rgba(184,101,10,.09),transparent 68%),var(--bg);color:var(--ink);font:400 15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}\
          main{{width:100%;max-width:416px;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px 24px;box-shadow:var(--shadow);text-align:center}}\
-         .stone{{fill:var(--stone)}}.spark-fill{{fill:var(--spark);stroke:var(--spark)}}.spark-stroke{{stroke:var(--spark)}}\
          .bridge{{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:18px}}\
          .tile{{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;border:1px solid var(--line);background:var(--inset)}}\
          .tile.gh{{background:#16151d;color:#fff;border-color:transparent}}\

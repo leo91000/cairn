@@ -14,6 +14,13 @@ Les deux outils disposent déjà des catalogues et des mêmes choix via
 `list_models`. La recherche est locale. L’événement `model_picker_opened`
 indique uniquement l’assistant et le contexte d’ouverture.
 
+## Identité visuelle Ember
+
+Les deux applications affichent les trois pierres sculptées de Cairn. Android
+utilise une icône adaptative et conserve le texte natif à côté du symbole.
+Le web utilise le lettrage vectoriel. Les petites icônes de notification et
+le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
+
 ## Réponses en direct
 
 Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
