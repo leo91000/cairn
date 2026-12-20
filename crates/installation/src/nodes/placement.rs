@@ -1889,7 +1889,7 @@ impl Snapshot {
                     for other in &self.nodes {
                         let destination = text(other, "id");
                         if destination != id
-                            && request.eligible(other, configured)
+                            && request.available(other, configured)
                             && !self.retiring.iter().any(|retiring| retiring == destination)
                             && fleet.free_slots(other) > 0
                             && crate::environment_expiration::awaiting_detached_capacity(
@@ -3816,6 +3816,16 @@ mod tests {
                 let retirement = crate::environment_expiration::queue_stale_disk(db, &old, &fallback, true)?.unwrap();
                 assert_eq!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(fallback.clone())),
+                );
+                let refused = json!({
+                    "nativePreparationRefusedNode": fallback,
+                    "nativePreparationRefusedAt": stamp + 1,
+                });
+                let retry = Request::new(&run, &snapshot.access, &refused);
+                assert!(retry.waits_for_fresh_sample(&snapshot.nodes[1]));
+                assert_eq!(
+                    snapshot.pressure(db, &retry, true, None, &HashSet::new())?,
                     Some(Pressure::Waiting(fallback.clone())),
                 );
                 let mut deferred = db.get("environment-retirements", &retirement)?.unwrap();

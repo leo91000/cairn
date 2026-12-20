@@ -15,7 +15,6 @@ import build.cairn.contracts.GetNodeRuntimeSettingsInput
 import build.cairn.contracts.GetStaleDiskCleanupInput
 import build.cairn.contracts.ReleaseExclusiveInput
 import build.cairn.contracts.StaleDiskCleanup
-import build.cairn.contracts.deleteStaleDisks
 import build.cairn.contracts.getNodeRuntimeSettings
 import build.cairn.contracts.getStaleDiskCleanup
 import build.cairn.contracts.releaseNodeReservation
@@ -612,6 +611,7 @@ fun NodesScreen(
         } else {
             val result = progress
             val finished = result?.pending == 0L
+            val canDismiss = result != null || reconnecting
             val summary = result?.let {
                 buildString {
                     append(
@@ -621,7 +621,7 @@ fun NodesScreen(
                 }
             }
             AlertDialog(
-                onDismissRequest = { cleaningId = null },
+                onDismissRequest = { if (canDismiss) cleaningId = null },
                 title = {
                     Text(if (finished) "Nettoyage terminé" else "Nettoyage de ${node.name}")
                 },
@@ -642,7 +642,11 @@ fun NodesScreen(
                             )
                     }
                 },
-                confirmButton = { TextButton(onClick = { cleaningId = null }) { Text("Fermer") } },
+                confirmButton = {
+                    TextButton(enabled = canDismiss, onClick = { cleaningId = null }) {
+                        Text("Fermer")
+                    }
+                },
             )
             LaunchedEffect(operationId, state.installation?.id) {
                 val api = vm.api
@@ -653,13 +657,21 @@ fun NodesScreen(
                     try {
                         val update =
                             if (submit)
-                                api.deleteStaleDisks(
+                                api.startDiskCleanup(
                                     DeleteStaleDisksInput(true, node.id, operationId)
-                                )
+                                ) { old ->
+                                    vm.notify(
+                                        "${formatMiB(old.freedMiB)} libérés · Sans confirmation : ${old.failed}"
+                                    )
+                                }
                             else
                                 api.getStaleDiskCleanup(
                                     GetStaleDiskCleanupInput(node.id, operationId)
                                 )
+                        if (update == null) break
+                        check(update.operationId == operationId) {
+                            "Réponse de nettoyage inattendue."
+                        }
                         progress = update
                         reconnecting = false
                         if (update.pending == 0L) {
@@ -699,7 +711,7 @@ fun NodesScreen(
                     }
                     delay(if (reconnecting) 2000L else 800L)
                 }
-                delay(1800)
+                if (progress != null) delay(1800)
                 cleaningId = null
                 screen.launch {
                     try {

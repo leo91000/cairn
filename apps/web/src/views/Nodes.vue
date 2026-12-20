@@ -451,7 +451,7 @@ async function freeStaleDisks() {
     while (current()) {
       try {
         const result = starting
-          ? await deleteStaleDisks(request, { ...query, confirm: true })
+          ? await deleteStaleDisks(apiOnce, { ...query, confirm: true })
           : await getStaleDiskCleanup(request, query)
         if (!current())
           return
@@ -889,7 +889,7 @@ function revoke() {
       <div v-else class="node-form">
         <p>These disks belong to conversations that were deleted or now run on another machine. Deleting them is permanent.</p>
         <p class="text-sm text-muted">
-          The machine must be online. Disks of running conversations are kept.
+          Disks in use are kept. Cleanup retries when the machine reconnects.
         </p>
         <UiAlert v-if="error">
           {{ error }}
