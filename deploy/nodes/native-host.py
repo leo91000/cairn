@@ -733,6 +733,19 @@ def complete_update(manager, token, current):
     pending.unlink()
 
 
+# Heartbeat refusals reach the runtime, not this supervisor. Check the small
+# authenticated manifest independently, including while running older daemons.
+RELEASE_INTERVAL = 15
+INITIAL_RETRY = 3
+UPDATE_FAILURE_INTERVAL = 300
+
+
+def transient_update_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 408 or 500 <= error.code < 600
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException))
+
+
 def run():
     require_storage()
     require_docker_host()
@@ -743,6 +756,7 @@ def run():
     current = (INSTALL / 'current').resolve(strict=True)
     child = None
     pending_update = ROOT / 'update-pending.json'
+    retry = INITIAL_RETRY
     try:
         child = start_node(current)
         if not health(current):
@@ -782,7 +796,8 @@ def run():
                     except (OSError, ValueError, KeyError):
                         print('Native version collection postponed; local versions retained.', file=sys.stderr)
                     complete_update(manager, token, current)
-            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, KeyError, TypeError, urllib.error.URLError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, KeyError, TypeError,
+                    http.client.HTTPException, subprocess.SubprocessError) as error:
                 # Do not print request bodies, response bodies, identities or credentials.
                 diagnostic = error.diagnostic if isinstance(error, PrerequisiteError) else type(error).__name__
                 print('Native update postponed: ' + diagnostic, file=sys.stderr)
@@ -791,9 +806,19 @@ def run():
                 if draining and not pending_update.exists():
                     try:
                         json_request(manager, '/internal/nodes/maintenance', {'action': 'complete', 'image': '', 'error': 'Native update failed; inspect the retained candidate.'}, token)
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, http.client.HTTPException):
                         pass
-            for _ in range(300):
+                if transient_update_error(error):
+                    delay = retry
+                    retry = min(retry * 2, RELEASE_INTERVAL)
+                else:
+                    delay = UPDATE_FAILURE_INTERVAL
+                    retry = INITIAL_RETRY
+            else:
+                delay = RELEASE_INTERVAL
+                retry = INITIAL_RETRY
+
+            for _ in range(delay):
                 if STOP:
                     break
                 time.sleep(1)
