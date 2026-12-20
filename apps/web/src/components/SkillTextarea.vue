@@ -125,7 +125,7 @@ defineExpose({ focus: () => textarea.value?.focus() })
       :id="listId"
       :role="matches.length ? 'listbox' : 'status'"
       aria-label="Skills"
-      class="skill-menu absolute inset-x-0 bottom-full z-20 mb-6 overflow-hidden rounded-xl border border-line bg-raised shadow-[0_12px_40px_#0000001f] phone:mb-5"
+      class="skill-menu absolute inset-x-0 bottom-full z-20 mb-6 overflow-hidden rounded-card border border-line bg-raised shadow-[0_12px_40px_#0000001f] phone:mb-5"
     >
       <div class="flex items-center justify-between gap-3 border-b border-line/70 px-3 py-2 text-[11px] text-muted">
         <span class="font-semibold uppercase tracking-wide">Skills</span>

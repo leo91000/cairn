@@ -72,8 +72,9 @@ test('an earlier response preserves a newer reply draft', async ({ page, workspa
     await page.getByRole('button', { name: 'Ask a side question' }).click()
     const panel = page.getByRole('dialog', { name: 'Side questions' })
     await panel.getByRole('textbox', { name: 'Your question', exact: true }).fill('Earlier question')
-    await panel.getByRole('button', { name: 'Ask', exact: true }).click()
+    await panel.getByRole('button', { name: 'Ask', exact: true }).press('Enter')
     await started
+    await expect(panel.getByRole('textbox')).toBeFocused()
     await panel.getByRole('button', { name: 'Close dialog' }).click()
     await askAboutSelection(page, message)
     await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Later draft')
@@ -616,8 +617,9 @@ test('a pending side question can be withdrawn while the reply continues', async
     width: 390,
     height: 844,
   })
-  await panel.getByRole('button', { name: 'Withdraw' }).click()
+  await panel.getByRole('button', { name: 'Withdraw' }).press('Enter')
   await expect(panel.getByText('Withdrawn')).toBeVisible()
+  await expect(panel.getByRole('button', { name: 'Close dialog' })).toBeFocused()
   await panel.getByRole('button', { name: 'Back to conversation panel' }).click()
   await expect(page.getByTestId('side-question-button')).toBeFocused()
   const detail = await workspace.api(`/api/chats/${chat.id}`)

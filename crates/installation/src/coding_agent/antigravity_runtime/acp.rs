@@ -559,6 +559,10 @@ impl Session {
                 result, diagnostic, ..
             }) = events.last_mut()
             {
+                // Compaction owns a single-use worker. After the correlated reply,
+                // send EOF so it can flush diagnostics and exit within the stop
+                // budget. Keep reading stderr until EOF or the usual deadline.
+                self.client.close_output();
                 let (native, confirmed) =
                     turn::acp_diagnostic(result, diagnostic.take(), errors).await;
                 if confirmed {

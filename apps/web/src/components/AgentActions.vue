@@ -290,7 +290,7 @@ function stepState(step: (typeof steps.value)[number]) {
 <template>
   <section
     v-if="shown.length"
-    class="agent-actions my-3 overflow-hidden rounded-[18px]"
+    class="agent-actions my-3 overflow-hidden rounded-card"
     :class="expanded ? 'border border-line bg-surface' : 'bg-variant'"
     data-testid="agent-actions"
   >
@@ -350,7 +350,7 @@ function stepState(step: (typeof steps.value)[number]) {
           <ol :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
             <li v-for="(step, index) in visible" :key="step.id" :class="{ 'step-arrive': arriving.has(step.id) }">
               <button
-                class="flex w-full rounded-xl text-left hover:bg-hover/60"
+                class="flex w-full rounded-lg text-left hover:bg-hover/60"
                 data-testid="agent-step"
                 :aria-label="[step.title, status(step), step.detail, duration(step)].filter(Boolean).join(', ')"
                 :aria-expanded="step.items[0]!.folded ? false : undefined"
@@ -420,7 +420,7 @@ function stepState(step: (typeof steps.value)[number]) {
   >
     <div class="grid gap-3 px-5 pt-4 pb-6 phone:px-4" :class="{ 'restoring-motion': restoringMotion }" data-testid="agent-step-sheet">
       <div class="flex items-center gap-3">
-        <span class="grid size-10 shrink-0 place-items-center rounded-xl" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running && active ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
+        <span class="grid size-10 shrink-0 place-items-center rounded-lg" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running && active ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
         <p class="m-0! text-xs" :class="openedStep.failed ? 'text-coral' : openedStep.running && active ? 'text-accent' : 'text-muted'">
           {{ [stepState(openedStep), openedStep.failed ? status(openedStep).replace('Failed', '') : '', `step ${openedIndex + 1} of ${steps.length}`].filter(Boolean).join(' · ') }}
         </p>

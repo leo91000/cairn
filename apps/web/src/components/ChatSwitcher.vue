@@ -172,7 +172,7 @@ function time(timestamp: number) {
   max-width: calc(100vw - 28px);
   max-height: min(720px, calc(100dvh - var(--switcher-top, 100px) - 20px));
   border: 1px solid var(--color-line);
-  border-radius: 16px;
+  border-radius: var(--radius-card);
   background: var(--color-raised);
   color: var(--color-ink);
   box-shadow: 0 24px 80px #0003;
@@ -186,7 +186,7 @@ function time(timestamp: number) {
     width: 100%;
     max-width: none;
     max-height: min(82dvh, calc(100dvh - env(safe-area-inset-top) - 16px));
-    border-radius: 22px 22px 0 0;
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
     padding-bottom: env(safe-area-inset-bottom);
   }
   .switcher-content { max-height: calc(min(82dvh, 100dvh - env(safe-area-inset-top) - 16px) - env(safe-area-inset-bottom)); }

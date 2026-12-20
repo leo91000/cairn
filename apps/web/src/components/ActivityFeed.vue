@@ -1284,7 +1284,7 @@ defineExpose({
         aria-label="Fullscreen activity"
         @cancel.prevent="exitFullscreen()"
       >
-        <div ref="fullscreenHost" :class="{ 'restoring-motion': restoringMotion }" class="activity-fullscreen-host h-full rounded-[0]" />
+        <div ref="fullscreenHost" :class="{ 'restoring-motion': restoringMotion }" class="activity-fullscreen-host h-full rounded-none" />
       </dialog>
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
@@ -1318,7 +1318,7 @@ defineExpose({
           </div>
         </header>
         <div class="relative flex flex-1 min-h-0 flex-col">
-          <div v-if="olderError || (loadingOlder && atStart && reading)" role="status" class="absolute top-2 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 rounded-xl bg-raised px-3 py-2 text-xs shadow-md max-w-[90%]">
+          <div v-if="olderError || (loadingOlder && atStart && reading)" role="status" class="absolute top-2 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 rounded-card bg-raised px-3 py-2 text-xs shadow-md max-w-[90%]">
             <template v-if="olderError">
               <span class="text-danger">{{ olderError }}</span>
               <UiButton class="text-xs" :disabled="loadingOlder" @click="loadOlder">
@@ -1374,7 +1374,7 @@ defineExpose({
                   >
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
-                    <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3' : 'contents'">
+                    <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-card rounded-br-sm bg-variant px-4 py-3' : 'contents'">
                       <p v-if="entry.text" class="whitespace-pre-wrap text-lg leading-normal">
                         <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
                           <span
@@ -1405,7 +1405,7 @@ defineExpose({
                   </article>
                   <article
                     v-else-if="entry.kind === 'message'"
-                    class="activity-message chat-message my-3 py-2 rounded-lg transition-colors duration-500"
+                    class="activity-message chat-message my-3 py-2 rounded-card transition-colors duration-500"
                     :class="visibleOutcome && entry.id === outcomeEntryId ? 'mb-1!' : ''"
                     :tabindex="chat && entry.itemId ? -1 : undefined"
                     :data-item-id="chat ? entry.itemId : undefined"
@@ -1454,7 +1454,7 @@ defineExpose({
                       @draft="draftResults"
                     />
                   </article>
-                  <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
+                  <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-card border border-line px-4 py-3" data-testid="proposed-plan">
                     <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
                       <span class="inline-flex items-center gap-1.5 font-semibold text-accent"><Icon :name="NotebookPen" :size="14" />Proposed plan</span>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>

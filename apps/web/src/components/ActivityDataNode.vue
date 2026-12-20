@@ -75,7 +75,7 @@ function compactCheck(value: DataValue) {
             <Icon v-if="field.toLowerCase() === 'files'" :name="FileCode" :size="15" /><span>{{ dataSummary(item) }}</span>
           </template>
           <div v-else-if="compactCheck(item) && dataObject(item)" class="data-check-row flex items-center justify-between gap-4 text-2xs">
-            <span>{{ item.name }}</span><span class="data-check-outcome flex flex-col items-end gap-[3px] shrink-0"><span class="data-status inline-flex items-center gap-[5px] rounded-[5px] text-3xs leading-[1.6] bg-surface text-muted px-[7px] py-0.5" :data-tone="statusTone('conclusion', item.conclusion)"><Icon v-if="statusTone('conclusion', item.conclusion) === 'success'" :name="Check" :size="12" /><Icon v-else-if="statusTone('conclusion', item.conclusion) === 'error'" :name="CircleAlert" :size="12" />{{ fieldLabel(dataSummary(item.conclusion)) }}</span><small v-if="item.status">{{ fieldLabel(dataSummary(item.status)) }}</small></span>
+            <span>{{ item.name }}</span><span class="data-check-outcome flex flex-col items-end gap-[3px] shrink-0"><span class="data-status inline-flex items-center gap-[5px] rounded-sm text-3xs leading-[1.6] bg-surface text-muted px-[7px] py-0.5" :data-tone="statusTone('conclusion', item.conclusion)"><Icon v-if="statusTone('conclusion', item.conclusion) === 'success'" :name="Check" :size="12" /><Icon v-else-if="statusTone('conclusion', item.conclusion) === 'error'" :name="CircleAlert" :size="12" />{{ fieldLabel(dataSummary(item.conclusion)) }}</span><small v-if="item.status">{{ fieldLabel(dataSummary(item.status)) }}</small></span>
           </div>
           <template v-else>
             <div class="data-item-title font-semibold text-xs text-ink mb-1.5">
@@ -88,7 +88,7 @@ function compactCheck(value: DataValue) {
           </template>
         </li>
       </ol>
-      <button v-if="value.length > limit" class="data-more bg-surface text-muted border border-line rounded-[7px] w-full [font:inherit] text-2xs cursor-pointer mt-2 phone:min-h-11 p-2.5" @click="limit += 50">
+      <button v-if="value.length > limit" class="data-more bg-surface text-muted border border-line rounded-lg w-full [font:inherit] text-2xs cursor-pointer mt-2 phone:min-h-11 p-2.5" @click="limit += 50">
         Show more ({{ value.length - limit }} remaining)
       </button>
     </template>
@@ -100,7 +100,7 @@ function compactCheck(value: DataValue) {
         <div v-for="([key, item]) in scalars" :key="key">
           <dt>{{ fieldLabel(key) }}</dt>
           <dd :class="{ 'data-mono': /(?:oid|sha|head|path)$/i.test(key) }">
-            <span v-if="statusTone(key, item)" class="data-status inline-flex items-center gap-[5px] rounded-[5px] text-3xs leading-[1.6] bg-surface text-muted px-[7px] py-0.5" :data-tone="statusTone(key, item)"><Icon v-if="statusTone(key, item) === 'success'" :name="Check" :size="12" /><Icon v-else-if="statusTone(key, item) === 'error'" :name="CircleAlert" :size="12" />{{ fieldLabel(dataSummary(item)) }}</span>
+            <span v-if="statusTone(key, item)" class="data-status inline-flex items-center gap-[5px] rounded-sm text-3xs leading-[1.6] bg-surface text-muted px-[7px] py-0.5" :data-tone="statusTone(key, item)"><Icon v-if="statusTone(key, item) === 'success'" :name="Check" :size="12" /><Icon v-else-if="statusTone(key, item) === 'error'" :name="CircleAlert" :size="12" />{{ fieldLabel(dataSummary(item)) }}</span>
             <span v-else>{{ dataSummary(item) }}</span>
           </dd>
         </div>

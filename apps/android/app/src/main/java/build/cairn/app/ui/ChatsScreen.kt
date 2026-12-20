@@ -1557,7 +1557,7 @@ internal fun ChatPage(
                             else "Prêt"
                         )
                         Text(
-                            "${live.state?.artifacts?.size ?: 0} fichiers · ${questions.size} questions en attente"
+                            "${publishedFiles.size} fichiers · ${questions.size} questions en attente"
                         )
                         if (chat?.execution != null) {
                             val context = contextSummary(chat.contextUsage)

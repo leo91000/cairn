@@ -14,9 +14,9 @@ const countdown = computed(() => {
 </script>
 
 <template>
-  <section aria-label="Automatic recovery" class="my-3 min-w-0 overflow-hidden rounded-xl border border-accent/25 bg-surface shadow-sm" data-testid="recovery-notice">
+  <section aria-label="Automatic recovery" class="my-3 min-w-0 overflow-hidden rounded-card border border-accent/25 bg-surface shadow-sm" data-testid="recovery-notice">
     <div class="flex items-start gap-3 bg-accent/5 p-4 phone:gap-2.5 phone:p-3">
-      <span class="grid size-9 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent">
+      <span class="grid size-9 shrink-0 place-items-center rounded-lg bg-accent/10 text-accent">
         <Icon :name="RotateCw" :size="19" :class="!recovery.seconds ? 'animate-spin motion-reduce:animate-none' : ''" />
       </span>
       <div class="min-w-0 flex-1">

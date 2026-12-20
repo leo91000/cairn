@@ -5,6 +5,8 @@ import type { TimelineEntry } from '../../../../packages/contracts/live'
 import {
   computed,
   nextTick,
+  onBeforeUpdate,
+  onUpdated,
   ref,
   watch,
   watchEffect,
@@ -67,11 +69,17 @@ function close(back = false) {
     opener.focus({ preventScroll: true })
 }
 
-// If the turn ends mid-draft, the textarea leaves the DOM. Keep Escape and
-// keyboard navigation inside the questions view without moving the feed.
-watch(() => props.canAsk, (available) => {
-  if (!available && form.value?.contains(document.activeElement))
+// A live update can remove a focused Withdraw button or the entire composer.
+// Keep Escape available, without pulling focus back from the conversation.
+let focusedControl: Element | null = null
+onBeforeUpdate(() => {
+  const active = document.activeElement
+  focusedControl = history.value?.contains(active) || form.value?.contains(active) ? active : null
+})
+onUpdated(() => {
+  if (open.value && focusedControl && !focusedControl.isConnected && document.activeElement === document.body)
     closeButton.value?.focus({ preventScroll: true })
+  focusedControl = null
 })
 
 watch(open, (visible) => {
@@ -266,6 +274,8 @@ async function send() {
   const question = text.value.trim()
   if (!question || busy.value || !props.canAsk)
     return
+  if (form.value?.contains(document.activeElement))
+    field.value?.focus({ preventScroll: true })
   busy.value = true
   error.value = ''
   const chatId = props.chatId

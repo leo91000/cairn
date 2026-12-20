@@ -28,7 +28,7 @@ const actions = 'absolute top-1.5 right-1.5 z-1 grid size-7 place-items-center r
   <div class="message-attachments flex max-w-full flex-col items-end gap-1.5" role="group" aria-label="Attachments">
     <ul
       v-if="tiles.length"
-      class="m-0! list-none overflow-hidden rounded-2xl p-0!"
+      class="m-0! list-none overflow-hidden rounded-card p-0!"
       :class="{
         'max-w-60': layout.layout === 'single',
         'grid w-60 max-w-full grid-cols-2 gap-[3px]': layout.layout === 'pair' || layout.layout === 'grid',

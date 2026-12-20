@@ -95,6 +95,21 @@ fun NodePlacement(
     val current =
         currentNode?.name
             ?: if (execution.nodeId == LOCAL_NODE_ID) "Runner du master" else "Node inconnue"
+    if (!relevant) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 6.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            Text("Node", Modifier.weight(1f))
+            Text(
+                current,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+
     fun request(block: suspend CairnViewModel.() -> Unit, done: String) {
         busy = true
         error = null

@@ -21,12 +21,15 @@ abstract class ConversationRetentionCases {
         compose.setContent {
             MaterialTheme { EnvironmentExpirationNotice(null) }
         }
-        compose.onNodeWithText("Environnement de travail expiré").assertExists()
+        compose.onNodeWithText("Environnement expiré.", substring = true).assertExists()
         compose
-            .onNodeWithText("Votre prochain message crée un nouvel environnement", substring = true)
+            .onNodeWithText("Votre prochain message en crée un nouveau.", substring = true)
             .assertExists()
         compose
-            .onNodeWithText("les livrables et les liens partagés sont conservés", substring = true)
+            .onNodeWithText(
+                "L’historique est conservé, mais les modifications non poussées sont perdues.",
+                substring = true,
+            )
             .assertExists()
     }
 
@@ -36,7 +39,7 @@ abstract class ConversationRetentionCases {
             MaterialTheme { EnvironmentExpirationNotice("Node indisponible") }
         }
         compose
-            .onNodeWithText("Votre prochain message crée un nouvel environnement", substring = true)
+            .onNodeWithText("Votre prochain message en crée un nouveau.", substring = true)
             .assertExists()
         compose.onNodeWithText("Le nettoyage réessaiera : Node indisponible").assertExists()
     }

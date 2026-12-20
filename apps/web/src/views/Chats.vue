@@ -2291,7 +2291,7 @@ function key(event: KeyboardEvent) {
                conversation under the header the Fil names. It appears only when opening takes
                a moment, so a quick open goes straight to the conversation. -->
           <div v-if="route.params.id && !detail" role="status" class="opening-loader mx-auto flex w-full max-w-3xl flex-1 flex-col justify-end gap-3 px-6 pb-10">
-            <span aria-hidden="true" class="ml-auto h-11 w-2/5 animate-pulse rounded-2xl bg-hover" />
+            <span aria-hidden="true" class="ml-auto h-11 w-2/5 animate-pulse rounded-card bg-hover" />
             <span aria-hidden="true" class="h-3.5 w-1/5 animate-pulse rounded bg-hover" />
             <span aria-hidden="true" class="h-3.5 w-4/5 animate-pulse rounded bg-hover" />
             <span aria-hidden="true" class="h-3.5 w-3/5 animate-pulse rounded bg-hover" />
@@ -2334,7 +2334,7 @@ function key(event: KeyboardEvent) {
                     <label
                       v-for="agent in agents"
                       :key="agent.id"
-                      class="relative flex min-h-14 min-w-0 cursor-pointer flex-row! items-center gap-2.5! rounded-xl border border-line bg-surface px-2.5 py-2 text-sm! font-semibold! text-ink! hover:bg-hover has-checked:border-accent/65 has-checked:bg-soft has-disabled:cursor-default has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent"
+                      class="relative flex min-h-14 min-w-0 cursor-pointer flex-row! items-center gap-2.5! rounded-card border border-line bg-surface px-2.5 py-2 text-sm! font-semibold! text-ink! hover:bg-hover has-checked:border-accent/65 has-checked:bg-soft has-disabled:cursor-default has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent"
                     >
                       <input
                         v-model="agentId"
@@ -2462,7 +2462,7 @@ function key(event: KeyboardEvent) {
           <div
             v-if="!inactive"
             ref="dock"
-            :class="{ 'chat-dock': feedShown }"
+            :class="{ 'chat-dock': feedShown, 'is-compact': compactComposer }"
             class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2"
           >
             <UiNotice
@@ -2470,11 +2470,10 @@ function key(event: KeyboardEvent) {
               role="status"
               class="mb-3"
               tone="info"
-              title="Working environment expired"
             >
               <p>
-                The working environment expired. Your next message starts a fresh environment using the conversation history.
-                History, uploaded attachments, published files and shared links are retained. Unpushed changes and other working files are no longer available.
+                <strong class="font-semibold">Environment expired.</strong>
+                Send a message to restart with history. Unpushed changes are lost.
               </p>
               <p v-if="detail.environmentError">
                 Cleanup will retry: {{ detail.environmentError }}
@@ -2516,10 +2515,10 @@ function key(event: KeyboardEvent) {
               v-if="openCodeRegionBlocked && !dismissedError"
               role="alert"
               aria-label="OpenCode Privacy settings"
-              class="mb-3 rounded-2xl border border-warning/25 bg-surface p-4 phone:p-3.5"
+              class="mb-3 rounded-card border border-warning/25 bg-surface p-4 phone:p-3.5"
             >
               <div class="flex items-start gap-3">
-                <span class="grid size-8 shrink-0 place-items-center rounded-xl bg-warning/10 text-warning"><Icon :name="Shield" :size="17" /></span>
+                <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-warning/10 text-warning"><Icon :name="Shield" :size="17" /></span>
                 <div class="min-w-0 flex-1">
                   <h3 class="text-sm font-semibold text-ink">
                     This model needs a Privacy change
@@ -2602,7 +2601,7 @@ function key(event: KeyboardEvent) {
                 Open Connections
               </RouterLink>
             </UiNotice>
-            <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-lg border border-line bg-surface p-3 text-xs">
+            <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-card border border-line bg-surface p-3 text-xs">
               <summary class="cursor-pointer font-semibold">
                 Delivery unconfirmed ({{ unconfirmed.length }})
               </summary>
@@ -2642,8 +2641,7 @@ function key(event: KeyboardEvent) {
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
             <form
               ref="composerForm"
-              :class="{ 'is-compact': compactComposer }"
-              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-focus-ring"
+              class="chat-composer relative rounded-card border border-line bg-surface p-1 focus-within:border-focus-ring"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent
@@ -2669,7 +2667,7 @@ function key(event: KeyboardEvent) {
                 <hr class="mx-3 border-line">
               </template>
               <div class="composer-body px-3 pt-2 pb-2">
-                <div v-if="dragging && !readOnly && !noAgent" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-accent bg-surface/95 text-sm font-semibold text-accent">
+                <div v-if="dragging && !readOnly && !noAgent" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-card border-2 border-dashed border-accent bg-surface/95 text-sm font-semibold text-accent">
                   <Icon :name="Paperclip" :size="20" />Drop files here
                 </div>
                 <div v-if="editing" class="mb-2 flex items-center justify-between text-[11px] text-accent">

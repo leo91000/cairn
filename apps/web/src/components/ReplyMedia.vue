@@ -163,7 +163,7 @@ const transform = computed(() => ({
         </template>
       </template>
     </template>
-    <div v-if="urls.length && view.region" class="relative overflow-hidden rounded-2xl" :class="{ 'grid grid-cols-2 gap-1': view.mode === 'split' }">
+    <div v-if="urls.length && view.region" class="relative overflow-hidden rounded-card" :class="{ 'grid grid-cols-2 gap-1': view.mode === 'split' }">
       <div
         v-for="(url, i) of urls"
         :key="i"
