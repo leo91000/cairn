@@ -46,8 +46,9 @@ impl UserContent {
         let origin = parse_origin(origin, "CAIRN_BEACON_USERCONTENT_ORIGIN")?;
         let beacon = parse_origin(beacon, "CAIRN_BEACON_ORIGIN")?;
 
-        let host = origin.host_str().unwrap_or_default();
-        let beacon_host = beacon.host_str().unwrap_or_default();
+        // Hosts are matched without their root dot, so compare them that way too.
+        let host = origin.host_str().unwrap_or_default().trim_end_matches('.');
+        let beacon_host = beacon.host_str().unwrap_or_default().trim_end_matches('.');
         let same_site = host == beacon_host
             || host.ends_with(&format!(".{beacon_host}"))
             || beacon_host.ends_with(&format!(".{host}"));
@@ -294,6 +295,8 @@ mod tests {
         for origin in [
             "https://cairn.build",
             "https://files.cairn.build",
+            "https://cairn.build.",
+            "https://files.cairn.build.",
             "https://build",
         ] {
             assert!(UserContent::new(origin, "https://cairn.build", true).is_err());
