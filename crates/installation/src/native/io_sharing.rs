@@ -23,6 +23,38 @@ fn device(id: u64) -> String {
     format!("{}:{}", libc::major(id), libc::minor(id))
 }
 
+// A mount can obscure the original image path without changing the open
+// backing file. Ask the kernel about the attachment, never resolve the name.
+fn loop_backing(pool: u64) -> Result<u64> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, OpenOptionsExt},
+    };
+
+    const LOOP_GET_STATUS64: libc::c_ulong = 0x4c05;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(format!("/dev/loop{}", libc::minor(pool)))?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_block_device() || metadata.rdev() != pool {
+        return Err(Error::other("unexpected loop device"));
+    }
+
+    // linux/loop.h: loop_info64 starts with lo_device, lo_inode and
+    // lo_rdevice, followed by two u64s, four u32s, 160 bytes and two u64s.
+    let mut info = [0u64; 29];
+    // SAFETY: the ioctl writes the fixed 232-byte ABI to aligned storage.
+    if unsafe { libc::ioctl(file.as_raw_fd(), LOOP_GET_STATUS64 as _, info.as_mut_ptr()) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    if info[2] != 0 || info[0] == 0 {
+        return Err(Error::other("unsupported loop backing device"));
+    }
+    Ok(info[0])
+}
+
 struct Pool {
     id: String,
     block: PathBuf,
@@ -32,23 +64,19 @@ struct Pool {
 
 impl Pool {
     fn open(mount: &fs::File, ratio: u64) -> Result<Self> {
-        let id = device(mount.metadata()?.dev());
-        Self::open_in(id, Path::new("/sys/dev/block"), ratio)
+        let dev = mount.metadata()?.dev();
+        let backing = if libc::major(dev) == 7 {
+            Some(loop_backing(dev)?)
+        } else {
+            None
+        };
+        Self::open_in(device(dev), Path::new("/sys/dev/block"), ratio, backing)
     }
 
-    fn open_in(id: String, sys: &Path, ratio: u64) -> Result<Self> {
+    fn open_in(id: String, sys: &Path, ratio: u64, backing: Option<u64>) -> Result<Self> {
         let block = sys.join(&id);
-        let disk = if block.join("loop").try_exists()? {
-            let backing = fs::read_to_string(block.join("loop/backing_file"))?;
-            let image = Path::new(backing.trim_end_matches('\n'));
-            if !image.is_absolute() {
-                return Err(Error::other("unknown native backing file"));
-            }
-            let file = fs::symlink_metadata(image)?;
-            if !file.is_file() {
-                return Err(Error::other("unsupported native backing file"));
-            }
-            let mut disk = sys.join(device(file.dev())).canonicalize()?;
+        let disk = if let Some(backing) = backing {
+            let mut disk = sys.join(device(backing)).canonicalize()?;
             if disk.join("partition").try_exists()? {
                 disk.pop();
             }
@@ -228,6 +256,12 @@ struct Policy {
 }
 
 impl Policy {
+    fn discard_samples(&mut self) {
+        // A disappearing service invalidates deltas, not the disk cooldown.
+        self.previous = None;
+        self.attempts.clear();
+    }
+
     fn sample(
         &mut self,
         slice: &Path,
@@ -456,7 +490,7 @@ pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Moni
                             break;
                         }
                     }
-                    policy = Policy::default();
+                    policy.discard_samples();
                 }
             }
         })?;
@@ -496,9 +530,8 @@ mod tests {
     #[test]
     fn require_a_whole_disk_or_direct_loop_with_known_nonrotating_backing() {
         let sys = tempfile::tempdir().unwrap();
-        let image = sys.path().join("image");
-        fs::write(&image, []).unwrap();
-        let id = device(image.metadata().unwrap().dev());
+        let backing = libc::makedev(259, 1);
+        let id = device(backing);
         let block = sys.path().join("7:99999999");
         let disk = sys.path().join("disk");
         for path in ["loop", "bdi"] {
@@ -514,9 +547,13 @@ mod tests {
         }
         fs::write(block.join("bdi/strict_limit"), "1").unwrap();
         fs::write(disk.join("queue/rotational"), "0").unwrap();
-        let open = || Pool::open_in("7:99999999".into(), sys.path(), 10);
+        let open = || Pool::open_in("7:99999999".into(), sys.path(), 10, Some(backing));
         assert!(open().is_err());
-        fs::write(block.join("loop/backing_file"), image.to_str().unwrap()).unwrap();
+        fs::write(
+            block.join("loop/backing_file"),
+            "/obscured/by/another/mount",
+        )
+        .unwrap();
         fs::write(block.join("loop/dio"), "0").unwrap();
         assert!(open().is_err());
         fs::write(block.join("loop/dio"), "1").unwrap();
@@ -533,10 +570,10 @@ mod tests {
         fs::create_dir(disk.join("bdi")).unwrap();
         fs::write(disk.join("bdi/strict_limit"), "1").unwrap();
         fs::write(disk.join("bdi/max_ratio_fine"), "10").unwrap();
-        let whole = || Pool::open_in("disk".into(), sys.path(), 10);
+        let whole = || Pool::open_in("disk".into(), sys.path(), 10, None);
         let direct = whole().unwrap();
         assert_eq!(direct.stats().unwrap()[0].bytes, 1024);
-        assert!(Pool::open_in("disk/part".into(), sys.path(), 10).is_err());
+        assert!(Pool::open_in("disk/part".into(), sys.path(), 10, None).is_err());
         fs::write(disk.join("queue/rotational"), "1").unwrap();
         assert!(whole().is_err());
         assert!(open().is_err());
@@ -625,7 +662,21 @@ mod tests {
         let child = service(root.path(), 'a');
         let mut policy = Policy::default();
         let start = Instant::now();
-        for tick in 0..4 {
+        for tick in [0u32, 1, 12, 13] {
+            if tick == 12 {
+                // Model collection between read_dir and opening io.stat.
+                fs::remove_file(child.join("io.stat")).unwrap();
+                let missed = policy.decide(
+                    root.path(),
+                    ID,
+                    None,
+                    [Stats::default(); 2],
+                    start + SAMPLE * 2,
+                );
+                assert!(missed.is_err());
+                policy.discard_samples();
+                assert!(policy.previous.is_none());
+            }
             let bytes = u64::from(tick) * 6 * MIB;
             fs::write(
                 child.join("io.stat"),
