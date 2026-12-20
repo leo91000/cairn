@@ -29,7 +29,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
+@Config(sdk = [28, 36], qualifiers = "w412dp-h915dp-mdpi")
 class FloatingComposerTest {
     @get:Rule val compose = createComposeRule()
 
@@ -60,7 +60,7 @@ class FloatingComposerTest {
                 }
             }
         }
-        // Row 4 starts at 216 dp, inside the blurred strip.
+        // Row 4 starts at 216 dp, behind the composer.
         compose.runOnIdle { target.requestFocus() }
         compose.waitForIdle()
         val feed = compose.onNodeWithTag("feed")
@@ -79,7 +79,7 @@ class FloatingComposerTest {
     }
 
     @Test
-    fun blurredRowsCannotBeTappedBelowTheField() {
+    fun coveredRowsCannotBeTappedBelowTheField() {
         var tapped = -1
         compose.setContent {
             val list = rememberLazyListState()
