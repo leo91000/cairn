@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 import {
   actionSentence,
   agentSteps,
-  pageReads,
+  pageMembers,
+  pageRange,
   stepCounts,
 } from '../src/agent-steps'
 import { fixtureEntries } from './timeline-fixture'
@@ -138,13 +139,13 @@ it('splits a thousand consecutive reads into steps of at most thirty calls witho
 
 it('preserves every card in an open read step after a prepend', () => {
   const reads = artifacts(Array.from({ length: 31 }, (_, i) => command(`cat file${i}.ts`, 0)))
-  const groups = pageReads(agentSteps(reads.slice(1)))
+  const groups = pageMembers(agentSteps(reads.slice(1)))
   expect(agentSteps(reads, groups).at(-1)!.items).toEqual(reads.slice(1))
 })
 
 it('preserves both parallel reads when an earlier start reverses their order', () => {
   const reads = artifacts([command('cat a.ts', 0), command('cat b.ts', 0)])
-  const groups = pageReads(agentSteps(reads))
+  const groups = pageMembers(agentSteps(reads))
   const earlier = { ...reads[1]!, sourceIds: ['chat:0', ...reads[1]!.sourceIds!] }
   const steps = agentSteps([earlier, reads[0]!], groups)
   expect(steps.map(step => step.items)).toEqual([[earlier, reads[0]]])
@@ -152,6 +153,16 @@ it('preserves both parallel reads when an earlier start reverses their order', (
 
 it('keeps new reads outside the open sheet until the reader advances', () => {
   const reads = artifacts([command('cat a.ts', 0), command('cat b.ts', 0)])
-  const groups = pageReads(agentSteps(reads.slice(0, 1)))
+  const groups = pageMembers(agentSteps(reads.slice(0, 1)))
   expect(agentSteps(reads, groups).map(step => step.items)).toEqual([[reads[0]], [reads[1]]])
+})
+
+it('retains the page when its last command started before the other 29', () => {
+  const calls = artifacts(Array.from({ length: 30 }, (_, i) => command(`echo ${i}`, 0)))
+  const members = pageMembers(agentSteps(calls))
+  const earlier = { ...calls.at(-1)!, sourceIds: ['chat:0', ...calls.at(-1)!.sourceIds!] }
+  const reordered = [earlier, ...calls.slice(0, -1)]
+  expect(pageRange(agentSteps(reordered, members), members)).toEqual({ start: 0, end: 30 })
+  const appended = artifacts([command('echo next', 0)])
+  expect(pageRange(agentSteps([...reordered, ...appended], members), members)).toEqual({ start: 0, end: 30 })
 })

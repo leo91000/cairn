@@ -50,16 +50,27 @@ export function eventAnchor(item: ActivityArtifact) {
   return item.sourceIds?.at(-1) ?? item.id
 }
 
-/** Older starts can reorder parallel reads. Pin the members, not just the two edges. */
-export function pageReads(steps: AgentStep[]) {
+/** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
+export function pageMembers(steps: AgentStep[]) {
   const members = new Map<string, number>()
   steps.forEach((step, index) => {
-    if (settledRead(step.items[0]!)) {
-      for (const item of step.items)
-        members.set(eventAnchor(item), index)
+    for (const item of step.items) {
+      members.set(eventAnchor(item), index)
+      if (item.folded)
+        members.set(`${item.folded.chatId}:${item.folded.first}`, index)
     }
   })
   return members
+}
+
+/** Use the full surviving span, even if the last visible call moved to the front. */
+export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, number>) {
+  const belongs = (step: AgentStep) => step.items.some(item =>
+    item.sourceIds?.some(id => members.has(id)) ?? members.has(item.id))
+  const last = steps.findLastIndex(belongs)
+  const end = last < 0 ? steps.length : last + 1
+  const first = last < 0 ? 0 : steps.findIndex(belongs)
+  return { start: Math.max(first, end - STEP_PAGE_SIZE), end }
 }
 
 function matchesEvent(item: ActivityArtifact, anchor: string) {

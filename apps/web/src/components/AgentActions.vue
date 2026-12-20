@@ -12,7 +12,8 @@ import {
   actionSentence,
   agentSteps,
   eventAnchor,
-  pageReads,
+  pageMembers,
+  pageRange,
   STEP_PAGE_SIZE,
   stepCounts,
   stepIndex,
@@ -45,7 +46,6 @@ import Modal from './Modal.vue'
 // opens: the calls it stands for are then read and take its place.
 const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, suspended?: boolean }>()
 const emit = defineEmits<{ anchor: [anchor: { event: string | null, sheet: boolean }] }>()
-const pageFirst = ref<string | null>(null)
 const pageAnchor = ref<string | null>(null)
 const expanded = computed(() => pageAnchor.value !== null)
 const opened = ref<string | null>(null)
@@ -59,8 +59,8 @@ const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
-const reads = ref(new Map<string, number>())
-const steps = computed(() => agentSteps(listed.value, reads.value))
+const members = ref(new Map<string, number>())
+const steps = computed(() => agentSteps(listed.value, members.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
@@ -89,11 +89,9 @@ const glyphs = {
   subagent: GitFork,
   folded: Layers,
 }
-const end = computed(() => stepIndex(steps.value, pageAnchor.value) + 1 || steps.value.length)
-const start = computed(() => {
-  const first = stepIndex(steps.value, pageFirst.value)
-  return Math.max(0, end.value - STEP_PAGE_SIZE, first < end.value ? first : 0)
-})
+const range = computed(() => pageRange(steps.value, members.value))
+const start = computed(() => range.value.start)
+const end = computed(() => range.value.end)
 const visible = computed(() => steps.value.slice(start.value, end.value))
 const newer = computed(() => steps.value.length - end.value)
 const openedIndex = computed(() => stepIndex(steps.value, opened.value))
@@ -110,8 +108,7 @@ function showThrough(limit: number) {
   const page = steps.value.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
   const first = page[0]!.items[0]!
   const last = page.at(-1)!.items.at(-1)!
-  reads.value = pageReads(page)
-  pageFirst.value = first.folded ? `${first.folded.chatId}:${first.folded.first}` : eventAnchor(first)
+  members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
   pending.value = new Set(props.artifacts.slice(props.artifacts.indexOf(first), props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
 }
@@ -120,7 +117,7 @@ function toggle() {
   if (expanded.value) {
     pageAnchor.value = null
     pending.value.clear()
-    reads.value.clear()
+    members.value.clear()
   }
   else {
     showThrough(steps.value.length)
@@ -135,7 +132,7 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
-    reads.value = pageReads(visible.value)
+    members.value = pageMembers(visible.value)
     opened.value = eventAnchor(step.items[0]!)
     return
   }

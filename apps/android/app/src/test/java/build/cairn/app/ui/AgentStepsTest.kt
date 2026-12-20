@@ -139,21 +139,21 @@ class AgentStepsTest {
     @Test
     fun `an older read cannot displace any card of the open step`() {
         val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
-        val groups = pageReads(agentSteps(reads.drop(1)))
+        val groups = pageMembers(agentSteps(reads.drop(1)))
         assertEquals(reads.drop(1), agentSteps(reads, groups).last().items)
     }
 
     @Test
     fun `parallel reads stay together when the older start reverses their order`() {
         val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
-        val groups = pageReads(agentSteps(reads))
+        val groups = pageMembers(agentSteps(reads))
         assertEquals(reads.reversed(), agentSteps(reads.reversed(), groups).single().items)
     }
 
     @Test
     fun `a read arriving after the open page is a newer step`() {
         val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
-        val steps = agentSteps(reads, pageReads(agentSteps(reads.take(1))))
+        val steps = agentSteps(reads, pageMembers(agentSteps(reads.take(1))))
         assertEquals(listOf(reads.first()), steps.first().items)
         assertEquals(listOf(reads.last()), steps.last().items)
     }
@@ -193,6 +193,19 @@ class AgentStepsTest {
         compose.onNodeWithText("Lire 2 fichiers").assertExists()
         compose.onNodeWithText("Suivantes (1)").performClick()
         compose.onNodeWithText("Échec").assertExists()
+    }
+
+    @Test
+    fun `a late start moving the last call to the front preserves the whole page`() {
+        val calls = (2L..31L).map { command(it, "echo $it") }
+        val cache = ActivityPresentationCache()
+        fun steps(events: List<ChatEvent>) =
+            agentSteps(cache.present(timelineEntries(events, chat = true).single()))
+        val members = pageMembers(steps(calls))
+        val earlier = calls.last().copy(id = 1, type = "item.started")
+        val extended = steps(listOf(earlier) + calls + command(32, "echo next"))
+        assertEquals(31L, extended.first().lead.eventId)
+        assertEquals(StepRange(0, 30), pageRange(extended, members))
     }
 
     @Test

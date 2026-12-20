@@ -122,15 +122,30 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
 private fun ActivityPresentation.matchesEvent(id: Long) =
     eventId == id || folded?.first == id || id in sourceIds
 
-/** Older starts can reorder parallel reads. Keep the members of visible steps together. */
-internal fun pageReads(page: List<AgentStep>): Map<Long, Int> {
+/** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
+internal fun pageMembers(page: List<AgentStep>): Map<Long, Int> {
     val members = hashMapOf<Long, Int>()
     page.forEachIndexed { index, step ->
-        if (step.lead.kind == ActivityKind.READ && !step.failed && !step.running) {
-            for (item in step.items) members[item.eventId] = index
+        for (item in step.items) {
+            members[item.eventId] = index
+            item.folded?.let { members[it.first] = index }
         }
     }
     return members
+}
+
+internal data class StepRange(val start: Int, val end: Int)
+
+/** Use the full surviving span, even if the last visible call moved to the front. */
+internal fun pageRange(steps: List<AgentStep>, members: Map<Long, Int>): StepRange {
+    fun belongs(step: AgentStep) =
+        step.items.any { item ->
+            item.eventId in members || item.sourceIds.any(members::containsKey)
+        }
+    val last = steps.indexOfLast(::belongs)
+    val end = if (last < 0) steps.size else last + 1
+    val first = if (last < 0) 0 else steps.indexOfFirst(::belongs)
+    return StepRange(maxOf(first, end - STEP_PAGE_SIZE), end)
 }
 
 internal fun agentSteps(
@@ -196,7 +211,6 @@ internal fun AgentActions(
 ) {
     val shown = if (hideRunning) presentations.filter { !it.isRunning() } else presentations
     if (shown.isEmpty()) return
-    var pageFirst by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val expanded = pageAnchor != null
     var opened by rememberSaveable(key) { mutableStateOf<Long?>(null) }
@@ -215,13 +229,13 @@ internal fun AgentActions(
             }
         }
     val updates = shown.size - listed.size
-    var reads by rememberSaveable(key) { mutableStateOf<Map<Long, Int>>(emptyMap()) }
-    val steps = remember(listed, reads) { agentSteps(listed, reads) }
+    var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int>>(emptyMap()) }
+    val steps = remember(listed, members) { agentSteps(listed, members) }
 
     fun collapse() {
         pageAnchor = null
         pending = longArrayOf()
-        reads = emptyMap()
+        members = emptyMap()
     }
 
     fun showThrough(limit: Int) {
@@ -234,8 +248,7 @@ internal fun AgentActions(
         val page = steps.subList((end - STEP_PAGE_SIZE).coerceAtLeast(0), end)
         val first = page.first().lead
         val last = page.last().items.last()
-        reads = pageReads(page)
-        pageFirst = first.folded?.first ?: first.eventId
+        members = pageMembers(page)
         pageAnchor = last.eventId
         if (hideRunning) {
             val hidden =
@@ -363,11 +376,7 @@ internal fun AgentActions(
             if (expanded)
                 Column(Modifier.padding(start = 14.dp, end = 10.dp, bottom = 12.dp)) {
                     val reader = LocalActivityReader.current
-                    // Pin the last visible event while older pages or live calls arrive.
-                    val anchor = pageAnchor?.let { steps.indexOfEvent(it) } ?: -1
-                    val end = if (anchor < 0) steps.size else anchor + 1
-                    val first = pageFirst?.let { steps.indexOfEvent(it) } ?: -1
-                    val start = maxOf(0, end - STEP_PAGE_SIZE, if (first < end) first else 0)
+                    val (start, end) = pageRange(steps, members)
                     val newer = steps.size - end
 
                     // The range and its controls share one line. An arriving call
@@ -423,7 +432,7 @@ internal fun AgentActions(
                         ) {
                             if (folded != null) reader?.expand(folded)
                             else {
-                                reads = pageReads(page)
+                                members = pageMembers(page)
                                 opened = step.lead.eventId
                             }
                         }
