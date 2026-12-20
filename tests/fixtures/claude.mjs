@@ -147,7 +147,8 @@ else {
     // Like Claude Code, stream real block indexes but emit one assistant event per block.
     if (thinking) {
       out({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } } })
-      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Fixture reasoning' } } })
+      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Fixture' } } })
+      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: ' reasoning' } } })
       out({ type: 'assistant', message: { id, content: [{ type: 'thinking', thinking: 'Fixture reasoning' }], usage } })
     }
 
@@ -1043,6 +1044,85 @@ else {
     }
 
     out(value)
+    if (prompt.startsWith('fixture:preview-')) {
+      const id = 'preview'
+      const stream = event => out({ type: 'stream_event', event })
+      const start = () => {
+        stream({ type: 'message_start', message: { id } })
+        stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+      }
+
+      const append = text => stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })
+      start()
+      if (prompt === 'fixture:preview-replay') {
+        append('First')
+        append(' 🌱')
+        start()
+        append('Fir')
+        start()
+        append('First 🌱')
+        append('!')
+        stream({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', name: 'Bash', id: 'tool' } })
+        stream({ type: 'content_block_stop', index: 1 })
+        return
+      }
+
+      if (prompt === 'fixture:preview-interrupt' || prompt === 'fixture:preview-disconnect') {
+        append('First')
+        append(' 🌱')
+        if (prompt === 'fixture:preview-disconnect')
+          process.stdout.end(() => process.exit(1))
+        return
+      }
+
+      if (prompt === 'fixture:preview-identical') {
+        const text = 'Same reply'
+        for (const index of [0, 1]) {
+          if (index)
+            stream({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } })
+          for (const part of ['Same', ' reply'])
+            stream({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: part } })
+          out({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } })
+        }
+
+        out({
+          type: 'result',
+          subtype: 'success',
+          result: text,
+          ...correlation,
+        })
+        return
+      }
+
+      const paced = prompt === 'fixture:preview-paced'
+      const fragment = prompt === 'fixture:preview-large' ? 'x'.repeat(240) : '🌱'
+      const count = paced ? 4 : 24000 / Buffer.byteLength(fragment)
+      let sent = 0
+      const publish = () => {
+        do {
+          append(fragment)
+          sent++
+          if (paced && sent < count) {
+            setTimeout(publish, 350)
+            return
+          }
+        } while (sent < count)
+
+        const text = fragment.repeat(count)
+        stream({ type: 'content_block_stop', index: 0 })
+        out({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } })
+        out({
+          type: 'result',
+          subtype: 'success',
+          result: text,
+          ...correlation,
+        })
+      }
+
+      publish()
+      return
+    }
+
     if (prompt.includes('fixture:queued-result')) {
       complete('Already finished', false, correlation)
       writeFileSync(path.join(process.cwd(), 'queued-result'), 'finished')

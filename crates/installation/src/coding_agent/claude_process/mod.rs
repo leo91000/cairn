@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 const STOPPED: &str = "Claude execution stopped.";
 const DISCONNECTED: &str = "Claude Code disconnected before completing its response.";
 pub(crate) const MAX_LINE: usize = 32_000_000;
+const MINIMUM_GROWTH: usize = 32;
+const SNAPSHOT_SCALE: usize = 256;
 const MAX_IMAGE: usize = 10_000_000;
 
 mod protocol;
@@ -94,6 +96,8 @@ struct Turn<'a> {
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
     streams: HashMap<usize, Value>,
+    /// Only consecutive deltas for one block can share a preview.
+    pending_preview: Option<usize>,
     /// Published byte counts by message and block index survive a stream replay.
     streamed_bytes: HashMap<String, HashMap<usize, usize>>,
     /// Argument streams by message and block index. Settled slots prevent a
@@ -502,7 +506,14 @@ impl Turn<'_> {
 
     /// Handles one stream-json line. Answers whether the request is complete.
     async fn handle(&mut self, value: &Value) -> Result<bool> {
-        match text(value, "type") {
+        let kind = text(value, "type");
+        if kind == "stream_event" && value["parent_tool_use_id"].is_null() {
+            self.on_stream_event(&value["event"]).await?;
+            return Ok(false);
+        }
+
+        self.flush_preview().await?;
+        match kind {
             "system" if value["subtype"] == "init" => {
                 let session = text(value, "session_id");
                 crate::validation::uuid(session)?;
@@ -545,9 +556,6 @@ impl Turn<'_> {
             "rate_limit_event" => self.rate_limit(&value["rate_limit_info"]).await?,
             "user" => self.on_user(value).await?,
             "assistant" => self.on_assistant(value).await?,
-            "stream_event" if value["parent_tool_use_id"].is_null() => {
-                self.on_stream_event(&value["event"]).await?;
-            }
             "control_request" => self.on_control_request(value).await?,
             "control_response" => return self.on_control_response(value).await,
             "result" => return self.on_result(value).await,
@@ -1320,10 +1328,26 @@ impl Turn<'_> {
         Ok(())
     }
 
+    async fn flush_preview(&mut self) -> Result<()> {
+        let Some(index) = self.pending_preview.take() else {
+            return Ok(());
+        };
+        let item = &self.streams[&index];
+        let published = self.streamed_bytes.get_mut(&self.stream_message).unwrap();
+        published.insert(index, text(item, "text").len());
+        self.emit(json!({ "type": "item.updated", "item": item }))
+            .await
+    }
+
     async fn on_stream_event(&mut self, event: &Value) -> Result<()> {
         let index = event["index"].as_u64().unwrap_or(0) as usize;
+        let kind = text(event, "type");
+        if kind != "content_block_delta" || self.pending_preview != Some(index) {
+            self.flush_preview().await?;
+        }
+
         let was_active = self.unprojected_tool_activity();
-        match text(event, "type") {
+        match kind {
             "message_start" => {
                 self.stream_message = text(&event["message"], "id").into();
                 if let std::collections::hash_map::Entry::Vacant(message) =
@@ -1394,19 +1418,28 @@ impl Turn<'_> {
                 } else {
                     text(delta, "text")
                 };
-                item["text"] = format!("{}{delta}", text(item, "text")).into();
-                let bytes = text(item, "text").len();
-                let emitted = self
-                    .streamed_bytes
-                    .entry(self.stream_message.clone())
-                    .or_default()
-                    .entry(index)
-                    .or_default();
-                if bytes > *emitted {
-                    *emitted = bytes;
-                    let item = item.clone();
-                    self.emit(json!({ "type": "item.updated", "item": item }))
-                        .await?;
+                let bytes = match &mut item["text"] {
+                    Value::String(content) => {
+                        content.push_str(delta);
+                        content.len()
+                    }
+                    missing => {
+                        *missing = delta.into();
+                        delta.len()
+                    }
+                };
+
+                // A replay rebuilds the prefix from scratch. Only publication advances
+                // the high-water mark, which survives both block and message restarts.
+                let published = self.streamed_bytes[&self.stream_message][&index];
+                if bytes > published {
+                    self.pending_preview = Some(index);
+                    // As for Codex, ordinary snapshots repeat at most 256 old
+                    // bytes per new byte. Timer and boundary flushes are extra.
+                    let growth = MINIMUM_GROWTH.max(published.div_ceil(SNAPSHOT_SCALE));
+                    if published == 0 || bytes - published >= growth {
+                        self.flush_preview().await?;
+                    }
                 }
             }
             "content_block_stop" => {
@@ -1652,6 +1685,7 @@ impl Turn<'_> {
             tokio::select! {
                 () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
                 _ = auth_timer.tick(), if auth.is_some() => {
+                    self.flush_preview().await?;
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
                         () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
@@ -1659,6 +1693,8 @@ impl Turn<'_> {
                     }
                 }
                 _ = timer.tick() => {
+                    // Show slow or stalled tails before handling inbox work.
+                    self.flush_preview().await?;
                     if self.finish_after_report().await? {
                         return Ok(());
                     }
@@ -1905,6 +1941,7 @@ pub async fn run(
         api_error: String::new(),
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
+        pending_preview: None,
         streamed_bytes: HashMap::new(),
         tool_inputs: HashMap::new(),
         unprojected_tools: HashMap::new(),
@@ -1934,6 +1971,8 @@ pub async fn run(
     };
     let operation = turn.execute(&mut stdout, auth.as_mut(), &cancel).await;
     let stderr_cutoff = crate::run_output::disk_error_window(Instant::now());
+    // A disconnect or stop can leave a tail, including in the native drain.
+    let operation = operation.and(turn.flush_preview().await);
     let closed = turn.close_side_admission().await;
     // Preserve an original stop/provider error while retiring admission before
     // the potentially slow child-group and stderr cleanup.
