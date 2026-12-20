@@ -2009,6 +2009,9 @@ impl Controller {
 
     /// Diagnostic persistence must never prevent workload fencing.
     async fn record_stop(&self, id: &str, reason: &str, usage: Value) {
+        // A lease watcher can still be persisting the reason when the
+        // supervisor retires the attempt. Cover that wait as well as append.
+        let _diagnostic = self.log_changes.begin_write(id);
         let details = json!({
             "reason": reason,
             "at": crate::config::now(),

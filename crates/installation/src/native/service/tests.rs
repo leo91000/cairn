@@ -2807,6 +2807,50 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
     assert!(controller.active.lock().await.contains_key(&id));
 }
 
+async fn cursor_body(controller: &Controller, id: &str, offset: u64) -> Body {
+    let request = Request::builder()
+        .uri(format!("/runs/{id}/logs?cursor=1&offset={offset}"))
+        .header("authorization", "Bearer synthetic-private-controller-token")
+        .body(Body::empty())
+        .unwrap();
+    handler(State(controller.clone()), request)
+        .await
+        .unwrap()
+        .into_body()
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_waits_for_stop_diagnostics_blocked_on_the_reason_file() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = crate::config::id();
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    let held =
+        crate::file_lock::exclusive(&controller.file(&id, "stop-reason.lock"), "busy").unwrap();
+    let diagnostic = controller.record_stop(&id, "lease_expired", Value::Null);
+    tokio::pin!(diagnostic);
+    assert!(futures_util::poll!(&mut diagnostic).is_pending());
+
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err()
+    );
+
+    drop(held);
+    diagnostic.await;
+    for kind in ["log", "end"] {
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+    }
+    assert!(stream.next().await.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn retirement_waits_for_an_append_queued_behind_the_log_lock() {
     use futures_util::StreamExt;
@@ -2822,13 +2866,7 @@ async fn retirement_waits_for_an_append_queued_behind_the_log_lock() {
     assert!(futures_util::poll!(&mut append).is_pending());
 
     // Reconnect after the attempt has left the active set.
-    let request = Request::builder()
-        .uri(format!("/runs/{id}/logs?cursor=1"))
-        .header("authorization", "Bearer synthetic-private-controller-token")
-        .body(Body::empty())
-        .unwrap();
-    let response = handler(State(controller.clone()), request).await.unwrap();
-    let mut stream = response.into_body().into_data_stream();
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
     let heartbeat = stream.next().await.unwrap().unwrap();
     assert_eq!(heartbeat, b"{\"type\":\"heartbeat\"}\n".as_slice());
 
@@ -2868,13 +2906,7 @@ async fn retired_cursor_waits_for_a_detached_final_write_even_on_reconnect() {
         wire::write(&mut file, &json!({})).await.unwrap();
     }));
 
-    let request = Request::builder()
-        .uri(format!("/runs/{id}/logs?cursor=1&offset=3"))
-        .header("authorization", "Bearer synthetic-private-controller-token")
-        .body(Body::empty())
-        .unwrap();
-    let response = handler(State(controller), request).await.unwrap();
-    let mut stream = response.into_body().into_data_stream();
+    let mut stream = cursor_body(&controller, &id, 3).await.into_data_stream();
     let heartbeat = stream.next().await.unwrap().unwrap();
     assert_eq!(heartbeat, b"{\"type\":\"heartbeat\"}\n".as_slice());
 
@@ -2897,17 +2929,9 @@ async fn native_append_wakes_only_subscribers_to_that_attempt_and_releases_dropp
     atomic_write(&controller.file(&id, "log"), b"")
         .await
         .unwrap();
-    let open = || {
-        let request = Request::builder()
-            .uri(format!("/runs/{id}/logs?cursor=1"))
-            .header("authorization", "Bearer synthetic-private-controller-token")
-            .body(Body::empty())
-            .unwrap();
-        handler(State(controller.clone()), request)
-    };
 
-    let first = open().await.unwrap();
-    let second = open().await.unwrap();
+    let first = cursor_body(&controller, &id, 0).await;
+    let second = cursor_body(&controller, &id, 0).await;
     let signal = controller.log_changes.subscribe(&id);
     let unrelated = controller.log_changes.subscribe(&crate::config::id());
     let listeners = [signal.changed.notified(), signal.changed.notified()];
