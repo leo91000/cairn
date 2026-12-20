@@ -2726,7 +2726,7 @@ async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
 #[tokio::test]
 async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
     use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
-    for outcome in ["completed", "cancelled", "closed"] {
+    for outcome in ["completed", "cancelled", "closed", "late-quota"] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
@@ -2761,7 +2761,12 @@ async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_sum
         );
         assert_eq!(
             result.err().and_then(|e| e.code).as_deref(),
-            (outcome == "cancelled").then_some(ADAPTER_STOPPED)
+            match outcome {
+                "cancelled" => Some(ADAPTER_STOPPED),
+                "late-quota" => Some("usage_limit_reached"),
+                _ => None,
+            },
+            "{outcome}"
         );
         assert_eq!(
             !completed(&events, "context_compaction").is_empty(),

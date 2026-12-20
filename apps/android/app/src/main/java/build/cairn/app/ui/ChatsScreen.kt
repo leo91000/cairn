@@ -22,9 +22,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,7 +50,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
@@ -1130,7 +1131,16 @@ internal fun ChatPage(
             chat.codingAgentSwitch == null &&
             !showSkills
     val compact = canFoldComposer && !writing
-    val overlap = if (canFoldComposer && !fullscreen && questions.isEmpty()) 56.dp else 0.dp
+    val bottomInset = LocalChatBottomInset.current
+    val floating =
+        android.os.Build.VERSION.SDK_INT >= 31 &&
+            chat != null &&
+            !fullscreen &&
+            !readOnly &&
+            !noAgent
+    var footerHeight by remember(id) { mutableIntStateOf(0) }
+    val overlap =
+        if (floating) with(LocalDensity.current) { footerHeight.toDp() } + bottomInset else 0.dp
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
         writing = true
@@ -1187,7 +1197,7 @@ internal fun ChatPage(
         LocalActivityReader provides activityReader,
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(bottom = bottomInset)) {
                 if (!fullscreen) {
                     val headerProject =
                         chat?.projectName ?: state.projects.find { it.id == project }?.name
@@ -1767,7 +1777,18 @@ internal fun ChatPage(
                                     }
                                 }
                         }
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                        // The controls below the history can grow with the draft, a queue,
+                        // a question or a plan. The list still ends above all of them.
+                        Box(
+                            Modifier.weight(1f).fillMaxWidth().onPlaced { history ->
+                                val parent = history.parentLayoutCoordinates ?: return@onPlaced
+                                footerHeight =
+                                    (parent.size.height -
+                                            history.positionInParent().y.toInt() -
+                                            history.size.height)
+                                        .coerceAtLeast(0)
+                            }
+                        ) {
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
                             } else {
@@ -1842,7 +1863,7 @@ internal fun ChatPage(
                                         rails = rails,
                                     )
                                 }
-                                LazyColumn(
+                                ConversationHistory(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to
                                         // restore: it shows its first message rising at once.
@@ -1850,27 +1871,14 @@ internal fun ChatPage(
                                         .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
                                         .historyFollowGesture(followGesture)
-                                        .onReadingTap(if (writing) ::closeComposer else null)
-                                        .underComposer(overlap),
+                                        .onReadingTap(if (writing) ::closeComposer else null),
                                     state = listState,
-                                    overscrollEffect = rememberHistoryOverscroll(),
-                                    // The indicator's row comes last: its spacing is part of
-                                    // the bottom padding, so adding or removing it moves nothing.
-                                    contentPadding =
-                                        PaddingValues(
-                                            start = 16.dp,
-                                            top = 16.dp,
-                                            end = 16.dp,
-                                            bottom =
-                                                overlap +
-                                                    if (workingRow && (id != null || launching))
-                                                        4.dp
-                                                    else 16.dp,
-                                        ),
-                                    // As on the web, a short conversation starts at the top,
-                                    // where its reply is written.
-                                    verticalArrangement =
-                                        Arrangement.spacedBy(12.dp, Alignment.Top),
+                                    gesture = followGesture,
+                                    overlap = overlap,
+                                    // The working indicator already contributes its own spacing.
+                                    bottomSpacing =
+                                        if (workingRow && (id != null || launching)) 4.dp
+                                        else 16.dp,
                                 ) {
                                     if (id == null && !launching)
                                         item(key = "new-conversation") {
@@ -2396,7 +2404,7 @@ internal fun ChatPage(
                                     ),
                                 color =
                                     MaterialTheme.colorScheme.surfaceContainerHigh.copy(
-                                        alpha = if (overlap.value > 0) 0.86f else 1f
+                                        alpha = if (floating) 0.86f else 1f
                                     ),
                             ) {
                                 Column(Modifier.padding(4.dp)) {

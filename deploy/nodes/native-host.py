@@ -383,11 +383,19 @@ ARTIFACTS = {
 }
 
 
-def version_name(release):
+def artifact_name(release):
     return release['sha256'] + '-' + release['toolsSha256']
 
 
+def version_name(release):
+    # Keep release.json immutable while the previous daemon drains. The 'r'
+    # distinguishes this suffix from the historical third tool digest.
+    return artifact_name(release) + '-r' + hashlib.sha256(release['runtimeId'].encode()).hexdigest()
+
+
 def validate_release(value):
+    if not isinstance(value, dict):
+        raise ValueError('Invalid native release metadata.')
     for field in ('sha256', 'toolsSha256'):
         if not re.fullmatch('[0-9a-f]{64}', value.get(field, '')):
             raise ValueError('Invalid native release digest.')
@@ -433,10 +441,12 @@ def download(manager, release, directory, tools=False, code=None, token=None):
 
 
 def tool_inventory(manifest):
-    if manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64':
+    if not isinstance(manifest, dict) or manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64':
         raise ValueError('Unknown native tool manifest.')
     expected = {'bin/codex', 'bin/codex-code-mode-host', 'bin/claude', 'bin/opencode', 'bin/node', 'bin/gh', 'bin/agy'}
     entries = manifest.get('files', [])
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError('Invalid native tool inventory.')
     paths = {entry.get('path') for entry in entries}
     if paths != expected or len(entries) != len(paths):
         raise ValueError('Incomplete native tool inventory.')
@@ -485,19 +495,26 @@ def verify_installed(directory, release):
     def verified(path, size, digest):
         if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
             raise ValueError('Installed native file changed.')
+        hasher = hashlib.sha256()
         with path.open('rb') as source:
-            if hashlib.file_digest(source, 'sha256').hexdigest() != digest:
-                raise ValueError('Installed native integrity check failed.')
+            for chunk in iter(lambda: source.read(65536), b''):
+                hasher.update(chunk)
+        if hasher.hexdigest() != digest:
+            raise ValueError('Installed native integrity check failed.')
+
     verified(directory / 'cairn', release['size'], release['sha256'])
     manifest = json.loads((directory / 'tools/manifest.json').read_text())
     for entry in tool_inventory(manifest):
         verified(directory / 'tools' / entry['path'], entry['size'], entry['sha256'])
+    return manifest
 
 
 def installed_matches(current, release):
     installed = json.loads((current / 'release.json').read_text())
-    return all(release.get(field) == installed.get(field) for field in ('sha256', 'toolsSha256')) \
-        and current.name == version_name(release)
+    if not isinstance(installed, dict):
+        raise ValueError('Invalid installed native release metadata.')
+    return all(release[field] == installed.get(field) for field in ('sha256', 'toolsSha256', 'runtimeId')) \
+        and current.name in (artifact_name(release), version_name(release))
 
 
 def collect_versions(current, previous=None):
@@ -513,11 +530,37 @@ def collect_versions(current, previous=None):
         keep.add(previous.resolve())
     for directory in (INSTALL / 'versions').iterdir():
         # Releases that shipped a separate extra tool bundle named its digest too.
-        if directory.is_symlink() or not directory.is_dir() or not re.fullmatch('[0-9a-f]{64}-[0-9a-f]{64}(-[0-9a-f]{64})?', directory.name):
+        if directory.is_symlink() or not directory.is_dir() or not re.fullmatch('[0-9a-f]{64}-[0-9a-f]{64}(-r?[0-9a-f]{64})?', directory.name):
             continue
         release = json.loads((directory / 'release.json').read_text())
         if directory.resolve() not in keep and release['runtimeId'] not in pinned:
             shutil.rmtree(directory)
+
+
+def reuse_artifacts(versions, release, temporary):
+    name = artifact_name(release)
+    for source in versions.glob(name + '*'):
+        if source.name != name and not re.fullmatch(name + '-r[0-9a-f]{64}', source.name):
+            continue
+        if source.is_symlink() or not source.is_dir():
+            raise ValueError('Invalid native release directory.')
+        installed = validate_release(json.loads((source / 'release.json').read_text()))
+        if source.name not in (name, version_name(installed)) or dict(installed, runtimeId=release['runtimeId']) != release:
+            raise ValueError('Installed native release metadata changed.')
+
+        # The archive was verified and discarded at install time. Recheck
+        # every extracted executable and link only the approved inventory.
+        manifest = verify_installed(source, release)
+        for path in ('tools', 'tools/bin'):
+            (temporary / path).mkdir()
+            (temporary / path).chmod(0o755)
+        os.link(source / 'cairn', temporary / 'cairn')
+        for entry in manifest['files']:
+            path = Path('tools') / entry['path']
+            os.link(source / path, temporary / path)
+        atomic_json(temporary / 'tools/manifest.json', manifest)
+        return True
+    return False
 
 
 def prepare(manager, release, code=None, token=None):
@@ -526,6 +569,8 @@ def prepare(manager, release, code=None, token=None):
     versions.mkdir(mode=0o755, parents=True, exist_ok=True)
     versions.chmod(0o755)
     destination = versions / version_name(release)
+    if destination.is_symlink():
+        raise ValueError('Invalid native release directory.')
     if destination.exists():
         if json.loads((destination / 'release.json').read_text()) != release:
             raise ValueError('Installed native release metadata changed.')
@@ -533,12 +578,13 @@ def prepare(manager, release, code=None, token=None):
         return destination
     temporary = Path(tempfile.mkdtemp(dir=versions, prefix='.candidate-'))
     try:
-        binary = download(manager, release, temporary, code=code, token=token)
-        archive = download(manager, release, temporary, tools=True, code=code, token=token)
-        unpack_tools(archive, temporary)
-        archive.unlink()
+        if not reuse_artifacts(versions, release, temporary):
+            download(manager, release, temporary, code=code, token=token)
+            archive = download(manager, release, temporary, tools=True, code=code, token=token)
+            unpack_tools(archive, temporary)
+            archive.unlink()
         # Version checks catch ABI/library mismatches before stopping an active node.
-        subprocess.run([str(binary), '--version'], check=True, timeout=15, stdout=subprocess.DEVNULL)
+        subprocess.run([str(temporary / 'cairn'), '--version'], check=True, timeout=15, stdout=subprocess.DEVNULL)
         atomic_json(temporary / 'release.json', release)
         temporary.chmod(0o755)
         os.rename(temporary, destination)
