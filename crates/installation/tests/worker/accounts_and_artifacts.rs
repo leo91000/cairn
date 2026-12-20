@@ -239,6 +239,7 @@ async fn native_chat_turns_reuse_the_same_run_and_conversation() {
     let run_id = fixture.chat_run(&chat_id).await;
     let first = fixture.until_finished(&run_id).await;
     assert_eq!(first["status"], RunStatus::Succeeded, "{first}");
+    fixture.until_worker_quiescent().await;
     s.chat_send(&chat_id, message("Second message"))
         .await
         .unwrap();
@@ -248,6 +249,9 @@ async fn native_chat_turns_reuse_the_same_run_and_conversation() {
         })
         .await;
     assert_eq!(second["sessionId"], "fixture-chat");
+    let codex = fixture.run_directory(&run_id).join("codex");
+    assert!(codex.join("fixture-conversation.json").exists());
+    assert!(!codex.join("fixture-item-pages.jsonl").exists());
     assert_eq!(
         s.chat_detail(&chat_id).await.unwrap()["execution"]["chatId"],
         run_id

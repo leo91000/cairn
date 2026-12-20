@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -53,12 +53,19 @@ export function chatFixture() {
     reasoningOutputTokens: 0,
     totalTokens: input + output,
   })
+  let revision
   const save = () => {
+    revision = undefined
     mkdirSync(process.env.CODEX_HOME, { recursive: true })
     writeFileSync(file, JSON.stringify(thread))
   }
 
-  const itemsRevision = () => `${thread.fixtureGeneration}-${thread.turns.length}`
+  const itemsRevision = () => {
+    if (thread.fixtureMissingRevision)
+      return null
+    revision ??= createHash('sha256').update(JSON.stringify(thread.turns.map(turn => turn.items))).digest('hex')
+    return revision
+  }
 
   const finish = () => {
     if (!active)
@@ -232,6 +239,7 @@ export function chatFixture() {
       resumed = true
       if (!existsSync(file))
         throw new Error('No conversation')
+      revision = undefined
       thread = JSON.parse(readFileSync(file, 'utf8'))
       thread.fixtureConfig = params.config
       thread.fixtureInstructions = params.developerInstructions || ''
@@ -240,6 +248,11 @@ export function chatFixture() {
     }
 
     if (method === 'thread/turns/list' || method === 'thread/items/list') {
+      if (method === 'thread/turns/list' && params.limit === 1 && existsSync(path.join(process.env.CODEX_HOME, 'fixture-receipt-timeout'))) {
+        writeFileSync(path.join(process.env.CODEX_HOME, 'fixture-receipt-timeout'), 'requested')
+        return true
+      }
+
       if (method === 'thread/items/list')
         appendFileSync(path.join(process.env.CODEX_HOME, 'fixture-item-pages.jsonl'), `${JSON.stringify(params)}\n`)
       let data = method === 'thread/turns/list'

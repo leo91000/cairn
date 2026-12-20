@@ -1095,8 +1095,6 @@ impl Chat<'_> {
             && plan["execution"]["recovery"] == false
             && plan["codexRequireSavedInput"] != true;
 
-        // Only a new, empty thread can begin a chain. A scan can settle old
-        // deliveries, but it cannot certify that we witnessed every submission.
         if track
             && !resume
             && result["thread"]["turns"]
@@ -1113,6 +1111,13 @@ impl Chat<'_> {
             }
 
             self.load_items(&mut turns).await?;
+            if track
+                && unchanged
+                && plan["codexReceipts"].is_null()
+                && plan["sessionId"] == self.thread
+            {
+                self.seed_receipts(&result["itemsRevision"], &turns).await;
+            }
             return Ok((turns, true));
         }
         if resume && turns.is_empty() {

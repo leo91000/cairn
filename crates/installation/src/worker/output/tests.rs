@@ -3768,12 +3768,11 @@ async fn codex_receipt_hint_requires_the_exact_durable_delivery_set() {
             plan["prompt"] = "x".repeat(1_985_000).into();
         }
         let service = &fixture.service;
-        service
+        let receipts = service
             .worker
-            .attach_codex_receipts(&service.store, &chat, &mut plan)
-            .await
-            .unwrap();
-        assert_eq!(plan["chat"]["codexReceipts"].is_object(), usable);
+            .take_codex_receipts(&service.store, &chat, &plan["chat"], &plan)
+            .await;
+        assert_eq!(receipts.is_some(), usable);
         assert!(
             !service
                 .worker
@@ -3783,7 +3782,7 @@ async fn codex_receipt_hint_requires_the_exact_durable_delivery_set() {
                 .contains_key(&chat)
         );
         if usable {
-            assert_eq!(plan["chat"]["codexReceipts"]["ids"], json!(ids));
+            assert_eq!(receipts.unwrap()["ids"], json!(ids));
         }
     }
 }

@@ -2425,14 +2425,21 @@ fn position(events: &[Value], kind: &str) -> usize {
 
 async fn receipt_turn(root: &TempDir, home: &Path, plan: Value) -> Vec<Value> {
     let (tx, mut rx) = mpsc::channel(64);
-    chat_process::run(&config(root), home, plan, tx, CancellationToken::new())
-        .await
-        .unwrap();
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    events
+    let events = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        chat_process::run(&config(root), home, plan, tx, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    events.await.unwrap()
 }
 
 #[tokio::test]
@@ -2461,7 +2468,21 @@ async fn only_a_fresh_input_on_the_same_verified_history_skips_item_pages() {
 
     // Every uncertainty goes back through the provider, even when recovery is false.
     for case in [
-        "replay", "restart", "recovery", "revision", "header", "turns", "digest", "paused",
+        "replay",
+        "restart",
+        "recovery",
+        "revision",
+        "header",
+        "turns",
+        "digest",
+        "paused",
+        "replaced",
+        "shrunk",
+        "unlisted",
+        "missing",
+        "corrupt",
+        "interrupted",
+        "session",
     ] {
         let mut attempt = next.clone();
         attempt["execution"]["text"] = "finish now".into();
@@ -2472,6 +2493,13 @@ async fn only_a_fresh_input_on_the_same_verified_history_skips_item_pages() {
             "recovery" => attempt["execution"]["recovery"] = true.into(),
             "revision" => attempt["codexReceipts"]["snapshot"]["revision"] = "old".into(),
             "turns" => history["turns"][0]["id"] = "changed".into(),
+            "session" => attempt["codexReceipts"]["snapshot"]["threadId"] = "other".into(),
+            "corrupt" => attempt["codexReceipts"]["snapshot"] = json!([]),
+            "missing" => history["fixtureMissingRevision"] = true.into(),
+            "interrupted" => history["turns"][0]["status"] = "interrupted".into(),
+            "unlisted" => history["fixtureUnlistedTurns"] = json!(["turn-1"]),
+            "shrunk" => history["turns"] = json!([]),
+            "replaced" => history["turns"][0]["items"][0]["clientId"] = "fresh".into(),
             "header" => history["fixtureHeaderRevision"] = "changed".into(),
             "digest" => attempt["codexReceipts"]["ids"] = json!(["original-message"]),
             "paused" => {
@@ -2485,24 +2513,40 @@ async fn only_a_fresh_input_on_the_same_verified_history_skips_item_pages() {
         std::fs::write(&file, history.to_string()).unwrap();
         let events = receipt_turn(&root, &home, attempt).await;
         assert!(pages.exists(), "{case}");
-        assert!(
-            !events
+        assert_eq!(
+            events
                 .iter()
                 .any(|event| event["type"] == "chat.codex.receipts"),
+            case == "restart",
             "{case}"
         );
         std::fs::remove_file(&pages).unwrap();
-        assert!(
+        assert_eq!(
             events
                 .iter()
-                .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
+                .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer"),
+            case != "shrunk",
+            "{case}"
         );
-        if matches!(case, "replay" | "paused") {
+        if matches!(case, "replay" | "paused" | "replaced") {
             assert_eq!(conversation(&home)["turns"].as_array().unwrap().len(), 1);
         }
     }
 
     std::fs::write(&file, saved.to_string()).unwrap();
+    let mut planning = next.clone();
+    planning["planning"] = true.into();
+    planning["execution"]["text"] = "plan".into();
+    let events = receipt_turn(&root, &home, planning).await;
+    assert!(!pages.exists());
+    assert!(
+        events
+            .iter()
+            .any(|e| e["item"]["type"] == "proposed_plan" && e["item"]["request_id"] == "fresh")
+    );
+
+    std::fs::write(&file, saved.to_string()).unwrap();
+    next["backend"] = "native".into();
     deliver(
         &root,
         &json!([
@@ -2519,6 +2563,10 @@ async fn only_a_fresh_input_on_the_same_verified_history_skips_item_pages() {
         .map(|e| text(e, "messageId"))
         .collect();
     assert_eq!(delivered, ["fresh", "another"]);
+    for marker in ["turn.started", "turn.completed", "chat.codex.receipts"] {
+        assert_eq!(events.iter().filter(|e| e["type"] == marker).count(), 1);
+    }
+    assert_eq!(events.last().unwrap()["type"], "turn.completed");
     assert!(
         !conversation(&home)["turns"][1]
             .to_string()

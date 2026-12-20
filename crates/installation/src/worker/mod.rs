@@ -70,30 +70,36 @@ struct Admission {
 }
 
 impl Worker {
-    /// Consume once, even if admission later fails. Only retained turns
-    /// can continue the same chain. Leave headroom under the 2 MB environment
-    /// request limit for the wire envelope and native admission fields.
-    async fn attach_codex_receipts(&self, store: &Store, id: &str, plan: &mut Value) -> Result<()> {
-        let prior = self.codex_receipts.lock().await.remove(id);
-        let chat = &plan["chat"];
-        if chat["provider"] == "codex"
-            && chat["codexRequireSavedInput"] != true
-            && chat["execution"]["recovery"] == false
-            && let Some(prior) = prior.filter(|prior| chat["sessionId"] == prior.thread_id)
+    /// Consume once, even if admission later fails. An unavailable cache or
+    /// delivery lookup must leave the normal provider history scan intact.
+    async fn take_codex_receipts(
+        &self,
+        store: &Store,
+        id: &str,
+        chat: &Value,
+        plan: &(impl serde::Serialize + Sync),
+    ) -> Option<Value> {
+        let prior = self.codex_receipts.lock().await.remove(id)?;
+        if chat["provider"] != "codex"
+            || chat["codexRequireSavedInput"] == true
+            || chat["execution"]["recovery"] != false
+            || chat["sessionId"] != prior.thread_id
         {
-            let run_id = id.to_owned();
-            let receipts = store.read(move |db| prior.confirm(db, &run_id)).await?;
-            if let Some(receipts) = receipts {
-                plan["chat"]["codexReceipts"] = receipts;
-                if crate::validation::encoded_size(&plan)? > 1_900_000 {
-                    plan["chat"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("codexReceipts");
-                }
-            }
+            return None;
         }
-        Ok(())
+
+        let run_id = id.to_owned();
+        let receipts = store
+            .read(move |db| prior.confirm(db, &run_id))
+            .await
+            .ok()??;
+
+        // Leave room under the 2 MB environment limit for the wire envelope
+        // and native admission fields. Count the entire outgoing plan.
+        let bytes = crate::validation::encoded_size(plan).ok()?
+            + r#","codexReceipts":"#.len()
+            + crate::validation::encoded_size(&receipts).ok()?;
+        (bytes <= 1_900_000).then_some(receipts)
     }
 
     /// The relay owner commits the last frames and stop proof before maintenance
