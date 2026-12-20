@@ -704,13 +704,7 @@ impl StepText {
             "item": { "id": id, "type": "agent_message", "text": self.content },
         });
         if !force {
-            // Short previews need no second encoding. Allow six JSON bytes per
-            // input byte plus the fixed envelope, nonce and signed step index.
-            let bytes = if self.content.len() <= HEADLESS_IMMEDIATE_BYTES {
-                6 * self.content.len() + 128
-            } else {
-                serde_json::to_vec(&event)?.len() + 1
-            };
+            let bytes = serde_json::to_vec(&event)?.len() + 1;
             if *used + bytes > HEADLESS_PREVIEW_BUDGET {
                 // Only this step is known to be too large. Its text can only
                 // grow, but a later step may still fit the remaining budget.
@@ -742,7 +736,7 @@ struct Turn<'a> {
     submission_started: bool,
     stop: &'a mut StopEvidence,
     pending_headless_preview: Option<i64>,
-    headless_preview_bytes: usize,
+    headless_preview_bytes: &'a mut usize,
     acp_snapshot_at: Option<Instant>,
     acp_snapshot_bytes: usize,
     acp_completed_bytes: usize,
@@ -1052,7 +1046,7 @@ impl Turn<'_> {
         };
         let id = self.item_id(index);
         let step = self.items.get_mut(&index).expect("pending answer");
-        if let Some(event) = step.headless_preview(&id, &mut self.headless_preview_bytes, force)? {
+        if let Some(event) = step.headless_preview(&id, self.headless_preview_bytes, force)? {
             self.pending_headless_preview = None;
             emit(&self.events, event).await?;
         }
@@ -1779,6 +1773,8 @@ async fn execute(
         );
     }
     let mut attachments = plan["execution"]["attachments"].clone();
+    // Renewing credentials starts a new process in the same execution log.
+    let mut headless_preview_bytes = 0;
     for renewal in 0.. {
         if cancel.is_cancelled() {
             return Err(crate::coding_agent::stopped(502, STOPPED));
@@ -1903,7 +1899,7 @@ async fn execute(
             submission_started: false,
             stop,
             pending_headless_preview: None,
-            headless_preview_bytes: 0,
+            headless_preview_bytes: &mut headless_preview_bytes,
             acp_snapshot_at: None,
             acp_snapshot_bytes: 0,
             acp_completed_bytes: 0,
@@ -2494,7 +2490,7 @@ async fn drive(
             _ = previews.tick(), if !stopping && turn.pending_headless_preview
                 .is_some_and(|index| !turn.items[&index].preview_too_large) => {
                 turn.publish_headless_preview(false).await?;
-                previews.reset_after(headless_preview_interval(turn.headless_preview_bytes));
+                previews.reset_after(headless_preview_interval(*turn.headless_preview_bytes));
             }
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
@@ -2674,6 +2670,22 @@ mod tests {
         let (result, ()) = tokio::join!(prepare_before_stop(&cancel, preparing), stop);
 
         assert_eq!(result.unwrap_err().message, STOPPED);
+    }
+
+    #[test]
+    fn short_and_paced_previews_charge_only_their_encoded_size() {
+        let mut used = HEADLESS_PREVIEW_BUDGET - 405;
+        let mut step = StepText::default();
+        for length in [50, 150] {
+            step.content = "x".repeat(length);
+            let before = used;
+            let event = step
+                .headless_preview("agy-12345678-1", &mut used, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(used - before, crate::run_output::event_line(&event).len());
+        }
+        assert!(used <= HEADLESS_PREVIEW_BUDGET);
     }
 
     #[test]
