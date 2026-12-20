@@ -180,7 +180,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
-            controller.stop_attempt_turn(id, turn).await?;
+            controller.stop_attempt_turn(id, turn, None).await?;
             controller.stopped_result(id).await
         }
         ("GET", ["runs", id, "cleanup-status"]) => controller.cleanup_status(id).await?,

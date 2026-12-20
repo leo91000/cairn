@@ -1819,7 +1819,11 @@ async fn stop_seals_a_control_registered_while_its_marker_is_written() {
     let stopping = tokio::spawn({
         let controller = controller.clone();
         let (attempt, turn) = (attempt.clone(), turn.clone());
-        async move { controller.stop_attempt_turn(&attempt, Some(&turn)).await }
+        async move {
+            controller
+                .stop_attempt_turn(&attempt, Some(&turn), None)
+                .await
+        }
     });
     tokio::time::timeout(Duration::from_secs(3), async {
         while !controller.native_stop_pending(&attempt) {
@@ -2798,10 +2802,13 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), controller.stop_attempt(&id))
-            .await
-            .unwrap()
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            controller.stop_attempt_turn(&id, None, None)
+        )
+        .await
+        .unwrap()
+        .is_err()
     );
     assert!(stop.is_cancelled());
     assert!(controller.active.lock().await.contains_key(&id));
@@ -2830,6 +2837,97 @@ async fn active_log(controller: &Controller) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn detached_output_drains_after_retirement_but_inherited_pipes_are_bounded() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let (mut writer, reader) = tokio::io::duplex(128);
+    drop(controller.spawn_output(&id, false, reader));
+    controller.active.lock().await.remove(&id);
+    controller.log_changes.retire(&id);
+
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    let heartbeat = stream.next().await.unwrap().unwrap();
+    assert_eq!(heartbeat, b"{\"type\":\"heartbeat\"}\n".as_slice());
+
+    writer.write_all(b"last").await.unwrap();
+    let frame = stream.next().await.unwrap().unwrap();
+    let packet: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(packet["event"]["data"], STANDARD.encode(b"last"));
+
+    tokio::time::advance(OUTPUT_DRAIN).await;
+    let end = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = stream.next().await.unwrap().unwrap();
+            let packet: Value = serde_json::from_slice(&frame).unwrap();
+            if packet["type"] != "heartbeat" {
+                break packet;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end["type"], "end");
+    assert_eq!(end["offset"], packet["offset"]);
+    assert!(writer.write_all(b"late").await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_lease_lookup_cannot_append_after_end() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let stop = controller.active.lock().await[&id].stop.clone();
+    let leases = controller.leases.lock().await;
+    let watcher = controller.watch_lease(&id, stop.clone());
+    tokio::pin!(watcher);
+    assert!(futures_util::poll!(&mut watcher).is_pending());
+    tokio::time::advance(Duration::from_millis(110)).await;
+    assert!(futures_util::poll!(&mut watcher).is_pending());
+
+    stop.cancel();
+    controller.active.lock().await.remove(&id);
+    controller.log_changes.retire(&id);
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    let frame = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frame).unwrap()["type"],
+        "end"
+    );
+    drop(leases);
+    watcher.await;
+    assert!(
+        tokio::fs::read(controller.file(&id, "log"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn late_stop_cannot_add_an_unreserved_shutdown_diagnostic() {
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    controller.active.lock().await.remove(&id);
+    controller.log_changes.retire(&id);
+    controller.stop.cancel();
+
+    // Fail the marker write to stop before invoking the unit manager.
+    tokio::fs::create_dir(controller.file(&id, "stopped"))
+        .await
+        .unwrap();
+    assert!(controller.stop_admitted(&id).await.is_err());
+    assert!(
+        tokio::fs::read(controller.file(&id, "log"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_reserves_its_diagnostic_before_retirement() {
     use futures_util::StreamExt;
 
@@ -2842,7 +2940,7 @@ async fn shutdown_reserves_its_diagnostic_before_retirement() {
 
     // The supervisor retires before shutdown gets admission to stop the unit.
     controller.active.lock().await.remove(&id);
-    controller.log_changes.notify(&id);
+    controller.log_changes.retire(&id);
     let frame = stream.next().await.unwrap().unwrap();
     assert_eq!(frame, b"{\"type\":\"heartbeat\"}\n".as_slice());
 

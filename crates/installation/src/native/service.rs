@@ -85,9 +85,10 @@ impl LogChanges {
         PendingWrite(signal)
     }
 
-    fn notify(&self, id: &str) {
+    fn retire(&self, id: &str) {
         let signal = self.0.lock().unwrap().get(id).and_then(Weak::upgrade);
         if let Some(signal) = signal {
+            signal.retired.cancel();
             signal.changed.notify_waiters();
         }
     }
@@ -97,6 +98,7 @@ impl LogChanges {
 struct LogSignal {
     changed: Arc<Notify>,
     pending: AtomicUsize,
+    retired: CancellationToken,
 }
 
 // Cancelling the caller detaches an admitted write. Keep the cursor open
@@ -341,6 +343,8 @@ async fn drain_environment(mut reader: tokio::task::JoinHandle<()>) {
         let _ = reader.await;
     }
 }
+
+const OUTPUT_DRAIN: Duration = Duration::from_secs(5);
 
 async fn settle_output(
     task: &mut tokio::task::JoinHandle<Result<()>>,
@@ -1505,7 +1509,7 @@ impl Controller {
                     let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
                 }
                 controller.active.lock().await.remove(&id);
-                controller.log_changes.notify(&id);
+                controller.log_changes.retire(&id);
                 controller.capacity.lock().await.retire_attempt(&id);
                 controller.leases.lock().await.remove(&id);
                 return;
@@ -1565,7 +1569,7 @@ impl Controller {
             }
             let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
             controller.active.lock().await.remove(&id);
-            controller.log_changes.notify(&id);
+            controller.log_changes.retire(&id);
             controller.capacity.lock().await.retire_attempt(&id);
             controller.leases.lock().await.remove(&id);
         })?;
@@ -1591,8 +1595,13 @@ impl Controller {
                     if self.leased(id).await {
                         continue;
                     }
-                    self.record_stop(id, "lease_expired", Value::Null).await;
-                    stop.cancel();
+                    // Cancellation precedes retirement and can race the lease lookup.
+                    // Reserve before rechecking so end cannot overtake the diagnostic.
+                    let _diagnostic = self.log_changes.begin_write(id);
+                    if !stop.is_cancelled() {
+                        self.record_stop(id, "lease_expired", Value::Null).await;
+                        stop.cancel();
+                    }
                 }
             }
             let preparation = self
@@ -1782,6 +1791,31 @@ impl Controller {
         })
         .await
         .map_err(Error::internal)?
+    }
+
+    fn spawn_output(
+        &self,
+        id: &str,
+        stderr: bool,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let controller = self.clone();
+        let pending = self.log_changes.begin_write(id);
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            // An early supervisor error can bypass settle_output and detach the
+            // reader between chunks. Give it the same bounded drain on retirement.
+            let drain = async {
+                pending.0.retired.cancelled().await;
+                tokio::time::sleep(OUTPUT_DRAIN).await;
+            };
+            tokio::select! {
+                result = controller.output(&id, stderr, reader) => result,
+                () = drain => Err(Error::unavailable(
+                    "Native output closure is unconfirmed after workload stop.",
+                )),
+            }
+        })
     }
 
     async fn output(
@@ -2709,10 +2743,8 @@ impl Controller {
             .stderr
             .take()
             .ok_or_else(|| Error::internal("Missing native diagnostics."))?;
-        let (out_self, err_self, out_id, err_id) =
-            (self.clone(), self.clone(), id.to_owned(), id.to_owned());
-        let mut out = tokio::spawn(async move { out_self.output(&out_id, false, stdout).await });
-        let mut err = tokio::spawn(async move { err_self.output(&err_id, true, stderr).await });
+        let mut out = self.spawn_output(id, false, stdout);
+        let mut err = self.spawn_output(id, true, stderr);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         let mut readers = 0;
         let code = loop {
@@ -2779,12 +2811,12 @@ impl Controller {
         // while its exact supervisor child settles, even after SIGKILL.
         settle_client(&mut child, id).await;
         let stdout_result = if readers & 1 == 0 {
-            settle_output(&mut out, Duration::from_secs(5)).await
+            settle_output(&mut out, OUTPUT_DRAIN).await
         } else {
             Ok(())
         };
         let stderr_result = if readers & 2 == 0 {
-            settle_output(&mut err, Duration::from_secs(5)).await
+            settle_output(&mut err, OUTPUT_DRAIN).await
         } else {
             Ok(())
         };
@@ -2994,8 +3026,9 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     for (id, diagnostic) in controller.shutdown_attempts().await {
         let controller = controller.clone();
         stopping.spawn(async move {
-            let _diagnostic = diagnostic;
-            controller.stop_attempt(&id).await
+            controller
+                .stop_attempt_turn(&id, None, Some(diagnostic))
+                .await
         });
     }
     let drained = tokio::time::timeout(Duration::from_secs(30), async {
