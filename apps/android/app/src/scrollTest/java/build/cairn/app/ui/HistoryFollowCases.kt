@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.overscroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -40,6 +41,32 @@ abstract class HistoryFollowCases {
     private var working by mutableStateOf(true)
     private val history
         get() = compose.onNodeWithTag("history")
+
+    @Test
+    fun historyOverscrollDrawsContentOncePerPass() {
+        var passes = 0
+        var contentDraws = 0
+        compose.setContent {
+            Box(
+                Modifier.size(100.dp)
+                    .drawWithContent {
+                        passes++
+                        drawContent()
+                    }
+                    .overscroll(checkNotNull(rememberHistoryOverscroll()))
+                    .drawWithContent {
+                        contentDraws++
+                        drawContent()
+                    }
+            )
+        }
+
+        compose.onRoot().captureToImage()
+        compose.runOnIdle {
+            assertTrue("The history must draw", passes > 0)
+            assertEquals("Only the stretch effect should draw the history", passes, contentDraws)
+        }
+    }
 
     @Test fun reopeningHistoryPaintsItsTailWithoutReplayingOlderMessages() = openingHistory()
 
