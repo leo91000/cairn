@@ -81,7 +81,13 @@ private fun Modifier.sendFlight(
     var progress by remember(key) { mutableFloatStateOf(flights.progress(launch, duration)) }
     val landed by remember(key) { derivedStateOf { progress >= 1f } }
     LaunchedEffect(key) {
-        while (progress < 1f) withFrameMillis { progress = flights.progress(launch, duration) }
+        // Continues from where the send left it, then follows the frames, so the flight always
+        // ends even where the uptime clock stands still between frames.
+        val from = progress
+        val start = withFrameMillis { it }
+        while (progress < 1f) withFrameMillis {
+            progress = (from + (it - start).toFloat() / duration).coerceAtMost(1f)
+        }
     }
     if (landed) return this
 
