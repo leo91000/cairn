@@ -206,3 +206,15 @@ it('defers a finished call inserted between page members without a running frame
   const failed = artifacts([command('echo failed', 1)])[0]!
   expect(pendingCalls([calls[0]!, failed, ...calls.slice(1)], page, new Set(), false)).toEqual([eventAnchor(failed)])
 })
+
+it('retains the update when a later failure moves before the whole page', () => {
+  const calls = artifacts(Array.from({ length: 60 }, (_, i) => command(`echo ${i}`, 0)))
+  const page = pageMembers(agentSteps(calls.slice(-30)))
+  const seen = calls.at(-1)!.eventId!
+  const failure = artifacts([command('echo failed', 1)])[0]!
+  expect(pendingCalls([...calls, failure], page, new Set(), false, seen)).toEqual([])
+  const moved = { ...failure, sourceIds: ['chat:0', ...failure.sourceIds!] }
+  const pending = pendingCalls([moved, ...calls], page, new Set(), false, seen)
+  expect(pending).toEqual(['chat:0'])
+  expect(updatePageEnd(agentSteps([moved, ...calls]), page, new Set(pending))).toBe(30)
+})

@@ -62,6 +62,7 @@ const running = (artifact: ActivityArtifact) => artifact.status === 'running' &&
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
 // A parallel call may finish on this page or an earlier one.
 const pending = ref(new Set<string>())
+const seenThrough = ref(0)
 const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
@@ -118,13 +119,20 @@ function showThrough(limit: number, source = steps.value) {
 
   const page = source.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
   const last = page.at(-1)!.items.at(-1)!
+  if (!expanded.value)
+    seenThrough.value = props.artifacts.reduce((latest, item) => Math.max(latest, item.eventId ?? item.folded?.eventId ?? 0), 0)
+  for (const step of page) {
+    for (const item of step.items)
+      seenThrough.value = Math.max(seenThrough.value, item.eventId ?? 0)
+  }
+
   folds.value = foldedStarts(page)
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
 }
 
 watch([() => props.artifacts, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
-  for (const id of pendingCalls(items, page, folds.value, active && !suspended))
+  for (const id of pendingCalls(items, page, folds.value, active && !suspended, seenThrough.value))
     pending.value.add(id)
 }, { flush: 'sync' })
 

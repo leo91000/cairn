@@ -156,6 +156,7 @@ internal fun pendingCalls(
     members: Map<Long, Int?>,
     folds: LongArray,
     hideRunning: Boolean,
+    seenThrough: Long = Long.MAX_VALUE,
 ): List<Long> {
     if (members.isEmpty()) return emptyList()
     fun belongs(item: ActivityPresentation) =
@@ -169,7 +170,12 @@ internal fun pendingCalls(
             if (belongs(item)) {
                 inside = true
                 unfolding = item.folded == null && item.eventId in folds
-            } else if ((inside && !unfolding) || (hideRunning && item.isRunning())) {
+            } else if (
+                item.eventId > seenThrough ||
+                    (inside && !unfolding) ||
+                    (hideRunning && item.isRunning())
+            ) {
+                // An older start can move a live completion ahead of the entire page.
                 add(item.sourceIds.firstOrNull() ?: item.eventId)
             }
         }
@@ -259,12 +265,13 @@ internal fun AgentActions(
     SideEffect { timelineKeys?.anchor(key, opened ?: pageAnchor, sheet = opened != null) }
 
     // A parallel call may finish in the middle of the page, before its last step.
+    var seenThrough by rememberSaveable(key) { mutableLongStateOf(0L) }
     var pending by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     var folds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
     val deferred =
-        remember(presentations, members, folds, hideRunning) {
-            pendingCalls(presentations, members, folds, hideRunning)
+        remember(presentations, members, folds, hideRunning, seenThrough) {
+            pendingCalls(presentations, members, folds, hideRunning, seenThrough)
         }
     val hidden = remember(pending, deferred) { pending.toMutableSet().also { it.addAll(deferred) } }
     if (hidden.size > pending.size) SideEffect { pending = hidden.toLongArray() }
@@ -294,6 +301,8 @@ internal fun AgentActions(
         }
         val page = source.subList((end - STEP_PAGE_SIZE).coerceAtLeast(0), end)
         val last = page.last().items.last()
+        if (!expanded) seenThrough = presentations.maxOf { it.eventId }
+        seenThrough = maxOf(seenThrough, page.maxOf { step -> step.items.maxOf { it.eventId } })
         folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
         members = pageMembers(page)
         pageAnchor = last.eventId

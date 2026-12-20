@@ -283,6 +283,22 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `a late failure stays pending when its older start moves before the page`() {
+        val calls = (2L..61L).map { command(it, "echo task-$it") }
+        val cache = ActivityPresentationCache()
+        fun show(events: List<ChatEvent>) =
+            cache.present(timelineEntries(events, chat = true).single())
+        val page = pageMembers(agentSteps(show(calls)).takeLast(30))
+        val failed = command(62, "echo failed", 1)
+        val earlier = failed.copy(id = 1, type = "item.started")
+        val extended = show(listOf(earlier) + calls + failed)
+        assertEquals(
+            listOf(1L),
+            pendingCalls(extended, page, longArrayOf(), false, seenThrough = 61L),
+        )
+    }
+
+    @Test
     fun `a thousand reads split into steps of at most thirty calls`() {
         val items = (1L..1001L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(items)

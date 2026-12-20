@@ -78,7 +78,7 @@ export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, numbe
  * Defer parallel calls inserted inside the page, including a completion
  * whose start was never shown. Deliberately unfolded calls belong in place.
  */
-export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>, folds: ReadonlySet<string>, hideRunning: boolean) {
+export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>, folds: ReadonlySet<string>, hideRunning: boolean, seenThrough = Infinity) {
   const pending: string[] = []
   if (!members.size)
     return pending
@@ -94,7 +94,8 @@ export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<str
       inside = true
       unfolding = folds.has(id) && !item.folded
     }
-    else if ((inside && !unfolding) || (hideRunning && item.status === 'running')) {
+    // Loading an older start can move a live completion ahead of the entire page.
+    else if ((item.eventId ?? 0) > seenThrough || (inside && !unfolding) || (hideRunning && item.status === 'running')) {
       pending.push(item.sourceIds?.[0] ?? item.id)
     }
   }

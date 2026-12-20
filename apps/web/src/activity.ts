@@ -76,6 +76,8 @@ export interface ActivityArtifact {
   id: string
   /** Persisted events folded into this activity, independent of loaded turn boundaries. */
   sourceIds?: string[]
+  /** Latest persisted snapshot, independent of the call's display position. */
+  eventId?: number
   time: number
   title: string
   subtitle: string
@@ -986,6 +988,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     const startedAt = typeof item.started_at === 'number' ? item.started_at : undefined
     const artifact = groups.describe(event, type, artifacts.get(id)?.subagent)
     artifact.id = id
+    artifact.eventId = event.id
     // A subagent poll supplies only the latest snapshot. Its parent and item
     // identify the same step across polls, while detail reads use the event.
     if (steps && itemId)
