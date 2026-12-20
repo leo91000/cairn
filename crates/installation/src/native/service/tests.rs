@@ -2837,6 +2837,45 @@ async fn active_log(controller: &Controller) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn environment_output_can_drain_but_late_execution_cannot_reopen_the_log() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let _execution_log = controller.log_changes.subscribe(&id);
+    let pending = controller.log_changes.begin_write(&id).unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let event = async {
+        wait.await.unwrap();
+        controller
+            .append(&id, false, b"event", LogPurpose::Execution)
+            .await
+            .unwrap();
+    };
+    let drain = pending.drain(event, ENVIRONMENT_DRAIN);
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+
+    controller.retire_log(&id).await;
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    let frame = stream.next().await.unwrap().unwrap();
+    assert_eq!(frame, b"{\"type\":\"heartbeat\"}\n".as_slice());
+    release.send(()).unwrap();
+    drain.await.unwrap();
+
+    for kind in ["log", "end"] {
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+    }
+    drop(stream);
+    let path = controller.file(&id, "log");
+    let bytes = tokio::fs::read(&path).await.unwrap();
+    controller.record_stop(&id, "cancelled", Value::Null).await;
+    assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
+}
+
+#[tokio::test(start_paused = true)]
 async fn detached_output_drains_after_retirement_but_inherited_pipes_are_bounded() {
     use futures_util::StreamExt;
 
@@ -2844,8 +2883,7 @@ async fn detached_output_drains_after_retirement_but_inherited_pipes_are_bounded
     let id = active_log(&controller).await;
     let (mut writer, reader) = tokio::io::duplex(128);
     drop(controller.spawn_output(&id, false, reader));
-    controller.active.lock().await.remove(&id);
-    controller.log_changes.retire(&id);
+    controller.retire_log(&id).await;
 
     let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
     let heartbeat = stream.next().await.unwrap().unwrap();
@@ -2888,8 +2926,7 @@ async fn cancelled_lease_lookup_cannot_append_after_end() {
     assert!(futures_util::poll!(&mut watcher).is_pending());
 
     stop.cancel();
-    controller.active.lock().await.remove(&id);
-    controller.log_changes.retire(&id);
+    controller.retire_log(&id).await;
     let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
     let frame = stream.next().await.unwrap().unwrap();
     assert_eq!(
@@ -2910,8 +2947,7 @@ async fn cancelled_lease_lookup_cannot_append_after_end() {
 async fn late_stop_cannot_add_an_unreserved_shutdown_diagnostic() {
     let (_fixture, controller) = fixture().await;
     let id = active_log(&controller).await;
-    controller.active.lock().await.remove(&id);
-    controller.log_changes.retire(&id);
+    controller.retire_log(&id).await;
     controller.stop.cancel();
 
     // Fail the marker write to stop before invoking the unit manager.
@@ -2939,8 +2975,7 @@ async fn shutdown_reserves_its_diagnostic_before_retirement() {
     assert_eq!(stopping, id);
 
     // The supervisor retires before shutdown gets admission to stop the unit.
-    controller.active.lock().await.remove(&id);
-    controller.log_changes.retire(&id);
+    controller.retire_log(&id).await;
     let frame = stream.next().await.unwrap().unwrap();
     assert_eq!(frame, b"{\"type\":\"heartbeat\"}\n".as_slice());
 
@@ -3042,7 +3077,7 @@ async fn retired_cursor_waits_for_a_detached_final_write_even_on_reconnect() {
 
     // The output reader drops its join handle on cancellation. Hold the
     // admitted write across a reconnect after removal from active attempts.
-    let pending = controller.log_changes.begin_write(&id);
+    let pending = controller.log_changes.begin_write(&id).unwrap();
     let (release, wait) = tokio::sync::oneshot::channel();
     drop(tokio::spawn(async move {
         let _pending = pending;
