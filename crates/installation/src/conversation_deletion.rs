@@ -41,6 +41,7 @@ async fn disk_on(
 ) -> Result<()> {
     let orphan = retirement.is_some_and(|entry| entry.legacy_run_id.as_deref() == Some(run));
     let disk = retirement.map_or(run, Retirement::physical_id);
+    let stale_cleanup = retirement.is_some_and(|entry| entry.background && entry.cause.is_none());
     let retirement = retirement.map(|entry| entry.id.as_str());
     let base = match destination {
         Some(node) if node != crate::nodes::LOCAL_NODE_ID => format!(
@@ -113,6 +114,19 @@ async fn disk_on(
     let (run, node, disk) = (run.to_owned(), node.to_owned(), disk.to_owned());
     s.store
         .transaction(move |db| {
+            if stale_cleanup
+                && let Some(volume) = db.get("node-volumes", &format!("{run}:{node}"))?
+            {
+                db.audit(
+                    "node.stale-disk.reclaimed",
+                    &json!({
+                        "nodeId": node,
+                        "runId": run,
+                        "diskMiB": volume["diskMiB"],
+                        "retirementId": retirement_id,
+                    }),
+                )?;
+            }
             forget_deleted_disk(db, &run, &node, &disk)?;
             if !acknowledged {
                 return Ok(());
@@ -137,7 +151,8 @@ async fn disk_on(
 
 /// Retires a disk that no longer belongs to the conversation's environment.
 pub async fn discard_stale_disk(s: &Service, run: &str, node: &str) -> Result<()> {
-    s.retire_stale_disk(run, node).await
+    s.retire_stale_disk(run, node, crate::authorization::Authorization::default())
+        .await
 }
 
 /// A permanently revoked machine can never acknowledge local disk erasure: its disk
@@ -153,6 +168,16 @@ async fn forget_revoked_disk(s: &Service, run: &str, node: &str, disk: &str) -> 
         s.store
             .transaction(move |db| {
                 forget_deleted_disk(db, &run_id, &node_id, &disk)?;
+                if db.0.changes() != 0 {
+                    db.audit(
+                        "node.disk.forgotten",
+                        &json!({
+                            "nodeId": node_id,
+                            "runId": run_id,
+                            "remoteErasureConfirmed": false,
+                        }),
+                    )?;
+                }
                 crate::environment_expiration::forget_purge_release(db, &run_id, &node_id)
             })
             .await?;

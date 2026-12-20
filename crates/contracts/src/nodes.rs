@@ -469,6 +469,22 @@ pub struct NodeInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteStaleDisksInput {
+    pub node_id: NodeId,
+    /// Confirm irreversible deletion of old working disks on this node.
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StaleDiskCleanup {
+    #[ts(type = "number")]
+    pub freed_mi_b: u64,
+    pub failed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeNodeInput {
     pub node_id: NodeId,
     #[serde(default)]

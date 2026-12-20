@@ -171,6 +171,7 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
     "update_node",
     "change_native_node_mode",
     "update_node_storage",
+    "delete_stale_disks",
     "revoke_node",
 ];
 

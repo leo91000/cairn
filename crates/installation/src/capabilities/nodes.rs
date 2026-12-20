@@ -34,6 +34,8 @@ crate::capabilities::operations! {
         "Preview or confirm the node's current native mode and exact affected access. Agents may propose administrator mode; only the authenticated owner can approve it.";
     "update_node_storage", "manage", UpdateNodeStorageInput => ExecutionNode,
         "Replace a node's disk reserve at its current revision. Working disks stay on that node.";
+    "delete_stale_disks", "manage", DeleteStaleDisksInput => StaleDiskCleanup,
+        "Permanently delete old working disks of deleted or moved conversations on this node. Check staleDisks in list_nodes first. Requires confirm: true. Returns the recorded MiB released and number still in use or pending retry.";
     "revoke_node", "manage", RevokeNodeInput => NodeRevocation,
         "Revoke the node identity and its live grants, optionally releasing pinned/preferred placements. Every working environment on the node expires: its working files are lost; history, attachments and artifacts are kept. Requires discardWorkingFiles: true; a request without it is refused with that warning.";
 }
@@ -190,6 +192,15 @@ impl NodeOperation {
                     authorize,
                 )
                 .await
+            }
+            "delete_stale_disks" => {
+                let input: DeleteStaleDisksInput = decode(input)?;
+                if !input.confirm {
+                    return Err(Error::bad(
+                        "Confirm permanent deletion of old working disks with confirm: true.",
+                    ));
+                }
+                nodes::delete_stale_disks(s, &input.node_id.to_string(), authorize).await
             }
             "update_node_storage" => {
                 let input: UpdateNodeStorageInput = decode(input)?;

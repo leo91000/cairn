@@ -1944,6 +1944,22 @@ fn check_in(
                     .is_ok()
         }) && !crate::environment_expiration::admission_blocked(db, text(run, "chatId"))?
         {
+            // Register old disks before considering early expiration. When a
+            // fallback fits, only the preferred destination can justify it.
+            let preferred = snapshot.preferred_destination(&request, configured);
+            let destinations = snapshot.nodes.iter().filter(|node| {
+                let needs_space = match &selection {
+                    Err(_) => true,
+                    Ok(ready) => {
+                        ready.node["id"] != node["id"]
+                            && preferred.is_some_and(|target| target["id"] == node["id"])
+                    }
+                };
+                needs_space
+                    && (configured || node["id"] != LOCAL_NODE_ID)
+                    && request.available(node, configured)
+            });
+            super::queue_stale_disks(db, destinations, &snapshot.volumes, &snapshot.attempts)?;
             snapshot
                 .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
                 .or_else(|| {
@@ -3315,6 +3331,23 @@ mod tests {
             let error = ready.unwrap_err();
             assert!(error.message.contains("pool quota including active allocations"), "{error}");
             assert_eq!(pressure, Some(Pressure::InspectPreparation));
+
+            // The same native pool shortfall must drain detached disks before
+            // it can claim a still-recoverable idle conversation.
+            db.0.execute_batch("SAVEPOINT old_disk")?;
+            let old = id();
+            db.put("node-volumes", &json!({
+                "id": format!("{old}:{node}"), "runId": old, "nodeId": node,
+                "materialized": true, "diskMiB": 32 * 1024,
+            }))?;
+            let (_, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::PrepareLocally)?;
+            assert_eq!(pressure, Some(Pressure::Waiting(node.clone())));
+            assert_eq!(
+                crate::environment_expiration::retiring_nodes(db, &old)?,
+                std::slice::from_ref(&node),
+            );
+            assert!(crate::environment_expiration::retiring_nodes(db, &victim)?.is_empty());
+            db.0.execute_batch("ROLLBACK TO old_disk; RELEASE old_disk")?;
             Ok((node, victim, incoming))
         }).await.unwrap();
 

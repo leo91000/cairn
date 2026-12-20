@@ -290,10 +290,16 @@ pub(crate) async fn maintain(s: &Service) -> Result<bool> {
             let Some(current) = db.node_boundary(&node)? else {
                 return Ok(false);
             };
-            if select(db, &current, &db.attempts()?, starts, &excluded)?
+            let attempts = db.attempts()?;
+            if select(db, &current, &attempts, starts, &excluded)?
                 != Some(Plan::Expire(run.clone()))
             {
                 return Ok(false);
+            }
+            // A heartbeat can clear a previous release barrier between the
+            // periodic sweep and this claim, exposing another detached disk.
+            if nodes::queue_stale_disks(db, [&current], &db.list("node-volumes")?, &attempts)? {
+                return Ok(true);
             }
             reclaim_under_pressure(db, &node, &run, None)?;
             Ok(true)
@@ -585,6 +591,38 @@ mod tests {
                 .unwrap()["environmentExpired"],
             true,
         );
+        // Simulate an old disk becoming eligible after the periodic sweep.
+        let old = id();
+        let key = format!("{old}:{node_id}");
+        service
+            .store
+            .put(
+                "node-volumes",
+                json!({
+                    "id": key, "runId": old, "nodeId": node_id,
+                    "materialized": true, "diskMiB": 16 * 1024,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(maintain(&service).await.unwrap());
+        assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
+        let target = node_id.clone();
+        service
+            .store
+            .transaction(move |db| {
+                let stale = db
+                    .list("environment-retirements")?
+                    .into_iter()
+                    .find(|entry| entry["runId"] == old)
+                    .unwrap();
+                assert_eq!(stale["nodes"], json!([target]));
+                db.remove("environment-retirements", text(&stale, "id"))?;
+                db.remove("node-volumes", &key)
+            })
+            .await
+            .unwrap();
+
         let next_due = id();
         service
             .store

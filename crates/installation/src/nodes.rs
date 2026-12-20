@@ -306,6 +306,50 @@ fn stale_disks(
     Ok(stale)
 }
 
+/// At most one new retirement per online node. Keep the usual deletion
+/// receipts and capacity barriers ahead of any early inactivity expiration.
+pub(crate) fn queue_stale_disks<'a>(
+    db: &Db<'_>,
+    nodes: impl IntoIterator<Item = &'a Value>,
+    volumes: &[Value],
+    attempts: &[attempts::Attempt],
+) -> Result<bool> {
+    use crate::environment_expiration::{
+        ScheduledRetirement, queue_stale_disk, scheduled_retirement,
+    };
+
+    let mut eligible = std::collections::HashSet::new();
+    for node in nodes {
+        let id = text(node, "id");
+        // The bundled controller has no push heartbeat. Its configured
+        // endpoint can acknowledge deletion even while placement is idle.
+        // Revocation only forgets inventory, without contacting the node.
+        if (node["revoked"] == true
+            || id == LOCAL_NODE_ID
+            || seen_within(node, placement::FRESH_HEARTBEAT_MS))
+            && scheduled_retirement(db, id)? == ScheduledRetirement::Clear
+        {
+            eligible.insert(id);
+        }
+    }
+    if eligible.is_empty() {
+        return Ok(false);
+    }
+
+    let mut stale = stale_disks(db, volumes, attempts)?;
+    stale.sort_by_key(|disk| std::cmp::Reverse(disk.mi_b));
+    let mut queued = false;
+    for disk in stale {
+        let node = text(&disk.volume, "nodeId");
+        let run = text(&disk.volume, "runId");
+        if eligible.contains(node) && queue_stale_disk(db, run, node, true)?.is_some() {
+            eligible.remove(node);
+            queued = true;
+        }
+    }
+    Ok(queued)
+}
+
 struct Usage<'a> {
     attempts: &'a [attempts::Attempt],
     agents: &'a [Value],
@@ -493,6 +537,21 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
             "change_native_node_mode",
             json!({"nodeId": node, "change": input.body}),
         )),
+        // The apps confirm in a destructive dialog before posting the existing empty body.
+        ("POST", ["nodes", node, "stale-disks", "delete"]) => {
+            let confirmed = input
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.mcp_scopes.is_none())
+                && input.body.get("confirm").is_none();
+            Some((
+                "delete_stale_disks",
+                json!({
+                    "nodeId": node,
+                    "confirm": confirmed || input.body["confirm"] == true,
+                }),
+            ))
+        }
         ("POST", ["nodes", node, "revoke"]) => {
             let mut body = if input.body.is_null() {
                 json!({})
@@ -546,7 +605,6 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
                 .invoke(s, body, crate::capabilities::ResumeContext::http(input)?)
                 .await
         }
-        ("POST", ["nodes", node, "stale-disks", "delete"]) => delete_stale_disks(s, node).await,
         ("PUT", ["nodes", node, "agents"]) => grant_agents(s, node, input.body.clone()).await,
         _ => Err(Error::not_found("Not found")),
     }
@@ -847,25 +905,39 @@ pub(crate) async fn invite_live(
     })?)
 }
 
-async fn delete_stale_disks(s: &Service, node: &str) -> Result<Value> {
-    crate::validation::uuid(node)?;
-    let attempts = s.store.attempts().await?;
-    let volumes = s
-        .store
-        .list("node-volumes")
-        .await?
-        .into_iter()
-        .filter(|v| v["nodeId"] == node)
-        .collect::<Vec<_>>();
-    let (mut freed, mut failed) = (0u64, 0usize);
+pub(crate) async fn delete_stale_disks(
+    s: &Service,
+    node: &str,
+    authorize: crate::authorization::Authorization,
+) -> Result<Value> {
+    let target = node.to_owned();
+    let guard = authorize.clone();
+    authorize.recheck().await?;
     let stale = s
         .store
-        .read(move |db| stale_disks(db, &volumes, &attempts))
+        .read(move |db| {
+            guard.authorize(db)?;
+            crate::error::required(db.node(&target)?, "Node not found.")?;
+            let volumes = db
+                .list("node-volumes")?
+                .into_iter()
+                .filter(|v| v["nodeId"] == target)
+                .collect::<Vec<_>>();
+            stale_disks(db, &volumes, &db.attempts()?)
+        })
         .await?;
+
+    let (mut freed, mut failed) = (0u64, 0u32);
     for disk in stale {
         let run = text(&disk.volume, "runId");
-        match crate::conversation_deletion::discard_stale_disk(s, run, node).await {
-            Ok(()) => freed += disk.mi_b,
+        authorize.recheck().await?;
+        match s.retire_stale_disk(run, node, authorize.clone()).await {
+            Ok(()) => {
+                if s.store.node(node).await?.is_some_and(|node| !node.revoked) {
+                    freed += disk.mi_b;
+                }
+            }
+            Err(error) if matches!(error.status, 401 | 403) => return Err(error),
             Err(_) => failed += 1,
         }
     }

@@ -32,6 +32,78 @@ pub(crate) fn require_admission_revision(run: &Value, expected: &Value) -> Resul
     Ok(())
 }
 
+/// Claim a detached disk under the same transaction as the ownership checks.
+/// Admission observes the retirement before it can materialize a replacement.
+pub(crate) fn queue_stale_disk(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    background: bool,
+) -> Result<Option<String>> {
+    if crate::validation::uuid(run).is_err()
+        || pending(db, run)?
+        || db
+            .run_attempts(run)?
+            .iter()
+            .any(|attempt| attempt.node_id == node && !attempt.released)
+    {
+        return Ok(None);
+    }
+
+    let checkpoint = RunCheckpoint::load_in(db, run)?.unwrap_or_default();
+    let owner = checkpoint.node_id.as_ref().and_then(|id| id.as_deref());
+    let current = db.run_state(run)?;
+    if current.is_some() {
+        let placement = db.run_placement(run)?;
+        if owner.is_none_or(|id| id == node || crate::validation::uuid(id).is_err())
+            || placement.node_id.as_deref() == Some(node)
+            || placement.target_node_id.as_deref() == Some(node)
+            || db.conversation(run)?.is_some_and(|chat| {
+                chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
+            })
+        {
+            return Ok(None);
+        }
+    } else if db.conversation(run)?.is_some() || owner.is_some() {
+        return Ok(None);
+    }
+
+    if let Some(entry) = retirements(db, run)?
+        .into_iter()
+        .find(|r| r.nodes.iter().any(|id| id == node))
+    {
+        return Ok(Some(entry.id));
+    }
+    let Some(volume) = db.get("node-volumes", &format!("{run}:{node}"))? else {
+        return Ok(None);
+    };
+    if volume["runId"] != run
+        || volume["nodeId"] != node
+        || volume["materialized"] != true
+        || !volume["legacyRunId"].is_null()
+        || db
+            .get(PURGE_RELEASES, &purge_release_key(run, node))?
+            .is_some()
+    {
+        return Ok(None);
+    }
+
+    let retirement = Retirement {
+        id: id(),
+        run_id: run.to_owned(),
+        nodes: vec![node.to_owned()],
+        expired_at: now(),
+        background,
+        fenced: true,
+        local: true,
+        // Disk-only cleanup must never erase the current manager namespace.
+        cleaned: true,
+        ..Default::default()
+    };
+    db.put(RETIREMENTS, &serde_json::to_value(&retirement)?)?;
+    Ok(Some(retirement.id))
+}
+
 /// Expirations waiting for the previous execution to stop, keyed by run.
 pub(crate) const PENDING: &str = "environment-expirations";
 /// Detached environments whose physical cleanup has not finished.
@@ -1594,51 +1666,23 @@ impl Service {
         Ok(())
     }
 
-    /// Manual whole-disk cleanup shares the durable admission barrier and request
-    /// identity of expiration. Never send an independent unqualified deletion.
-    pub(crate) async fn retire_stale_disk(&self, run: &str, node: &str) -> Result<()> {
+    pub(crate) async fn retire_stale_disk(
+        &self,
+        run: &str,
+        node: &str,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<()> {
         let (run, node) = (run.to_owned(), node.to_owned());
         let requested_node = node.clone();
         let retirement = self
             .store
             .transaction(move |db| {
-                let current = db.run(&run)?.unwrap_or_default();
-                let checkpoint = RunCheckpoint::load_in(db, &run)?.unwrap_or_default();
-                let occupied = current["nodeId"] == node
-                    || checkpoint.node_id.as_ref().and_then(|node| node.as_deref())
-                        == Some(node.as_str())
-                    || db.attempts()?.iter().any(|attempt| {
-                        attempt.run_id == run && attempt.node_id == node && !attempt.released
-                    });
-                if occupied {
-                    return Err(Error::conflict(
-                        "The conversation still owns this node's disk.",
-                    ));
-                }
-                if let Some(retirement) = retirements(db, &run)?
-                    .into_iter()
-                    .find(|retirement| retirement.nodes.contains(&node))
-                {
-                    return Ok(retirement.id);
-                }
-                let volume = format!("{run}:{node}");
-                if db.get("node-volumes", &volume)?.is_none() {
-                    return Err(Error::conflict(
-                        "The stale disk inventory changed; refresh before retrying.",
-                    ));
-                }
-                let retirement = Retirement {
-                    id: id(),
-                    run_id: run,
-                    nodes: vec![node],
-                    expired_at: now(),
-                    isolated: current["isolated"] == true,
-                    fenced: true,
-                    local: true,
-                    ..Default::default()
-                };
-                db.put(RETIREMENTS, &serde_json::to_value(&retirement)?)?;
-                Ok(retirement.id)
+                authorize.authorize(db)?;
+                queue_stale_disk(db, &run, &node, false)?.ok_or_else(|| {
+                    Error::conflict(
+                        "The conversation still owns this node's disk or the inventory changed.",
+                    )
+                })
             })
             .await?;
         self.worker.notify_retirement();

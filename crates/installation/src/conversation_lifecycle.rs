@@ -483,6 +483,27 @@ impl Service {
             tracing::warn!(%error, "artifact cleanup recovery failed");
         }
 
+        // Detached disks need no inactivity policy. Register them before
+        // reserve planning can expire any recoverable workspace.
+        let local = !self.config.runner_url.is_empty();
+        if self
+            .store
+            .transaction(move |db| {
+                let nodes = db.nodes_boundary()?;
+                crate::nodes::queue_stale_disks(
+                    db,
+                    nodes
+                        .iter()
+                        .filter(|node| local || node["id"] != crate::nodes::LOCAL_NODE_ID),
+                    &db.list("node-volumes")?,
+                    &db.attempts()?,
+                )
+            })
+            .await?
+        {
+            self.worker.notify_retirement();
+        }
+
         let (mut chats, reserve_enabled) = self
             .store
             .read(|db| {
