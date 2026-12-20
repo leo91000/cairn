@@ -163,7 +163,7 @@ defineExpose({ focus: () => textarea.value?.focus() })
         </li>
       </ul>
     </div>
-    <div v-if="highlighted" aria-hidden="true" class="skill-mirror pointer-events-none absolute inset-0 overflow-hidden text-sm text-transparent phone:text-[16px]">
+    <div v-if="highlighted && !compact" aria-hidden="true" class="skill-mirror pointer-events-none absolute inset-0 overflow-hidden text-sm text-transparent phone:text-[16px]">
       <div :style="{ transform: `translateY(${-scrollTop}px)` }">
         <template v-for="(segment, index) in segments" :key="index">
           <mark v-if="segment.skill" class="skill-token" v-text="segment.text" /><span v-else v-text="segment.text" />

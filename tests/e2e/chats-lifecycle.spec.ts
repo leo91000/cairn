@@ -1657,7 +1657,8 @@ isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft 
   await expect.poll(() => form.evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(62)
   await expect(page.locator('.chat-dock')).toHaveCSS('background-image', 'none')
   await expect.poll(() => form.evaluate(el => getComputedStyle(el).backdropFilter)).toContain('blur')
-  await input.click()
+  // A tap above the text baseline still belongs to the field.
+  await form.click({ position: { x: 150, y: 10 } })
   await expect(input).toBeFocused()
   await expect(page.getByRole('button', { name: 'Collapse composer' })).toBeVisible()
   await expect.poll(() => form.evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThan(80)

@@ -718,13 +718,13 @@
 }
 
 .is-compact .composer-entry {
-  margin-inline: 46px;
-  padding-block: 10px;
+  margin-inline: 44px;
 }
 
 .chat-dock .is-compact .composer-entry textarea {
-  height: 24px;
-  min-height: 24px;
+  padding-block: 10px !important;
+  height: 44px;
+  min-height: 44px;
   overflow: hidden;
   text-align: center;
 }

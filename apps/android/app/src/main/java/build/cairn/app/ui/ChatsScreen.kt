@@ -1847,10 +1847,7 @@ internal fun ChatPage(
                                         .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
                                         .historyFollowGesture(followGesture)
-                                        .onReadingTap(
-                                            if (writing && canFoldComposer) ::closeComposer
-                                            else null
-                                        )
+                                        .onReadingTap(if (writing) ::closeComposer else null)
                                         .underComposer(overlap),
                                     state = listState,
                                     overscrollEffect = rememberHistoryOverscroll(),
@@ -2513,7 +2510,7 @@ internal fun ChatPage(
                                     val spacing by
                                         androidx.compose.animation.core.animateDpAsState(
                                             if (compact) (-48).dp else 0.dp,
-                                            animationSpec = settle(motionAllowed()),
+                                            animationSpec = settle(motionAllowed() && isLive()),
                                             label = "composer disclosure",
                                         )
                                     Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
