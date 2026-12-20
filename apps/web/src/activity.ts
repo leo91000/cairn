@@ -1098,13 +1098,13 @@ function foldedArtifact(event: ChatEvent): ActivityArtifact {
 /** Keep the same component and its open page when earlier calls join a group. */
 export class ActivityGroups {
   private owners = new Map<string, string>()
-  private anchors = new Map<string, string>()
+  private anchors = new Map<string, { event: string, sheet: boolean }>()
 
-  anchor(key: string, event: string | null) {
+  anchor(key: string, event: string | null, sheet = false) {
     if (event === null)
       this.anchors.delete(key)
     else
-      this.anchors.set(key, event)
+      this.anchors.set(key, { event, sheet })
   }
 
   // LiveTimeline publishes immutable events. Cache only the event-local part:
@@ -1148,35 +1148,47 @@ export class ActivityGroups {
     type Group = Extract<ActivityEntry, { kind: 'group' }>
 
     const used = new Set<string>()
-    const matches: { group: Group, owner: string, count: number }[] = []
+
+    interface Match {
+      group: Group
+      owner: string
+      focus: number
+      count: number
+    }
+
+    const matches: Match[] = []
     const appendTools = (artifacts: ActivityArtifact[]) => {
       if (!artifacts.length)
         return
       const group: Group = { kind: 'group', id: '', artifacts }
       result.push(group)
 
-      // An older start can move a call across a message. The open sheet or
-      // page takes priority over the number of shared calls.
-      const counts = new Map<string, number>()
+      // A prepend can move a call across a message. Preserve the open sheet
+      // before any page anchor, then prefer the largest overlap in calls.
+      const byOwner = new Map<string, Match>()
       for (const item of artifacts) {
         const sources = item.sourceIds ?? [item.id]
         for (const source of sources) {
           const owner = this.owners.get(source)
-          if (owner) {
-            const anchor = this.anchors.get(owner)
-            if (!group.id && anchor && sources.includes(anchor) && !used.has(owner)) {
-              group.id = owner
-              used.add(owner)
-            }
-
-            counts.set(owner, (counts.get(owner) ?? 0) + 1)
-            break
+          if (!owner)
+            continue
+          const match = byOwner.get(owner) ?? {
+            group,
+            owner,
+            focus: 0,
+            count: 0,
           }
+          const anchor = this.anchors.get(owner)
+          if (anchor && sources.includes(anchor.event))
+            match.focus = anchor.sheet ? 2 : 1
+          match.count++
+          byOwner.set(owner, match)
+          break
         }
       }
 
-      for (const [owner, count] of counts)
-        matches.push({ group, owner, count })
+      for (const match of byOwner.values())
+        matches.push(match)
     }
 
     for (const entry of entries) {
@@ -1207,7 +1219,7 @@ export class ActivityGroups {
       appendTools(tools)
     }
 
-    for (const { group, owner } of matches.sort((a, b) => b.count - a.count)) {
+    for (const { group, owner } of matches.sort((a, b) => b.focus - a.focus || b.count - a.count)) {
       if (!group.id && !used.has(owner)) {
         group.id = owner
         used.add(owner)

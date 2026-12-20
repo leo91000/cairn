@@ -197,7 +197,7 @@ internal fun AgentActions(
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val expanded = pageAnchor != null
     var opened by rememberSaveable(key) { mutableStateOf<Long?>(null) }
-    SideEffect { timelineKeys?.anchor(key, opened ?: pageAnchor) }
+    SideEffect { timelineKeys?.anchor(key, opened ?: pageAnchor, sheet = opened != null) }
 
     // A parallel call may finish in the middle of the page, before its last step.
     var pending by rememberSaveable(key) { mutableStateOf(longArrayOf()) }

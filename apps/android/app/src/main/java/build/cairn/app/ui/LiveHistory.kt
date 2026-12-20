@@ -189,10 +189,27 @@ internal class TimelineKeys {
     private var history: String? = null
     private var owners = mapOf<Long, String>()
     private var teamKeys = SubagentTeamKeys()
-    private val anchors = mutableMapOf<String, Long>()
 
-    fun anchor(key: String, event: Long?) {
-        if (event == null) anchors.remove(key) else anchors[key] = event
+    private enum class Focus {
+        NONE,
+        PAGE,
+        SHEET,
+    }
+
+    private data class Anchor(val event: Long, val focus: Focus)
+
+    private data class Match(
+        val index: Int,
+        val owner: String,
+        var focus: Focus = Focus.NONE,
+        var count: Int = 0,
+    )
+
+    private val anchors = mutableMapOf<String, Anchor>()
+
+    fun anchor(key: String, event: Long?, sheet: Boolean = false) {
+        if (event == null) anchors.remove(key)
+        else anchors[key] = Anchor(event, if (sheet) Focus.SHEET else Focus.PAGE)
     }
 
     fun stabilize(history: String?, input: List<TimelineEntry>): List<TimelineEntry> {
@@ -214,23 +231,24 @@ internal class TimelineKeys {
         val used =
             entries.filter { !it.key.startsWith("activity:") }.mapTo(mutableSetOf()) { it.key }
         val keys = arrayOfNulls<String>(entries.size)
-        // A prepend can move a call across a message. Follow the open sheet or
-        // page first, then match the remaining rows by the number of shared calls.
-        val matches = mutableListOf<Triple<Int, String, Int>>()
+        // A prepend can move a call across a message. Preserve the open sheet
+        // before any page anchor, then prefer the largest overlap in calls.
+        val matches = mutableListOf<Match>()
         entries.forEachIndexed { index, entry ->
             if (!entry.key.startsWith("activity:")) return@forEachIndexed
-            val counts = mutableMapOf<String, Int>()
+            val byOwner = mutableMapOf<String, Match>()
             for (event in entry.events) {
                 val sources = entry.sources(event)
                 val owner = sources.firstNotNullOfOrNull(owners::get) ?: continue
-                if (keys[index] == null && anchors[owner] in sources && used.add(owner)) {
-                    keys[index] = owner
-                }
-                counts[owner] = counts.getOrDefault(owner, 0) + 1
+                val match = byOwner.getOrPut(owner) { Match(index, owner) }
+                val anchor = anchors[owner]
+                if (anchor != null && anchor.event in sources) match.focus = anchor.focus
+                match.count++
             }
-            counts.forEach { (owner, count) -> matches.add(Triple(index, owner, count)) }
+            matches.addAll(byOwner.values)
         }
-        for ((index, owner) in matches.sortedByDescending { it.third }) {
+        matches.sortWith(compareByDescending<Match> { it.focus }.thenByDescending { it.count })
+        for ((index, owner) in matches) {
             if (keys[index] == null && used.add(owner)) keys[index] = owner
         }
         val result = entries.mapIndexed { index, entry ->

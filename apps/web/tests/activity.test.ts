@@ -969,6 +969,17 @@ it('lets groups grow while preserving message boundaries', () => {
   const moved = activityEntries([start, message, ...window], true, focused, undefined, [card])
   expect(moved[0]!.id).toBe(key)
   expect(moved.at(-1)!.id).not.toBe(key)
+
+  // A second expanded page cannot steal the selected call's row.
+  const competing = new ActivityGroups()
+  const calls = [...tools.slice(1, 3), message, window[0]!, next]
+  const before = activityEntries(calls, true, competing, undefined, [card])
+  competing.anchor(before[0]!.id, 'r:101', true)
+  competing.anchor(before[2]!.id, 'r:1300')
+  const earlier = { ...next, id: 1, type: 'item.started' }
+  const after = activityEntries([earlier, ...calls], true, competing, undefined, [card])
+  expect(after[0]!.kind === 'group' && after[0].artifacts[0]!.sourceIds).toContain('r:1300')
+  expect(after.map(entry => entry.id)).toEqual(before.map(entry => entry.id))
 })
 
 it('keeps side question identity from timeline cards even without raw reply events', () => {

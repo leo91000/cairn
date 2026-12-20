@@ -181,6 +181,27 @@ class TimelineTest {
     }
 
     @Test
+    fun `a selected call wins when two open groups compete for one row`() {
+        val keys = TimelineKeys()
+        val events =
+            listOf(
+                event(2, "item.completed", "a"),
+                event(3, "item.completed", "b"),
+                event(4, "chat.user"),
+                event(5, "item.completed", "c"),
+                event(6, "item.completed", "d"),
+            )
+        val before = keys.stabilize("h", fixtureEntries(events, chat = true))
+        keys.anchor(before.first().key, 2, sheet = true)
+        keys.anchor(before.last().key, 6)
+
+        val start = event(1, "item.started", "d")
+        val after = keys.stabilize("h", fixtureEntries(listOf(start) + events, chat = true))
+        assertEquals(listOf(1L, 2L, 3L), after.first().events.map { it.id })
+        assertEquals(before.map { it.key }, after.map { it.key })
+    }
+
+    @Test
     fun `a thousand tools share one summary after folding updates`() {
         val events = (1L..1001L).map { event(it, "item.completed", "tool$it") }
         for (chat in listOf(false, true)) {
