@@ -420,7 +420,7 @@ abstract class ChatProviderCases {
                 .onNodeWithTag("model-picker")
                 .assert(hasContentDescription("DeepSeek · effort élevé", substring = true))
             compose.onNodeWithTag("model-picker").performClick()
-            compose.onNodeWithText("Modèle de la conversation").assertExists()
+            compose.onNodeWithText("Défaut conversation").assertExists()
             compose.onNodeWithText("Modèles de vos connexions").assertExists()
             compose.onNodeWithText("Terminé").performClick()
             compose.onNode(hasSetTextAction()).performTextInput("Continue avec le même modèle")

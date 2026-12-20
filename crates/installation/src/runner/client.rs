@@ -1,5 +1,5 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
-use super::{CONTROLLER_INTERRUPTED, TURN_START_TIMEOUT};
+use super::{CONTROLLER_INTERRUPTED, TURN_START_TIMEOUT, prefix};
 use crate::{
     background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
     background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
@@ -174,6 +174,7 @@ impl Controller {
         let request = self
             .http
             .get(format!("{}/logs?cursor=1&offset={offset}", self.url))
+            .header("accept", prefix::CONTENT_TYPE)
             .bearer_auth(&self.token)
             .send();
         let logs = tokio::time::timeout(Duration::from_secs(10), request)
@@ -558,6 +559,7 @@ impl Controller {
         let mut receipt_failure: Option<(Error, Instant)> = None;
         let mut output_interrupted = false;
         let mut reader = None;
+        let mut prefixes = None;
         let mut reconnect_until = None;
         let mut progress = OutputProgress::default();
         let result = 'relay: loop {
@@ -576,6 +578,7 @@ impl Controller {
                     async || {
                         if reader.is_none() {
                             let response = self.logs(offset).await?;
+                            prefixes = response_prefixes(&response);
                             let stream = response
                                 .bytes_stream()
                                 .map(|result| result.map_err(std::io::Error::other));
@@ -584,7 +587,9 @@ impl Controller {
                         }
                         let read = wire::read(reader.as_mut().unwrap());
                         match tokio::time::timeout(TURN_LOG_READ_TIMEOUT, read).await {
-                            Ok(Ok(Some(packet))) => TurnLogPacket::decode(&packet, offset),
+                            Ok(Ok(Some(packet))) => {
+                                LogPacket::decode(&packet, offset, &mut prefixes)
+                            }
                             Ok(Err(error))
                                 if error.code.as_deref() == Some(wire::INVALID_WIRE_FRAME) =>
                             {
@@ -659,8 +664,8 @@ impl Controller {
                 reconnect_until = None;
             }
             match packet {
-                TurnLogPacket::Heartbeat => {}
-                TurnLogPacket::End => {
+                LogPacket::Heartbeat => {}
+                LogPacket::End => {
                     if let Some((failure, _)) = receipt_failure {
                         break Err(failure);
                     }
@@ -677,7 +682,7 @@ impl Controller {
                         Ok(receipt.code)
                     });
                 }
-                TurnLogPacket::Log { next, output } => {
+                LogPacket::Log { next, output } => {
                     if receipt
                         .as_ref()
                         .is_some_and(|receipt| next > receipt.log_end)
@@ -732,7 +737,15 @@ impl Controller {
     }
 }
 
-enum TurnLogPacket {
+fn response_prefixes(response: &reqwest::Response) -> Option<prefix::Prefix> {
+    response
+        .headers()
+        .get("content-type")
+        .is_some_and(|ty| ty == prefix::CONTENT_TYPE)
+        .then(prefix::Prefix::default)
+}
+
+enum LogPacket {
     Heartbeat,
     End,
     Log {
@@ -741,8 +754,8 @@ enum TurnLogPacket {
     },
 }
 
-impl TurnLogPacket {
-    fn decode(packet: &Value, offset: u64) -> Result<Self> {
+impl LogPacket {
+    fn decode(packet: &Value, offset: u64, prefixes: &mut Option<prefix::Prefix>) -> Result<Self> {
         match packet["type"].as_str() {
             Some("heartbeat") => return Ok(Self::Heartbeat),
             Some("end") => {
@@ -757,15 +770,28 @@ impl TurnLogPacket {
             .as_u64()
             .filter(|next| *next > offset)
             .ok_or_else(|| invalid_turn_log_packet("Invalid turn log boundary."))?;
+        if packet["type"] == "stdout.prefix" {
+            let bytes = prefixes
+                .as_mut()
+                .and_then(|prefix| prefix.expand(packet, offset, next))
+                .ok_or_else(|| invalid_turn_log_packet("Invalid execution output prefix."))?;
+            return Ok(Self::Log {
+                next,
+                output: Some((false, bytes)),
+            });
+        }
         let event: Event = serde_json::from_value(packet["event"].clone())
             .map_err(|_| invalid_turn_log_packet("Invalid execution output."))?;
         let output = match event {
-            Event::Output { stderr, data } => Some((
-                stderr,
-                STANDARD
+            Event::Output { stderr, data } => {
+                let bytes = STANDARD
                     .decode(data)
-                    .map_err(|_| invalid_turn_log_packet("Invalid execution output."))?,
-            )),
+                    .map_err(|_| invalid_turn_log_packet("Invalid execution output."))?;
+                if !stderr && let Some(prefix) = prefixes {
+                    prefix.observe(&bytes);
+                }
+                Some((stderr, bytes))
+            }
             _ => None,
         };
         Ok(Self::Log { next, output })
@@ -837,7 +863,9 @@ where
                     .headers()
                     .get("content-type")
                     .and_then(|value| value.to_str().ok())
-                    == Some(super::logs::CONTENT_TYPE) =>
+                    .is_some_and(|ty| {
+                        matches!(ty, super::logs::CONTENT_TYPE | prefix::CONTENT_TYPE)
+                    }) =>
             {
                 relay_cursor_output(logs, &mut offset, stdout, stderr, &mut progress).await
             }
@@ -1131,6 +1159,20 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
     })
 }
 
+async fn forward_chunk(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+) -> Result<()> {
+    stream
+        .write_all(bytes)
+        .await
+        .map_err(|_| Error::bad(LOCAL_OUTPUT_FAILURE))?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| Error::bad(LOCAL_OUTPUT_FAILURE))
+}
+
 /// A cursor is acknowledged only after the complete frame reached its output.
 async fn relay_cursor_output(
     logs: reqwest::Response,
@@ -1139,6 +1181,7 @@ async fn relay_cursor_output(
     stderr: &mut (impl tokio::io::AsyncWrite + Unpin),
     progress: &mut OutputProgress,
 ) -> Result<()> {
+    let mut prefixes = response_prefixes(&logs);
     let stream = logs
         .bytes_stream()
         .map(|result| result.map_err(std::io::Error::other));
@@ -1152,55 +1195,30 @@ async fn relay_cursor_output(
             .ok_or_else(|| {
                 Error::unavailable("Execution output ended without a completion marker.")
             })?;
-        match packet["type"].as_str() {
-            Some("heartbeat") => {
-                progress.received();
-                continue;
-            }
-            Some("end") if packet["offset"].as_u64() == Some(*offset) => {
+        if !matches!(
+            packet["type"].as_str(),
+            Some("heartbeat" | "end" | "log" | "stdout.prefix")
+        ) {
+            return Err(Error::bad("Invalid execution output packet."));
+        }
+        match LogPacket::decode(&packet, *offset, &mut prefixes)? {
+            LogPacket::Heartbeat => progress.received(),
+            LogPacket::End => {
                 stdout.flush().await?;
                 stderr.flush().await?;
                 return Ok(());
             }
-            Some("log") => {
-                let next = packet["offset"]
-                    .as_u64()
-                    .filter(|next| *next > *offset)
-                    .ok_or_else(|| Error::bad("Invalid execution output cursor."))?;
-                let event: Event =
-                    wire::decode(packet["event"].clone(), "Invalid execution output.")?;
-                if let Event::Output {
-                    stderr: to_stderr,
-                    data,
-                } = event
-                {
-                    let bytes = STANDARD
-                        .decode(data)
-                        .map_err(|_| Error::bad("Invalid execution output."))?;
+            LogPacket::Log { next, output } => {
+                if let Some((to_stderr, bytes)) = output {
                     if to_stderr {
-                        stderr
-                            .write_all(&bytes)
-                            .await
-                            .map_err(|_| Error::bad(LOCAL_OUTPUT_FAILURE))?;
-                        stderr
-                            .flush()
-                            .await
-                            .map_err(|_| Error::bad(LOCAL_OUTPUT_FAILURE))?;
+                        forward_chunk(stderr, &bytes).await?;
                     } else {
-                        stdout
-                            .write_all(&bytes)
-                            .await
-                            .map_err(|_| Error::bad(LOCAL_OUTPUT_FAILURE))?;
-                        stdout
-                            .flush()
-                            .await
-                            .map_err(|_| Error::bad(LOCAL_OUTPUT_FAILURE))?;
+                        forward_chunk(stdout, &bytes).await?;
                     }
                 }
                 *offset = next;
                 progress.received();
             }
-            _ => return Err(Error::bad("Invalid execution output packet.")),
         }
     }
 }
@@ -1316,6 +1334,9 @@ async fn preserve_codex_attempt(attempt: &str) -> bool {
     .await
     .unwrap_or(true)
 }
+
+#[cfg(test)]
+mod prefix_tests;
 
 #[cfg(test)]
 mod tests {

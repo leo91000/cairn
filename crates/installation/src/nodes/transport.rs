@@ -47,6 +47,8 @@ struct Command {
     method: String,
     path: String,
     body: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    log_prefix: bool,
 }
 
 struct Frame {
@@ -110,6 +112,19 @@ impl Transport {
         body: Vec<u8>,
         native: bool,
     ) -> Result<Response> {
+        self.request_with_options(node, method, path, body, native, false)
+            .await
+    }
+
+    async fn request_with_options(
+        self: &Arc<Self>,
+        node: &str,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        native: bool,
+        log_prefix: bool,
+    ) -> Result<Response> {
         let id = crate::config::id();
         let (head_tx, head_rx) = oneshot::channel();
         let (body_tx, body_rx) = mpsc::channel(8);
@@ -125,6 +140,7 @@ impl Transport {
                     method: method.into(),
                     path: path.into(),
                     body: STANDARD.encode(body),
+                    log_prefix,
                 },
                 head: Some(head_tx),
                 body: body_tx,
@@ -392,17 +408,19 @@ pub async fn proxy(State(app): State<App>, request: Request) -> Result<Response>
         format!("/{path}"),
         request.method().as_str().to_owned(),
     );
+    let log_prefix = crate::runner::prefix::requested(request.headers());
     let body = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES)
         .await
         .map_err(|_| Error::bad("Execution request too large."))?;
     let result = s
         .node_transport
-        .request_for_backend(
+        .request_with_options(
             &node,
             &method,
             &path,
             body.to_vec(),
             crate::native::policy::node_native(&record),
+            log_prefix,
         )
         .await;
     match result {

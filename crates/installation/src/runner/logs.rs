@@ -45,10 +45,16 @@ struct Reader<F> {
     pending: Vec<u8>,
     retired: bool,
     ended: bool,
+    prefix: Option<super::prefix::Prefix>,
     finished: F,
 }
 
-pub(crate) async fn response<F, Fut>(path: PathBuf, offset: u64, finished: F) -> Result<Response>
+pub(crate) async fn response<F, Fut>(
+    path: PathBuf,
+    offset: u64,
+    compress: bool,
+    finished: F,
+) -> Result<Response>
 where
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = bool> + Send,
@@ -73,13 +79,19 @@ where
         pending: Vec::new(),
         retired: false,
         ended: false,
+        prefix: compress.then(super::prefix::Prefix::default),
         finished,
     };
     let stream = futures_util::stream::try_unfold(reader, |mut reader| async move {
         let next = reader.next().await?;
         Ok::<_, std::io::Error>(next.map(|bytes| (bytes, reader)))
     });
-    Ok(([("content-type", CONTENT_TYPE)], Body::from_stream(stream)).into_response())
+    let content_type = if compress {
+        super::prefix::CONTENT_TYPE
+    } else {
+        CONTENT_TYPE
+    };
+    Ok(([("content-type", content_type)], Body::from_stream(stream)).into_response())
 }
 
 impl<F, Fut> Reader<F>
@@ -99,9 +111,19 @@ where
                 let tail = self.pending.split_off(end + 1);
                 self.pending = tail;
                 let offset = self.offset - self.pending.len() as u64;
-                let mut packet = serde_json::to_vec(
-                    &json!({ "type": "log", "offset": offset, "event": event }),
-                )?;
+                let base = offset - (end + 1) as u64;
+                let frame = self
+                    .prefix
+                    .as_mut()
+                    .and_then(|prefix| prefix.encode(&event, base, offset))
+                    .unwrap_or_else(|| {
+                        json!({
+                            "type": "log",
+                            "offset": offset,
+                            "event": event,
+                        })
+                    });
+                let mut packet = serde_json::to_vec(&frame)?;
                 packet.push(b'\n');
                 return Ok(Some(Bytes::from(packet)));
             }
@@ -170,8 +192,12 @@ mod tests {
         tokio::fs::write(&path, [first.as_slice(), second.as_slice()].concat())
             .await
             .unwrap();
-        assert!(response(path.clone(), 2, || async { true }).await.is_err());
-        let response = response(path, first.len() as u64, || async { true })
+        assert!(
+            response(path.clone(), 2, false, || async { true })
+                .await
+                .is_err()
+        );
+        let response = response(path, first.len() as u64, false, || async { true })
             .await
             .unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), 10000)
@@ -194,7 +220,9 @@ mod tests {
         let path = root.path().join("attempt.log");
         let mut file = tokio::fs::File::create(&path).await.unwrap();
         file.write_all(b"{\"type\":").await.unwrap();
-        let response = response(path.clone(), 0, || async { false }).await.unwrap();
+        let response = response(path.clone(), 0, false, || async { false })
+            .await
+            .unwrap();
         let mut stream = response.into_body().into_data_stream();
         let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await
@@ -204,7 +232,7 @@ mod tests {
         assert_eq!(chunk, b"{\"type\":\"heartbeat\"}\n".as_slice());
         assert!(
             axum::body::to_bytes(
-                super::response(path, 0, || async { true })
+                super::response(path, 0, false, || async { true })
                     .await
                     .unwrap()
                     .into_body(),

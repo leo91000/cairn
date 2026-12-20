@@ -93,12 +93,14 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
   await menu.getByRole('radio', { name: 'Antigravity', exact: true }).click()
-  // One entry per model family; its levels are the reasoning choices.
-  await menu.getByRole('radio', { name: 'Gemini 4 Neon', exact: true }).click()
+  // One entry per model family; its levels are the reasoning choices, with no duplicated default.
+  await expect(menu.getByRole('radio', { name: 'Gemini 4 Neon', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await menu.getByRole('switch', { name: 'Follow Antigravity default', exact: true }).click()
   await expect(menu.getByText('Via Gemini API').first()).toBeVisible()
   const reasoning = menu.getByRole('radiogroup', { name: 'Reasoning' })
-  await expect(reasoning.getByRole('radio')).toHaveText(['Model default · High', 'Low', 'High', 'Extra high'])
-  await reasoning.getByRole('radio', { name: 'High', exact: true }).click()
+  await expect(reasoning.getByRole('radio')).toHaveText(['Low', 'High', 'Extra high'])
+  await expect(reasoning.getByRole('radio', { name: 'High', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await reasoning.getByRole('radio', { name: 'Extra high', exact: true }).click()
   for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
     await page.setViewportSize({ width, height: 900 })
     await page.emulateMedia({ colorScheme })
@@ -108,7 +110,7 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   await menu.getByRole('button', { name: 'Close', exact: true }).click()
   await createAgent(page)
   const agent = (await workspace.api('/api/agents')).find((a: { name: string }) => a.name === 'Antigravity workspace helper')!
-  expect(agent).toMatchObject({ provider: 'antigravity', model: 'gemini-4-neon', reasoning: 'high' })
+  expect(agent).toMatchObject({ provider: 'antigravity', model: 'gemini-4-neon', reasoning: 'xhigh' })
   await page.getByRole('link', { name: 'Chat with this agent' }).click()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Prepare a compact workspace status panel.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
