@@ -9,6 +9,40 @@ from unittest.mock import Mock, patch
 import native_runtime_test as runtime
 
 class NativeRuntimeEntrypointTests(unittest.TestCase):
+    def test_attempt_has_its_own_slice_inside_the_supervisor_budget(self):
+        supervisor = 'cairn-smoke-123.service'
+        attempt = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        workload = '/cairn.slice/cairn-smoke.slice/cairn-smoke-123.slice/cairn-smoke-123-workloads.slice'
+        guard = 'cairn-smoke-123-workloads-' + 'a' * 32 + '.slice'
+        service = f'cairn-native-{attempt}.service'
+        path = f'{workload}/{guard}/{service}'
+        expected = Path('/sys/fs/cgroup') / path.lstrip('/')
+        self.assertEqual(runtime.attempt_group(path, supervisor, attempt), expected)
+        for invalid in [f'{workload}/{service}', path.replace('a' * 32, 'b' * 32),
+                        path.replace('123-workloads.slice', '456-workloads.slice')]:
+            with self.subTest(path=invalid), self.assertRaises(AssertionError):
+                runtime.attempt_group(invalid, supervisor, attempt)
+
+    def test_idle_caps_require_service_and_workload_limits_and_no_attempt_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = Path(root) / 'attempt.slice' / 'native.service'
+            service.mkdir(parents=True)
+            device = os.makedev(7, 1)
+            (service / 'io.max').write_text('7:1 rbps=67108864 wbps=67108864\n')
+            workload_max = service.parent.parent / 'io.max'
+            workload_max.write_text('7:1 rbps=268435456 wbps=268435456\n')
+            guard = service.parent / 'io.max'
+            for entry in ['', '7:2 rbps=67108864 wbps=67108864\n', '7:1 rbps=max wbps=max\n']:
+                guard.write_text(entry)
+                self.assertTrue(runtime.idle_io_caps(service, device))
+            guard.write_text('7:1 rbps=max wbps=67108864\n')
+            self.assertFalse(runtime.idle_io_caps(service, device))
+            guard.write_text('')
+            workload_max.write_text('7:1 rbps=536870912 wbps=268435456\n')
+            self.assertFalse(runtime.idle_io_caps(service, device))
+            workload_max.write_text('')
+            self.assertFalse(runtime.idle_io_caps(service, device))
+
     def test_repair_restores_each_loop_before_releasing_it(self):
         with tempfile.TemporaryDirectory() as root, patch.object(runtime, 'command'):
             pool = Mock()
