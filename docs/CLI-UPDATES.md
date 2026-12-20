@@ -135,18 +135,18 @@ installation image production reports at `CAIRN_BEACON_ORIGIN/install/release`
 (`scripts/release/served-tools.mjs`), and checks registry content against its digest.
 When production or the registry cannot be read, or the served image does not record
 a Codex, Claude Code or OpenCode version, the rollback checks are
-skipped with a warning, and the evidence records `served: null`. Such evidence is
-never reused, and a tag fails at once, before building. Before deploying, the
+skipped with a warning for manual validation. A tag fails before building.
+Before deploying, the
 release job reads the served release again and stops unless it still matches the
 versions its rollback checks used, or already runs this release's own engines, as
 when a deploy is retried. The served release
 runs through the candidate's adapter, while a real rollback runs its own image's
 adapter. When an adapter change needs a newer
 engine release, set that engine's `minimum`: an older served release is then
-skipped, with a warning. Main and tags reuse evidence only when its served
+skipped, with a warning. Tags can reuse historical evidence only when the served
 versions still match the release production serves.
 
-Validation evidence (`image.json`, schema 3) records every resolved version under
+Historical evidence (`image.json`, schema 3) records resolved versions under
 `tools`, and the served versions the rollback checks used under `served`. An image
 can be reused for the same source tree only when every resolved version matches
 its evidence. Evidence recorded before Claude Code and OpenCode were resolved

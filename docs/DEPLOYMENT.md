@@ -271,9 +271,9 @@ images. [PR validation](agents/pr-validation.md) runs locally. All quality,
 browser, network and installation/VM smoke checks remain
 publication prerequisites, alongside the exact beacon-image smoke with
 Postgres, bundled SPA, sign-in, persistence and readiness checks. Both images
-carry SBOM/provenance and share schema-3 evidence for one validated Git tree.
-Older single-image evidence cannot be reused. Manual runs provide test results
-but cannot supply reusable release provenance.
+carry SBOM/provenance. A fresh tag run deploys the paired digest outputs from
+its `image` and `beacon-image` jobs. Only historical reuse uses a schema-3 record
+covering both digests. Manual runs cannot supply reusable release provenance.
 
 A `v*` tag promotes both immutable digests without rebuilding if a trusted run
 validated that exact tree and current installation CLI versions, and production
