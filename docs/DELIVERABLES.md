@@ -12,6 +12,8 @@ Without that setting, the page is sanitized with DOMPurify and shown in a script
 
 Android runs `.html` deliverables with scripts in a WebView whatever this setting: the page loads in an opaque origin, without JavaScript bridge, storage, file access or top-level navigation, under the same content policy as the web loader. SVG images stay script-less on both platforms.
 
+HTML chat attachments are never run: the web attachment viewer shows an excerpt and Android renders them without scripts or network.
+
 ## Publishing
 
 ```json

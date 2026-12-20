@@ -69,7 +69,8 @@ export function deliverableFrameUrl(origin: string) {
  * name, `/` or `!`, as in `syntax: '<number>'` or a minified `(width<48rem)`.
  * Rewrites only those, keeping their meaning: the CSS escape `\3c ` inside
  * strings and comments, `%3C` in an unquoted `url()`, `< ` elsewhere so a
- * comparison stays one; a top-level `<!--`, which CSS ignores, is dropped.
+ * comparison stays one; `<!--` outside strings, comments and `url()` is blanked
+ * (CSS ignores it at the top level; in a block this may keep a rule it would drop).
  */
 export function defuseStyleMarkup(css: string) {
   let out = ''

@@ -199,14 +199,7 @@ async fn run() -> Result<(), String> {
     let mut hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
     let usercontent = match env::var("CAIRN_BEACON_USERCONTENT_ORIGIN") {
         Ok(value) if !value.is_empty() => {
-            let content = cairn_beacon::UserContent::new(&value, &origin, subdomains)?;
-            if !content
-                .origin()
-                .starts_with(&format!("{}:", origin_url.scheme()))
-            {
-                return Err("CAIRN_BEACON_USERCONTENT_ORIGIN must use the Beacon scheme".into());
-            }
-            Some(content)
+            Some(cairn_beacon::UserContent::new(&value, &origin, subdomains)?)
         }
         _ => None,
     };

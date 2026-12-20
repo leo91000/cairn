@@ -58,6 +58,10 @@ impl UserContent {
             );
         }
 
+        if origin.scheme() != beacon.scheme() {
+            return Err("CAIRN_BEACON_USERCONTENT_ORIGIN must use the Beacon scheme".into());
+        }
+
         let beacon_origin = beacon.origin().ascii_serialization();
         let mut ancestors = beacon_origin.clone();
         if subdomains {
@@ -294,6 +298,9 @@ mod tests {
         ] {
             assert!(UserContent::new(origin, "https://cairn.build", true).is_err());
         }
+        assert!(
+            UserContent::new("http://cairnusercontent.com", "https://cairn.build", true).is_err()
+        );
         for origin in [
             "https://cairnusercontent.com/path",
             "https://user@cairnusercontent.com",
@@ -398,6 +405,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(post.status(), 405);
+        assert!(post.headers().get("content-security-policy").is_some());
 
         let robots = client
             .get(format!("{base}/robots.txt"))
