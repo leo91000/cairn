@@ -51,10 +51,11 @@ const state = (agent: ActivityArtifact) => subagentState(agent, props.active, de
 const summary = (agent: ActivityArtifact) => subagentSummary(agent, props.active, delegated?.value)
 const elapsed = (agent: ActivityArtifact) => subagentElapsed(agent, props.active, now.value)
 const states = computed(() => props.agents.map(state))
-const settling = useSubagentSettling(() => props.agents, state)
 const running = computed(() => states.value.filter(value => value === 'running').length)
 const failed = computed(() => states.value.filter(value => value === 'failed').length)
 const open = computed(() => toggled.value ?? (running.value > 0 || failed.value > 0 || states.value.includes('loading')))
+// Only pills shown as their subagent reports back pop; a list opened later shows them at rest.
+const settling = useSubagentSettling(() => props.agents, state, () => open.value)
 // Delegated tasks are conversations of their own; native subagents work inside this one.
 const heading = computed(() => {
   const delegated = props.agents.filter(agent => agent.subagent?.delegation).length

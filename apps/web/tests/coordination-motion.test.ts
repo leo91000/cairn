@@ -129,6 +129,27 @@ describe('live changes', () => {
     scope.stop()
   })
 
+  it('lets changes made or left unsettled while hidden rest', async () => {
+    const states = Vue.ref<[string, string][]>([['a', 'pending'], ['b', 'pending']])
+    const shown = Vue.ref(true)
+    const scope = Vue.effectScope()
+    const changes = scope.run(() => useLiveChanges(() => states.value, (_, after) => after === 'done', () => shown.value))!
+
+    states.value = [['a', 'done'], ['b', 'pending']]
+    await Vue.nextTick()
+    expect(changes.has('a')).toBe(true)
+
+    // Hidden before its mark settles, then a change made while hidden.
+    shown.value = false
+    states.value = [['a', 'done'], ['b', 'done']]
+    await Vue.nextTick()
+    shown.value = true
+    await Vue.nextTick()
+    expect(changes.has('a')).toBe(false)
+    expect(changes.has('b')).toBe(false)
+    scope.stop()
+  })
+
   it('pops a subagent only when it reports back while shown', async () => {
     const states = Vue.ref<Record<string, SubagentState>>({ one: 'running', two: 'done', three: 'loading' })
     const agents = Object.keys(states.value).map(id => ({ id }) as ActivityArtifact)

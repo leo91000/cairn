@@ -38,10 +38,15 @@ const settled: SubagentState[] = ['done', 'failed', 'stopped']
  * The subagents that reported back while shown: their pill or dot pops once as it takes its new
  * colour. Those already finished when shown rest.
  */
-export function useSubagentSettling(agents: () => ActivityArtifact[], state: (agent: ActivityArtifact) => SubagentState) {
+export function useSubagentSettling(
+  agents: () => ActivityArtifact[],
+  state: (agent: ActivityArtifact) => SubagentState,
+  shown?: () => boolean,
+) {
   return useLiveChanges(
     () => agents().map(agent => [agent.id, state(agent)] as const),
     (before, after) => before === 'running' && settled.includes(after),
+    shown,
   )
 }
 
