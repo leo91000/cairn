@@ -272,7 +272,7 @@ struct ActiveAttempt {
 struct Demand {
     bytes: Pair,
     last: [Option<Instant>; 2],
-    writeback: u64,
+    armed: bool,
     batch: Option<Instant>,
     bulk: [bool; 2],
 }
@@ -285,12 +285,15 @@ impl Demand {
             .find_map(|line| line.strip_prefix("file_writeback "))
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| Error::other("invalid native writeback counter"))?;
-        if pending >= WRITEBACK_BATCH && self.writeback < WRITEBACK_BATCH {
-            self.batch = Some(now);
-        } else if pending < WRITEBACK_BATCH {
+        // A fresh baseline (also after lost samples) must observe a low
+        // counter first. A stalled batch cannot renew its own loan.
+        if pending < WRITEBACK_BATCH {
+            self.armed = true;
             self.batch = None;
+        } else if self.armed {
+            self.armed = false;
+            self.batch = Some(now);
         }
-        self.writeback = pending;
         Ok(self
             .batch
             .is_some_and(|start| now.duration_since(start) < Duration::from_secs(1)))
@@ -384,7 +387,7 @@ impl Policy {
                         && bytes as f64 >= ATTEMPT as f64 * 0.6 * elapsed.as_secs_f64()
                 })
             });
-            if recent.contains(&true) || demand.writeback >= WRITEBACK_BATCH {
+            if recent.contains(&true) || batch {
                 busy.push(ActiveAttempt {
                     path: path.clone(),
                     delta,
@@ -740,7 +743,7 @@ mod tests {
         let memory = writer.join("memory.stat");
         let mut policy = Policy::default();
         let start = Instant::now();
-        let mut sample = |tick, current: Option<&Loans>| {
+        let sample = |policy: &mut Policy, tick, current: Option<&Loans>| {
             policy.decide(
                 root.path(),
                 ID,
@@ -749,18 +752,29 @@ mod tests {
                 start + SAMPLE * tick,
             )
         };
-        assert_eq!(sample(0, None).unwrap(), None);
+        assert_eq!(sample(&mut policy, 0, None).unwrap(), None);
         fs::write(&memory, "file_dirty 134217728\nfile_writeback 4096\n").unwrap();
-        assert_eq!(sample(1, None).unwrap(), None);
+        assert_eq!(sample(&mut policy, 1, None).unwrap(), None);
         fs::write(&memory, "file_writeback 134217728\n").unwrap();
         let loan = Loans::from([(writer.clone(), [ATTEMPT, SLICE])]);
         for tick in 2..12 {
             let current = (tick > 2).then_some(&loan);
-            assert_eq!(sample(tick, current).unwrap().as_ref(), Some(&loan));
+            assert_eq!(
+                sample(&mut policy, tick, current).unwrap().as_ref(),
+                Some(&loan)
+            );
         }
-        assert_eq!(sample(12, Some(&loan)).unwrap(), None);
+        assert_eq!(sample(&mut policy, 12, Some(&loan)).unwrap(), None);
+        policy.discard_samples();
+        for tick in 13..16 {
+            assert_eq!(sample(&mut policy, tick, None).unwrap(), None);
+        }
+        fs::write(&memory, "file_writeback 0\n").unwrap();
+        assert_eq!(sample(&mut policy, 16, None).unwrap(), None);
+        fs::write(&memory, "file_writeback 134217728\n").unwrap();
+        assert_eq!(sample(&mut policy, 17, None).unwrap(), Some(loan));
         fs::write(&memory, "file_writeback bad\n").unwrap();
-        assert!(sample(13, None).is_err());
+        assert!(sample(&mut policy, 18, None).is_err());
     }
 
     #[test]
