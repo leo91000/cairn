@@ -2284,7 +2284,7 @@ async fn stopped_children_release_only_their_own_unprojected_tools() {
 async fn fine_stream_previews_bound_repeated_bytes_and_keep_the_final_answer() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
-    let events = run_events(&c, plan(&root, "fixture:preview-burst")).await;
+    let events = run_events(&c, plan(&root, "fixture:preview-interleaved")).await;
     let answer = "🌱".repeat(6000);
     let updates: Vec<_> = events
         .iter()
@@ -2317,6 +2317,23 @@ async fn fine_stream_previews_bound_repeated_bytes_and_keep_the_final_answer() {
         std::fs::read_to_string(root.path().join("result.md")).unwrap(),
         answer
     );
+}
+
+#[tokio::test]
+async fn steady_deltas_reset_the_idle_deadline_across_inbox_ticks() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:preview-steady")).await;
+    let sizes: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "item.updated")
+        .map(|event| text(&event["item"], "text").len())
+        .collect();
+    // Four-byte deltas at 50 ms intervals span several 250 ms inbox ticks.
+    // Allow an extra idle flush if the fixture is briefly descheduled.
+    assert_eq!(sizes.first(), Some(&4));
+    assert_eq!(sizes.last(), Some(&96));
+    assert!(sizes.len() <= 5, "{sizes:?}");
 }
 
 #[tokio::test]
@@ -3650,6 +3667,41 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
     task.await.unwrap().unwrap();
     assert!(closed);
     assert!(completes(&events));
+}
+
+#[tokio::test]
+async fn native_stop_during_the_final_context_wait_flushes_before_completion() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    run_to_end(&c, plan(&root, "Inspect the workspace"))
+        .await
+        .0
+        .unwrap();
+    for marker in ["fixture-context-unanswered", "fixture-late-preview"] {
+        std::fs::write(c.home.join(".claude").join(marker), "").unwrap();
+    }
+
+    let mut p = compaction_plan(&root);
+    p["backend"] = "native".into();
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { claude_process::run(&c, p, tx, stop).await });
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        if event["item"]["text"] == "Late" {
+            cancel.cancel();
+        }
+        events.push(event);
+    }
+    task.await.unwrap().unwrap();
+    assert!(cancel.is_cancelled());
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "item.updated" && e["item"]["text"] == "Late tail")
+    );
+    assert_eq!(events.last().unwrap()["type"], "turn.completed");
 }
 
 #[tokio::test]

@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 const STOPPED: &str = "Claude execution stopped.";
 const DISCONNECTED: &str = "Claude Code disconnected before completing its response.";
 pub(crate) const MAX_LINE: usize = 32_000_000;
+const TEXT_IDLE_FLUSH: Duration = Duration::from_millis(250);
 const MINIMUM_GROWTH: usize = 32;
 const SNAPSHOT_SCALE: usize = 256;
 const MAX_IMAGE: usize = 10_000_000;
@@ -97,7 +98,7 @@ struct Turn<'a> {
     /// Streamed blocks of the current message, by index.
     streams: HashMap<usize, Value>,
     /// Only consecutive deltas for one block can share a preview.
-    pending_preview: Option<usize>,
+    pending_preview: Option<(usize, tokio::time::Instant)>,
     /// Published byte counts by message and block index survive a stream replay.
     streamed_bytes: HashMap<String, HashMap<usize, usize>>,
     /// Argument streams by message and block index. Settled slots prevent a
@@ -359,6 +360,7 @@ impl Turn<'_> {
             if side && !self.side_available {
                 continue;
             }
+            self.flush_preview().await?;
             if message["sideQuestionCancelled"] == true {
                 self.withdraw_side(text(&message, "sideQuestionId")).await?;
                 self.submitted.insert(id.into());
@@ -507,8 +509,11 @@ impl Turn<'_> {
     /// Handles one stream-json line. Answers whether the request is complete.
     async fn handle(&mut self, value: &Value) -> Result<bool> {
         let kind = text(value, "type");
-        if kind == "stream_event" && value["parent_tool_use_id"].is_null() {
-            self.on_stream_event(&value["event"]).await?;
+        if kind == "stream_event" {
+            // Child deltas are not projected and must not force parent snapshots.
+            if value["parent_tool_use_id"].is_null() {
+                self.on_stream_event(&value["event"]).await?;
+            }
             return Ok(false);
         }
 
@@ -1329,7 +1334,7 @@ impl Turn<'_> {
     }
 
     async fn flush_preview(&mut self) -> Result<()> {
-        let Some(index) = self.pending_preview.take() else {
+        let Some((index, _)) = self.pending_preview.take() else {
             return Ok(());
         };
         let item = &self.streams[&index];
@@ -1342,7 +1347,11 @@ impl Turn<'_> {
     async fn on_stream_event(&mut self, event: &Value) -> Result<()> {
         let index = event["index"].as_u64().unwrap_or(0) as usize;
         let kind = text(event, "type");
-        if kind != "content_block_delta" || self.pending_preview != Some(index) {
+        if kind != "content_block_delta"
+            || self
+                .pending_preview
+                .is_some_and(|(pending, _)| pending != index)
+        {
             self.flush_preview().await?;
         }
 
@@ -1418,6 +1427,10 @@ impl Turn<'_> {
                 } else {
                     text(delta, "text")
                 };
+                if delta.is_empty() {
+                    return Ok(());
+                }
+
                 let bytes = match &mut item["text"] {
                     Value::String(content) => {
                         content.push_str(delta);
@@ -1433,7 +1446,8 @@ impl Turn<'_> {
                 // the high-water mark, which survives both block and message restarts.
                 let published = self.streamed_bytes[&self.stream_message][&index];
                 if bytes > published {
-                    self.pending_preview = Some(index);
+                    let idle_deadline = tokio::time::Instant::now() + TEXT_IDLE_FLUSH;
+                    self.pending_preview = Some((index, idle_deadline));
                     // As for Codex, ordinary snapshots repeat at most 256 old
                     // bytes per new byte. Timer and boundary flushes are extra.
                     let growth = MINIMUM_GROWTH.max(published.div_ceil(SNAPSHOT_SCALE));
@@ -1607,7 +1621,9 @@ impl Turn<'_> {
         Ok(true)
     }
 
-    async fn complete(&self) -> Result<()> {
+    async fn complete(&mut self) -> Result<()> {
+        // Native interruption can finish directly while waiting for a context report.
+        self.flush_preview().await?;
         // A compaction has no reply to replay: a restart compacts again instead.
         if !compacting(self.plan) {
             let receipt = Receipt {
@@ -1681,7 +1697,9 @@ impl Turn<'_> {
         let mut auth_timer = tokio::time::interval(Duration::from_secs(30));
         auth_timer.tick().await;
         loop {
-            // read_until is cancellation safe. Bound allocation using fill_buf below.
+            // Reset on growth. A periodic flush would still repeat the entire
+            // prefix indefinitely during a steady stream of small deltas.
+            let flush_at = self.pending_preview.map(|(_, deadline)| deadline);
             tokio::select! {
                 () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
                 _ = auth_timer.tick(), if auth.is_some() => {
@@ -1692,9 +1710,10 @@ impl Turn<'_> {
                         result = client.sync() => result?,
                     }
                 }
-                _ = timer.tick() => {
-                    // Show slow or stalled tails before handling inbox work.
+                () = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
                     self.flush_preview().await?;
+                }
+                _ = timer.tick() => {
                     if self.finish_after_report().await? {
                         return Ok(());
                     }

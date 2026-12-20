@@ -944,6 +944,17 @@ else {
         session_id: session,
       })
       out({ type: 'command_lifecycle', command_uuid: value.uuid, state: 'completed' })
+      if (existsSync(path.join(home, 'fixture-late-preview'))) {
+        // A single write keeps the pending tail buffered behind the first update.
+        const late = [
+          { type: 'message_start', message: { id: 'late' } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Late' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ' tail' } },
+        ]
+        process.stdout.write(`${late.map(event => JSON.stringify({ type: 'stream_event', event })).join('\n')}\n`)
+      }
+
       return
     }
 
@@ -1095,15 +1106,24 @@ else {
       }
 
       const paced = prompt === 'fixture:preview-paced'
+      const steady = prompt === 'fixture:preview-steady'
       const fragment = prompt === 'fixture:preview-large' ? 'x'.repeat(240) : '🌱'
-      const count = paced ? 4 : 24000 / Buffer.byteLength(fragment)
+      const count = paced ? 4 : steady ? 24 : 24000 / Buffer.byteLength(fragment)
       let sent = 0
       const publish = () => {
         do {
           append(fragment)
           sent++
-          if (paced && sent < count) {
-            setTimeout(publish, 350)
+          if (prompt === 'fixture:preview-interleaved') {
+            out({
+              type: 'stream_event',
+              parent_tool_use_id: 'child',
+              event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'child' } },
+            })
+          }
+
+          if ((paced || steady) && sent < count) {
+            setTimeout(publish, paced ? 350 : 50)
             return
           }
         } while (sent < count)
