@@ -167,9 +167,12 @@ impl Stats {
         (self.pending <= 8 && millis <= operations.saturating_mul(latency)).then_some(bytes)
     }
 
-    fn saturated(self, previous: Self) -> bool {
-        self.busy.saturating_sub(previous.busy) > 75
-            && self.bytes.saturating_sub(previous.bytes) < 32 * MIB
+    fn saturated(self, previous: Self, elapsed: Duration) -> bool {
+        // A delayed tick must not look like a faster disk. Require over
+        // 75% busy at less than 320 MiB/s over the actual observation.
+        let busy = Duration::from_millis(self.busy.saturating_sub(previous.busy));
+        let bytes = self.bytes.saturating_sub(previous.bytes);
+        busy > elapsed.mul_f64(0.75) && (bytes as f64) < (320 * MIB) as f64 * elapsed.as_secs_f64()
     }
 }
 
@@ -284,8 +287,10 @@ impl Policy {
         // Disk pressure can coincide with a peer arriving, a service being
         // collected, or a shorter retry. Remember it independently of demand.
         if let Some((prev, time)) = previous
-            && now.duration_since(time) <= SAMPLE * 2
-            && (stats[0].saturated(prev[0]) || stats[1].saturated(prev[1]))
+            && stats
+                .iter()
+                .zip(prev)
+                .any(|(current, old)| current.saturated(old, now.duration_since(time)))
         {
             self.retry = Some(now + Duration::from_secs(30));
         }
@@ -658,6 +663,33 @@ mod tests {
         assert_eq!(loan.rates, [SLICE; 2]);
         let next = sample(3, 36 * MIB, 60 * MIB, Some(&loan)).unwrap();
         assert_eq!(next.caps(SLICE), [2 * SLICE; 2]);
+    }
+
+    #[test]
+    fn slow_disk_detection_uses_elapsed_time_when_the_monitor_is_delayed() {
+        for millis in [100, 160, 200] {
+            let elapsed = Duration::from_millis(millis);
+            let busy = Stats {
+                bytes: millis * MIB / 5,
+                busy: millis,
+                ..Stats::default()
+            };
+            assert!(busy.saturated(Stats::default(), elapsed));
+            assert!(
+                !Stats {
+                    bytes: busy.bytes * 2,
+                    ..busy
+                }
+                .saturated(Stats::default(), elapsed)
+            );
+            assert!(
+                !Stats {
+                    busy: millis / 2,
+                    ..busy
+                }
+                .saturated(Stats::default(), elapsed)
+            );
+        }
     }
 
     #[test]
