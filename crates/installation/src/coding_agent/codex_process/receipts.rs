@@ -58,7 +58,7 @@ impl Receipts {
     }
 }
 
-fn latest(thread: &str) -> Value {
+pub(super) fn latest(thread: &str) -> Value {
     json!({
         "threadId": thread,
         "limit": 1,

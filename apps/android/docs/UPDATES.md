@@ -2,32 +2,20 @@
 
 Stable `vMAJOR.MINOR.PATCH` tags run Android tests, lint, debug/release builds and
 emulator checks before publishing a signed `cairn-android.apk` and
-`android-update.json` in a GitHub release. Push the commit to main, wait for CI,
-then push the version tag. Prerelease tags are rejected by the publication job.
+`android-update.json` in a GitHub release. Complete [local validation](../../../docs/agents/pr-validation.md)
+and merge to main before tagging. Prerelease tags are rejected by the publication job.
 The server/container workflow continues to use the same tags.
 
 ## Fast tag publication
 
-The Android workflow keeps the optimized unsigned release APK and its build
-metadata for 90 days after the checks pass. On a tag, it first looks for a
-successful Android push workflow on `main` in this repository at the **exact
-tagged commit**. It verifies the source run, commit, version and APK SHA-256 before
-reusing the artifact. Publication verifies them again, checks ZIP alignment,
-signs with the persistent key using `apksigner`, verifies the signature, and
-publishes the APK and update manifest. There is no second Gradle build.
+For new commits the tag starts the full Android pipeline using the tag version.
+The resolver can still reuse a compatible historical main build at the exact
+tagged commit. It verifies the source run, commit, version and APK SHA-256.
+PRs and manual runs cannot supply reusable evidence.
 
-For the shortest tag-to-release time, push main and wait for its CI before tagging.
-An atomic main+tag push waits for the main Android run instead of starting a second
-copy of the same checks. A missing, expired or incompatible artifact, or missing
-or failed main validation, falls back to the full Android pipeline. That fresh
-build uses the tag version. An ongoing main run that exceeds the wait limit fails
-the resolver; retry the tag workflow after main finishes. It never treats a
-pending run as successful. PR and manual workflows cannot supply reused evidence.
-
-Gradle's build cache is enabled to reuse compiled task outputs across main builds.
-It is separate from the dependency and configuration caches. The release signing
-job does not run Gradle or cache the signing key. These optimizations do not remove
-unit tests, lint, optimized builds or device checks from main validation.
+Publication checks ZIP alignment, signs with the persistent key using
+`apksigner`, verifies the signature and publishes the APK and update manifest.
+The signing job does not run Gradle or cache the signing key.
 
 The app checks the latest stable release on start, throttled to once per six
 hours during a process lifetime. Settings offers an explicit check. Offline or

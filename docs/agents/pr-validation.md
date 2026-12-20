@@ -17,15 +17,15 @@
    project, and authority to open its PR, run `review-until-clean` and merge.
    Check that the repair merged and rerun the affected checks before treating a
    prerequisite as resolved. Follow independent repairs through merge as well.
-4. Validate the final source. A source correction, merge conflict resolution or
-   base update invalidates earlier results for the affected suites. Record the
-   exact tested commit and whether the checkout was dirty. Test the committed
-   source before merge; a dirty-checkout result alone is insufficient.
+4. Fetch the latest `main` and integrate any new commits before merge. Recheck
+   the complete diff and rerun affected suites after a base update, conflict
+   resolution or source correction. Test the final committed source and record
+   its SHA and checkout state.
 5. Put the commands, suite selection rationale, results, unexecuted checks and
-   linked repair PRs in the PR description. Wait for all selected GitHub checks
-   to succeed as well. A timeout, infrastructure failure or missing device is
-   incomplete validation, and repeated retries do not establish a flaky test as
-   reliable. Preserve the first failure when investigating a flake.
+   linked repair PRs in the PR description. Have an independent reviewer check
+   the coverage against the diff. Merge only once required validation passes.
+   A timeout, infrastructure failure or missing device leaves validation
+   incomplete. Preserve the first failure when investigating a flake.
 
 ## Shared local and GitHub commands
 
@@ -55,9 +55,8 @@ affected code and the full qualification workflows for specialist coverage:
   Run the affected Playwright projects against the committed PR source and
   record the commands and results in the PR as part of local validation. Use
   `pnpm validate:pr browser` when the affected browser coverage is uncertain.
-  If the local host cannot run the required browser journeys, dispatch
-  `gh workflow run ci.yaml --ref <branch> -f validation-only=true` and record
-  the successful run for that commit.
+  For the Playwright image or WebKit bootstrap, include the live restart
+  regression in `.github/workflows/webkit-dependency-regression.yaml`.
 - Networking changes require the affected topologies in
   `tests/e2e/network-qualification.spec.ts` and the native Android direct-network scenarios;
   use the commands and environment in `.github/workflows/ci.yaml`.
@@ -71,8 +70,12 @@ affected code and the full qualification workflows for specialist coverage:
   relevant. Container/release changes require the corresponding image smoke
   tests. Use disposable infrastructure with the required KVM capabilities.
 
-If the local host cannot execute a required qualification, run the appropriate
-GitHub workflow manually on the branch and wait for its result.
+If a required qualification needs infrastructure unavailable locally, report
+the gap. With an explicit request for manual qualification, dispatch the relevant
+workflow on the branch, wait for success and link the result for the tested SHA.
+For the full browser suite use
+`gh workflow run ci.yaml --ref <branch> -f validation-only=true`.
+
 For a full validation-only run, `native-reference=<full SHA>` explicitly selects
 the immutable native comparison. Without it a manual run compares its first
 parent. Record both exact SHAs.
@@ -230,8 +233,8 @@ stalled Node supervision (including cancellation), lost privileged controllers
 or shells, closure-receipt failure and bounded diagnostic output. Repeat with
 `CAIRN_TEST_REAL_SUDO=1` on a disposable or authorized sudo-capable host to run the same cases through `/usr/bin/sudo -n`
 and assert UID 0 in the synthetic APT executable. No real packages are changed by
-these fixture tests. The short PR quality job runs both routes. Full validation
-also runs the real package setup in its selected native jobs.
+these fixture tests. Run both routes for changes to dependency supervision.
+Full validation also runs the real package setup in its selected native jobs.
 
 ### Bounded deadline diagnostics
 
@@ -418,21 +421,14 @@ package closure is pinned to Noble as well (see
 [CI failure observation](../CI-FAILURE-OBSERVATION.md)). Move the pin only together
 with that setup, its tests and the network closure.
 
-`PR validation` runs on every PR and push to main: the `quality` suite always,
-contracts and Android unit/lint checks when their inputs change. Its aggregate
-`PR validation required` check succeeds only when each selected job succeeds.
-Configure that check as required in the repository's main-branch rules. The
-targeted Firecracker regression workflow remains on relevant changes.
-The browser journeys run as part of local validation and the full qualification.
+PRs, branch pushes and nightly schedules run no validation. Keep required
+status checks off for `main`. Run `pnpm exec vitest run scripts/tests/ci-coverage.test.mjs`
+locally for workflow changes to verify the trigger policy and publication gates.
 
-The complete `Quality and container` and `Android` workflows run nightly, on
-manual dispatch, and on version tags. They retain the existing browser/device,
-network, native, container and release publication gates. Nightly qualification
-does not deploy production. A version tag may reuse successful nightly evidence
-for its exact source and build configuration; otherwise it runs full qualification.
-Historical complete main/PR evidence remains compatible. The short PR workflow
-and manual qualifications never supply reusable release provenance.
+Version tags (`v*`) start `Quality and container` and `Android`. They run full
+qualification unless compatible historical evidence covers the release.
+Manual qualifications cannot supply reusable release provenance. Apply the
+same failure ownership to release and manually requested checks.
 
-Nightly validation catches integration drift; it does not replace the local
-pre-merge checks. Keep the same failure ownership through repair PR and merge
-for failures discovered by nightly or release qualification.
+The daily engine watch is scheduled maintenance. Firecracker discard, WebKit
+dependency regression and nested Android probes are available on manual dispatch.

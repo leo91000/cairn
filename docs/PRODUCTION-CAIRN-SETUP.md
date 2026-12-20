@@ -8,17 +8,17 @@ for their own scope.
 
 ## Host and release images
 
-Choose a fully successful `Quality and container` run for the intended Git tree.
-Its schema-3 `validated-image-<tree>/image.json` records both immutable digests,
-the tested commit, tree, repository, run ID, installation CLI versions and the
-served engine releases its rollback checks used. Use:
+Choose a fully successful `Quality and container` version-tag run for the
+intended Git tree. For fresh builds, use the paired digests from that run's
+`beacon-image` and `image` jobs. For historical reuse, use the pair selected
+by `resolve` from the same schema-3 `validated-image-<tree>/image.json`.
+Set the following values together.
 
 - `CAIRN_BEACON_IMAGE=ghcr.io/leo91000/cairn-beacon@sha256:<beacon digest>`;
 - `CAIRN_INSTALLATION_IMAGE=ghcr.io/leo91000/cairn@sha256:<installation digest>`.
 
-Take both from **the same evidence**, never from a moving candidate, `latest`, or
-two independently chosen releases. A reused PR image reports its tested merge
-commit, whose Git tree matches the release, rather than a later tag commit.
+Avoid moving candidates, `latest` and independently chosen releases. A reused
+image reports its tested commit, whose Git tree matches the release.
 The beacon image contains `cairn-beacon` and the matching `pnpm build` output;
 it has no worker CLI or VM layers. `/health` returns no-store JSON with `status`,
 `commit`, `runtimeId` and `stun` (`status`, `receiveErrors`, `sendErrors`). STUN
