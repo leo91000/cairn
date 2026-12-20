@@ -2323,3 +2323,113 @@ test('interactive replies label disclosures around required fields', async ({ pa
   await disclosure.press('Enter')
   await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })
+
+/** The CSS animations and transitions running two frames later, by name and the step they move. */
+async function runningMotion() {
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  return document.getAnimations().map((animation) => {
+    const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null
+    const name = animation instanceof CSSAnimation ? animation.animationName.replace(/-\w+$/, '') : animation instanceof CSSTransition ? animation.transitionProperty : ''
+    const near = target?.closest('li')?.querySelector('[data-testid="agent-step"]')?.getAttribute('aria-label')?.split(',')[0] ?? ''
+    return `${name}${near ? `@${near}` : ''}`
+  }).sort()
+}
+
+for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`agent steps move only for changes observed live with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    const moving = reducedMotion === 'no-preference'
+    const settle = () => page.waitForTimeout(600)
+
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'running' },
+    ]))
+    await page.getByTestId('agent-actions').getByRole('button').first().click()
+    // The timeline opens its height; the steps it opens on stay still.
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['grid-template-rows', 'opacity', 'rotate'] : [])
+    await settle()
+
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'running' },
+    ]))
+    // The new step arrives drawing its connector, the failure shakes, and the summary crossfades.
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity', 'step-arrive@Run c', 'step-connector-draw@Run b', 'step-shake@Run b'] : [])
+    await settle()
+
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'done' },
+    ]))
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['step-pop@Run c'] : [])
+    await settle()
+
+    // Folded, the summary crossfades in place when it changes.
+    await page.getByTestId('agent-actions').getByRole('button').first().click()
+    await settle()
+    const before = await page.getByTestId('agent-actions').boundingBox()
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'done' },
+      { id: 'd', status: 'done' },
+    ]))
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity'] : [])
+    await expect(page.getByTestId('agent-actions-summary')).toHaveCount(moving ? 2 : 1)
+    expect(await page.getByTestId('agent-actions').boundingBox()).toEqual(before)
+    await settle()
+    await expect(page.getByTestId('agent-actions-summary')).toHaveText(/4 steps/)
+  })
+
+  test(`an activity card opens in place and draws its diff share with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    const moving = reducedMotion === 'no-preference'
+
+    // Counts there from the start show at rest.
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'done',
+      added: 3,
+      removed: 1,
+    }))
+    const bar = page.getByTestId('diff-bar')
+    await expect(bar).toHaveAttribute('aria-hidden', 'true')
+    expect(await page.evaluate(runningMotion)).toEqual([])
+    expect(await bar.evaluate(element => (element.firstElementChild as HTMLElement).style.width)).toBe('75%')
+    await expect(page.getByText('+3')).toBeVisible()
+
+    // Counts that change while shown move the share.
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'done',
+      added: 1,
+      removed: 1,
+    }))
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['width'] : [])
+    await page.waitForTimeout(600)
+
+    await page.getByRole('button', { expanded: false }).first().click()
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['grid-template-rows', 'opacity', 'transform'] : [])
+  })
+
+  test(`a diff share appearing on a shown card grows in with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'running',
+      added: 0,
+      removed: 0,
+    }))
+    await expect(page.getByTestId('diff-bar')).toHaveCount(0)
+    await page.evaluate(() => window.chatRendering.showCard({
+      id: 'edit',
+      status: 'done',
+      added: 2,
+      removed: 6,
+    }))
+    expect(await page.evaluate(runningMotion)).toEqual(reducedMotion === 'reduce' ? [] : ['diff-bar-grow'])
+  })
+}

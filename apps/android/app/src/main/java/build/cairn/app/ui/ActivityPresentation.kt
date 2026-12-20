@@ -59,6 +59,8 @@ internal data class ActivityPresentation(
     val durationMs: Long? = null,
     /** The finished calls this row stands for, until the reader opens it. */
     val folded: FoldedRun? = null,
+    /** The call's first event: the row it stays as while [eventId] follows its snapshots. */
+    val callId: Long = 0,
 ) {
     /**
      * The recorded source, formatted only when the reader opens it. Timelines present every event
@@ -309,6 +311,7 @@ internal fun presentActivity(event: ChatEvent): ActivityPresentation {
     return presentation.copy(
         chatId = event.chatId,
         eventId = event.id,
+        callId = event.id,
         startedAt = startedAt,
         durationMs =
             if (presentation.isRunning()) null else (event.createdAt - startedAt).coerceAtLeast(0),

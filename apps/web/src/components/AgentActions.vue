@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import type { ActivityArtifact } from '../activity'
+import type { StepSnapshot } from '../activity-motion'
 import {
   computed,
   inject,
+  onBeforeUnmount,
   ref,
   useId,
+  watch,
 } from 'vue'
 import { expandFoldedKey } from '../activity-details'
+import { stepChanges, stepPhase } from '../activity-motion'
 import { actionSentence, agentSteps, stepCounts } from '../agent-steps'
 import {
   Check,
@@ -24,6 +28,7 @@ import {
   Sparkles,
   Terminal,
 } from '../icons'
+import { DURATION } from '../motion'
 import { exclusiveSuspensionLabel } from '../run-status'
 import { iconBase } from '../ui'
 import ActivityArtifactCard from './ActivityArtifactCard.vue'
@@ -43,6 +48,8 @@ const shown = computed(() => props.artifacts.filter(artifact => !running(artifac
 const steps = computed(() => agentSteps(shown.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
+// The collapsed summary crossfades in place when a step changes what it says.
+const summaryKey = computed(() => `${sentence.value}\n${counts.value.count}\n${counts.value.failures}`)
 // A folded run shows the kinds of the calls it stands for.
 const foldedKinds: Record<string, ActivityArtifact['kind']> = {
   command_execution: 'command',
@@ -73,6 +80,51 @@ const openedStep = computed(() => opened.value === null ? undefined : steps.valu
 const expandFolded = inject(expandFoldedKey, null)
 // Folded runs being read, or the error that stopped them, by step.
 const unfolding = ref(new Map<string, string>())
+
+// Steps observed changing while the timeline is open: a step joining the end arrives and draws its
+// connector, a failure shakes its mark once and a finished step's mark pops. A timeline opened on
+// finished work, or one that changed while folded, stays at rest.
+const arriving = ref(new Set<string>())
+const shaking = ref(new Set<string>())
+const popping = ref(new Set<string>())
+const timers = new Set<ReturnType<typeof setTimeout>>()
+const snapshot = (): StepSnapshot[] => steps.value.map(step => ({ id: step.id, phase: stepPhase(step) }))
+let seen = snapshot()
+
+function flash(marks: typeof arriving, ids: string[], duration: number) {
+  if (!ids.length)
+    return
+  marks.value = new Set([...marks.value, ...ids])
+  const timer = setTimeout(() => {
+    timers.delete(timer)
+    const rest = new Set(marks.value)
+    ids.forEach(id => rest.delete(id))
+    marks.value = rest
+  }, duration)
+  timers.add(timer)
+}
+
+watch(steps, () => {
+  const next = snapshot()
+  const changes = stepChanges(seen, next)
+  seen = next
+  if (!expanded.value)
+    return
+
+  flash(arriving, changes.joined, DURATION.slow)
+  flash(shaking, changes.failed, DURATION.base)
+  flash(popping, changes.finished, DURATION.slow)
+})
+
+watch(expanded, (open) => {
+  if (open)
+    return
+  arriving.value = new Set()
+  shaking.value = new Set()
+  popping.value = new Set()
+})
+
+onBeforeUnmount(() => timers.forEach(clearTimeout))
 
 async function openStep(index: number) {
   const step = steps.value[index]!
@@ -135,65 +187,78 @@ function stepState(step: (typeof steps.value)[number]) {
       <span v-if="!expanded" class="flex shrink-0 -space-x-2" aria-hidden="true">
         <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
       </span>
-      <span class="min-w-0 flex-1">
-        <span class="block" :class="expanded ? 'truncate text-xs text-muted' : 'line-clamp-2 text-base text-ink'">{{ sentence }}</span>
-        <!-- A single step is the sentence itself: only several steps or a failure need a count. -->
-        <span v-if="!expanded && (counts.count > 1 || counts.failures)" class="flex items-center gap-1.5 text-2xs text-muted">
-          <template v-if="counts.count > 1">{{ `${counts.count} steps` }}</template>
-          <template v-if="counts.failures">
-            <span v-if="counts.count > 1" aria-hidden="true">·</span><span class="inline-flex items-center gap-1 text-coral"><span class="size-1.5 rounded-full bg-coral" />{{ counts.failures === 1 ? '1 failure' : `${counts.failures} failures` }}</span>
-          </template>
-        </span>
+      <span class="grid min-w-0 flex-1">
+        <Transition name="step-summary">
+          <span :key="summaryKey" class="step-summary-text min-w-0" data-testid="agent-actions-summary">
+            <span class="block" :class="expanded ? 'truncate text-xs text-muted' : 'line-clamp-2 text-base text-ink'">{{ sentence }}</span>
+            <!-- A single step is the sentence itself: only several steps or a failure need a count. -->
+            <span v-if="!expanded && (counts.count > 1 || counts.failures)" class="flex items-center gap-1.5 text-2xs text-muted">
+              <template v-if="counts.count > 1">{{ `${counts.count} steps` }}</template>
+              <template v-if="counts.failures">
+                <span v-if="counts.count > 1" aria-hidden="true">·</span><span class="inline-flex items-center gap-1 text-coral"><span class="size-1.5 rounded-full bg-coral" />{{ counts.failures === 1 ? '1 failure' : `${counts.failures} failures` }}</span>
+              </template>
+            </span>
+          </span>
+        </Transition>
       </span>
       <i
         aria-hidden="true"
-        class="size-[18px] text-muted transition-transform"
+        class="steps-chevron size-[18px] text-muted"
         :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
     </button>
-    <ol v-if="expanded" :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
-      <li v-for="(step, index) in steps" :key="step.id">
-        <button
-          class="flex w-full rounded-xl text-left hover:bg-hover/60"
-          data-testid="agent-step"
-          :aria-label="[step.title, status(step), step.detail].filter(Boolean).join(', ')"
-          :aria-expanded="step.items[0]!.folded ? false : undefined"
-          :aria-busy="unfolding.get(step.id) === '' ? true : undefined"
-          @click="openStep(index)"
-        >
-          <span class="flex shrink-0 flex-col items-center self-stretch">
-            <span class="grid size-6.5 shrink-0 place-items-center rounded-full" :class="step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-variant text-muted'"><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
-            <span v-if="index < steps.length - 1" class="w-0.5 flex-1 bg-line" />
-          </span>
-          <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < steps.length - 1 ? 'pb-3' : 'pb-0.5'">
-            <span class="flex items-center gap-2">
-              <span class="min-w-0 flex-1 truncate text-base font-semibold text-ink">{{ step.title }}</span>
-              <Icon
-                v-if="unfolding.get(step.id) === ''"
-                :name="LoaderCircle"
-                :size="13"
-                class="shrink-0 text-accent [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
-              />
-              <span v-if="status(step)" class="shrink-0 text-2xs font-bold" :class="step.failed || unfolding.get(step.id) ? 'text-coral' : 'text-accent'">{{ status(step) }}</span>
-              <Icon
-                v-else-if="step.items[0]!.folded"
-                :name="ChevronDown"
-                :size="14"
-                class="shrink-0 text-muted/60"
-              />
-              <Icon
-                v-else
-                :name="ChevronRight"
-                :size="14"
-                class="shrink-0 text-muted/60"
-              />
-            </span>
-            <span v-if="step.detail" class="block truncate text-2xs text-muted" :class="['thinking', 'notice', 'folded'].includes(step.items[0]!.kind) ? '' : 'font-mono'">{{ step.detail }}</span>
-            <span v-if="unfolding.get(step.id)" class="block text-2xs text-coral" role="alert">{{ unfolding.get(step.id) }}</span>
-          </span>
-        </button>
-      </li>
-    </ol>
+    <!-- The timeline opens and closes its height in place. -->
+    <Transition name="steps-reveal">
+      <div v-if="expanded" class="steps-reveal">
+        <ol :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
+          <li v-for="(step, index) in steps" :key="step.id" :class="{ 'step-arrive': arriving.has(step.id) }">
+            <button
+              class="flex w-full rounded-xl text-left hover:bg-hover/60"
+              data-testid="agent-step"
+              :aria-label="[step.title, status(step), step.detail].filter(Boolean).join(', ')"
+              :aria-expanded="step.items[0]!.folded ? false : undefined"
+              :aria-busy="unfolding.get(step.id) === '' ? true : undefined"
+              @click="openStep(index)"
+            >
+              <span class="flex shrink-0 flex-col items-center self-stretch">
+                <span
+                  class="grid size-6.5 shrink-0 place-items-center rounded-full"
+                  :class="[step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-variant text-muted', { 'step-shake': shaking.has(step.id), 'step-pop': popping.has(step.id) }]"
+                  data-testid="agent-step-mark"
+                ><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
+                <span v-if="index < steps.length - 1" class="w-0.5 flex-1 bg-line" :class="{ 'step-connector-draw': arriving.has(steps[index + 1]!.id) }" />
+              </span>
+              <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < steps.length - 1 ? 'pb-3' : 'pb-0.5'">
+                <span class="flex items-center gap-2">
+                  <span class="min-w-0 flex-1 truncate text-base font-semibold text-ink">{{ step.title }}</span>
+                  <Icon
+                    v-if="unfolding.get(step.id) === ''"
+                    :name="LoaderCircle"
+                    :size="13"
+                    class="shrink-0 text-accent [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
+                  />
+                  <span v-if="status(step)" class="shrink-0 text-2xs font-bold" :class="step.failed || unfolding.get(step.id) ? 'text-coral' : 'text-accent'">{{ status(step) }}</span>
+                  <Icon
+                    v-else-if="step.items[0]!.folded"
+                    :name="ChevronDown"
+                    :size="14"
+                    class="shrink-0 text-muted/60"
+                  />
+                  <Icon
+                    v-else
+                    :name="ChevronRight"
+                    :size="14"
+                    class="shrink-0 text-muted/60"
+                  />
+                </span>
+                <span v-if="step.detail" class="block truncate text-2xs text-muted" :class="['thinking', 'notice', 'folded'].includes(step.items[0]!.kind) ? '' : 'font-mono'">{{ step.detail }}</span>
+                <span v-if="unfolding.get(step.id)" class="block text-2xs text-coral" role="alert">{{ unfolding.get(step.id) }}</span>
+              </span>
+            </button>
+          </li>
+        </ol>
+      </div>
+    </Transition>
   </section>
   <Modal
     v-if="openedStep"
@@ -233,3 +298,101 @@ function stepState(step: (typeof steps.value)[number]) {
     </div>
   </Modal>
 </template>
+
+<style scoped>
+/* Long, smooth ease-out for content; a spring for the small marks. Reduced motion keeps every
+   state readable and moves nothing. */
+.steps-chevron {
+  transition: rotate var(--duration-base) var(--ease-settle);
+}
+
+.steps-reveal {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.steps-reveal > * {
+  min-height: 0;
+}
+.steps-reveal-enter-active,
+.steps-reveal-leave-active {
+  transition: grid-template-rows var(--duration-base) var(--ease-settle), opacity var(--duration-base) var(--ease-settle);
+}
+.steps-reveal-enter-active > *,
+.steps-reveal-leave-active > * {
+  overflow: hidden;
+}
+.steps-reveal-enter-from,
+.steps-reveal-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+/* The old and new summaries share one cell, so the crossfade never moves the row. */
+.step-summary-text {
+  grid-area: 1 / 1;
+}
+.step-summary-enter-active,
+.step-summary-leave-active {
+  transition: opacity var(--duration-quick) ease-out;
+}
+.step-summary-enter-from,
+.step-summary-leave-to {
+  opacity: 0;
+}
+
+.step-arrive {
+  animation: step-arrive var(--duration-slow) var(--ease-settle) both;
+}
+@keyframes step-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.step-connector-draw {
+  transform-origin: top;
+  animation: step-connector-draw var(--duration-slow) var(--ease-settle) both;
+}
+@keyframes step-connector-draw {
+  from {
+    transform: scaleY(0);
+  }
+}
+
+/* Two short oscillations, once. */
+.step-shake {
+  animation: step-shake var(--duration-base) ease-in-out;
+}
+@keyframes step-shake {
+  20% { transform: translateX(-3px); }
+  40% { transform: translateX(3px); }
+  60% { transform: translateX(-2px); }
+  80% { transform: translateX(2px); }
+}
+
+.step-pop {
+  animation: step-pop var(--duration-slow) var(--ease-spring) both;
+}
+@keyframes step-pop {
+  from {
+    transform: scale(0.6);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .steps-chevron,
+  .steps-reveal-enter-active,
+  .steps-reveal-leave-active,
+  .step-summary-enter-active,
+  .step-summary-leave-active {
+    transition: none;
+  }
+  .step-arrive,
+  .step-connector-draw,
+  .step-shake,
+  .step-pop {
+    animation: none;
+  }
+}
+</style>

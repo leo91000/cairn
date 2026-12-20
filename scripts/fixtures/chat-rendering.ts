@@ -1,3 +1,4 @@
+import type { ActivityArtifact } from '../../apps/web/src/activity'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import {
   createApp,
@@ -7,7 +8,9 @@ import {
   shallowRef,
 } from 'vue'
 import { activityEntries, ActivityGroups } from '../../apps/web/src/activity'
+import ActivityArtifactCard from '../../apps/web/src/components/ActivityArtifactCard.vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
+import AgentActions from '../../apps/web/src/components/AgentActions.vue'
 import Markdown from '../../apps/web/src/components/Markdown.vue'
 import { LiveTimeline } from '../../apps/web/src/live-timeline'
 import '@fontsource-variable/dm-sans/wght.css'
@@ -316,7 +319,83 @@ async function streamReply(text: string, done = false) {
   await nextTick()
 }
 
+/** A command the agent ran, or a change of [added] and [removed] lines. */
+interface StepFixture {
+  id: string
+  status: ActivityArtifact['status']
+  added?: number
+  removed?: number
+}
+
+function artifact({
+  id,
+  status,
+  added,
+  removed,
+}: StepFixture): ActivityArtifact {
+  const change = added !== undefined || removed !== undefined
+  return {
+    kind: change ? 'files' : 'command',
+    id,
+    time: 0,
+    title: change ? 'File changes' : `Run ${id}`,
+    subtitle: '',
+    status,
+    blocks: [],
+    files: change
+      ? [{
+          path: 'src/cart.ts',
+          kind: 'update',
+          added,
+          removed,
+        }]
+      : [],
+    tasks: [],
+    raw: '{}',
+    command: change ? undefined : `pnpm ${id}`,
+  }
+}
+
+const shownSteps = shallowRef<ActivityArtifact[]>()
+const shownCard = shallowRef<ActivityArtifact>()
+const cardExpanded = ref(false)
+
+/** The agent's steps between two messages; later calls change the steps shown. */
+async function showSteps(steps: StepFixture[]) {
+  const first = !shownSteps.value
+  shownSteps.value = steps.map(artifact)
+  if (first) {
+    const root = document.querySelector<HTMLElement>('#app')!
+    root.replaceChildren()
+    createApp({ render: () => h(AgentActions, { artifacts: shownSteps.value!, active: false }) }).mount(root)
+  }
+
+  await nextTick()
+}
+
+/** An activity card of a subagent's steps; later calls change the call shown. */
+async function showCard(step: StepFixture) {
+  const first = !shownCard.value
+  shownCard.value = artifact(step)
+  if (first) {
+    const root = document.querySelector<HTMLElement>('#app')!
+    root.replaceChildren()
+    createApp({
+      render: () => h(ActivityArtifactCard, {
+        artifact: shownCard.value!,
+        active: false,
+        expanded: cardExpanded.value,
+        onToggle: () => { cardExpanded.value = !cardExpanded.value },
+      }),
+    }).mount(root)
+  }
+
+  await nextTick()
+}
+
 const harness = {
+  showSteps,
+  showCard,
   startConversation,
   streamReply,
   measure,

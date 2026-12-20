@@ -133,6 +133,7 @@ internal fun presentNotice(
         data = source?.activityData(),
         text = source?.text ?: detail,
         verbatim = process,
+        callId = source?.id ?: 0,
     )
 }
 

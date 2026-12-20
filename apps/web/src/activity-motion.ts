@@ -1,0 +1,50 @@
+/**
+ * What the agent's steps did between two renders, so that only changes observed live move: a
+ * conversation opened on finished work shows its timeline at rest. Android mirrors this in
+ * ActivityMotion.kt.
+ */
+export type StepPhase = 'running' | 'failed' | 'done'
+
+export interface StepSnapshot {
+  id: string
+  phase: StepPhase
+}
+
+export interface StepChanges {
+  /** Steps that joined after every step already shown: they arrive, drawing their connector. */
+  joined: string[]
+  /** Steps shown before that have just failed: their mark shakes once. */
+  failed: string[]
+  /** Steps shown running that have just finished: their mark pops. */
+  finished: string[]
+}
+
+export function stepPhase(step: { failed: boolean, running: boolean }): StepPhase {
+  if (step.failed)
+    return 'failed'
+  return step.running ? 'running' : 'done'
+}
+
+export function stepChanges(previous: readonly StepSnapshot[], next: readonly StepSnapshot[]): StepChanges {
+  const before = new Map(previous.map(step => [step.id, step.phase]))
+
+  // Only the end of the timeline grows: a step that takes the place of others, such as the calls
+  // of an opened folded run, is already where the reader is looking.
+  const lastKnown = next.findLastIndex(step => before.has(step.id))
+  const joined = previous.length ? next.slice(lastKnown + 1).map(step => step.id) : []
+
+  const failed = next
+    .filter(step => step.phase === 'failed' && before.has(step.id) && before.get(step.id) !== 'failed')
+    .map(step => step.id)
+  const finished = next
+    .filter(step => step.phase === 'done' && before.get(step.id) === 'running')
+    .map(step => step.id)
+
+  return { joined, failed, finished }
+}
+
+/** The share of a change's lines that it added, from 0 to 1, or null when it changed none. */
+export function diffShare(added: number, removed: number): number | null {
+  const total = added + removed
+  return total > 0 ? added / total : null
+}

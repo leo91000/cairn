@@ -2,6 +2,8 @@ package build.cairn.app.ui
 
 import android.graphics.BitmapFactory
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
@@ -52,6 +56,8 @@ internal fun ActivityCard(
 ) {
     var expanded by rememberSaveable(event.id) { mutableStateOf(false) }
     val p = presentation
+    val moving = motionAllowed()
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, settle(moving), label = "chevron")
     val tint =
         if (p.failed) MaterialTheme.colorScheme.error
         else MaterialTheme.colorScheme.onSurfaceVariant
@@ -63,7 +69,11 @@ internal fun ActivityCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
-            Surface(onClick = { expanded = !expanded }, color = Color.Transparent) {
+            Surface(
+                onClick = { expanded = !expanded },
+                color = Color.Transparent,
+                modifier = Modifier.testTag("activity-card-toggle"),
+            ) {
                 Row(
                     Modifier.fillMaxWidth()
                         .padding(
@@ -126,20 +136,24 @@ internal fun ActivityCard(
                             }
                     }
                     Icon(
-                        if (expanded) CairnIcons.Down else CairnIcons.Right,
+                        CairnIcons.Right,
                         if (expanded) "Réduire" else "Détails",
-                        Modifier.size(18.dp),
+                        Modifier.size(18.dp).rotate(turn),
                         tint = tint,
                     )
                 }
             }
-            if (expanded)
+            // The details open and close their height in place.
+            AnimatedVisibility(expanded, enter = revealIn(moving), exit = revealOut(moving)) {
                 Column(
-                    Modifier.padding(horizontal = 14.dp).padding(bottom = 14.dp),
+                    Modifier.testTag("activity-details")
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ActivityDetails(p) { AdvancedSource(it.raw) }
                 }
+            }
         }
     }
 }
@@ -493,16 +507,60 @@ private fun SearchMatches(output: String) {
 }
 
 @Composable
+private fun addedColor() =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFFA6DAB5)
+    else Color(0xFF28713D)
+
+@Composable private fun removedColor() = MaterialTheme.colorScheme.error
+
+/**
+ * The share of a change's lines it added, in green over the removed lines in coral; the counts
+ * beside it stay the text. Counts shown at first are at rest; counts that change while shown move
+ * the share.
+ */
+@Composable
+internal fun DiffBar(added: Int, removed: Int) {
+    val total = added + removed
+    if (total == 0) return
+    val share by
+        animateFloatAsState(
+            added.toFloat() / total,
+            settle(motionAllowed(), ARRIVAL_MS),
+            label = "diff share",
+        )
+    // Without semantics of its own, the bar is never announced: the counts say it.
+    Box(
+        Modifier.testTag("diff-bar")
+            .size(32.dp, 4.dp)
+            .clip(RoundedCornerShape(50))
+            .background(removedColor())
+    ) {
+        Box(
+            Modifier.testTag("diff-bar-added")
+                .fillMaxHeight()
+                .fillMaxWidth(share)
+                .background(addedColor())
+        )
+    }
+}
+
+@Composable
 private fun DiffView(source: String) {
     val lines = source.lines()
     val added = lines.count { it.startsWith('+') && !it.startsWith("+++") }
     val removed = lines.count { it.startsWith('-') && !it.startsWith("---") }
     var limit by rememberSaveable { mutableIntStateOf(80) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "+$added ajouts · −$removed suppressions",
-            style = MaterialTheme.typography.labelMedium,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "+$added ajouts · −$removed suppressions",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            DiffBar(added, removed)
+        }
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
             shape = RoundedCornerShape(12.dp),
@@ -515,12 +573,8 @@ private fun DiffView(source: String) {
                         fontFamily = FontFamily.Monospace,
                         color =
                             when {
-                                line.startsWith('+') && !line.startsWith("+++") ->
-                                    if (MaterialTheme.colorScheme.background.luminance() < 0.5f)
-                                        Color(0xFFA6DAB5)
-                                    else Color(0xFF28713D)
-                                line.startsWith('-') && !line.startsWith("---") ->
-                                    MaterialTheme.colorScheme.error
+                                line.startsWith('+') && !line.startsWith("+++") -> addedColor()
+                                line.startsWith('-') && !line.startsWith("---") -> removedColor()
                                 line.startsWith("@@") -> MaterialTheme.colorScheme.primary
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },

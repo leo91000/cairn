@@ -2,6 +2,12 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,8 +28,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -42,6 +50,9 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal const val MAX_ACTIVITY_GROUP_SIZE = 30
 
+/** What the folded summary says; a change crossfades it in place. */
+private data class StepSummary(val sentence: String, val count: Int, val failures: Int)
+
 /** One line of the agent's timeline; consecutive reads fold into a single step. */
 internal data class AgentStep(
     val items: List<ActivityPresentation>,
@@ -50,6 +61,10 @@ internal data class AgentStep(
 ) {
     val lead
         get() = items.first()
+
+    /** The step's lead call, or for a notice without one, what it says. */
+    val id
+        get() = lead.callId.takeIf { it > 0 }?.let { "call:$it" } ?: "notice:${lead.title}"
 
     val failed
         get() = items.any { it.failed }
@@ -173,6 +188,13 @@ internal fun AgentActions(
     val steps = remember(shown) { agentSteps(shown) }
     val sentence = remember(shown) { actionSentence(shown.filter { !it.isRunning() }) }
     val failures = steps.count { it.failed }
+
+    // Steps observed changing while the timeline is open move; a timeline opened on finished work,
+    // or one that changed while folded, stays at rest.
+    val moving = motionAllowed()
+    val motion = remember(key) { StepMotion(steps) }
+    val marks = remember(steps, expanded) { motion.observe(steps, open = expanded && moving) }
+    val turn by animateFloatAsState(if (expanded) 180f else 0f, settle(moving), label = "chevron")
     val shape = RoundedCornerShape(18.dp)
     Surface(
         shape = shape,
@@ -232,71 +254,89 @@ internal fun AgentActions(
                         }
                         Spacer(Modifier.width(10.dp))
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            sentence,
-                            style =
-                                if (expanded) MaterialTheme.typography.labelMedium
-                                else MaterialTheme.typography.bodyMedium,
-                            color =
-                                if (expanded) MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.onSurface,
-                            maxLines = if (expanded) 1 else 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        // A single step is the sentence itself: only several steps or a failure
-                        // need a count.
-                        if (!expanded && (steps.size > 1 || failures > 0))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (steps.size > 1)
-                                    Text(
-                                        "${steps.size} étapes",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                if (failures > 0) {
-                                    if (steps.size > 1)
+                    // The summary crossfades in place when a step changes what it says.
+                    Crossfade(
+                        StepSummary(sentence, steps.size, failures),
+                        Modifier.weight(1f),
+                        animationSpec = if (moving) tween(QUICK_MS) else snap(),
+                        label = "summary",
+                    ) { (sentence, count, failures) ->
+                        Column(Modifier.testTag("agent-actions-summary")) {
+                            Text(
+                                sentence,
+                                style =
+                                    if (expanded) MaterialTheme.typography.labelMedium
+                                    else MaterialTheme.typography.bodyMedium,
+                                color =
+                                    if (expanded) MaterialTheme.colorScheme.onSurfaceVariant
+                                    else MaterialTheme.colorScheme.onSurface,
+                                maxLines = if (expanded) 1 else 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            // A single step is the sentence itself: only several steps or a failure
+                            // need a count.
+                            if (!expanded && (count > 1 || failures > 0))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (count > 1)
                                         Text(
-                                            "  ·  ",
+                                            "$count étapes",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                    Box(
-                                        Modifier.size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(signal.attention)
-                                    )
-                                    Text(
-                                        if (failures == 1) " 1 échec" else " $failures échecs",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = signal.attention,
-                                    )
+                                    if (failures > 0) {
+                                        if (count > 1)
+                                            Text(
+                                                "  ·  ",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        Box(
+                                            Modifier.size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(signal.attention)
+                                        )
+                                        Text(
+                                            if (failures == 1) " 1 échec" else " $failures échecs",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = signal.attention,
+                                        )
+                                    }
                                 }
-                            }
+                        }
                     }
                     Icon(
                         CairnIcons.Down,
                         null,
-                        Modifier.size(18.dp).scale(1f, if (expanded) -1f else 1f),
+                        Modifier.size(18.dp).rotate(turn),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            if (expanded)
-                Column(Modifier.padding(start = 14.dp, end = 10.dp, bottom = 12.dp)) {
+            // The timeline opens and closes its height in place.
+            AnimatedVisibility(expanded, enter = revealIn(moving), exit = revealOut(moving)) {
+                Column(
+                    Modifier.testTag("agent-timeline")
+                        .padding(start = 14.dp, end = 10.dp, bottom = 12.dp)
+                ) {
                     val reader = LocalActivityReader.current
                     steps.forEachIndexed { index, step ->
                         // A folded run of calls opens in place, as the calls it stood for.
                         val folded = step.lead.takeIf { it.folded != null }
-                        StepRow(
-                            step,
-                            last = index == steps.lastIndex,
-                            fold = folded?.let { reader?.fold(it) },
-                        ) {
-                            if (folded != null) reader?.expand(folded) else opened = index
+                        key(step.id) {
+                            StepRow(
+                                step,
+                                last = index == steps.lastIndex,
+                                fold = folded?.let { reader?.fold(it) },
+                                marks = marks[step.id] ?: StepMarks(),
+                                connector =
+                                    steps.getOrNull(index + 1)?.let { marks[it.id]?.arrival },
+                            ) {
+                                if (folded != null) reader?.expand(folded) else opened = index
+                            }
                         }
                     }
                 }
+            }
         }
     }
     opened?.let { index ->
@@ -312,8 +352,16 @@ internal fun StepRow(
     last: Boolean,
     /** A folded run being read, or that failed to be. */
     fold: Opened<Unit>? = null,
+    /** The motion the step plays, observed live. */
+    marks: StepMarks = StepMarks(),
+    /** The step joining after this one, which draws the connector down to it. */
+    connector: Int? = null,
     open: () -> Unit,
 ) {
+    val arrival by played(marks.arrival, tween(ARRIVAL_MS, easing = ArrivalEasing))
+    val drawn by played(connector, tween(ARRIVAL_MS, easing = ArrivalEasing))
+    val shake by played(marks.failure, tween(BASE_MS, easing = LinearEasing))
+    val pop by played(marks.finish, tween(ARRIVAL_MS, easing = SpringEasing))
     val p = step.lead
     val tint =
         when {
@@ -339,15 +387,32 @@ internal fun StepRow(
         color = Color.Transparent,
         shape = RoundedCornerShape(12.dp),
         modifier =
-            Modifier.fillMaxWidth().testTag("agent-step").semantics {
-                contentDescription =
-                    listOf(step.title, status, detail).filter { it.isNotBlank() }.joinToString(", ")
-            },
+            Modifier.fillMaxWidth()
+                .graphicsLayer {
+                    // A step joining the timeline rises a few dp as it fades in.
+                    alpha = arrival
+                    translationY = (1f - arrival) * 6.dp.toPx()
+                }
+                .testTag("agent-step")
+                .semantics {
+                    contentDescription =
+                        listOf(step.title, status, detail)
+                            .filter { it.isNotBlank() }
+                            .joinToString(", ")
+                },
     ) {
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
-                    Modifier.size(26.dp)
+                    Modifier.graphicsLayer {
+                            // A failure shakes the mark twice; a finished step's mark pops in.
+                            translationX = shakeOffset(shake).dp.toPx()
+                            val scale = 0.6f + 0.4f * pop
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                        .testTag("agent-step-mark")
+                        .size(26.dp)
                         .clip(CircleShape)
                         .background(
                             when {
@@ -369,6 +434,11 @@ internal fun StepRow(
                     Box(
                         Modifier.width(2.dp)
                             .weight(1f)
+                            .graphicsLayer {
+                                scaleY = drawn
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                            }
+                            .testTag("agent-step-connector")
                             .background(MaterialTheme.colorScheme.outlineVariant)
                     )
             }
