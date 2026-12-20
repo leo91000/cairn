@@ -96,6 +96,21 @@ abstract class SubagentCases {
     }
 
     @Test
+    fun openingADelegatedConversationDismissesItsParentPanel() {
+        val opened = AtomicReference<String>()
+        val child =
+            Chat(id = "bd8d3a56-d149-50fb-add8-e245382bdd5b", title = "Audit", status = "running")
+        conversation(delegated = child, openChat = opened::set) {
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose
+                .onNodeWithContentDescription("1 sous-agent au travail. Ouvrir leur activité")
+                .performClick()
+            compose.waitUntil(5000) { opened.get() == child.id }
+            compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
+        }
+    }
+
+    @Test
     fun workingIndicatorFollowsStatusOnlyUpdates() =
         conversation(withSubagents = false) { current ->
             compose.onNodeWithTag("agent-working").assertIsDisplayed()
@@ -111,6 +126,8 @@ abstract class SubagentCases {
 
     private fun conversation(
         withSubagents: Boolean = true,
+        delegated: Chat? = null,
+        openChat: (String) -> Unit = {},
         check: (AtomicReference<Chat>) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -180,7 +197,24 @@ abstract class SubagentCases {
                         put("parent_id", "Webhooks")
                     },
                 )
-            val events = if (withSubagents) subagentEvents else emptyList()
+            val events =
+                when {
+                    delegated != null ->
+                        listOf(
+                            subagentEvents.first(),
+                            event(
+                                "chat.delegated",
+                                72000,
+                                buildJsonObject {
+                                    put("chatId", delegated.id)
+                                    put("title", delegated.title)
+                                    put("task", "Vérifier la facture")
+                                },
+                            ),
+                        )
+                    withSubagents -> subagentEvents
+                    else -> emptyList()
+                }
             // A subagent's steps, read when the person opens it.
             fun steps(input: build.cairn.contracts.ReadChatActivityInput): List<ChatEvent> =
                 events.filter { event ->
@@ -306,7 +340,15 @@ abstract class SubagentCases {
                     vm.connect(server.url("/").toString())
                 }
                 CairnTheme {
-                    if (state.session.authenticated)
+                    if (state.session.authenticated && delegated != null)
+                        ChatPage(
+                            vm,
+                            state,
+                            chat.id,
+                            LiveSnapshot(state = LiveState(chats = listOf(chat, delegated))),
+                            openChat = openChat,
+                        )
+                    else if (state.session.authenticated)
                         ChatScreen(
                             vm,
                             state,

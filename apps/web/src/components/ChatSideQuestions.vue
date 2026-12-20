@@ -22,7 +22,7 @@ import {
   Send,
   X,
 } from '../icons'
-import { sideQuestionIndicator } from '../side-questions'
+import { sideQuestionAuthor, sideQuestionIndicator } from '../side-questions'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
@@ -411,7 +411,7 @@ defineExpose({
             </div>
             <div class="flex min-w-0 items-center gap-2 text-xs text-muted">
               <span v-if="question.status === 'pending'" class="size-1.5 rounded-full bg-accent motion-safe:animate-pulse" />
-              <span v-else-if="question.status === 'answered'" class="font-semibold text-ink">{{ engine }}</span>
+              <span v-else-if="question.status === 'answered'" class="font-semibold text-ink">{{ sideQuestionAuthor(question) }}</span>
               <span role="status" :class="{ 'sr-only': question.status === 'answered' }">{{ spoken(question) }}</span>
               <button
                 v-if="question.status === 'pending'"

@@ -443,6 +443,9 @@ watch(sideOpen, (open) => {
 async function backToPanel() {
   panelOpen.value = true
   await nextTick()
+  // The phone dialog opens on its own next tick, after the overview mounts.
+  if (!docked.value)
+    await new Promise(requestAnimationFrame)
   overview.value?.focusSideQuestions()
 }
 
@@ -492,7 +495,9 @@ async function openPanelFiles(id?: string) {
 
 const currentSubagents = computed(() => activity.value?.subagents ?? [])
 
-function openSubagent(id: string, opener?: HTMLElement) {
+const subagentActivity = ref<HTMLElement>()
+
+async function openSubagent(id: string, opener?: HTMLElement) {
   // A delegated task is a conversation of its own: open it rather than a panel.
   const delegation = currentSubagents.value.find(agent => agent.id === id)?.subagent?.delegation
   if (delegation) {
@@ -504,6 +509,11 @@ function openSubagent(id: string, opener?: HTMLElement) {
     sideQuestions.value?.close()
   subagentOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   openedSubagent.value = id
+  if (panelOpen.value && docked.value) {
+    await nextTick()
+    const target = subagentActivity.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"], button:not([role="tab"])')
+    target?.focus({ preventScroll: true })
+  }
 }
 
 async function closeSubagent() {
@@ -2250,7 +2260,12 @@ function key(event: KeyboardEvent) {
           <ConversationPanel ref="overview" v-bind="panelProps" />
         </aside>
       </Transition>
-      <aside v-if="subagentTeam && docked" class="absolute inset-y-[84px] right-6 z-10 w-100 overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg" aria-label="Subagent activity">
+      <aside
+        v-if="subagentTeam && docked"
+        ref="subagentActivity"
+        class="absolute inset-y-[84px] right-6 z-10 w-100 overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg"
+        aria-label="Subagent activity"
+      >
         <SubagentPanel
           :class="{ 'restoring-motion': restoringMotion }"
           :team="subagentTeam"

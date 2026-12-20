@@ -13,6 +13,11 @@ export interface SideQuestionIndicator {
   badgeTone: SideQuestionBadgeTone | null
 }
 
+/** A saved answer can predate a change of coding agent in this conversation. */
+export function sideQuestionAuthor(question: ChatSideQuestion) {
+  return question.provider ? providers[question.provider].label : 'Agent'
+}
+
 function formatBadgeCount(count: number): string {
   return count > 99 ? '99+' : String(count)
 }

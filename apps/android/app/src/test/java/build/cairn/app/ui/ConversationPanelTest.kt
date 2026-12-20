@@ -22,6 +22,7 @@ class ConversationPanelTest {
         for (origin in
             listOf(
                 "https://github.com/team/tool.git",
+                "http://github.com/team/tool.git",
                 "github.com:team/tool",
                 "ssh://github.com/team/tool/",
             )) assertEquals("https://vscode.dev/github/team/tool", projectEditorUrl(origin))

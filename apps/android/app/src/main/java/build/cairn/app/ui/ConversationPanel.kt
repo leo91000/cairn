@@ -31,7 +31,7 @@ import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.launch
 
 private val githubOrigin =
-    Regex("""(?:(?:https|ssh|git)://github\.com/|github\.com:)([\w-]+)/([\w.-]+?)(?:\.git)?/?""")
+    Regex("""(?:(?:https?|ssh|git)://github\.com/|github\.com:)([\w-]+)/([\w.-]+?)(?:\.git)?/?""")
 
 internal fun projectEditorUrl(origin: String): String? {
     val (owner, repository) = githubOrigin.matchEntire(origin)?.destructured ?: return null

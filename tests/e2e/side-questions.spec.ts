@@ -572,6 +572,8 @@ test('a pending side question can be withdrawn while the reply continues', async
   })
   await panel.getByRole('button', { name: 'Withdraw' }).click()
   await expect(panel.getByText('Withdrawn')).toBeVisible()
+  await panel.getByRole('button', { name: 'Back to conversation panel' }).click()
+  await expect(page.getByTestId('side-question-button')).toBeFocused()
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   expect(detail.sideQuestions[0]).toMatchObject({ id: asked.id, status: 'cancelled' })
   expect(detail.execution.status).toBe('running')

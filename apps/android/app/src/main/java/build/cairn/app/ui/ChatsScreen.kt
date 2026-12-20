@@ -443,7 +443,10 @@ internal fun ChatPage(
         remember(subagentTeams) {
             { agent: String ->
                 val delegation = subagentTeams.flatten().find { it.id == agent }?.delegation
-                if (delegation != null) openChat(delegation.chatId) else openedSubagent = agent
+                if (delegation != null) {
+                    panelOpen = false
+                    openChat(delegation.chatId)
+                } else openedSubagent = agent
             }
         }
     val currentSubagents = remember(timeline) { currentSubagents(timeline) }
@@ -1640,7 +1643,7 @@ internal fun ChatPage(
                         },
                         live = isLive(),
                     )
-                if (panelOpen && !side.open && id != null) {
+                if (selected && panelOpen && !side.open && id != null) {
                     ConversationPanel(
                         project = chat?.projectName,
                         origin = state.projects.find { it.id == chat?.projectId }?.origin,
@@ -2832,7 +2835,7 @@ internal fun ChatPage(
                 else
                     QuestionDialog(vm, state, current, questions, { asking = it }) { asking = null }
             }
-            if (side.open && chat != null)
+            if (selected && side.open && chat != null)
                 SideQuestionScreen(
                     vm,
                     state,
