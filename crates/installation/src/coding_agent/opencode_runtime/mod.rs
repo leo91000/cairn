@@ -589,43 +589,62 @@ impl Server {
                 .await);
         }
         let (sender, receiver) = mpsc::channel(64);
-        let disk_failure = self.disk_failure.clone();
-        self.drains.push(tokio::spawn(async move {
-            let mut stream = response.bytes_stream();
-            let mut buffer = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let Ok(chunk) = chunk else {
-                    break;
-                };
-                buffer.extend_from_slice(&chunk);
-                if buffer.len() > LIMIT {
-                    let _ = sender
-                        .send(Err(Error::bad_gateway(
-                            "OpenCode event exceeded the supported limit.",
-                        )))
-                        .await;
-                    return;
-                }
-                while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-                    let line = buffer.drain(..=end).collect::<Vec<_>>();
-                    let Some(data) = line.strip_prefix(b"data:") else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_slice(data) else {
-                        continue;
-                    };
-                    if sender.send(Ok(value)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            let error = Error::bad_gateway("OpenCode disconnected before completing its response.");
-            let recent = crate::run_output::disk_error_window(Instant::now());
-            let error = classify_transport_failure(disk_failure, recent, error).await;
-            let _ = sender.send(Err(error)).await;
-        }));
+        self.drains.push(tokio::spawn(forward_events(
+            response.bytes_stream(),
+            sender,
+            self.disk_failure.clone(),
+        )));
         Ok(receiver)
     }
+}
+
+async fn forward_events<E>(
+    mut stream: impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, E>> + Unpin,
+    sender: mpsc::Sender<Result<Value>>,
+    disk_failure: Option<watch::Receiver<Option<Instant>>>,
+) {
+    let mut pending = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        // Apply the limit to the whole read before forwarding any of its lines.
+        if chunk.len() > LIMIT - pending.len() {
+            let _ = sender
+                .send(Err(Error::bad_gateway(
+                    "OpenCode event exceeded the supported limit.",
+                )))
+                .await;
+            return;
+        }
+
+        // Scan only new bytes. Keep an unfinished line intact across UTF-8 splits.
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            if !part.ends_with(b"\n") {
+                pending.extend_from_slice(part);
+                break;
+            }
+
+            let line = if pending.is_empty() {
+                part
+            } else {
+                pending.extend_from_slice(part);
+                &pending
+            };
+            let event = line
+                .strip_prefix(b"data:")
+                .and_then(|data| serde_json::from_slice(data).ok());
+            pending.clear();
+
+            if let Some(value) = event
+                && sender.send(Ok(value)).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    let error = Error::bad_gateway("OpenCode disconnected before completing its response.");
+    let recent = crate::run_output::disk_error_window(Instant::now());
+    let error = classify_transport_failure(disk_failure, recent, error).await;
+    let _ = sender.send(Err(error)).await;
 }
 
 async fn classify_transport_failure(
@@ -1267,6 +1286,98 @@ mod tests {
             directory: "/fixture".into(),
             disk_failure: None,
         }
+    }
+
+    #[tokio::test]
+    async fn event_stream_preserves_order_at_every_byte_boundary() {
+        let input = "data: \"hé🌲\"\r\n\r\n: comment\ndata: {\nevent: update\ndata:2\n\ndata:3";
+        for split in 0..=input.len() {
+            let (left, right) = input.as_bytes().split_at(split);
+            let chunks =
+                [left, b"", right].map(|part| Ok::<_, ()>(bytes::Bytes::from_static(part)));
+            let (sender, mut events) = mpsc::channel(4);
+            forward_events(futures_util::stream::iter(chunks), sender, None).await;
+
+            assert_eq!(events.try_recv().unwrap().unwrap(), "hé🌲");
+            assert_eq!(events.try_recv().unwrap().unwrap(), 2);
+            let error = events.try_recv().unwrap().unwrap_err();
+            assert_eq!(
+                error.message,
+                "OpenCode disconnected before completing its response."
+            );
+            assert!(events.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_waits_for_capacity_and_stops_when_receiver_closes() {
+        let chunks = b"data:1\ndata:2\ndata:3\n"
+            .chunks(1)
+            .map(|part| Ok::<_, ()>(bytes::Bytes::from_static(part)));
+        let stream = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
+        let (sender, mut events) = mpsc::channel(1);
+        let forward = forward_events(stream, sender, None);
+        tokio::pin!(forward);
+
+        assert!(futures_util::poll!(&mut forward).is_pending());
+        assert_eq!(events.try_recv().unwrap().unwrap(), 1);
+        assert!(futures_util::poll!(&mut forward).is_pending());
+        assert_eq!(events.try_recv().unwrap().unwrap(), 2);
+
+        drop(events);
+        assert!(futures_util::poll!(&mut forward).is_ready());
+    }
+
+    #[tokio::test]
+    async fn event_limit_counts_pending_bytes_and_the_entire_next_chunk() {
+        let mut pending = vec![b' '; LIMIT - 2];
+        pending[..6].copy_from_slice(b"data:1");
+        let pending = bytes::Bytes::from(pending);
+        for tail in [b"\n\n".as_slice(), b"\n\n\n"] {
+            let chunks = [
+                Ok::<_, ()>(pending.clone()),
+                Ok(bytes::Bytes::from_static(tail)),
+            ];
+            let (sender, mut events) = mpsc::channel(2);
+            forward_events(futures_util::stream::iter(chunks), sender, None).await;
+
+            if tail.len() == 2 {
+                assert_eq!(events.try_recv().unwrap().unwrap(), 1);
+                let error = events.try_recv().unwrap().unwrap_err();
+                assert!(error.message.contains("disconnected"));
+            } else {
+                let error = events.try_recv().unwrap().unwrap_err();
+                assert_eq!(
+                    error.message,
+                    "OpenCode event exceeded the supported limit."
+                );
+            }
+            assert!(events.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn event_read_failure_stops_the_stream_and_preserves_disk_diagnosis() {
+        let chunks = [
+            Ok(bytes::Bytes::from_static(b"data:1\ndata:2")),
+            Err(()),
+            Ok(bytes::Bytes::from_static(b"\n")),
+        ];
+        let (sender, mut events) = mpsc::channel(3);
+        let (_, diagnostics) = watch::channel(Some(Instant::now()));
+        forward_events(
+            futures_util::stream::iter(chunks),
+            sender,
+            Some(diagnostics),
+        )
+        .await;
+
+        assert_eq!(events.try_recv().unwrap().unwrap(), 1);
+        assert_eq!(
+            events.try_recv().unwrap().unwrap_err().message,
+            disk_error().message
+        );
+        assert!(events.recv().await.is_none());
     }
 
     #[tokio::test]
