@@ -1105,12 +1105,12 @@ fi
             if not administrator and (block / 'loop/dio').read_text().strip() == '0':
                 # Direct writes by a service on a buffered loop must still use
                 # the fallback throughout the transfer, even when it runs alone.
-                probe = api(control, dict(operation='start_job', requestId='io-fallback', name='io-fallback',
+                fallback_job = api(control, dict(operation='start_job', requestId='io-fallback', name='io-fallback',
                     command='dd if=/dev/zero of=.io-fallback bs=1M count=48 oflag=direct status=none && rm .io-fallback'))
 
                 def fallback_finished():
                     assert idle_io_caps(service, device), 'Buffered loop lent bandwidth.'
-                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=probe['jobId']))
+                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=fallback_job['jobId']))
                     return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
 
                 assert eventually(fallback_finished)['exitCode'] == 0
