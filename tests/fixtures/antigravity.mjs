@@ -615,36 +615,51 @@ async function print() {
     }
 
     const asked = content.split('\n').map(line => line.trim()).filter(Boolean).at(-1) ?? ''
-    const response = `I prepared a compact status panel. You asked: "${asked.slice(0, 160)}". Earlier steps in this conversation: ${earlier}.`
     const responseIndex = step++
-    const middle = Math.floor(response.length / 2)
-    write({
+    const fragment = (delta, state = 'ACTIVE') => write({
       event: 'step_update',
       step_update: {
         step_index: responseIndex,
         step_type: 'agent_response',
-        state: 'ACTIVE',
-        text_delta: response.slice(0, middle),
+        state,
+        text_delta: delta,
       },
     })
-    write({
-      event: 'step_update',
-      step_update: {
-        step_index: responseIndex,
-        step_type: 'agent_response',
-        state: 'ACTIVE',
-        text_delta: response.slice(middle),
-      },
-    })
-    write({
-      event: 'step_update',
-      step_update: {
-        step_index: responseIndex,
-        step_type: 'agent_response',
-        state: 'DONE',
-        text_delta: '',
-      },
-    })
+    if (content.includes('fixture:agy-block-steer')) {
+      process.stdin.pause()
+      fragment('\0'.repeat(1_334_000))
+      fragment(' partial')
+      await new Promise(resolve => setTimeout(resolve, 30000))
+      return
+    }
+
+    let response
+    if (content.includes('fixture:agy-fragments')) {
+      for (let i = 0; i < 6000; i++)
+        fragment('🌱')
+      response = '🌱'.repeat(6000)
+      if (content.includes('interrupt')) {
+        fragment(' before tool')
+        await tool('list_dir', { DirectoryPath: process.cwd() })
+        fragment(' partial')
+        await new Promise(resolve => process.stdout.end(resolve))
+        process.exit(3)
+      }
+
+      // Wait until the test observes the live tail before sending DONE.
+      while (!existsSync(path.join(process.cwd(), 'agy-preview-seen')))
+        await new Promise(resolve => setTimeout(resolve, 10))
+      fragment('!', 'DONE')
+      response += '!'
+    }
+    else {
+      response = `I prepared a compact status panel. You asked: "${asked.slice(0, 160)}". Earlier steps in this conversation: ${earlier}.`
+      const middle = Math.floor(response.length / 2)
+      fragment(response.slice(0, middle))
+      fragment(response.slice(middle))
+      fragment('', 'DONE')
+    }
+
     insert.run(responseIndex, 'agent', response)
     result({
       status: 'SUCCESS',

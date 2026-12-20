@@ -386,6 +386,11 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
     );
     let messages = completed(&events, "agent_message");
     assert!(messages.iter().any(|m| m["text"] == answer.as_str()));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "item.updated" && e["item"]["text"] == answer)
+    );
     // Streaming updates the item before it completes.
     assert!(
         events
@@ -2407,6 +2412,143 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
     }
 }
 
+fn encoded_log_bytes(events: &[Value]) -> usize {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use cairn_installation::{microvm::protocol::Event, run_output};
+
+    let mut encoded_log = 0;
+    for event in events {
+        for bytes in run_output::event_line(event).chunks(8192) {
+            let frame = Event::Output {
+                stderr: false,
+                data: STANDARD.encode(bytes),
+            };
+            encoded_log += serde_json::to_vec(&frame).unwrap().len() + 1;
+        }
+    }
+    encoded_log
+}
+
+#[tokio::test]
+async fn headless_fragments_keep_live_and_terminal_text_with_bounded_output() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:agy-fragments");
+    let live = "🌱".repeat(6000);
+    let (result, events) = run_with(&s, input.clone(), |event| {
+        if event["type"] == "item.updated" && event["item"]["text"] == live {
+            std::fs::write(root.path().join("agy-preview-seen"), "").unwrap();
+        }
+    })
+    .await;
+    result.unwrap();
+
+    let first = events.iter().find(|e| e["type"] == "item.started").unwrap();
+    assert_eq!(first["item"]["text"], "🌱");
+    let answer = format!("{live}!");
+    let messages = completed(&events, "agent_message");
+    assert_eq!(messages[0]["text"], answer);
+    assert_eq!(messages[0]["id"], first["item"]["id"]);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        answer
+    );
+
+    let encoded_log = encoded_log_bytes(&events);
+    assert!(encoded_log < 1_000_000, "{encoded_log} encoded bytes");
+
+    let (result, replay) = run(&s, input).await;
+    result.unwrap();
+    assert_eq!(completed(&replay, "agent_message"), [messages[0]]);
+}
+
+#[tokio::test]
+async fn headless_fragments_flush_before_tools_and_unexpected_eof() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:agy-fragments interrupt",
+    );
+    input["antigravitySettings"] = json!({ "permissions": { "deny": ["command(rm)"] } });
+    let (result, events) = run(&s, input).await;
+    assert!(result.is_err());
+
+    let tool = events
+        .iter()
+        .position(|e| e["item"]["tool"] == "list_dir")
+        .unwrap();
+    let before = format!("{} before tool", "🌱".repeat(6000));
+    assert_eq!(events[tool - 1]["item"]["text"], before);
+    let last = events
+        .iter()
+        .rfind(|e| e["item"]["type"] == "agent_message")
+        .unwrap();
+    assert_eq!(last["type"], "item.updated");
+    assert_eq!(last["item"]["text"], format!("{before} partial"));
+    assert_eq!(last["item"]["id"], events[tool - 1]["item"]["id"]);
+}
+
+#[tokio::test]
+async fn headless_stop_keeps_the_tail_when_a_steer_blocks() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-block-steer");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let mut started = Some(started);
+    let running = run_cancellable(&s, input, cancel.clone(), 32, |event| {
+        if event["type"] == "item.started"
+            && let Some(started) = started.take()
+        {
+            started.send(()).unwrap();
+        }
+    });
+    let steer = async {
+        ready.await.unwrap();
+        // Let the pending suffix reach the adapter. The cumulative text
+        // exceeds the optional JSON budget even after the timer fires.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        write_inbox(
+            &root,
+            &json!([{ "id": "steer", "text": "🌱".repeat(45_000) }]),
+        );
+        let path = root.path().join("result.antigravity-receipt.json");
+        loop {
+            let receipt: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if receipt["submissions"][1] == "steer" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let ((result, events), ()) = tokio::join!(running, async {
+        tokio::time::timeout(Duration::from_secs(20), steer)
+            .await
+            .unwrap();
+    });
+
+    assert!(result.is_err());
+    let tail = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.updated" && text(&event["item"], "text").ends_with(" partial")
+        })
+        .unwrap();
+    assert_eq!(text(&events[tail]["item"], "text").len(), 1_334_008);
+    let stop = events
+        .iter()
+        .position(|event| event["type"] == "antigravity.stop_disposition")
+        .unwrap();
+    assert!(tail < stop);
+}
+
 #[tokio::test]
 async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
     let root = TempDir::new().unwrap();
@@ -2438,9 +2580,6 @@ async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
 
 #[tokio::test]
 async fn escaped_acp_answer_fits_the_managed_encoded_log_budget() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use cairn_installation::{microvm::protocol::Event, run_output};
-
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
     connect(&s, "gemini", KEY).await;
@@ -2453,16 +2592,7 @@ async fn escaped_acp_answer_fits_the_managed_encoded_log_budget() {
     assert_eq!(answers.len(), 1);
     assert_eq!(text(answers[0], "text").len(), 8_000_000);
     assert!(text(answers[0], "text").bytes().all(|byte| byte == 0));
-    let mut encoded_log = 0;
-    for event in &events {
-        for bytes in run_output::event_line(event).chunks(8192) {
-            let frame = Event::Output {
-                stderr: false,
-                data: STANDARD.encode(bytes),
-            };
-            encoded_log += serde_json::to_vec(&frame).unwrap().len() + 1;
-        }
-    }
+    let encoded_log = encoded_log_bytes(&events);
     assert!(
         encoded_log < 64 * 1024 * 1024,
         "{encoded_log} encoded bytes"

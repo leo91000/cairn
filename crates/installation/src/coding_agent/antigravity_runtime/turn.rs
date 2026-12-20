@@ -31,7 +31,11 @@ const LINE_LIMIT: usize = 16_000_000;
 pub(super) const ANSWER_LIMIT: usize = 8_000_000;
 // Every answer byte can expand to six JSON bytes. Allow room for the turn's metadata.
 const RECEIPT_LIMIT: usize = 6 * ANSWER_LIMIT + 8_000_000;
-const ACP_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+// Keep short stream-json replies live. Longer replies share a JSON budget
+// for periodic updates. Starts, ordering boundaries and final text take priority.
+const HEADLESS_IMMEDIATE_BYTES: usize = 128;
+const HEADLESS_PREVIEW_BUDGET: usize = 8_000_000;
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 const ACP_SNAPSHOT_BUDGET: usize = 16_000_000;
 // Native controller logs cap the base64-encoded stream at 64 MiB. Keep
 // headroom for its framing and other output after accounting for the answer.
@@ -677,6 +681,43 @@ pub(super) async fn read_line_bytes(
     Ok(Some(line))
 }
 
+#[derive(Default)]
+struct StepText {
+    content: String,
+    visible: bool,
+    preview_too_large: bool,
+}
+
+impl StepText {
+    fn headless_preview(
+        &mut self,
+        id: &str,
+        used: &mut usize,
+        force: bool,
+    ) -> Result<Option<Value>> {
+        if !force && self.preview_too_large {
+            return Ok(None);
+        }
+
+        let event = json!({
+            "type": "item.updated",
+            "item": { "id": id, "type": "agent_message", "text": self.content },
+        });
+        if !force {
+            let bytes = serde_json::to_vec(&event)?.len() + 1;
+            if *used + bytes > HEADLESS_PREVIEW_BUDGET {
+                // Only this step is known to be too large. Its text can only
+                // grow, but a later step may still fit the remaining budget.
+                self.preview_too_large = true;
+                return Ok(None);
+            }
+            *used += bytes;
+        }
+
+        Ok(Some(event))
+    }
+}
+
 struct Turn<'a> {
     plan: &'a Value,
     cancel: &'a CancellationToken,
@@ -694,11 +735,13 @@ struct Turn<'a> {
     paid_retry: bool,
     submission_started: bool,
     stop: &'a mut StopEvidence,
+    pending_headless_preview: Option<i64>,
+    headless_preview_bytes: &'a mut usize,
     acp_snapshot_at: Option<Instant>,
     acp_snapshot_bytes: usize,
     acp_completed_bytes: usize,
     acp_prompt_completed_len: usize,
-    items: HashMap<i64, (String, String)>,
+    items: HashMap<i64, StepText>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
     nonce: String,
@@ -910,7 +953,11 @@ impl Turn<'_> {
 
     async fn poll_inbox(&mut self, errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> Result<()> {
         let directory = Path::new(text(self.plan, "inputDirectory"));
-        let Some(bytes) = crate::chat_inbox::read(directory, LIMIT).await? else {
+        let inbox = tokio::select! {
+            result = crate::chat_inbox::read(directory, LIMIT) => result?,
+            () = self.cancel.cancelled(), if self.pending_headless_preview.is_some() => return Ok(()),
+        };
+        let Some(bytes) = inbox else {
             return Ok(());
         };
         let Ok(messages) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
@@ -951,6 +998,9 @@ impl Turn<'_> {
             if matches!(self.transport, Transport::Acp(_)) && !self.unanswered.is_empty() {
                 continue;
             }
+            // A blocked stdin write can outlast the cancellation deadline and
+            // drop the whole turn before its error path can send pending text.
+            self.publish_headless_preview(true).await?;
             self.submit(id, text(&message, "text"), &message["attachments"], errors)
                 .await?;
         }
@@ -970,8 +1020,8 @@ impl Turn<'_> {
         };
         for (index, answer) in prompt.answers {
             // Replace the interim preview with the complete partial answer.
-            if let Some((_, text)) = self.items.get_mut(&index) {
-                text.clear();
+            if let Some(text) = self.items.get_mut(&index) {
+                text.content.clear();
             }
             self.on_step(&json!({
                 "step_type": "agent_response",
@@ -990,8 +1040,27 @@ impl Turn<'_> {
         Ok(())
     }
 
+    async fn publish_headless_preview(&mut self, force: bool) -> Result<()> {
+        let Some(index) = self.pending_headless_preview else {
+            return Ok(());
+        };
+        let id = self.item_id(index);
+        let step = self.items.get_mut(&index).expect("pending answer");
+        if let Some(event) = step.headless_preview(&id, self.headless_preview_bytes, force)? {
+            self.pending_headless_preview = None;
+            emit(&self.events, event).await?;
+        }
+        Ok(())
+    }
+
     async fn on_step(&mut self, step: &Value) -> Result<()> {
         let index = step["step_index"].as_i64().unwrap_or(-1);
+        // Only consecutive fragments of the same answer may be coalesced.
+        if let Some(pending) = self.pending_headless_preview
+            && (pending != index || step["step_type"] != "agent_response")
+        {
+            self.publish_headless_preview(true).await?;
+        }
         match text(step, "step_type") {
             "user_input" => {
                 if step["state"] == "DONE"
@@ -1019,21 +1088,38 @@ impl Turn<'_> {
             }
             return Ok(());
         }
-        let id = self.item_id(index);
-        let entry = self
-            .items
-            .entry(index)
-            .or_insert_with(|| (id.clone(), String::new()));
-        entry.1.push_str(text(step, "text_delta"));
-        if entry.1.len() > ANSWER_LIMIT {
+        let entry = self.items.entry(index).or_default();
+        let delta = text(step, "text_delta");
+        if entry.content.len() + delta.len() > ANSWER_LIMIT {
             return Err(Error::bad_gateway(
                 "Antigravity response exceeded the supported limit.",
             ));
         }
+        entry.content.push_str(delta);
         let done = matches!(
             text(step, "state"),
             "DONE" | "ERROR" | "CANCELED" | "CANCELLED"
         );
+        if matches!(self.transport, Transport::Headless(_)) && step["step_type"] == "agent_response"
+        {
+            if done {
+                // The terminal item includes the pending tail and any final delta.
+                self.pending_headless_preview = None;
+            } else if !entry.visible && !delta.trim().is_empty() {
+                // A step can start with an empty delta or just indentation.
+                entry.visible = true;
+                self.pending_headless_preview = None;
+            } else if self.started.contains(&index) {
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                self.pending_headless_preview = Some(index);
+                if entry.content.len() <= HEADLESS_IMMEDIATE_BYTES {
+                    self.publish_headless_preview(false).await?;
+                }
+                return Ok(());
+            }
+        }
         let acp_answer =
             matches!(self.transport, Transport::Acp(_)) && step["step_type"] == "agent_response";
         let acp_preview = acp_answer && !done;
@@ -1041,14 +1127,16 @@ impl Turn<'_> {
             && self.started.contains(&index)
             && self
                 .acp_snapshot_at
-                .is_some_and(|last| last.elapsed() < ACP_SNAPSHOT_INTERVAL)
+                .is_some_and(|last| last.elapsed() < SNAPSHOT_INTERVAL)
         {
             return Ok(());
         }
+        let id = self.item_id(index);
+        let content = &self.items[&index].content;
         let content = if acp_answer && done {
-            entry.1.trim_end()
+            content.trim_end()
         } else {
-            &entry.1
+            content
         };
         let Some(item) = step_item(&id, step, content, native) else {
             return Ok(());
@@ -1685,6 +1773,8 @@ async fn execute(
         );
     }
     let mut attachments = plan["execution"]["attachments"].clone();
+    // Renewing credentials starts a new process in the same execution log.
+    let mut headless_preview_bytes = 0;
     for renewal in 0.. {
         if cancel.is_cancelled() {
             return Err(crate::coding_agent::stopped(502, STOPPED));
@@ -1808,6 +1898,8 @@ async fn execute(
             paid_retry: retry_authorized,
             submission_started: false,
             stop,
+            pending_headless_preview: None,
+            headless_preview_bytes: &mut headless_preview_bytes,
             acp_snapshot_at: None,
             acp_snapshot_bytes: 0,
             acp_completed_bytes: 0,
@@ -1872,6 +1964,7 @@ async fn execute(
         if outcome.is_err() {
             // Invalid frames and output errors can interrupt a pending prompt.
             // Keep the original error if forwarding the final activity also fails.
+            let _ = turn.publish_headless_preview(true).await;
             let _ = turn.finish_interrupted_acp_prompt(false).await;
         }
         let outcome = if cancel.is_cancelled() {
@@ -2353,6 +2446,15 @@ async fn drive_acp(
     }
 }
 
+// A fixed cadence spends the whole allowance early in a paced reply.
+// Double the interval across twelve equal portions of the budget. The
+// last portion still permits progress every 205 s, within the ten-minute
+// stalled-turn window. Forced boundaries never wait for this timer.
+fn headless_preview_interval(bytes: usize) -> Duration {
+    let stage = (bytes * 12 / HEADLESS_PREVIEW_BUDGET).min(11);
+    SNAPSHOT_INTERVAL * (1 << stage)
+}
+
 async fn drive(
     turn: &mut Turn<'_>,
     child: &mut Child,
@@ -2362,6 +2464,7 @@ async fn drive(
     disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
+    let mut previews = tokio::time::interval(SNAPSHOT_INTERVAL);
     let mut stdout_complete = true;
     let mut remaining = lines.max_capacity();
     loop {
@@ -2384,13 +2487,22 @@ async fn drive(
         }
         tokio::select! {
             () = cancel.cancelled(), if !stopping => continue,
+            _ = previews.tick(), if !stopping && turn.pending_headless_preview
+                .is_some_and(|index| !turn.items[&index].preview_too_large) => {
+                turn.publish_headless_preview(false).await?;
+                previews.reset_after(headless_preview_interval(*turn.headless_preview_bytes));
+            }
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
-                turn.sides.settle().await?;
+                if turn.sides.has_answers() {
+                    turn.publish_headless_preview(true).await?;
+                    turn.sides.settle().await?;
+                }
             }
             line = lines.recv() => {
                 let Some(line) = line.transpose()? else {
+                    turn.publish_headless_preview(true).await?;
                     let since = crate::run_output::disk_error_window(Instant::now());
                     let mut first_error = None;
                     let status = loop {
@@ -2427,6 +2539,9 @@ async fn drive(
                     stdout_complete &= line.trim().is_empty();
                     continue;
                 };
+                if event["event"] != "step_update" {
+                    turn.publish_headless_preview(true).await?;
+                }
                 match text(&event, "event") {
                     "init" => turn.initialize(&event).await?,
                     "step_update" => turn.on_step(&event["step_update"]).await?,
@@ -2555,6 +2670,84 @@ mod tests {
         let (result, ()) = tokio::join!(prepare_before_stop(&cancel, preparing), stop);
 
         assert_eq!(result.unwrap_err().message, STOPPED);
+    }
+
+    #[test]
+    fn short_and_paced_previews_charge_only_their_encoded_size() {
+        let mut used = HEADLESS_PREVIEW_BUDGET - 405;
+        let mut step = StepText::default();
+        for length in [50, 150] {
+            step.content = "x".repeat(length);
+            let before = used;
+            let event = step
+                .headless_preview("agy-12345678-1", &mut used, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(used - before, crate::run_output::event_line(&event).len());
+        }
+        assert!(used <= HEADLESS_PREVIEW_BUDGET);
+    }
+
+    #[test]
+    fn oversized_preview_leaves_room_for_the_next_headless_answer() {
+        let mut used = HEADLESS_PREVIEW_BUDGET - 1_000;
+        let mut large = StepText {
+            content: "\0".repeat(200),
+            ..StepText::default()
+        };
+        assert!(
+            large
+                .headless_preview("one", &mut used, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(large.preview_too_large);
+        large.content.push_str(" tail");
+        let forced = large
+            .headless_preview("one", &mut used, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forced["item"]["text"], large.content);
+        assert_eq!(used, HEADLESS_PREVIEW_BUDGET - 1_000);
+
+        let mut next = StepText {
+            content: "AB".into(),
+            ..StepText::default()
+        };
+        let update = next
+            .headless_preview("two", &mut used, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(update["item"]["text"], "AB");
+        assert!(used > HEADLESS_PREVIEW_BUDGET - 1_000);
+    }
+
+    #[test]
+    fn paced_headless_text_keeps_updating_beyond_the_fixed_cadence_cutoff() {
+        // Charge every snapshot including its envelope. At a fixed 100 ms
+        // cadence the 8 MB allowance runs out before the halfway point.
+        for spacing_ms in [250, 1_000, 5_000] {
+            let spacing = Duration::from_millis(spacing_ms);
+            let mut next = Duration::ZERO;
+            let mut bytes = 0;
+            let mut last = 1;
+            let mut longest_gap = Duration::ZERO;
+            for step in 2..=800 {
+                let elapsed = spacing * step;
+                if elapsed < next {
+                    continue;
+                }
+
+                bytes += 100 * step as usize + 128;
+                longest_gap = longest_gap.max(spacing * (step - last));
+                last = step;
+                next = elapsed + headless_preview_interval(bytes);
+            }
+
+            assert!(bytes < HEADLESS_PREVIEW_BUDGET);
+            assert!(last > 750);
+            assert!(longest_gap < Duration::from_secs(120));
+        }
     }
 
     #[test]
