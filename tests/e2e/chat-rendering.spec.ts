@@ -404,10 +404,16 @@ test('a report arrives once even when the answer later moves its rail', async ({
   await page.waitForTimeout(800)
   const rail = page.locator('.artifact-rail')
   const animations = () => rail.evaluate(element => element.parentElement!.getAnimations({ subtree: true }).length)
-  await page.evaluate(() => window.chatRendering.publishReport())
-  expect(await animations()).toBe(1)
+  await page.route('**/artifacts/report', route => route.fulfill({ contentType: 'text/plain', body: '<p>Report contents</p>' }))
+  // Observe the arrival before a browser round trip can outlast the animation.
+  const arrivals = await page.evaluate(async () => {
+    await window.chatRendering.publishReport(true)
+    return document.querySelector('.artifact-rail')!.parentElement!.getAnimations({ subtree: true }).length
+  })
+  expect(arrivals).toBe(1)
   await expect.poll(animations).toBe(0)
-  await page.evaluate(() => window.chatRendering.streamReply('Here is the report.', true))
+  await page.evaluate(() => window.chatRendering.streamReply('Here is the report.\n\n![Report](artifact:report)', true))
+  await expect(page.frameLocator('cairn-html-preview iframe').locator('body')).toHaveText('Report contents')
   expect(await animations()).toBe(0)
 })
 
