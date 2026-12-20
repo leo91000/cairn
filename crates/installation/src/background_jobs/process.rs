@@ -848,6 +848,10 @@ fn supervise(
             for process in known.values() {
                 descriptors.push(poll_input(process.descriptor.as_raw_fd()));
             }
+        } else if let Some(process) = known.get(&root) {
+            // Short jobs can finish between pipe wakeups. Reap promptly even
+            // when the command produces no output or has already closed it.
+            descriptors.push(poll_input(process.descriptor.as_raw_fd()));
         }
         wait_for_activity(&mut descriptors, output.len(), &mut tail)?;
     }
