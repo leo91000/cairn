@@ -2514,6 +2514,25 @@ test('interactive replies label disclosures around required fields', async ({ pa
   await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })
 
+test('a long command keeps step checkmarks and the collapse button in view after expansion', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.evaluate(() => window.chatRendering.showSteps([
+    { id: `test ${'src/example.spec.ts '.repeat(12)}`, status: 'done' },
+    { id: 'build', status: 'done' },
+  ]))
+
+  const group = page.getByTestId('agent-actions')
+  await group.getByRole('button').first().click()
+  const steps = group.getByTestId('agent-step')
+  await expect(steps).toHaveCount(2)
+  // The reveal temporarily clips overflow, which can hide the bug during the transition.
+  await expect(group.locator('.steps-reveal-enter-active')).toHaveCount(0)
+
+  for (const step of await steps.all())
+    await expect(step.locator('.i-lucide-check')).toBeInViewport({ ratio: 1 })
+  await expect(group.getByRole('button', { name: 'Collapse steps' })).toBeInViewport({ ratio: 1 })
+})
+
 test('a later turn leaves an interrupted command and its open sheet in place', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.interruptedCall())
   await page.getByTestId('agent-actions').getByRole('button').first().click()
