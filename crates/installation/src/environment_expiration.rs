@@ -72,7 +72,8 @@ pub(crate) fn queue_stale_disk(
         .into_iter()
         .find(|r| r.nodes.iter().any(|id| id == node))
     {
-        return Ok(Some(entry.id));
+        // Never take over an expiration, migration or purge.
+        return Ok(entry.stale_disk.then_some(entry.id));
     }
     let Some(volume) = db.get("node-volumes", &format!("{run}:{node}"))? else {
         return Ok(None);
@@ -94,6 +95,7 @@ pub(crate) fn queue_stale_disk(
         nodes: vec![node.to_owned()],
         expired_at: now(),
         background,
+        stale_disk: true,
         fenced: true,
         local: true,
         // Disk-only cleanup must never erase the current manager namespace.
@@ -102,6 +104,12 @@ pub(crate) fn queue_stale_disk(
     };
     db.put(RETIREMENTS, &serde_json::to_value(&retirement)?)?;
     Ok(Some(retirement.id))
+}
+
+pub(crate) fn pending_disk(db: &Db<'_>, id: &str, node: &str) -> Result<Option<Retirement>> {
+    Ok(db
+        .get_as::<Retirement>(RETIREMENTS, id)?
+        .filter(|entry| entry.nodes.iter().any(|target| target == node)))
 }
 
 /// Expirations waiting for the previous execution to stop, keyed by run.
@@ -364,6 +372,17 @@ pub(crate) fn finish_disk_deletion(
         .get(DISK_DELETIONS, &key)?
         .is_some_and(|record| record["background"] == true);
     let fallback_after = scheduled_fallback_deadline(db, node)?;
+    if let Some(id) = retirement
+        && db
+            .get(RETIREMENTS, id)?
+            .is_some_and(|entry| entry["staleDisk"] == true)
+    {
+        crate::nodes::cleanup::acknowledged(db, id, node)?;
+        if stamp.is_none() && !tracks_native_disk_deletion(db, node)? {
+            let at = now();
+            db.set_as(&format!("vm-disk-release:{node}"), &at, Some(at + RETRY_MS))?;
+        }
+    }
     confirm_pressure_release(db, run, node, stamp, fallback_after, background)?;
     db.remove(DISK_DELETIONS, &key)
 }
@@ -473,6 +492,39 @@ pub(crate) fn scheduled_retirement(db: &Db<'_>, node: &str) -> Result<ScheduledR
         Some(until) if until > now() => ScheduledRetirement::Pending,
         Some(_) => ScheduledRetirement::Deferred,
     })
+}
+
+/// When every destination is full, give newly detached disks a bounded
+/// chance to satisfy admission before sacrificing a usable workspace elsewhere.
+/// A failed request in backoff must not stall the other nodes.
+pub(crate) fn awaiting_detached_capacity(db: &Db<'_>, node: &str) -> Result<bool> {
+    let since = now() - RETRY_MS;
+    if let Some(released) = db.kv_as::<i64>(&format!("vm-disk-release:{node}"))?
+        && db
+            .node_boundary(node)?
+            .is_some_and(|record| record["lastSeen"].as_i64().unwrap_or_default() <= released)
+    {
+        return Ok(true);
+    }
+    if db
+        .get(DISK_RELEASES, &disk_release_key(node))?
+        .is_some_and(|receipt| receipt["releasedAt"].as_i64().is_some_and(|at| at > since))
+    {
+        return Ok(true);
+    }
+
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM records, json_each(records.data, '$.nodes') AS n
+         WHERE records.kind=?1 AND n.value=?2
+           AND json_extract(records.data, '$.staleDisk')=1
+           AND json_extract(records.data, '$.expiredAt')>?3
+           AND json_extract(records.data, '$.error') IS NULL)",
+        )?
+        .query_row(rusqlite::params![RETIREMENTS, node, since], |row| {
+            row.get(0)
+        })?)
 }
 
 fn background_retirement_pending(db: &Db<'_>, node: &str) -> Result<bool> {
@@ -818,6 +870,9 @@ pub(crate) struct Retirement {
     pub(crate) expired_at: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) background: bool,
+    /// Disk-only retirement, independent of any environment expiration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stale_disk: bool,
     /// Nodes that may still hold a disk of the retired environment.
     pub(crate) nodes: Vec<String>,
     pub(crate) attempt: Option<String>,
@@ -1666,18 +1721,12 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) async fn retire_stale_disk(
-        &self,
-        run: &str,
-        node: &str,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<()> {
+    pub(crate) async fn retire_stale_disk(&self, run: &str, node: &str) -> Result<()> {
         let (run, node) = (run.to_owned(), node.to_owned());
         let requested_node = node.clone();
         let retirement = self
             .store
             .transaction(move |db| {
-                authorize.authorize(db)?;
                 queue_stale_disk(db, &run, &node, false)?.ok_or_else(|| {
                     Error::conflict(
                         "The conversation still owns this node's disk or the inventory changed.",
@@ -1689,13 +1738,9 @@ impl Service {
         self.retire_environments().await?;
         if self
             .store
-            .get(RETIREMENTS, &retirement)
+            .read(move |db| pending_disk(db, &retirement, &requested_node))
             .await?
-            .is_some_and(|retirement| {
-                retirement["nodes"]
-                    .as_array()
-                    .is_some_and(|nodes| nodes.iter().any(|node| node == &requested_node))
-            })
+            .is_some()
         {
             return Err(Error::unavailable(
                 "The stale disk retirement is queued and will retry in the background.",

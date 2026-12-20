@@ -1885,6 +1885,22 @@ impl Snapshot {
                 continue;
             }
             if prefix_end.is_some() {
+                if ready.is_none() {
+                    for other in &self.nodes {
+                        let destination = text(other, "id");
+                        if destination != id
+                            && request.eligible(other, configured)
+                            && !self.retiring.iter().any(|retiring| retiring == destination)
+                            && fleet.free_slots(other) > 0
+                            && crate::environment_expiration::awaiting_detached_capacity(
+                                db,
+                                destination,
+                            )?
+                        {
+                            return Ok(Some(Pressure::Waiting(text(other, "name").to_owned())));
+                        }
+                    }
+                }
                 return Ok(Some(Pressure::Reclaim {
                     node: id.to_owned(),
                     name: text(node, "name").to_owned(),
@@ -3785,6 +3801,51 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let ready = snapshot.select(db, &request, true)?;
                 assert_eq!(ready.node["id"], fallback);
+                // Neither node fits. Give the preferred node's detached disk
+                // time to drain before expiring an idle workspace elsewhere.
+                db.0.execute_batch("SAVEPOINT detached_fallback")?;
+                let backup = snapshot.nodes[1].clone();
+                snapshot.nodes[1] = node(&fallback, 1024, json!({}));
+                snapshot.priorities.reverse();
+                assert!(snapshot.select(db, &request, true).is_err());
+                let old = id();
+                db.put("node-volumes", &json!({
+                    "id": format!("{old}:{fallback}"), "runId": old, "nodeId": fallback,
+                    "materialized": true, "diskMiB": 64 * 1024,
+                }))?;
+                let retirement = crate::environment_expiration::queue_stale_disk(db, &old, &fallback, true)?.unwrap();
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(fallback.clone())),
+                );
+                let mut deferred = db.get("environment-retirements", &retirement)?.unwrap();
+                deferred["error"] = "offline".into();
+                deferred["retryAfter"] = (now() + 60_000).into();
+                db.put("environment-retirements", &deferred)?;
+                assert!(matches!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { .. }),
+                ));
+                // A manual VM deletion has no pool stamp. Its stale
+                // heartbeat cannot justify a destructive native fallback.
+                deferred["background"] = false.into();
+                deferred["error"] = Value::Null;
+                deferred["retryAfter"] = Value::Null;
+                db.put("environment-retirements", &deferred)?;
+                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                let mut vm = backup.clone();
+                vm["capabilities"]["backend"] = "firecracker".into();
+                db.put_node_fixture(&vm)?;
+                crate::environment_expiration::finish_disk_deletion(db, &old, &fallback, Some(&retirement), None)?;
+                db.remove("environment-retirements", &retirement)?;
+                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                vm["lastSeen"] = (now() + 1).into();
+                db.put_node_fixture(&vm)?;
+                assert!(!crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                snapshot.priorities.reverse();
+                snapshot.nodes[1] = backup;
+                db.0.execute_batch("ROLLBACK TO detached_fallback; RELEASE detached_fallback")?;
+
                 db.0.execute_batch("SAVEPOINT prioritized_measurement")?;
                 let original_capacity = snapshot.nodes[0]["diskCapacity"].clone();
                 let mut partial = measured.clone();

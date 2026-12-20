@@ -172,6 +172,7 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
     "change_native_node_mode",
     "update_node_storage",
     "delete_stale_disks",
+    "get_stale_disk_cleanup",
     "revoke_node",
 ];
 

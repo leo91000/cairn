@@ -355,6 +355,9 @@ fn main() {
         CreateNodeEnrollmentInput,
         UpdateNodeInput,
         UpdateNodeStorageInput,
+        DeleteStaleDisksInput,
+        GetStaleDiskCleanupInput,
+        StaleDiskCleanup,
         RevokeNodeInput,
         NodeRevocation,
         NodeEnrollment,
@@ -407,6 +410,8 @@ fn main() {
         POST "/nodes/reservations/exclusive/{reservationId}/release" => releaseNodeReservation(ReleaseExclusiveInput) -> ExclusiveReservation;
         POST "/nodes/enrollments" => createNodeEnrollment(CreateNodeEnrollmentInput) -> NodeEnrollment;
         PUT "/nodes/{nodeId}/storage" => updateNodeStorage(UpdateNodeStorageInput) -> ExecutionNode;
+        POST "/nodes/{nodeId}/stale-disks/delete" => deleteStaleDisks(DeleteStaleDisksInput) -> StaleDiskCleanup;
+        GET "/nodes/{nodeId}/stale-disks/{operationId}" => getStaleDiskCleanup(GetStaleDiskCleanupInput) -> StaleDiskCleanup;
         POST "/nodes/{nodeId}/revoke" => revokeNode(RevokeNodeInput) -> NodeRevocation;
     );
     let corpus: serde_json::Value =

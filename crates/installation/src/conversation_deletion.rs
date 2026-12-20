@@ -41,7 +41,7 @@ async fn disk_on(
 ) -> Result<()> {
     let orphan = retirement.is_some_and(|entry| entry.legacy_run_id.as_deref() == Some(run));
     let disk = retirement.map_or(run, Retirement::physical_id);
-    let stale_cleanup = retirement.is_some_and(|entry| entry.background && entry.cause.is_none());
+    let stale_cleanup = retirement.is_some_and(|entry| entry.stale_disk);
     let retirement = retirement.map(|entry| entry.id.as_str());
     let base = match destination {
         Some(node) if node != crate::nodes::LOCAL_NODE_ID => format!(
@@ -151,8 +151,7 @@ async fn disk_on(
 
 /// Retires a disk that no longer belongs to the conversation's environment.
 pub async fn discard_stale_disk(s: &Service, run: &str, node: &str) -> Result<()> {
-    s.retire_stale_disk(run, node, crate::authorization::Authorization::default())
-        .await
+    s.retire_stale_disk(run, node).await
 }
 
 /// A permanently revoked machine can never acknowledge local disk erasure: its disk

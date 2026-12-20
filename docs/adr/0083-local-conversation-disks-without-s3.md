@@ -104,6 +104,21 @@ Le manager journalise l’allocation retirée après acquittement. Seule la capa
 observée permet de compter les gains physiques sur une node native. Ce rattrapage
 reste actif lorsque l’expiration pour inactivité est désactivée.
 
+Si aucune destination ne convient, le placement attend au plus une période
+de nouvelle tentative (60 secondes) pour une suppression récente, puis autant
+pour sa mesure, avant d’expirer une conversation sur une autre node. Une
+suppression en échec ne retarde pas ce choix. Une autre destination prête
+reste utilisable immédiatement.
+
+Le bouton de nettoyage et les deux outils enregistrent tout le lot et ses
+demandes de suppression dans une seule transaction. Les clients choisissent
+un identifiant avant l’envoi. La perte d’une réponse impose seulement une
+lecture de progression. Pendant sept jours, le même identifiant retrouve les
+mêmes demandes sans ajouter de nouveaux disques. Une suppression acquittée
+est comptée une fois par lot, même si la conversation a recréé un autre disque.
+Les refus et les nouvelles tentatives automatiques sont distingués. Le délai
+de consultation ne limite pas la durée de la file de suppression.
+
 ### Changement de node confirmé
 
 Avant un changement de node, le web et Android affichent, et le MCP public et

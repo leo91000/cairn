@@ -1,6 +1,7 @@
 //! Trusted node identities. Enrollment and revocation are serialized with heartbeats.
 pub mod alerts;
 pub mod attempts;
+pub(crate) mod cleanup;
 pub mod connector;
 pub mod coordination;
 pub(crate) mod disk_capacity;
@@ -537,20 +538,32 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
             "change_native_node_mode",
             json!({"nodeId": node, "change": input.body}),
         )),
-        // The apps confirm in a destructive dialog before posting the existing empty body.
+        ("GET", ["nodes", node, "stale-disks", operation]) => Some((
+            "get_stale_disk_cleanup",
+            json!({ "nodeId": node, "operationId": operation }),
+        )),
         ("POST", ["nodes", node, "stale-disks", "delete"]) => {
-            let confirmed = input
-                .identity
-                .as_ref()
-                .is_some_and(|identity| identity.mcp_scopes.is_none())
-                && input.body.get("confirm").is_none();
-            Some((
-                "delete_stale_disks",
-                json!({
-                    "nodeId": node,
-                    "confirm": confirmed || input.body["confirm"] == true,
-                }),
-            ))
+            let context = crate::capabilities::ResumeContext::http(input)?;
+            let legacy = matches!(context, crate::capabilities::ResumeContext::Human(_))
+                && (input.body == json!({}) || input.body.is_null());
+            let mut body = if legacy {
+                json!({ "confirm": true })
+            } else {
+                input.body.clone()
+            };
+            if !body.is_object() || body.get("nodeId").is_some_and(|id| id != *node) {
+                return Err(Error::bad("Invalid cleanup request for this node."));
+            }
+            body["nodeId"] = (*node).into();
+            let result = crate::capabilities::node_operation("delete_stale_disks")
+                .expect("node cleanup command")
+                .invoke(s, body, context)
+                .await?;
+            return if legacy {
+                cleanup::legacy(s, node, result).await
+            } else {
+                Ok(result)
+            };
         }
         ("POST", ["nodes", node, "revoke"]) => {
             let mut body = if input.body.is_null() {
@@ -903,51 +916,6 @@ pub(crate) async fn invite_live(
         backend: request.backend,
         node_id: NodeId(uuid::Uuid::parse_str(&node_id).map_err(Error::internal)?),
     })?)
-}
-
-pub(crate) async fn delete_stale_disks(
-    s: &Service,
-    node: &str,
-    authorize: crate::authorization::Authorization,
-) -> Result<Value> {
-    let target = node.to_owned();
-    let guard = authorize.clone();
-    authorize.recheck().await?;
-    let stale = s
-        .store
-        .read(move |db| {
-            guard.authorize(db)?;
-            crate::error::required(db.node(&target)?, "Node not found.")?;
-            let volumes = db
-                .list("node-volumes")?
-                .into_iter()
-                .filter(|v| v["nodeId"] == target)
-                .collect::<Vec<_>>();
-            stale_disks(db, &volumes, &db.attempts()?)
-        })
-        .await?;
-
-    let (mut freed, mut failed) = (0u64, 0u32);
-    for disk in stale {
-        let run = text(&disk.volume, "runId");
-        authorize.recheck().await?;
-        match s.retire_stale_disk(run, node, authorize.clone()).await {
-            Ok(()) => {
-                if s.store.node(node).await?.is_some_and(|node| !node.revoked) {
-                    freed += disk.mi_b;
-                }
-            }
-            Err(error) if matches!(error.status, 401 | 403) => return Err(error),
-            Err(_) => failed += 1,
-        }
-    }
-    s.store
-        .audit(
-            "node.stale-disks.deleted",
-            json!({ "nodeId": node, "freedMiB": freed, "failed": failed }),
-        )
-        .await?;
-    Ok(json!({ "freedMiB": freed, "failed": failed }))
 }
 
 #[derive(Deserialize)]

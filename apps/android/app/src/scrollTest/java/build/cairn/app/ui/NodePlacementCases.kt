@@ -1568,6 +1568,7 @@ abstract class NodePlacementCases {
             var granted = false
             val enrolled = AtomicBoolean(false)
             var cleaned = false
+            val cleanupReads = AtomicInteger()
             // Granted from its agent page in another window while the last step is open.
             var grantedElsewhere = false
             server.dispatcher =
@@ -1606,8 +1607,16 @@ abstract class NodePlacementCases {
                                 }
                                 path ==
                                     "/api/installations/fixture/api/nodes/b40903f9-0487-53d0-a309-c589f0cae405/stale-disks/delete" -> {
+                                    val id = writes.last().second["operationId"]
+                                    """{"operationId":$id,"total":1,"freed":0,"freedMiB":0,"pending":1,"retrying":0,"failed":0}"""
+                                }
+                                path.startsWith(
+                                    "/api/installations/fixture/api/nodes/b40903f9-0487-53d0-a309-c589f0cae405/stale-disks/"
+                                ) -> {
+                                    if (cleanupReads.incrementAndGet() == 1)
+                                        return MockResponse().setResponseCode(502)
                                     cleaned = true
-                                    """{"freedMiB":2048,"failed":0}"""
+                                    """{"operationId":"${path.substringAfterLast('/')}","total":1,"freed":1,"freedMiB":2048,"pending":0,"retrying":0,"failed":0}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
                                     """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"${if (revoked) "revoked" else "online"}","revoked":$revoked,"accepting":true,"limits":{"cpu":4,"memoryMiB":8192,"diskMiB":65536},"storage":{"reserveMiB":4096},"agents":[],"exclusiveAgents":[],"staleDisks":{"count":${if (cleaned) 0 else 1},"diskMiB":2048}}${if (enrolled.get()) """,{"id":"f65d5a2a-81d0-5580-bfa4-7ec33313e328","name":"Nouvelle node","status":"online","accepting":true,"agents":[{"id":"ebfa691e-a987-5771-8e65-e1e51d1e4bb5","name":"Agent autorisé"},{"id":"ce26d2b8-ac9e-597f-a8ff-d2d679cbe59c","name":"Agent global","allNodes":true}${if (grantedElsewhere) """,{"id":"8d489b40-6d91-5e69-ab94-d43fa270f612","name":"Agent tardif"}""" else ""}${if (granted) """,{"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","name":"Agent test"}""" else ""}]}""" else ""}]"""
@@ -1741,6 +1750,22 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Confirmer").performClick()
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Disques traités : 0 sur 1")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("2 Gio libérés · Suppressions : 1 · Refus : 0")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            assertEquals(1, writes.count { it.first.endsWith("/stale-disks/delete") })
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Nettoyage terminé").fetchSemanticsNodes().isEmpty()
+            }
             compose.waitUntil(10000) {
                 writes.any {
                     it.first ==

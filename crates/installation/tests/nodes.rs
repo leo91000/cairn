@@ -3350,7 +3350,7 @@ async fn stale_disks_on_revoked_nodes_only_release_references() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(released, json!({ "freedMiB": 0, "failed": 0 }));
+    assert_eq!(released, json!({ "freedMiB": 0, "failed": 1 }));
     assert!(
         owner
             .service
@@ -3448,6 +3448,54 @@ async fn stale_disk_reclamation_unblocks_placement_only_after_receipt_and_fresh_
         serde_json::from_str::<Value>(&audit).unwrap()["diskMiB"],
         1024
     );
+}
+
+#[tokio::test]
+async fn stale_disk_batch_survives_the_call_deadline_and_audits_late_receipts() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked = gate.clone();
+    let runner = Router::new().fallback(move |Json(body): Json<Value>| {
+        let blocked = blocked.clone();
+        async move {
+            let _permit = blocked.acquire().await.unwrap();
+            Json(json!({ "deleted": true, "retirementId": body["retirementId"] }))
+        }
+    });
+    let (url, _runner) = common::serve_locally(runner).await;
+    let owner = Owner::with_runner(common::HOST.into(), url).await;
+    owner
+        .put_node_fixture(json!({ "id": LOCAL_NODE_ID, "local": true }))
+        .await;
+    for _ in 0..2 {
+        owner
+            .put("node-volumes", old_volume(&id(), LOCAL_NODE_ID))
+            .await;
+    }
+    let (status, result) = owner
+        .send(
+            "POST",
+            &format!("/api/nodes/{LOCAL_NODE_ID}/stale-disks/delete"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result, json!({ "freedMiB": 0, "failed": 2 }));
+    let s = &owner.service;
+    assert_eq!(
+        s.store.list("environment-retirements").await.unwrap().len(),
+        2
+    );
+
+    gate.add_permits(1);
+    s.retire_environments().await.unwrap();
+    assert!(s.store.list("node-volumes").await.unwrap().is_empty());
+    let released: i64 = s.store.read(|db| {
+        Ok(db.0.query_row(
+            "SELECT SUM(json_extract(detail, '$.diskMiB')) FROM audit WHERE action='node.stale-disk.reclaimed'",
+            [], |row| row.get(0),
+        )?)
+    }).await.unwrap();
+    assert_eq!(released, 2048);
 }
 
 #[tokio::test]

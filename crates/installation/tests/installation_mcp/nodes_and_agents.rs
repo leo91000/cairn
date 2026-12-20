@@ -64,7 +64,11 @@ async fn stale_disk_cleanup_requires_confirmed_management_on_both_tools() {
             .await
             .unwrap();
 
-        let released = if let Some(rpc) = endpoint {
+        let operation_id = cairn_installation::config::id();
+        let query = json!({ "nodeId": LOCAL_NODE_ID, "operationId": operation_id });
+        let mut start = query.clone();
+        start["confirm"] = true.into();
+        let queued = if let Some(rpc) = &endpoint {
             for args in [
                 json!({ "nodeId": LOCAL_NODE_ID }),
                 json!({ "nodeId": LOCAL_NODE_ID, "confirm": false }),
@@ -80,18 +84,55 @@ async fn stale_disk_cleanup_requires_confirmed_management_on_both_tools() {
                 );
                 assert!(s.store.get("node-volumes", &key).await.unwrap().is_some());
             }
-            let (_, response) = rpc.call(operation, confirmed.clone()).await;
+            let (_, response) = rpc.call(operation, start.clone()).await;
             result(&response).clone()
         } else {
             let request = owner
                 .authorize(common::request("POST", &path))
-                .body(Body::from("{}"))
+                .body(Body::from(start.to_string()))
                 .unwrap();
             let response = common::send(&app, request).await;
             assert_eq!(response.status(), StatusCode::OK);
             common::read_json(response).await
         };
-        assert_eq!(released, json!({ "freedMiB": 256, "failed": 0 }));
+        assert_eq!(queued["operationId"], operation_id);
+        assert_eq!(queued["pending"], 1);
+        // A lost response must not require a second destructive call.
+        let (_, duplicate) = McpEndpoint::public(&app, &token)
+            .call(operation, start)
+            .await;
+        assert_eq!(result(&duplicate), &queued);
+        assert_eq!(
+            s.store.list("environment-retirements").await.unwrap().len(),
+            1
+        );
+        s.retire_environments().await.unwrap();
+
+        let status = "get_stale_disk_cleanup";
+        let (_, refused) = McpEndpoint::public(&app, &read)
+            .call(status, query.clone())
+            .await;
+        assert_eq!(refused["result"]["isError"], true);
+        let released = if let Some(rpc) = endpoint {
+            let (_, response) = rpc.call(status, query).await;
+            result(&response).clone()
+        } else {
+            let path = format!("/api/nodes/{LOCAL_NODE_ID}/stale-disks/{operation_id}");
+            let request = owner
+                .authorize(common::request("GET", &path))
+                .body(Body::empty())
+                .unwrap();
+            let response = common::send(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            common::read_json(response).await
+        };
+        assert_eq!(
+            released,
+            json!({
+                "operationId": operation_id, "total": 1, "pending": 0, "retrying": 0,
+                "freed": 1, "freedMiB": 256, "failed": 0,
+            })
+        );
         assert!(s.store.get("node-volumes", &key).await.unwrap().is_none());
     }
     s.agent_fixture(
@@ -1225,6 +1266,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "change_native_node_mode",
         "update_node_storage",
         "delete_stale_disks",
+        "get_stale_disk_cleanup",
         "revoke_node",
         "set_agent_avatar",
         "list_agents",

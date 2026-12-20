@@ -90,8 +90,6 @@ fun exclusiveReservationState(state: String): String =
     }
 
 /** Disk kept on a node that no conversation needs there any more. */
-@Serializable data class StaleDiskCleanup(val freedMiB: Long = 0, val failed: Int = 0)
-
 @Serializable
 data class NodeAlert(
     val id: String,
