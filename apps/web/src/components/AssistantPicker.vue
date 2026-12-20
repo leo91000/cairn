@@ -246,9 +246,9 @@ const otherResults = computed(() => searchAgents.value.flatMap((agent) => {
     models,
     loading,
     loaded,
-    stale,
+    inventoryReceived,
   } = modelCatalogs[agent.value].catalog
-  if (loading || !loaded || stale)
+  if (loading || !loaded || !inventoryReceived)
     return []
   return models.filter((item) => {
     if (item.hidden || !matches(item, agent.label))
@@ -468,13 +468,17 @@ function chooseProvider(value: Provider) {
 }
 
 function chooseModel(option: { value: string, chosen: boolean }) {
-  if (query.value.trim() && searchInput.value)
-    finishSearch()
   if (option.chosen)
     return
   emit('reasoningChoice', { kind: 'untouched' })
   model.value = option.value
   reasoning.value = ''
+}
+
+function selectRow(option: { value: string, chosen: boolean }) {
+  chooseModel(option)
+  if (query.value.trim())
+    finishSearch()
 }
 
 function setFollowDefault(follow: boolean, pinValue: string) {
@@ -809,7 +813,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                     :aria-describedby="option.description ? `${id}-${option.pinValue || option.value || 'default'}-description` : undefined"
                     class="flex w-full items-center min-h-11 gap-3 rounded-xl px-3 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                     :disabled="disabled"
-                    @click="chooseModel(option)"
+                    @click="selectRow(option)"
                   >
                     <span class="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span class="flex flex-wrap items-center gap-2">

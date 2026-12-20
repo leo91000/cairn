@@ -40,6 +40,7 @@ function createCatalog(provider: Provider) {
     error: '',
     loading: false,
     loaded: false,
+    inventoryReceived: false,
     nativeDefaults: undefined as ModelCatalog['nativeDefaults'],
   })
   const connection = reactive({ loading: false, loaded: false, failed: false })
@@ -85,6 +86,7 @@ function createCatalog(provider: Provider) {
     const requestRevision = revision
     const connectionRequest = ++nextConnectionRequest
     catalog.loading = true
+    catalog.inventoryReceived = false
     pending = listModels(api, { provider })
       .then((value) => {
         if (requestRevision !== revision)
@@ -92,6 +94,8 @@ function createCatalog(provider: Provider) {
         // A stale, empty inventory can still confirm the account pool.
         const models = value.connected === true && value.stale && !value.models.length ? catalog.models : value.models
         applyConnection(value.connected, connectionRequest)
+        // One account can be stale while another still returns usable rows.
+        catalog.inventoryReceived = value.models.length > 0
         const connected = catalog.connected
         Object.assign(catalog, value, { models, nativeDefaults: value.nativeDefaults, connected })
         store(key, catalog)

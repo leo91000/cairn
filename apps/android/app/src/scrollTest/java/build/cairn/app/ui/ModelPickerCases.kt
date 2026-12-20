@@ -193,7 +193,7 @@ abstract class ModelPickerCases {
         val result = hasText("Opus") and isSelectable()
         compose.onNode(result).assertDoesNotExist()
         compose.runOnIdle { assertEquals("saved", model) }
-        fresh.complete(claude)
+        fresh.complete(claude.copy(stale = true))
         compose.waitUntil(10000) { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(result).performScrollTo().performClick()
         compose.runOnIdle { assertEquals("claude", provider) }

@@ -262,7 +262,14 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
     await menu.getByRole('radio', { name: 'Antigravity', exact: true }).click()
     await inventoryStarted
     await expect(menu.getByRole('radio', { name: 'Antigravity', exact: true })).toHaveAttribute('aria-checked', 'true')
-    await menu.getByLabel('Model name', { exact: true }).fill('gemini-custom-model')
+    await menu.getByRole('button', { name: 'Search models' }).click()
+    const search = menu.getByRole('searchbox')
+    await search.fill('gemini')
+    const custom = menu.getByLabel('Model name', { exact: true })
+    await custom.pressSequentially('gemini-custom-model')
+    await expect(custom).toBeFocused()
+    await expect(custom).toHaveValue('gemini-custom-model')
+    await search.clear()
   }
   finally {
     releaseInventory.resolve()
@@ -404,6 +411,7 @@ test('searches connected agents and keeps model settings outside the filtered li
   await page.route('**/claude/models', route => route.fulfill({
     json: {
       ...catalog,
+      stale: true,
       error: 'One connection could not be refreshed',
       models: [
         {

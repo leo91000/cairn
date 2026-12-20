@@ -589,7 +589,8 @@ internal fun ModelPicker(
                                 val request = ++nextConnectionRequest
                                 val fresh = searchCatalog(value)
                                 if (fresh != null) applyConnection(value, fresh.connected, request)
-                                searched[value] = fresh != null && !fresh.stale
+                                searched[value] =
+                                    fresh != null && (!fresh.stale || fresh.models.isNotEmpty())
                             }
                         }
                 }
@@ -597,11 +598,7 @@ internal fun ModelPicker(
             val otherResults = searchAgents.flatMap { value ->
                 // A cached catalog can have different defaults. Only offer refreshed results.
                 val inventory = catalogs?.get(value)
-                if (
-                    inventory == null ||
-                        inventory.stale ||
-                        (searchCatalog != null && searched[value] != true)
-                )
+                if (inventory == null || (searchCatalog != null && searched[value] != true))
                     return@flatMap emptyList()
                 val rows = inventory.models
                 rows
@@ -977,7 +974,9 @@ internal fun ModelPicker(
                     }
                     if (
                         searchAgents.any {
-                            searched[it] == false || !catalogs?.get(it)?.error.isNullOrBlank()
+                            searched[it] == false ||
+                                catalogs?.get(it)?.stale == true ||
+                                !catalogs?.get(it)?.error.isNullOrBlank()
                         }
                     )
                         Text(
