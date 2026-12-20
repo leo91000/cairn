@@ -281,6 +281,8 @@ internal class TimelineKeys {
                     previous.copy(
                         events = previous.events + entry.events,
                         sourceIds = previous.sourceIds + entry.sourceIds,
+                        callStarts = previous.callStarts + entry.callStarts,
+                        interruptedCalls = previous.interruptedCalls + entry.interruptedCalls,
                         notices = previous.notices + entry.notices,
                     ),
                 )

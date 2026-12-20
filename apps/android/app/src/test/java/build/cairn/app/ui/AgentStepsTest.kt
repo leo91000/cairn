@@ -163,11 +163,10 @@ class AgentStepsTest {
     @Test
     fun `a stopped read cannot show a completed group`() {
         val reads = (1L..2L).map { presentActivity(command(it, "cat file$it")) }
-        val step =
-            agentSteps(
-                    listOf(reads.first(), reads.last().copy(state = SubagentState.STOPPED.label))
-                )
-                .single()
+        val stopped = listOf(reads.first(), reads.last().copy(state = SubagentState.STOPPED.label))
+        // A stopped call keeps its own row. An already grouped detail still reports interruption.
+        assertEquals(2, agentSteps(stopped).size)
+        val step = agentSteps(reads).single().copy(items = stopped)
         compose.setContent { CairnTheme { StepRow(step, last = true) {} } }
         compose.onNodeWithText("Arrêté").assertExists()
     }
@@ -521,6 +520,10 @@ class AgentStepsTest {
             ChatEvent(id = 4, createdAt = 4, type = "turn.started", text = "", timeline = true)
         val alone = timelineEntries(listOf(unfinished, cancelled, next), chat = true).single()
         assertTrue(!alone.hiddenByWorkingIndicator())
+        val indicator = workingStep(listOf(unfinished, cancelled, next), "Cairn", 500L)
+        assertEquals("Cairn travaille", indicator.title)
+        assertEquals("", indicator.detail)
+        assertEquals(500L, indicator.since)
 
         val cache = ActivityPresentationCache()
         val before = timelineEntries(listOf(done, unfinished), chat = true).single()

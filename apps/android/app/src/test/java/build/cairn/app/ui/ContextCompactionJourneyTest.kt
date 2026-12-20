@@ -375,6 +375,14 @@ class ContextCompactionJourneyTest {
                 compose.onNodeWithContentDescription("Options de la conversation").performClick()
                 compose.onNodeWithText("Renommer").performClick()
                 waitText("Renommer la conversation")
+                // The compact request may still be finishing after the server saw the POST.
+                // Wait for the editable field before checking the unchanged title.
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodes(hasTestTag("rename-title") and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose
                     .onNodeWithText("Cairn ne renommera plus cette conversation automatiquement.")
                     .assertExists()

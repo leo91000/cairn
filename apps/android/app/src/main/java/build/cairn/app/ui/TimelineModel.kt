@@ -149,13 +149,8 @@ internal fun timelineEntries(
                 }
                 continue
             }
-            val turnBoundary =
-                event.type == "turn.started" ||
-                    event.type == "turn.completed" ||
-                    event.type == "turn.failed"
-            if (turnBoundary) positions.clear()
-            if (turnBoundary || (event.type == "status" && event.text in TERMINAL_STATUSES))
-                lastBoundary[event.chatId] = event.id
+            if (event.isTurnBoundary()) positions.clear()
+            if (event.endsPreviousCalls()) lastBoundary[event.chatId] = event.id
             val item = event.item()
             val id = item.string("id")
             val itemType = item.string("type")
@@ -685,6 +680,13 @@ private val WAIT_BOUNDARIES =
         "run.wait_ready",
         "run.wakeup",
     )
+
+private fun ChatEvent.isTurnBoundary() =
+    type == "turn.started" || type == "turn.completed" || type == "turn.failed"
+
+internal fun ChatEvent.endsPreviousCalls() =
+    isTurnBoundary() || (type == "status" && text in TERMINAL_STATUSES)
+
 internal val TERMINAL_STATUSES = setOf("succeeded", "failed", "cancelled", "interrupted")
 
 /**
