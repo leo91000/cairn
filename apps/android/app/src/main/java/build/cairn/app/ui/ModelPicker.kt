@@ -15,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -64,6 +65,7 @@ internal fun effortLabel(value: String): String =
         "xhigh" -> "Très élevé"
         "max" -> "Maximal"
         "ultra" -> "Ultra"
+        "persistent" -> "Persistant"
         "" -> "Par défaut"
         else -> value
     }
@@ -102,13 +104,64 @@ internal fun resumeSelectionReasoning(
 
 internal fun providerLabel(value: String) = codingAgent(value).label
 
+private fun deProvider(value: String): String {
+    val label = providerLabel(value)
+    val first = label.firstOrNull()?.lowercaseChar()
+    return if (first != null && first in "aeiouyàâéèêëîïôùûü") "d’$label" else "de $label"
+}
+
+private fun stripContextVariant(value: String): String {
+    val lower = value.lowercase()
+    if (lower.endsWith(']')) {
+        val open = lower.lastIndexOf('[')
+        if (open > 0 && open < lower.length - 2) return lower.substring(0, open)
+    }
+    return lower
+}
+
+private fun claudeModelFamily(model: String): String? {
+    val base = stripContextVariant(model)
+    if (!base.startsWith("claude-")) return null
+    return base.removePrefix("claude-").split('-').firstOrNull { part ->
+        part.isNotEmpty() && part.all { it in 'a'..'z' }
+    }
+}
+
+/**
+ * Whether [item] is Claude's direct concrete or family alias for [resolvedModel], excluding hybrid
+ * mode aliases such as `opusplan` or `opusplan[1m]`.
+ */
+internal fun isClaudeDirectDefaultAlias(item: CodingAgentModel, resolvedModel: String): Boolean {
+    if (resolvedModel.isBlank() || item.model == "default" || item.resolvedModel != resolvedModel)
+        return false
+    if (item.model.equals(resolvedModel, ignoreCase = true)) return true
+    val family = claudeModelFamily(resolvedModel)
+    return family != null && stripContextVariant(item.model) == family
+}
+
+internal fun findCatalogModel(
+    models: List<CodingAgentModel>,
+    provider: String,
+    value: String,
+): CodingAgentModel? {
+    if (value.isBlank()) return null
+    val exact = models.find { it.matches(value) }
+    if (exact != null || provider != "claude") return exact
+    val claudeDefault = models.find { it.model == "default" }
+    if (claudeDefault == null || claudeDefault.resolvedModel != value) return null
+    return models.find {
+        it != claudeDefault && !it.hidden && isClaudeDirectDefaultAlias(it, value)
+    } ?: claudeDefault
+}
+
 internal fun selectedModel(
     catalog: ModelCatalog,
     model: String,
     defaultModel: String,
+    provider: String = "",
 ): CodingAgentModel? {
     val name = model.ifBlank { defaultModel }
-    return if (name.isNotBlank()) catalog.models.find { it.matches(name) }
+    return if (name.isNotBlank()) findCatalogModel(catalog.models, provider, name)
     else catalog.models.find { it.isDefault }
 }
 
@@ -256,7 +309,31 @@ internal fun ModelPicker(
             refreshingProviders.remove(provider)
         }
     }
-    val chosen = selectedModel(catalog, model, inheritedModel)
+    val allowsDefaultModel =
+        !codingAgent(provider).requiresModel || (inheriting && inheritedModel.isNotBlank())
+    val defaultEntry =
+        if (!allowsDefaultModel) null
+        else if (inheritedModel.isNotBlank())
+            findCatalogModel(catalog.models, provider, inheritedModel)
+        else catalog.models.find { it.isDefault }
+    // Claude lists both its "default" alias and the direct family alias (e.g. "opus") for the same
+    // resolved model. Merge only the "default" alias with its direct family/concrete alias so
+    // distinct hybrid aliases sharing a resolved model (such as opusplan) stay separate.
+    val mergedDefaultAlias =
+        if (provider == "claude" && !defaultEntry?.resolvedModel.isNullOrBlank()) {
+            val resolved = defaultEntry!!.resolvedModel!!
+            if (defaultEntry.model == "default")
+                catalog.models.find { !it.hidden && isClaudeDirectDefaultAlias(it, resolved) }
+            else
+                catalog.models.find {
+                    it.model == "default" &&
+                        !it.hidden &&
+                        !it.resolvedModel.isNullOrBlank() &&
+                        isClaudeDirectDefaultAlias(defaultEntry, it.resolvedModel)
+                }
+        } else null
+    val explicitMatch = findCatalogModel(catalog.models, provider, model)
+    val chosen = selectedModel(catalog, model, inheritedModel, provider)
     // A pinned route offers its own reasoning levels; Auto offers those all routes share.
     val route = chosen?.route(model.ifBlank { inheritedModel })
     val selected =
@@ -364,23 +441,71 @@ internal fun ModelPicker(
                     it()
                 }
             }
-            // Claude lists its own "default" alias. When the default row already resolves to it,
-            // show one row instead of two equivalent choices.
-            val alias =
-                catalog.models
-                    .find { it.model == "default" }
-                    ?.takeIf { !inheriting || inheritedModel.isBlank() }
-            val defaultName =
-                alias?.displayName?.takeIf {
-                    provider == "claude" && it.isNotBlank() && !it.startsWith("Default")
+            val redundantClaudeDefault =
+                if (provider == "claude")
+                    catalog.models
+                        .find { it.model == "default" }
+                        ?.takeIf { claudeDefault ->
+                            claudeDefault != defaultEntry &&
+                                !claudeDefault.resolvedModel.isNullOrBlank()
+                        }
+                        ?.let { claudeDefault ->
+                            val alias =
+                                catalog.models.find {
+                                    !it.hidden &&
+                                        isClaudeDirectDefaultAlias(
+                                            it,
+                                            claudeDefault.resolvedModel!!,
+                                        )
+                                }
+                            alias?.let { claudeDefault to it }
+                        }
+                else null
+            val defaultPinModel =
+                when {
+                    defaultEntry == null -> ""
+                    defaultEntry.model != "default" ->
+                        if (
+                            inheritedModel.isNotBlank() &&
+                                defaultEntry.route(inheritedModel) != null
+                        )
+                            inheritedModel
+                        else defaultEntry.model
+                    else -> mergedDefaultAlias?.model ?: defaultEntry.resolvedModel.orEmpty()
                 }
-            val visible =
-                catalog.models.filter {
-                    (!it.hidden || it.matches(model)) && (it != alias || model == it.model)
+            val visible = buildList {
+                val filtered =
+                    catalog.models.filter { item ->
+                        if (item == mergedDefaultAlias) return@filter false
+                        if (item == redundantClaudeDefault?.first && explicitMatch != item)
+                            return@filter false
+                        !item.hidden || item == explicitMatch || item == defaultEntry
+                    }
+                if (defaultEntry != null && defaultEntry in filtered) {
+                    add(defaultEntry)
+                    addAll(filtered.filter { it != defaultEntry })
+                } else {
+                    addAll(filtered)
                 }
+            }
             val models = visible.filter {
                 it.displayName.contains(query, true) || it.model.contains(query, true)
             }
+            val inheritedBadge =
+                if (field) "Défaut installation"
+                else if (conversationDefault) "Défaut conversation" else "Défaut agent"
+            val hasInheritedModelBadge =
+                inheriting &&
+                    if (field) inheritedModel.isNotBlank()
+                    else conversationDefault || inheritedModel.isNotBlank()
+            val followDefaultLabel =
+                if (inheritedModel.isNotBlank()) "Suivre le défaut de l’installation"
+                else "Suivre le défaut ${deProvider(provider)}"
+            val reasoningDefaultNote =
+                if (followsReasoningDefault && inheritedReasoning.isNotBlank()) {
+                    if (field) "défaut installation"
+                    else if (conversationDefault) "défaut conversation" else "défaut agent"
+                } else "défaut"
             val reasoningFor: @Composable () -> Unit = {
                 ReasoningControl(
                     selected,
@@ -389,6 +514,7 @@ internal fun ModelPicker(
                     enabled,
                     onReasoningIntent,
                     hasExplicitModelSelection = model.isNotBlank(),
+                    defaultNote = reasoningDefaultNote,
                 ) {
                     change(model, it)
                 }
@@ -400,8 +526,10 @@ internal fun ModelPicker(
                             speed,
                             inheritedSpeed,
                             if (inheritedSpeed.isNotBlank()) {
-                                if (conversationDefault) "Défaut Conversation" else "Défaut Agent"
-                            } else "Défaut",
+                                if (field) "défaut installation"
+                                else if (conversationDefault) "défaut conversation"
+                                else "défaut agent"
+                            } else "défaut",
                             enabled,
                             changeSpeed,
                         )
@@ -600,92 +728,129 @@ internal fun ModelPicker(
                     )
                 if (visible.size > 6) SearchField("Rechercher un modèle", query) { query = it }
                 val fallback =
-                    selectedModel(catalog, "", inheritedModel)?.let {
+                    selectedModel(catalog, "", inheritedModel, provider)?.let {
                         it.displayName.ifBlank { it.model }
                     } ?: inheritedModel
-                if (
-                    !codingAgent(provider).requiresModel ||
-                        (inheriting && inheritedModel.isNotBlank())
-                )
+                if (allowsDefaultModel && defaultEntry == null && query.isBlank())
                     ModelCard(
-                        if (inheriting) {
-                            if (!inherit && catalog.nativeDefaults != null)
-                                "Modèle de l’installation"
+                        if (hasInheritedModelBadge) {
+                            if (field) "Modèle de l’installation"
                             else if (conversationDefault) "Modèle de la conversation"
                             else "Modèle de l’agent"
-                        } else listOfNotNull("Modèle par défaut", defaultName).joinToString(" · "),
-                        if (inheriting)
+                        } else "Modèle par défaut",
+                        if (hasInheritedModelBadge) {
+                            val source =
+                                if (field) "réglage de l’installation"
+                                else if (conversationDefault) "réglage de la conversation"
+                                else "réglage de l’agent"
+                            fallback.ifBlank { null }?.let { "$it · $source" }
+                                ?: "Suivre le $source"
+                        } else
                             fallback
                                 .ifBlank { null }
-                                ?.let {
-                                    "$it · ${if (conversationDefault) "réglage de la conversation" else "réglage de l’agent"}"
-                                } ?: "Suivre le réglage de l’agent"
-                        else
-                            alias?.description?.ifBlank { null }
-                                ?: fallback
-                                    .ifBlank { null }
-                                    ?.let { "$it · choisi par ${providerLabel(provider)}" }
-                                ?: "Suivre le réglage par défaut de ${providerLabel(provider)}",
+                                ?.let { "$it · choisi par ${providerLabel(provider)}" }
+                                ?: "Suivre le réglage par défaut ${deProvider(provider)}",
                         model.isBlank(),
                         enabled,
-                        badge = if (alias != null && !inheriting) "Recommandé" else "",
-                        reasoning = {
-                            if (inheriting && chosen != null)
-                                RouteControl(
-                                    chosen,
-                                    chosen.routes.filter {
-                                        !it.hidden || it.model == inheritedModel
-                                    },
-                                    route,
-                                    enabled,
-                                ) { value ->
-                                    onReasoningIntent(ResumeReasoningIntent.Untouched)
-                                    val efforts =
-                                        (chosen.route(value)?.supportedReasoningEfforts
-                                                ?: chosen.supportedReasoningEfforts)
-                                            .map { it.reasoningEffort }
-                                    change(
-                                        value,
-                                        effectiveEffort.takeIf { it in efforts }.orEmpty(),
-                                    )
-                                }
-                            reasoningFor()
-                        },
+                        badge = if (!hasInheritedModelBadge) "Recommandé" else "",
+                        reasoning = reasoningFor,
                     ) {
-                        onReasoningIntent(ResumeReasoningIntent.Untouched)
-                        change("", "")
+                        if (model.isNotBlank()) {
+                            onReasoningIntent(ResumeReasoningIntent.Untouched)
+                            change("", "")
+                        }
                     }
                 models.forEach { item ->
-                    val routes = item.routes.filter { !it.hidden || it.model == model }
+                    val isDefaultChoice = item == defaultEntry
+                    val isSelected =
+                        if (isDefaultChoice)
+                            model.isBlank() ||
+                                explicitMatch == item ||
+                                (mergedDefaultAlias != null && explicitMatch == mergedDefaultAlias)
+                        else model.isNotBlank() && explicitMatch == item
+                    val routes =
+                        item.routes.filter {
+                            !it.hidden || it.model == model.ifBlank { inheritedModel }
+                        }
+                    val cardTitle =
+                        if (
+                            item.model == "default" &&
+                                (item.displayName.isBlank() ||
+                                    item.displayName.startsWith("Default"))
+                        )
+                            "Modèle par défaut"
+                        else item.displayName.ifBlank { item.model }
+                    val cardBadge =
+                        when {
+                            isDefaultChoice && hasInheritedModelBadge -> inheritedBadge
+                            item.isDefault || item == redundantClaudeDefault?.second ->
+                                if (provider == "opencode" || provider == "antigravity")
+                                    "Défaut du fournisseur"
+                                else "Recommandé"
+                            else -> ""
+                        }
                     ModelCard(
-                        item.displayName.ifBlank { item.model },
+                        cardTitle,
                         routes
                             .takeIf { it.isNotEmpty() }
                             ?.joinToString(", puis ", "Via ") { it.providerName }
                             ?: item.description,
-                        item.matches(model),
+                        isSelected,
                         enabled,
-                        badge =
-                            if (item.isDefault) {
-                                if (provider == "opencode" || provider == "antigravity")
-                                    "Défaut du fournisseur"
-                                else "Recommandé"
-                            } else "",
+                        badge = cardBadge,
                         reasoning = {
+                            if (
+                                field &&
+                                    isDefaultChoice &&
+                                    defaultPinModel.isNotBlank() &&
+                                    allowsDefaultModel
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = model.isBlank(),
+                                            enabled = enabled,
+                                            role = Role.Switch,
+                                        ) { follow ->
+                                            onReasoningIntent(ResumeReasoningIntent.Untouched)
+                                            change(if (follow) "" else defaultPinModel, reasoning)
+                                        }
+                                        .testTag("follow-default-toggle"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Text(
+                                        followDefaultLabel,
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Switch(
+                                        checked = model.isBlank(),
+                                        onCheckedChange = null,
+                                        enabled = enabled,
+                                    )
+                                }
+                                HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                            }
                             RouteControl(item, routes, route, enabled) { value ->
                                 onReasoningIntent(ResumeReasoningIntent.Untouched)
                                 val efforts =
                                     (item.route(value)?.supportedReasoningEfforts
                                             ?: item.supportedReasoningEfforts)
                                         .map { it.reasoningEffort }
-                                change(value, reasoning.takeIf { it in efforts }.orEmpty())
+                                change(
+                                    value,
+                                    effectiveEffort.takeIf { it in efforts }.orEmpty(),
+                                )
                             }
                             reasoningFor()
                         },
                     ) {
-                        if (!item.matches(model)) {
+                        if (!isSelected) {
                             onReasoningIntent(ResumeReasoningIntent.Untouched)
-                            change(item.model, "")
+                            change(if (isDefaultChoice) "" else item.model, "")
                         }
                     }
                 }
@@ -698,7 +863,7 @@ internal fun ModelPicker(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                if (model.isNotBlank() && catalog.models.none { it.matches(model) })
+                if (model.isNotBlank() && explicitMatch == null)
                     ModelCard(
                         model,
                         "Modèle enregistré · absent du catalogue",
@@ -1153,9 +1318,11 @@ internal fun ReasoningControl(
     enabled: Boolean,
     onIntent: (ResumeReasoningIntent) -> Unit = {},
     hasExplicitModelSelection: Boolean = model != null,
+    defaultNote: String = "défaut",
     change: (String) -> Unit,
 ) {
-    val order = listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+    val order =
+        listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
     val efforts =
         model
             ?.supportedReasoningEfforts
@@ -1166,8 +1333,21 @@ internal fun ReasoningControl(
                     if (rank < 0) Int.MAX_VALUE else rank
                 }
             }
+    val hasKnownDefault = default.isNotBlank() && efforts.any { it.reasoningEffort == default }
+    // When the model's default effort is unknown, include "Par défaut" as stop 0 so the slider
+    // does not sit falsely on the lowest effort level.
+    val stops =
+        if (!hasKnownDefault && efforts.isNotEmpty())
+            listOf(ReasoningOption(reasoningEffort = "", description = "")) + efforts
+        else efforts
     val effective = pickerAppliedReasoning(model, value, default)
-    val index = efforts.indexOfFirst { it.reasoningEffort == effective }
+    val index =
+        if (!hasKnownDefault && value.isBlank() && stops.isNotEmpty()) 0
+        else stops.indexOfFirst { it.reasoningEffort == effective }
+    val defaultIndex =
+        if (hasKnownDefault) stops.indexOfFirst { it.reasoningEffort == default }
+        else if (stops.isNotEmpty()) 0 else -1
+    val unsupported = value.isNotBlank() && efforts.none { it.reasoningEffort == value }
     val haptic = LocalHapticFeedback.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val colors = MaterialTheme.colorScheme
@@ -1178,29 +1358,52 @@ internal fun ReasoningControl(
             style = MaterialTheme.typography.labelLarge,
             color = colors.onSurfaceVariant,
         )
-        Text(
-            effortLabel(effective),
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.primary,
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                effortLabel(effective),
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.primary,
+            )
+            if (hasKnownDefault && value.isBlank())
+                Text(
+                    "· $defaultNote",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+        }
     }
-    if (efforts.size > 1) {
+    if (stops.size > 1) {
         val primary = colors.primary
         val track = colors.surfaceContainerHighest
         val idle = colors.onSurfaceVariant.copy(alpha = 0.45f)
         Slider(
             value = index.coerceAtLeast(0).toFloat(),
             onValueChange = { position ->
-                val next = efforts[position.roundToInt().coerceIn(efforts.indices)].reasoningEffort
-                onIntent(ResumeReasoningIntent.Effort(next))
-                if (next != effective || value.isBlank()) {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    change(next)
+                val next = stops[position.roundToInt().coerceIn(stops.indices)].reasoningEffort
+                val choosesDefault = next.isBlank() || (hasKnownDefault && next == default)
+                if (choosesDefault) {
+                    onIntent(
+                        if (hasExplicitModelSelection) ResumeReasoningIntent.ModelDefault
+                        else ResumeReasoningIntent.Untouched
+                    )
+                    if (value.isNotBlank()) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        change("")
+                    }
+                } else {
+                    onIntent(ResumeReasoningIntent.Effort(next))
+                    if (next != effective || value.isBlank()) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        change(next)
+                    }
                 }
             },
             enabled = enabled,
-            valueRange = 0f..efforts.lastIndex.toFloat(),
-            steps = efforts.size - 2,
+            valueRange = 0f..stops.lastIndex.toFloat(),
+            steps = stops.size - 2,
             modifier =
                 Modifier.fillMaxWidth().height(52.dp).testTag("reasoning-slider").semantics {
                     contentDescription = "Effort de raisonnement"
@@ -1220,7 +1423,7 @@ internal fun ReasoningControl(
                     // Extend its capsule beneath the thumb at both ends so dots and stops align.
                     val radius = size.height / 2
                     val inset = 20.dp.toPx()
-                    val fraction = state.value / efforts.lastIndex
+                    val fraction = state.value / stops.lastIndex
                     scale(scaleX = if (rtl) -1f else 1f, scaleY = 1f) {
                         drawRoundRect(
                             track,
@@ -1234,12 +1437,23 @@ internal fun ReasoningControl(
                             size = Size(2 * inset + size.width * fraction, size.height),
                             cornerRadius = CornerRadius(radius),
                         )
-                        efforts.indices.forEach { step ->
-                            drawCircle(
-                                if (step <= state.value) Color.White.copy(alpha = 0.4f) else idle,
-                                3.dp.toPx(),
-                                Offset(size.width * step / efforts.lastIndex, radius),
-                            )
+                        stops.indices.forEach { step ->
+                            val center = Offset(size.width * step / stops.lastIndex, radius)
+                            val active = step <= state.value
+                            if (step == defaultIndex) {
+                                drawCircle(
+                                    if (active) Color.White.copy(alpha = 0.7f)
+                                    else primary.copy(alpha = 0.7f),
+                                    4.5.dp.toPx(),
+                                    center,
+                                )
+                            } else {
+                                drawCircle(
+                                    if (active) Color.White.copy(alpha = 0.4f) else idle,
+                                    3.dp.toPx(),
+                                    center,
+                                )
+                            }
                         }
                     }
                 }
@@ -1247,29 +1461,38 @@ internal fun ReasoningControl(
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(
-                effortLabel(efforts.first().reasoningEffort),
+                effortLabel(stops.first().reasoningEffort),
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.onSurfaceVariant,
             )
             Text(
-                effortLabel(efforts.last().reasoningEffort),
+                effortLabel(stops.last().reasoningEffort),
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.onSurfaceVariant,
             )
         }
     } else if (efforts.size == 1) {
+        val only = efforts.single().reasoningEffort
         EffortChip(
-            effortLabel(efforts.single().reasoningEffort),
-            value == efforts.single().reasoningEffort,
+            effortLabel(only),
+            value == only || (value.isBlank() && hasKnownDefault),
             enabled,
         ) {
-            onIntent(ResumeReasoningIntent.Effort(efforts.single().reasoningEffort))
-            change(efforts.single().reasoningEffort)
+            if (hasKnownDefault && only == default) {
+                onIntent(
+                    if (hasExplicitModelSelection) ResumeReasoningIntent.ModelDefault
+                    else ResumeReasoningIntent.Untouched
+                )
+                change("")
+            } else {
+                onIntent(ResumeReasoningIntent.Effort(only))
+                change(only)
+            }
         }
     }
-    if (index >= 0 && efforts[index].description.isNotBlank())
+    if (index >= 0 && stops[index].description.isNotBlank())
         Text(
-            efforts[index].description,
+            stops[index].description,
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
@@ -1278,29 +1501,29 @@ internal fun ReasoningControl(
             "Catalogue indisponible pour ce modèle. Le réglage enregistré est conservé.",
             style = MaterialTheme.typography.bodySmall,
         )
-    else if (efforts.isEmpty())
-        Text(
-            "Ce modèle ne propose pas de réglage du raisonnement.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-    else if (index < 0 && value.isNotBlank())
+    else if (unsupported) {
         Text(
             "Ce niveau n’est pas proposé par le modèle. Choisissez un niveau disponible ou le réglage par défaut.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.error,
         )
-    EffortChip(
-        "Par défaut${if (default.isNotBlank()) " · ${effortLabel(default)}" else ""}",
-        value.isBlank(),
-        enabled,
-        Modifier.testTag("reasoning-default"),
-    ) {
-        onIntent(
-            if (hasExplicitModelSelection) ResumeReasoningIntent.ModelDefault
-            else ResumeReasoningIntent.Untouched
+        EffortChip(
+            "Revenir au défaut${if (default.isNotBlank()) " · ${effortLabel(default)}" else ""}",
+            false,
+            enabled,
+            Modifier.testTag("reasoning-default"),
+        ) {
+            onIntent(
+                if (hasExplicitModelSelection) ResumeReasoningIntent.ModelDefault
+                else ResumeReasoningIntent.Untouched
+            )
+            change("")
+        }
+    } else if (efforts.isEmpty())
+        Text(
+            "Ce modèle ne propose pas de réglage du raisonnement.",
+            style = MaterialTheme.typography.bodySmall,
         )
-        change("")
-    }
 }
 
 // Lucide "gauge" (ISC), the web app's speed icon.
@@ -1336,6 +1559,14 @@ private fun SpeedControl(
     val offered = offersSpeed(model, current)
     val applied = if (offered) current else STANDARD_SPEED
     val tier = tiers.find { it.id == applied }
+    val defaultSpeedValue = effectiveSpeed("", inherited)
+    val hasKnownDefaultSpeed =
+        defaultSpeedValue == STANDARD_SPEED || tiers.any { it.id == defaultSpeedValue }
+    val unsupportedSpeed =
+        value.isNotBlank() && value != STANDARD_SPEED && tiers.none { it.id == value }
+    fun chooseSpeed(target: String) {
+        change(if (target == defaultSpeedValue) "" else target)
+    }
     HorizontalDivider(Modifier.padding(vertical = 2.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -1344,32 +1575,61 @@ private fun SpeedControl(
             style = MaterialTheme.typography.labelLarge,
             color = colors.onSurfaceVariant,
         )
-        Text(
-            speedLabel(applied, knownTiers),
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.primary,
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                speedLabel(applied, knownTiers),
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.primary,
+            )
+            if (value.isBlank() && offered)
+                Text(
+                    "· $defaultLabel",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+        }
     }
     FlowRow(
         Modifier.testTag("speed-options").semantics { contentDescription = "Vitesse" },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (!hasKnownDefaultSpeed)
+            EffortChip(
+                "${defaultLabel.replaceFirstChar { it.uppercase() }} · ${speedLabel(defaultSpeedValue, knownTiers)}",
+                value.isBlank(),
+                enabled,
+                Modifier.testTag("speed-default"),
+            ) {
+                change("")
+            }
         EffortChip(
-            "$defaultLabel · ${speedLabel(effectiveSpeed("", inherited), knownTiers)}",
-            value.isBlank(),
+            "Standard",
+            value == STANDARD_SPEED ||
+                (value.isBlank() && hasKnownDefaultSpeed && defaultSpeedValue == STANDARD_SPEED),
             enabled,
-            Modifier.testTag("speed-default"),
+            if (hasKnownDefaultSpeed && defaultSpeedValue == STANDARD_SPEED)
+                Modifier.testTag("speed-default")
+            else Modifier,
         ) {
-            change("")
+            chooseSpeed(STANDARD_SPEED)
         }
-        EffortChip("Standard", value == STANDARD_SPEED, enabled) { change(STANDARD_SPEED) }
         tiers.forEach { option ->
-            EffortChip(option.name.ifBlank { option.id }, value == option.id, enabled) {
-                change(option.id)
+            EffortChip(
+                option.name.ifBlank { option.id },
+                value == option.id ||
+                    (value.isBlank() && hasKnownDefaultSpeed && defaultSpeedValue == option.id),
+                enabled,
+                if (hasKnownDefaultSpeed && defaultSpeedValue == option.id)
+                    Modifier.testTag("speed-default")
+                else Modifier,
+            ) {
+                chooseSpeed(option.id)
             }
         }
-        if (value.isNotBlank() && value != STANDARD_SPEED && tiers.none { it.id == value })
-            EffortChip(speedLabel(value, knownTiers), true, false) {}
+        if (unsupportedSpeed) EffortChip(speedLabel(value, knownTiers), true, false) {}
     }
     if (!offered)
         Text(

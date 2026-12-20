@@ -8,16 +8,27 @@ pub(super) struct OutputProbe {
     refreshes: Arc<AtomicU64>,
     before_canonical: Arc<AtomicU64>,
     history: Option<Arc<credential_history::PrivacyProbe>>,
+    rotate: bool,
 }
 
 impl OutputProbe {
-    pub(super) async fn refresh(&self) {
-        self.refreshes.fetch_add(1, Ordering::Relaxed);
+    pub(super) async fn refresh(&self, sensitive: &History) {
+        let n = self.refreshes.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.rotate {
+            // The sixth refresh models an already-open credential file
+            // replaced before its read completes.
+            if n == 6 {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            sensitive.extend([format!("secret-{n}")]);
+            return;
+        }
         if self.history.is_some() {
             return;
         }
         // Model repeated sub-threshold account/Store work deterministically.
         tokio::time::sleep(Duration::from_millis(12)).await;
+        sensitive.extend(["rotated-test-secret".into()]);
     }
 
     pub(super) fn before_record(&self, output: &output::Output) -> Result<()> {
@@ -31,10 +42,6 @@ impl OutputProbe {
         if let Some(history) = &self.history {
             history.recorded(output);
         }
-    }
-
-    pub(super) fn supplies_flood_marker(&self) -> bool {
-        self.history.is_none()
     }
 
     pub(super) fn canonical(&self) {
@@ -214,6 +221,7 @@ async fn rpc_flood_on_service(
         refreshes: Arc::new(AtomicU64::new(0)),
         before_canonical: Arc::new(AtomicU64::new(u64::MAX)),
         history: None,
+        rotate: false,
     };
     let mut execution = Execution {
         s: &service,
@@ -336,7 +344,7 @@ async fn canonical_refresh_preserves_account_rotations_on_retained_output_path()
     );
     let cancel = CancellationToken::new();
     let mut run = json!({ "id": id });
-    let mut execution = Execution {
+    let execution = Execution {
         s: &service,
         id: id.clone(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
@@ -1080,4 +1088,252 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         .unwrap();
     server.abort();
     service.shutdown.cancel();
+}
+
+async fn snapshot_checkpoint(service: &Service) -> Checkpoint {
+    let id = crate::config::id();
+    let row = json!({ "id": id, "taskId": id, "status": "running" });
+    service
+        .store
+        .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
+        .await
+        .unwrap();
+
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.progress = Some(crate::worker::progress::Progress::launched(
+        "execution".into(),
+        None,
+        None,
+        None,
+        now(),
+    ));
+    saved.store(&service.store, &id).await.unwrap();
+    Checkpoint::new(service.store.clone(), id, saved)
+}
+
+async fn relay_snapshots(
+    service: &Arc<Service>,
+    checkpoint: &Checkpoint,
+    mut events: mpsc::Receiver<output::Output>,
+    probe: Option<OutputProbe>,
+) -> Result<()> {
+    let id = checkpoint.id.clone();
+    let mut run = service.store.run(&id).await?;
+    let mut execution = Execution {
+        s: service,
+        id,
+        admission_revision: Value::Null,
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Codex,
+        directory: service.config.data_dir.clone(),
+        attempt_id: "execution".into(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: probe,
+    };
+    let exit = execution
+        .wait(
+            &mut Supervised::exited_fixture(),
+            &mut events,
+            &mut 0,
+            output::Attempt::default(),
+            None,
+            RelayControl::default(),
+        )
+        .await?;
+    assert_eq!(exit.code, Some(0));
+    Ok(())
+}
+
+fn snapshot_frame(text: &str) -> String {
+    let frame = json!({
+        "type": "item.updated",
+        "item": { "id": "answer", "type": "agent_message", "text": text },
+    });
+    format!("{frame}\n")
+}
+
+#[tokio::test]
+async fn queued_text_snapshots() {
+    let (_root, service) = service_fixture().await;
+    let checkpoint = snapshot_checkpoint(&service).await;
+    let (sender, events) = mpsc::channel(32);
+    let mut lengths = Vec::new();
+    let mut published: usize = 0;
+    for len in (4..=24_000).step_by(4) {
+        if published == 0 || len - published >= 32.max(published.div_ceil(256)) || len == 24_000 {
+            lengths.push(len);
+            published = len;
+        }
+    }
+    assert_eq!(lengths.len(), 523);
+    let frames: String = lengths
+        .iter()
+        .map(|&len| snapshot_frame(&"x".repeat(len)))
+        .collect();
+    let producer = tokio::spawn(async move {
+        output::read_output(frames.as_bytes(), false, sender, Vec::new()).await;
+    });
+    while events.len() < 32 && !producer.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let before = service.store.revision();
+    let start = std::time::Instant::now();
+    relay_snapshots(&service, &checkpoint, events, None)
+        .await
+        .unwrap();
+    let commits = service.store.revision() - before;
+    println!("burst commits={commits} elapsed={:?}", start.elapsed());
+    producer.await.unwrap();
+    let id = checkpoint.id.clone();
+    let stored = service
+        .store
+        .read(move |db| db.events_fixture(&id, 0, 600))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), lengths.len());
+    for (event, len) in stored.iter().zip(lengths) {
+        assert_eq!(event["payload"]["item"]["text"], "x".repeat(len));
+        assert_eq!(event["text"], "x".repeat(len.min(16_000)));
+    }
+    let saved = checkpoint.snapshot().await;
+    assert_eq!(saved.last_message(), "x".repeat(24_000));
+    let progress = saved.progress.unwrap();
+    assert!(progress.complete && progress.advanced_at.is_some());
+    assert!(commits < stored.len() as u64);
+}
+
+#[tokio::test]
+async fn paced_text_snapshots() {
+    let (_root, service) = service_fixture().await;
+    let checkpoint = snapshot_checkpoint(&service).await;
+    let (sender, events) = mpsc::channel(32);
+    let mut changes = service.store.subscribe();
+    let before = service.store.revision();
+    let start = std::time::Instant::now();
+    let produce = async move {
+        for n in 1..=100 {
+            let frame = snapshot_frame(&"x".repeat(n));
+            output::read_output(frame.as_bytes(), false, sender.clone(), Vec::new()).await;
+            let tick = tokio::time::sleep(Duration::from_millis(10));
+            // No next frame or EOF until this one becomes visible. The guard
+            // allows the Store's 30 s busy timeout plus a slow disk sync.
+            tokio::time::timeout(Duration::from_secs(60), changes.changed())
+                .await
+                .expect("worker waited for more input before committing")
+                .unwrap();
+            tick.await;
+        }
+        drop(sender);
+    };
+    let (result, ()) = tokio::join!(
+        relay_snapshots(&service, &checkpoint, events, None),
+        produce
+    );
+    result.unwrap();
+    let commits = service.store.revision() - before;
+    println!("paced commits={commits} elapsed={:?}", start.elapsed());
+    assert_eq!(commits, 100);
+    assert_eq!(checkpoint.snapshot().await.last_message(), "x".repeat(100));
+}
+
+#[tokio::test]
+async fn text_snapshots_refresh_secrets_and_stop_at_control_and_terminal_frames() {
+    let (_root, service) = service_fixture().await;
+    let checkpoint = snapshot_checkpoint(&service).await;
+    let (sender, events) = mpsc::channel(32);
+    let probe = OutputProbe {
+        refreshes: Arc::new(AtomicU64::new(0)),
+        before_canonical: Arc::new(AtomicU64::new(u64::MAX)),
+        history: None,
+        rotate: true,
+    };
+    let frames = [
+        snapshot_frame("first"),
+        snapshot_frame("first secret-2"),
+        "{\"type\":\"runner.output_interrupted\"}\n".into(),
+        snapshot_frame("second secret-2"),
+        snapshot_frame("second secret-2 secret-5"),
+        snapshot_frame("delayed secret-6"),
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"failure\"}}\n".into(),
+    ]
+    .concat();
+    output::read_output(frames.as_bytes(), false, sender, Vec::new()).await;
+    let before = service.store.revision();
+    tokio::time::pause();
+    relay_snapshots(&service, &checkpoint, events, Some(probe.clone()))
+        .await
+        .unwrap();
+    tokio::time::resume();
+
+    assert_eq!(service.store.revision() - before, 5);
+    assert_eq!(probe.refreshes.load(Ordering::Relaxed), 7);
+    let saved = checkpoint.snapshot().await;
+    assert_eq!(saved.last_message(), "delayed [redacted]");
+    assert!(!saved.progress.as_ref().unwrap().complete);
+    assert!(saved.provider_failed());
+    assert_eq!(saved.output_interrupted, Some(true));
+
+    let id = checkpoint.id.clone();
+    let stored = service
+        .store
+        .read(move |db| db.events_fixture(&id, 0, 100))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 7);
+    assert!(!serde_json::to_string(&stored).unwrap().contains("secret-"));
+    assert_eq!(stored[1]["text"], "first [redacted]");
+    assert_eq!(stored[2]["type"], "status");
+    assert_eq!(stored[4]["text"], "second [redacted] [redacted]");
+    assert_eq!(stored[5]["text"], saved.last_message());
+    assert_eq!(stored[6]["type"], "turn.failed");
+}
+
+#[tokio::test]
+async fn text_snapshots_roll_back_as_a_group_without_advancing_checkpoint() {
+    let (_root, service) = service_fixture().await;
+    let checkpoint = snapshot_checkpoint(&service).await;
+    service
+        .store
+        .write(|db| {
+            db.0.execute_batch(
+                "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON events
+            WHEN NEW.text='second' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let frames = [
+        snapshot_frame("first"),
+        snapshot_frame("second"),
+        snapshot_frame("third"),
+    ]
+    .concat();
+    let (sender, events) = mpsc::channel(32);
+    output::read_output(frames.as_bytes(), false, sender, Vec::new()).await;
+    let before = service.store.revision();
+    tokio::time::pause();
+    let result = relay_snapshots(&service, &checkpoint, events, None).await;
+    tokio::time::resume();
+
+    assert!(result.is_err());
+    assert_eq!(service.store.revision(), before);
+    let saved = checkpoint.snapshot().await;
+    assert!(saved.last_message().is_empty());
+    assert!(saved.progress.unwrap().advanced_at.is_none());
+    let id = checkpoint.id.clone();
+    let stored = service
+        .store
+        .read(move |db| db.events_fixture(&id, 0, 100))
+        .await
+        .unwrap();
+    assert!(stored.is_empty());
 }

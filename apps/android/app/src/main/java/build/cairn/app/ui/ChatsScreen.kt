@@ -1935,6 +1935,7 @@ internal fun ChatPage(
                                                                                     model,
                                                                                     savedAgent
                                                                                         .model,
+                                                                                    chosenProvider,
                                                                                 )
                                                                             val selectedModelChanged =
                                                                                 model

@@ -3083,3 +3083,97 @@ async fn forks_follow_card_order_exclude_interrupted_drafts_and_keep_native_rest
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn active_ticks_reuse_only_a_private_empty_inbox_and_resume_steering() {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    const CHAT: &str = "00000000-0000-4000-8000-000000000001";
+    let root = tempfile::tempdir().unwrap();
+    let service = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction(|db| {
+            db.add_run_fixture(&json!({
+                "chatId": CHAT, "status": "running",
+                "chatExecution": { "messageId": "turn", "text": "Work", "attachments": [] },
+                "snapshot": { "agent": { "provider": "codex" } },
+            }))?;
+            db.put_message(&json!({
+                "id": "turn", "chatId": CHAT, "status": "delivered", "text": "Work",
+            }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let active = HashSet::from([CHAT.to_owned()]);
+    let directory = service
+        .config
+        .data_dir
+        .join("runs")
+        .join(CHAT)
+        .join("chat-input");
+    let inbox = directory.join("messages.json");
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(fs::read(&inbox).unwrap(), b"[]");
+    let original = fs::File::open(&inbox).unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(
+        original.metadata().unwrap().ino(),
+        fs::metadata(&inbox).unwrap().ino()
+    );
+
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
+
+    fs::set_permissions(&inbox, fs::Permissions::from_mode(0o644)).unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(fs::metadata(&inbox).unwrap().mode() & 0o777, 0o600);
+
+    let alias = root.path().join("other");
+    fs::rename(&inbox, &alias).unwrap();
+    symlink(&alias, &inbox).unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert!(fs::symlink_metadata(&inbox).unwrap().is_file());
+    assert_eq!(fs::read(&alias).unwrap(), b"[]");
+
+    fs::remove_file(&inbox).unwrap();
+    fs::hard_link(&alias, &inbox).unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(fs::metadata(&alias).unwrap().nlink(), 1);
+
+    fs::write(&inbox, b"{}").unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(fs::read(&inbox).unwrap(), b"[]");
+
+    service
+        .store
+        .transaction(|db| {
+            db.put_message(&json!({
+                "id": "new", "chatId": CHAT, "status": "queued", "mode": "steer", "text": "More",
+            }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    for attempt in 0..2 {
+        service.chat_tick(&active).await.unwrap();
+        let entries: Value = serde_json::from_slice(&fs::read(&inbox).unwrap()).unwrap();
+        assert_eq!(entries[0]["id"], "new");
+        assert_eq!(entries[0]["inboxTurn"], "turn");
+        assert_eq!(entries[0]["status"], "sending");
+        if attempt == 0 {
+            fs::write(&inbox, b"[]").unwrap();
+        }
+    }
+
+    service.chat_acknowledge(CHAT, "new").await.unwrap();
+    service.chat_tick(&active).await.unwrap();
+    assert_eq!(fs::read(&inbox).unwrap(), b"[]");
+}

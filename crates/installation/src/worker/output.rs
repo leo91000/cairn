@@ -235,6 +235,66 @@ impl Output {
     }
 }
 
+/// Look ahead by one frame without consuming a control or diagnostic boundary.
+/// Stop and pause drains see that same frame first, even if they win the select.
+pub(super) struct Queue<'a> {
+    pub receiver: &'a mut mpsc::Receiver<Output>,
+    pub pending: Option<Output>,
+}
+
+impl Queue<'_> {
+    pub fn len(&self) -> usize {
+        self.receiver.len() + usize::from(self.pending.is_some())
+    }
+
+    pub async fn recv(&mut self) -> Option<Output> {
+        match self.pending.take() {
+            Some(output) => Some(output),
+            None => self.receiver.recv().await,
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Option<Output> {
+        self.pending
+            .take()
+            .or_else(|| self.receiver.try_recv().ok())
+    }
+}
+
+impl Output {
+    /// Only the plain cumulative reply emitted by flush_text. Unknown extensions,
+    /// malformed items, tools and terminal frames stay on the ordinary path.
+    pub fn text_snapshot(&self) -> Option<Value> {
+        if self.kind != OutputKind::Stdout || !self.raw.contains("item.updated") {
+            return None;
+        }
+        let event: Value = serde_json::from_str(&self.raw).ok()?;
+        let item = &event["item"];
+        (event["type"] == "item.updated"
+            && event.as_object()?.len() == 2
+            && item["type"] == "agent_message"
+            && item.as_object()?.len() == 3
+            && super::progress::known_frame(&event))
+        .then_some(event)
+    }
+}
+
+pub(super) fn redact_snapshot(
+    id: &str,
+    event: &Value,
+    secrets: &[String],
+) -> super::checkpoint::TextSnapshot {
+    let payload = run_output::payload(event, secrets);
+    let reply = text(&event["item"], "text");
+    super::checkpoint::TextSnapshot {
+        kind: event_kind(id, &payload),
+        progress_complete: super::progress::same_semantics(event, &payload),
+        last_message: (!reply.is_empty())
+            .then(|| truncate(text(&payload["item"], "text"), MESSAGE_LIMIT)),
+        payload,
+    }
+}
+
 /// Separate budget for technical logs; tool activity has only a per-item detail limit.
 const LOG_BUDGET: usize = 500_000;
 const ITEM_DETAIL_LIMIT: usize = run_output::ACTIVITY_DETAIL_LIMIT;
@@ -797,6 +857,22 @@ async fn handle_chat_control(
     Ok(true)
 }
 
+fn event_kind(id: &str, stored: &Value) -> EventKind {
+    let kind = match text(stored, "type") {
+        "" => "output",
+        kind => kind,
+    };
+    let kind = EventKind::from_adapter(kind);
+    if matches!(kind, EventKind::External(_)) {
+        tracing::warn!(
+            run_id = id,
+            "Unknown coding-agent event retained as redacted adapter data"
+        );
+    }
+
+    kind
+}
+
 /// Publishes a redacted adapter event and its durable effects together.
 async fn store_event(
     s: &Service,
@@ -815,17 +891,7 @@ async fn store_event(
         || raw.to_owned(),
         |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned),
     );
-    let kind = match text(stored, "type") {
-        "" => "output",
-        kind => kind,
-    };
-    let kind = EventKind::from_adapter(kind);
-    if matches!(kind, EventKind::External(_)) {
-        tracing::warn!(
-            run_id = checkpoint.id,
-            "Unknown coding-agent event retained as redacted adapter data"
-        );
-    }
+    let kind = event_kind(&checkpoint.id, stored);
 
     let provider_failure = event["type"] == "turn.failed";
     let retryable_provider_failure = provider_failure && event["runtimeDiskFailure"] != true;

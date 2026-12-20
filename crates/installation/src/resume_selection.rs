@@ -44,7 +44,8 @@ pub(crate) fn validate_saved_opencode_auto_catalog(
 
 fn opencode_auto_is_hidden(catalog: &Value, model: &str) -> bool {
     model.starts_with(crate::opencode::AUTO)
-        && model_row(catalog, model).is_some_and(|(entry, _)| entry["hidden"] == true)
+        && model_row(catalog, Provider::Opencode, model)
+            .is_some_and(|(entry, _)| entry["hidden"] == true)
 }
 
 fn hidden_auto_error() -> Error {
@@ -131,8 +132,46 @@ fn validate_provider_speed(provider: Provider, speed: &str) -> Result<()> {
     Ok(())
 }
 
-fn model_row<'a>(catalog: &'a Value, model: &str) -> Option<(&'a Value, Option<&'a Value>)> {
-    for row in catalog["models"].as_array()? {
+fn strip_context_variant(value: &str) -> &str {
+    match value
+        .strip_suffix(']')
+        .and_then(|rest| rest.rsplit_once('['))
+    {
+        Some((base, variant)) if !base.is_empty() && !variant.is_empty() => base,
+        _ => value,
+    }
+}
+
+fn claude_model_family(model: &str) -> Option<&str> {
+    let rest = strip_context_variant(model).strip_prefix("claude-")?;
+    rest.split('-')
+        .find(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase()))
+}
+
+fn is_claude_direct_default_alias(row: &Value, resolved_model: &str) -> bool {
+    let model = text(row, "model");
+    if resolved_model.is_empty()
+        || model == "default"
+        || text(row, "resolvedModel") != resolved_model
+    {
+        return false;
+    }
+    if model.eq_ignore_ascii_case(resolved_model) {
+        return true;
+    }
+    let lower_resolved = resolved_model.to_ascii_lowercase();
+    let lower_model = model.to_ascii_lowercase();
+    claude_model_family(&lower_resolved)
+        .is_some_and(|family| strip_context_variant(&lower_model) == family)
+}
+
+fn model_row<'a>(
+    catalog: &'a Value,
+    provider: Provider,
+    model: &str,
+) -> Option<(&'a Value, Option<&'a Value>)> {
+    let rows = catalog["models"].as_array()?;
+    for row in rows {
         if row["model"] == model {
             return Some((row, None));
         }
@@ -142,7 +181,19 @@ fn model_row<'a>(catalog: &'a Value, model: &str) -> Option<(&'a Value, Option<&
             }
         }
     }
-    None
+    if provider != Provider::Claude {
+        return None;
+    }
+    let claude_default = rows.iter().find(|row| row["model"] == "default")?;
+    if text(claude_default, "resolvedModel") != model {
+        return None;
+    }
+    let direct_alias = rows.iter().find(|row| {
+        row["model"] != "default"
+            && row["hidden"] != true
+            && is_claude_direct_default_alias(row, model)
+    });
+    Some((direct_alias.unwrap_or(claude_default), None))
 }
 
 fn validate_catalog(
@@ -167,7 +218,7 @@ fn validate_catalog(
             "Choose a model from this coding agent's current model catalog.",
         ));
     }
-    let Some((model, route)) = model_row(catalog, &selected_name) else {
+    let Some((model, route)) = model_row(catalog, provider, &selected_name) else {
         if provider == Provider::Codex
             && !selection.model.is_empty()
             && selection.model == text(saved_agent, "model")
@@ -315,6 +366,109 @@ mod tests {
 
         selection.model = "🦀".repeat(121);
         assert!(validate_shape(&selection).is_err());
+    }
+
+    #[test]
+    fn claude_resume_accepts_pinned_unaliased_1m_default_and_validates_efforts() {
+        let catalog = serde_json::json!({
+            "models": [
+                {
+                    "model": "default",
+                    "isDefault": true,
+                    "resolvedModel": "claude-opus-5-5[1m]",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low" },
+                        { "reasoningEffort": "medium" },
+                        { "reasoningEffort": "high" },
+                    ],
+                },
+                {
+                    "model": "opusplan[1m]",
+                    "resolvedModel": "claude-opus-5-5[1m]",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low" },
+                        { "reasoningEffort": "max" },
+                    ],
+                },
+                {
+                    "model": "opus",
+                    "resolvedModel": "claude-opus-5-5",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low" },
+                        { "reasoningEffort": "max" },
+                    ],
+                },
+            ],
+        });
+
+        // Pinned unaliased [1m] default validates against `default`, not hybrid `opusplan[1m]`.
+        let mut selection = ResumeExecutionSelection {
+            model: "claude-opus-5-5[1m]".into(),
+            preserve_model: false,
+            reasoning: "high".into(),
+            speed: String::new(),
+        };
+        validate_catalog(Provider::Claude, &Value::Null, &mut selection, &catalog).unwrap();
+        assert_eq!(selection.model, "claude-opus-5-5[1m]");
+
+        // An effort only listed on `opusplan[1m]` or `opus` is rejected for `default`.
+        let mut unsupported_effort = ResumeExecutionSelection {
+            model: "claude-opus-5-5[1m]".into(),
+            preserve_model: false,
+            reasoning: "max".into(),
+            speed: String::new(),
+        };
+        assert!(
+            validate_catalog(
+                Provider::Claude,
+                &Value::Null,
+                &mut unsupported_effort,
+                &catalog
+            )
+            .is_err()
+        );
+
+        // Unrelated concrete model IDs are still rejected.
+        let mut unknown = ResumeExecutionSelection {
+            model: "claude-opus-4-0[1m]".into(),
+            preserve_model: false,
+            reasoning: "high".into(),
+            speed: String::new(),
+        };
+        assert!(validate_catalog(Provider::Claude, &Value::Null, &mut unknown, &catalog).is_err());
+
+        // When a visible direct family alias exists for the resolvedModel, its efforts apply.
+        let aliased_catalog = serde_json::json!({
+            "models": [
+                {
+                    "model": "default",
+                    "isDefault": true,
+                    "resolvedModel": "claude-opus-5-5[1m]",
+                    "supportedReasoningEfforts": [{ "reasoningEffort": "low" }],
+                },
+                {
+                    "model": "opus[1m]",
+                    "resolvedModel": "claude-opus-5-5[1m]",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low" },
+                        { "reasoningEffort": "max" },
+                    ],
+                },
+            ],
+        });
+        let mut aliased = ResumeExecutionSelection {
+            model: "claude-opus-5-5[1m]".into(),
+            preserve_model: false,
+            reasoning: "max".into(),
+            speed: String::new(),
+        };
+        validate_catalog(
+            Provider::Claude,
+            &Value::Null,
+            &mut aliased,
+            &aliased_catalog,
+        )
+        .unwrap();
     }
 
     #[test]

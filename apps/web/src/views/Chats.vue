@@ -146,6 +146,7 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
 import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
@@ -1512,7 +1513,7 @@ async function resumeQuota() {
           catalogPresent: catalog.length > 0,
         })
         const selectedModel = model.value || savedAgent?.model || catalog.find(item => item.isDefault)?.model || ''
-        const modelRow = (name: string) => catalog.find(item => item.model === name || item.routes?.some(route => route.model === name))
+        const modelRow = (name: string) => findCatalogModel(catalog, chosenProvider.value, name)
           || (!name ? catalog.find(item => item.isDefault) : undefined)
         // A catalog default stays display-only until the picker changes the model draft.
         const selectedModelChanged = !!model.value && model.value !== (savedAgent?.model || '')
