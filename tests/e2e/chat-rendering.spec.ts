@@ -404,13 +404,26 @@ test('an outcome stays settled through fullscreen and a late publication', async
 test('a report arrives once even when the answer later moves its rail', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report'))
   await page.waitForTimeout(800)
-  const rail = page.locator('.artifact-rail')
-  const animations = () => rail.evaluate(element => element.parentElement!.getAnimations({ subtree: true }).length)
-  await page.evaluate(() => window.chatRendering.publishReport())
-  expect(await animations()).toBe(1)
-  await expect.poll(animations).toBe(0)
-  await page.evaluate(() => window.chatRendering.streamReply('Here is the report.', true))
-  expect(await animations()).toBe(0)
+
+  // A Playwright round trip can outlast the arrival. Sample both updates in the page.
+  const counts = await page.evaluate(async () => {
+    function railAnimations() {
+      const rails = document.querySelectorAll('.artifact-rail')
+      if (rails.length !== 1)
+        throw new Error(`Expected one report rail, found ${rails.length}`)
+
+      return rails[0]!.parentElement!.getAnimations({ subtree: true })
+    }
+
+    await window.chatRendering.publishReport()
+    const arriving = railAnimations()
+    await Promise.all(arriving.map(animation => animation.finished))
+    const settled = railAnimations().length
+
+    await window.chatRendering.streamReply('Here is the report.', true)
+    return { arriving: arriving.length, settled, moved: railAnimations().length }
+  })
+  expect(counts).toEqual({ arriving: 1, settled: 0, moved: 0 })
 })
 
 test('one caret follows the final words at any list depth', async ({ page }) => {
