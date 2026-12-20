@@ -570,16 +570,12 @@ internal fun ModelPicker(
                             matches(provider, item, alias?.takeUnless { it.hidden })
                         }
                 }
-            val searchAgents =
-                codingAgents
-                    .map { it.provider }
-                    .filter {
-                        query.isNotBlank() &&
-                            changeProvider != null &&
-                            it != provider &&
-                            connectionFor(it) == true &&
-                            (refreshCatalog == null || verified[it] == true)
-                    }
+            val searchCandidates =
+                if (query.isBlank() || changeProvider == null) emptyList()
+                else codingAgents.map { it.provider }.filter { it != provider }
+            val searchAgents = searchCandidates.filter {
+                connectionFor(it) == true && (refreshCatalog == null || verified[it] == true)
+            }
             // Visiting an agent refreshes its inventory. Recheck on the next search and
             // always read rows from the same catalog used to resolve the selection.
             val searched =
@@ -977,17 +973,26 @@ internal fun ModelPicker(
                         }
                     }
                     if (
-                        searchAgents.any {
-                            searched[it] == false ||
-                                catalogs?.get(it)?.stale == true ||
-                                !catalogs?.get(it)?.error.isNullOrBlank()
-                        }
+                        searchCandidates.any { verified[it] == false } ||
+                            searchAgents.any {
+                                searched[it] == false ||
+                                    catalogs?.get(it)?.stale == true ||
+                                    !catalogs?.get(it)?.error.isNullOrBlank()
+                            }
                     )
                         Text(
                             "Certains résultats peuvent manquer.",
                             style = MaterialTheme.typography.bodySmall,
                         )
-                    if (searchCatalog != null && searchAgents.any { it !in searched })
+                    val awaitingAvailability =
+                        refreshCatalog != null && searchCandidates.any { it !in verified }
+                    val awaitingInventory =
+                        searchCatalog != null && searchAgents.any { it !in searched }
+                    if (
+                        awaitingAvailability ||
+                            awaitingInventory ||
+                            (refreshing && query.isNotBlank() && !disconnected)
+                    )
                         Text("Recherche en cours…", style = MaterialTheme.typography.bodySmall)
                     else if (models.isEmpty() && otherResults.isEmpty() && query.isNotBlank())
                         Text(

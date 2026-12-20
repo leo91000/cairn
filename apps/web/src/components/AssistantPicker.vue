@@ -222,13 +222,14 @@ function matches(item: CodingAgentModel, label: string, alias?: CodingAgentModel
   return query.value.trim().toLowerCase().split(/\s+/).every(word => text.includes(word))
 }
 
-// Discover other inventories only for a search, after availability has been verified.
-const searchAgents = computed(() => query.value.trim()
-  ? offered.value.filter(({ value }) => {
-      const { connection, catalog } = modelCatalogs[value]
-      return value !== provider.value && connection.loaded && !connection.loading && !connection.failed && catalog.connected === true
-    })
+// Even a saved agent needs a fresh availability check for cross-agent search.
+const searchCandidates = computed(() => query.value.trim()
+  ? providers.filter(agent => agent.value !== provider.value)
   : [])
+const searchAgents = computed(() => searchCandidates.value.filter(({ value }) => {
+  const { connection, catalog } = modelCatalogs[value]
+  return connection.loaded && !connection.loading && !connection.failed && catalog.connected === true
+}))
 
 watch(searchAgents, (agents) => {
   for (const { value } of agents) {
@@ -258,11 +259,15 @@ const otherResults = computed(() => searchAgents.value.flatMap((agent) => {
       || !models.some(alias => !alias.hidden && isClaudeDirectDefaultAlias(alias, resolved) && matches(alias, agent.label))
   }).map(item => ({ agent, item }))
 }))
-const searchLoading = computed(() => searchAgents.value.some(({ value }) => modelCatalogs[value].catalog.loading))
-const searchIncomplete = computed(() => searchAgents.value.some(({ value }) => {
-  const { stale, error } = modelCatalogs[value].catalog
-  return stale || error
-}))
+const searchLoading = computed(() =>
+  searchCandidates.value.some(({ value }) => modelCatalogs[value].connection.loading)
+  || searchAgents.value.some(({ value }) => modelCatalogs[value].catalog.loading))
+const searchIncomplete = computed(() =>
+  searchCandidates.value.some(({ value }) => modelCatalogs[value].connection.failed)
+  || searchAgents.value.some(({ value }) => {
+    const { stale, error } = modelCatalogs[value].catalog
+    return stale || error
+  }))
 
 async function toggleSearch() {
   searching.value = !searching.value
@@ -852,7 +857,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
             <p v-if="searchIncomplete" class="p-2 text-xs text-warning" role="status">
               Some model results may be missing.
             </p>
-            <p v-if="query && (disconnected || !results.length) && !otherResults.length && !searchLoading" class="py-3 text-center text-xs text-muted">
+            <p v-if="query && (disconnected || !results.length) && !otherResults.length && !searchLoading && (disconnected || !catalog.loading)" class="py-3 text-center text-xs text-muted">
               No models match “{{ query }}”.
             </p>
           </div>
