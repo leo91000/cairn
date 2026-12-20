@@ -56,12 +56,13 @@ impl Pool {
         } else {
             // Require a whole hardware-backed device. Partitions share the
             // writeback state, and virtual stacks may hide other queues.
-            if block.join("partition").try_exists()? || !block.join("device").try_exists()? {
+            if block.join("partition").try_exists()? {
                 return Err(Error::other("unknown native pool disk"));
             }
             block.clone()
         };
-        if disk.join("loop").try_exists()?
+        if !disk.join("device").try_exists()?
+            || disk.join("loop").try_exists()?
             || disk.join("slaves").read_dir()?.next().is_some()
             || fs::read_to_string(disk.join("queue/rotational"))?.trim() != "0"
         {
@@ -522,14 +523,14 @@ mod tests {
         assert!(open().is_err());
         let share = block.join("bdi/max_ratio_fine");
         fs::write(&share, "10").unwrap();
+        assert!(open().is_err(), "a virtual backing queue has no device");
+        fs::create_dir(disk.join("device")).unwrap();
         let pool = open().unwrap();
         assert_eq!(pool.disk, disk.canonicalize().unwrap());
         fs::write(&share, "20").unwrap();
         assert!(pool.stats().is_err());
         fs::write(&share, "10").unwrap();
-        for name in ["device", "bdi"] {
-            fs::create_dir(disk.join(name)).unwrap();
-        }
+        fs::create_dir(disk.join("bdi")).unwrap();
         fs::write(disk.join("bdi/strict_limit"), "1").unwrap();
         fs::write(disk.join("bdi/max_ratio_fine"), "10").unwrap();
         let whole = || Pool::open_in("disk".into(), sys.path(), 10);
