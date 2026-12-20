@@ -462,6 +462,7 @@ function stepState(step: (typeof steps.value)[number]) {
   grid-template-rows: 1fr;
 }
 .steps-reveal > * {
+  min-width: 0;
   min-height: 0;
 }
 .steps-reveal-enter-active,
