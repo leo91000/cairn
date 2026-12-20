@@ -441,9 +441,10 @@ for (const [kind, destination] of [['reference', 'artifact:report'], ['legacy UR
     const players = page.locator('.artifact-frame video')
     await expect(page.locator('.artifact-frame[data-state="ready"]')).toHaveCount(1)
     const original = await players.first().elementHandle()
+    const both = `${first}\n\n![Second](${destination})`
     hold = true
     try {
-      await page.evaluate(text => window.chatRendering.streamReply(text), `${first}\n\n![Second](${destination})`)
+      await page.evaluate(text => window.chatRendering.streamReply(text), both)
       await expect(page.getByRole('status', { name: 'Loading Second' })).toBeVisible()
       expect(await original.evaluate(element => element.isConnected)).toBe(true)
     }
@@ -452,6 +453,11 @@ for (const [kind, destination] of [['reference', 'artifact:report'], ['legacy UR
     }
 
     await expect(page.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+
+    await players.nth(1).evaluate(player => player.dispatchEvent(new Event('error')))
+    await page.evaluate(text => window.chatRendering.streamReply(text), `${both}\n\nMore text`)
+    await expect(page.getByRole('link', { name: 'Preview unavailable · Open Second' })).toBeVisible()
+    expect(await original.evaluate(element => element.isConnected)).toBe(true)
   })
 }
 

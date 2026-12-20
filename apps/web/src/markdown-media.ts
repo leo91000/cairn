@@ -158,10 +158,11 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     })
   }
 
+  const slot = previews.slot(src)
   const icon = document.createElement('i')
   icon.setAttribute('aria-hidden', 'true')
   const fallback = () => {
-    previews.failed.add(src)
+    previews.failed.add(slot)
     frame.dataset.state = 'error'
     const badge = document.createElement('span')
     badge.className = 'grid size-8 shrink-0 place-items-center rounded-full bg-danger-surface text-danger'
@@ -190,7 +191,7 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     frame.replaceChildren(message)
   }
 
-  if (previews.failed.has(src)) {
+  if (previews.failed.has(slot)) {
     fallback()
     return
   }
@@ -199,7 +200,6 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
   if (!image)
     frame.append(link)
 
-  const slot = previews.slot(src)
   const loading = () => {
     frame.dataset.state = 'loading'
     const loader = document.createElement('span')

@@ -129,7 +129,7 @@
   border-radius: 50%;
   border: 2px solid color-mix(in srgb, currentColor 14%, transparent);
   border-top-color: currentColor;
-  border-right-color: var(--color-sky-ink);
+  border-right-color: color-mix(in srgb, currentColor 65%, transparent);
 }
 
 .artifact-frame[data-state="loading"] > :is(img, video) { opacity: 0; }
