@@ -349,9 +349,6 @@ impl Policy {
         let interval = previous
             .map(|(_, time)| now.duration_since(time))
             .filter(|elapsed| !elapsed.is_zero() && *elapsed <= SAMPLE * 2);
-        if interval.is_none() {
-            self.attempts.clear();
-        }
 
         // io.stat at the service root includes all delegated Docker leaves.
         // Count even a single 4 KiB operation as an active peer.
@@ -384,6 +381,12 @@ impl Policy {
                 if transferred > 0 {
                     *last = Some(now);
                 }
+            }
+            if interval.is_none() {
+                // Keep the byte counters. Starting them at zero would turn
+                // historical IO into a fresh peer after a delayed tick.
+                demand.armed = false;
+                demand.batch = None;
             }
             let batch = demand.pending_batch(&path, now)?;
             let recent = demand
@@ -825,6 +828,36 @@ mod tests {
         assert_eq!(sample(26, Some(&loans)), None);
         assert_eq!(sample(27, None), None);
         assert_eq!(sample(28, None), Some(loans));
+
+        for tick in 29..=30 {
+            let bytes = u64::from(tick - 28) * 6 * MIB;
+            fs::write(
+                peer.join("io.stat"),
+                format!("{ID} rbytes={bytes} wbytes=0"),
+            )
+            .unwrap();
+            let result = sample(tick, None);
+            if tick == 29 {
+                assert!(result.is_none());
+            } else {
+                let three = result.unwrap();
+                assert_eq!(three[&reader], [SLICE / 3, ATTEMPT]);
+                assert_eq!(three[&writer], [ATTEMPT, SLICE / 3]);
+                assert_eq!(three[&peer], [SLICE / 3, ATTEMPT]);
+            }
+        }
+        let fourth = service(root.path(), 'd');
+        for tick in 31..=32 {
+            for path in [&peer, &fourth] {
+                let bytes = u64::from(tick - 28) * 6 * MIB;
+                fs::write(
+                    path.join("io.stat"),
+                    format!("{ID} rbytes={bytes} wbytes=0"),
+                )
+                .unwrap();
+            }
+            assert!(sample(tick, None).is_none());
+        }
     }
 
     #[test]
