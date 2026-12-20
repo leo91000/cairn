@@ -1,7 +1,10 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -73,18 +76,22 @@ class HistoryScrollDeviceTest {
                 val entries =
                     keys.stabilize("grouping", timelineEntries(events.take(count * 3), chat = true))
                 val entry = entries.single()
-                AgentActions(entry.key, cache.present(entry), hideRunning = false)
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    AgentActions(entry.key, cache.present(entry), hideRunning = false)
+                }
             }
         }
         compose.onNodeWithText("A lancé 64 commandes").assertIsDisplayed()
         compose.onNodeWithTag("agent-actions").performClick()
         compose.onAllNodesWithTag("agent-step").assertCountEquals(30)
         compose.onNodeWithText("35–64 sur 64").assertExists()
+        compose.onNodeWithText("Masquer les étapes").performScrollTo().assertIsDisplayed()
         compose.runOnIdle { count = 65 }
+        compose.onNodeWithText("Dernières étapes (1)").assertIsDisplayed()
         compose.onNodeWithText("35–64 sur 65").assertExists()
-        compose.onNodeWithText("Précédentes").performClick()
+        compose.onNodeWithText("Précédentes").performScrollTo().performClick()
         compose.onNodeWithText("5–34 sur 65").assertExists()
-        compose.onNodeWithText("Précédentes").performClick()
+        compose.onNodeWithText("Précédentes").performScrollTo().performClick()
         compose.onAllNodesWithTag("agent-step").assertCountEquals(4)
         compose.onNodeWithText("Suivantes (61)").performClick()
         compose.onNodeWithText("Suivantes (31)").performClick()

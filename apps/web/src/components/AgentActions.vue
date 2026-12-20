@@ -12,6 +12,7 @@ import {
   actionSentence,
   agentSteps,
   eventAnchor,
+  pageReads,
   STEP_PAGE_SIZE,
   stepCounts,
   stepIndex,
@@ -58,9 +59,8 @@ const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
-const readStarts = ref(new Set<string>())
-const readEnds = ref(new Set<string>())
-const steps = computed(() => agentSteps(listed.value, opened.value, readStarts.value, readEnds.value))
+const reads = ref(new Map<string, number>())
+const steps = computed(() => agentSteps(listed.value, reads.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
@@ -107,13 +107,10 @@ function showThrough(limit: number) {
     return
   }
 
-  const first = steps.value[Math.max(0, end - STEP_PAGE_SIZE)]!.items[0]!
-  if (first.kind === 'read')
-    readStarts.value.add(eventAnchor(first))
-
-  const last = steps.value[end - 1]!.items.at(-1)!
-  if (last.kind === 'read')
-    readEnds.value.add(eventAnchor(last))
+  const page = steps.value.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
+  const first = page[0]!.items[0]!
+  const last = page.at(-1)!.items.at(-1)!
+  reads.value = pageReads(page)
   pageFirst.value = first.folded ? `${first.folded.chatId}:${first.folded.first}` : eventAnchor(first)
   pageAnchor.value = eventAnchor(last)
   pending.value = new Set(props.artifacts.slice(props.artifacts.indexOf(first), props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
@@ -123,8 +120,7 @@ function toggle() {
   if (expanded.value) {
     pageAnchor.value = null
     pending.value.clear()
-    readStarts.value.clear()
-    readEnds.value.clear()
+    reads.value.clear()
   }
   else {
     showThrough(steps.value.length)
@@ -139,6 +135,7 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
+    reads.value = pageReads(visible.value)
     opened.value = eventAnchor(step.items[0]!)
     return
   }
@@ -268,6 +265,18 @@ function stepState(step: (typeof steps.value)[number]) {
         </button>
       </li>
     </ol>
+    <!-- The header scrolls out of view when following the last steps. -->
+    <div v-if="expanded && visible.length > 1" class="flex min-h-11 items-center justify-center gap-3 border-t border-line px-3 text-xs">
+      <button v-if="updates" class="min-h-11 truncate text-accent" @click="showThrough(end)">
+        Refresh steps ({{ updates }})
+      </button>
+      <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(steps.length)">
+        Jump to latest ({{ newer }})
+      </button>
+      <button v-if="!updates && !newer" class="min-h-11 text-muted" @click="toggle">
+        Collapse steps
+      </button>
+    </div>
   </section>
   <Modal
     v-if="openedStep"

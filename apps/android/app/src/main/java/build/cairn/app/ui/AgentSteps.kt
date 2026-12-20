@@ -122,11 +122,20 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
 private fun ActivityPresentation.matchesEvent(id: Long) =
     eventId == id || folded?.first == id || id in sourceIds
 
+/** Older starts can reorder parallel reads. Keep the members of visible steps together. */
+internal fun pageReads(page: List<AgentStep>): Map<Long, Int> {
+    val members = hashMapOf<Long, Int>()
+    page.forEachIndexed { index, step ->
+        if (step.lead.kind == ActivityKind.READ && !step.failed && !step.running) {
+            for (item in step.items) members[item.eventId] = index
+        }
+    }
+    return members
+}
+
 internal fun agentSteps(
     items: List<ActivityPresentation>,
-    opened: Long? = null,
-    readStarts: Set<Long> = emptySet(),
-    readEnds: Set<Long> = emptySet(),
+    membership: Map<Long, Int> = emptyMap(),
 ): List<AgentStep> {
     val steps = mutableListOf<AgentStep>()
     var index = 0
@@ -137,17 +146,11 @@ internal fun agentSteps(
             while (
                 end - index + 1 < MAX_READS_PER_STEP &&
                     end + 1 < items.size &&
-                    // New reads cannot join the sheet the reader already opened.
-                    items[end].eventId !in readEnds &&
-                    items[end].sourceIds.none(readEnds::contains) &&
                     items[end + 1].let {
-                        // Keep the first visible read and the open sheet intact on prepend.
                         it.kind == ActivityKind.READ &&
                             !it.failed &&
                             !it.isRunning() &&
-                            (opened == null || !it.matchesEvent(opened)) &&
-                            it.eventId !in readStarts &&
-                            it.sourceIds.none(readStarts::contains)
+                            membership[it.eventId] == membership[p.eventId]
                     }
             ) end++
             val group = items.subList(index, end + 1)
@@ -212,12 +215,14 @@ internal fun AgentActions(
             }
         }
     val updates = shown.size - listed.size
-    var readStarts by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
-    var readEnds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
-    val steps =
-        remember(listed, opened, readStarts, readEnds) {
-            agentSteps(listed, opened, readStarts.toSet(), readEnds.toSet())
-        }
+    var reads by rememberSaveable(key) { mutableStateOf<Map<Long, Int>>(emptyMap()) }
+    val steps = remember(listed, reads) { agentSteps(listed, reads) }
+
+    fun collapse() {
+        pageAnchor = null
+        pending = longArrayOf()
+        reads = emptyMap()
+    }
 
     fun showThrough(limit: Int) {
         val end = minOf(limit, steps.size)
@@ -226,11 +231,10 @@ internal fun AgentActions(
             pageAnchor = null
             return
         }
-        val first = steps[(end - STEP_PAGE_SIZE).coerceAtLeast(0)].lead
-        if (first.kind == ActivityKind.READ && first.eventId !in readStarts)
-            readStarts += first.eventId
-        val last = steps[end - 1].items.last()
-        if (last.kind == ActivityKind.READ && last.eventId !in readEnds) readEnds += last.eventId
+        val page = steps.subList((end - STEP_PAGE_SIZE).coerceAtLeast(0), end)
+        val first = page.first().lead
+        val last = page.last().items.last()
+        reads = pageReads(page)
         pageFirst = first.folded?.first ?: first.eventId
         pageAnchor = last.eventId
         if (hideRunning) {
@@ -258,12 +262,7 @@ internal fun AgentActions(
         Column {
             Surface(
                 onClick = {
-                    if (expanded) {
-                        pageAnchor = null
-                        pending = longArrayOf()
-                        readStarts = longArrayOf()
-                        readEnds = longArrayOf()
-                    } else showThrough(steps.size)
+                    if (expanded) collapse() else showThrough(steps.size)
                 },
                 color = Color.Transparent,
                 modifier =
@@ -412,7 +411,8 @@ internal fun AgentActions(
                                 )
                             }
                     }
-                    steps.subList(start, end).forEachIndexed { index, item ->
+                    val page = steps.subList(start, end)
+                    page.forEachIndexed { index, item ->
                         val step = remember(item) { item }
                         // A folded run of calls opens in place, as the calls it stood for.
                         val folded = step.lead.takeIf { it.folded != null }
@@ -422,9 +422,49 @@ internal fun AgentActions(
                             fold = folded?.let { reader?.fold(it) },
                         ) {
                             if (folded != null) reader?.expand(folded)
-                            else opened = step.lead.eventId
+                            else {
+                                reads = pageReads(page)
+                                opened = step.lead.eventId
+                            }
                         }
                     }
+                    // When following the tail, the header can be several screens away.
+                    if (page.size > 1)
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            if (updates > 0)
+                                TextButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { showThrough(end) },
+                                ) {
+                                    Text(
+                                        "Voir les mises à jour ($updates)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            if (newer > 0)
+                                TextButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { showThrough(steps.size) },
+                                ) {
+                                    Text(
+                                        "Dernières étapes ($newer)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            if (updates == 0 && newer == 0)
+                                TextButton(onClick = { collapse() }) {
+                                    Text(
+                                        "Masquer les étapes",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                        }
                 }
         }
     }

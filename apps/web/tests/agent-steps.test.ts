@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   actionSentence,
   agentSteps,
-  eventAnchor,
+  pageReads,
   stepCounts,
 } from '../src/agent-steps'
 import { fixtureEntries } from './timeline-fixture'
@@ -138,14 +138,20 @@ it('splits a thousand consecutive reads into steps of at most thirty calls witho
 
 it('preserves every card in an open read step after a prepend', () => {
   const reads = artifacts(Array.from({ length: 31 }, (_, i) => command(`cat file${i}.ts`, 0)))
-  const first = eventAnchor(reads[1]!)
-  expect(agentSteps(reads, first).at(-1)!.items).toEqual(reads.slice(1))
-  expect(agentSteps(reads, null, new Set([first])).at(-1)!.items).toEqual(reads.slice(1))
+  const groups = pageReads(agentSteps(reads.slice(1)))
+  expect(agentSteps(reads, groups).at(-1)!.items).toEqual(reads.slice(1))
+})
+
+it('preserves both parallel reads when an earlier start reverses their order', () => {
+  const reads = artifacts([command('cat a.ts', 0), command('cat b.ts', 0)])
+  const groups = pageReads(agentSteps(reads))
+  const earlier = { ...reads[1]!, sourceIds: ['chat:0', ...reads[1]!.sourceIds!] }
+  const steps = agentSteps([earlier, reads[0]!], groups)
+  expect(steps.map(step => step.items)).toEqual([[earlier, reads[0]]])
 })
 
 it('keeps new reads outside the open sheet until the reader advances', () => {
   const reads = artifacts([command('cat a.ts', 0), command('cat b.ts', 0)])
-  const first = eventAnchor(reads[0]!)
-  const steps = agentSteps(reads, first, undefined, new Set([first]))
-  expect(steps.map(step => step.items)).toEqual([[reads[0]], [reads[1]]])
+  const groups = pageReads(agentSteps(reads.slice(0, 1)))
+  expect(agentSteps(reads, groups).map(step => step.items)).toEqual([[reads[0]], [reads[1]]])
 })

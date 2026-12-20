@@ -139,15 +139,21 @@ class AgentStepsTest {
     @Test
     fun `an older read cannot displace any card of the open step`() {
         val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
-        val steps = agentSteps(reads, opened = 2L)
-        assertEquals(reads.drop(1), steps.last().items)
-        assertEquals(steps, agentSteps(reads, readStarts = setOf(2L)))
+        val groups = pageReads(agentSteps(reads.drop(1)))
+        assertEquals(reads.drop(1), agentSteps(reads, groups).last().items)
+    }
+
+    @Test
+    fun `parallel reads stay together when the older start reverses their order`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val groups = pageReads(agentSteps(reads))
+        assertEquals(reads.reversed(), agentSteps(reads.reversed(), groups).single().items)
     }
 
     @Test
     fun `a read arriving after the open page is a newer step`() {
         val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
-        val steps = agentSteps(reads, opened = 1L, readEnds = setOf(1L))
+        val steps = agentSteps(reads, pageReads(agentSteps(reads.take(1))))
         assertEquals(listOf(reads.first()), steps.first().items)
         assertEquals(listOf(reads.last()), steps.last().items)
     }
