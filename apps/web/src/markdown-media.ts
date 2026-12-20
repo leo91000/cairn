@@ -62,10 +62,13 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
       placeholder.textContent = references[Number(placeholder.getAttribute(marker))]!.alt
     beforePreviews()
     previews.beginRender()
-    prepareImages(container, previews, resolve)
-    if (!references.length)
-      return
-    for (const placeholder of container.querySelectorAll(`span[${marker}]`)) {
+    // Number repeated sources in reading order, including legacy private URLs.
+    for (const placeholder of container.querySelectorAll(`img[src], span[${marker}]`)) {
+      if (placeholder instanceof HTMLImageElement) {
+        prepareImage(placeholder, previews, resolve)
+        continue
+      }
+
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
       showArtifact(placeholder, alt, id ? resolve?.(id, 'reference') : undefined, previews)
@@ -242,58 +245,56 @@ function unavailable(alt: string) {
   return message
 }
 
-function prepareImages(container: HTMLElement, previews: MarkdownPreviews, resolve?: ArtifactResolver) {
-  for (const image of container.querySelectorAll<HTMLImageElement>('img[src]')) {
-    const src = apiResourceUrl(image.getAttribute('src')!)
-    let url: URL
-    try {
-      url = new URL(src, window.location.href)
-    }
-    catch {
-      image.replaceWith(unavailable(image.alt))
-      continue
-    }
-
-    // Older replies embedded the private download URL. Match the installation and
-    // chat before resolving its ID, then rebuild the URL just like a new embed.
-    if (/^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)) {
-      const local = url.origin === window.location.origin || url.origin === beaconOrigin
-      const sibling = installationSubdomains && url.hostname.endsWith(`.${new URL(beaconOrigin).hostname}`)
-      if (local || sibling) {
-        const target = artifactLink(url.href, window.location.origin)
-        const item = target ? resolve?.(target.id, 'url') : undefined
-        showArtifact(image, image.alt, target && item?.chatId === target.chatId ? item : undefined, previews)
-        continue
-      }
-    }
-
-    if (url.origin === window.location.origin || !['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
-      image.src = src
-      continue
-    }
-
-    const fallback = () => {
-      previews.failed.add(url.href)
-      const label = image.alt || 'Open image'
-      if (image.closest('a')) {
-        image.replaceWith(label)
-        return
-      }
-
-      const link = document.createElement('a')
-      link.href = url.href
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-      link.textContent = label
-      image.replaceWith(link)
-    }
-
-    if (previews.failed.has(url.href)) {
-      fallback()
-      continue
-    }
-
-    image.addEventListener('error', fallback, { once: true })
-    image.src = src
+function prepareImage(image: HTMLImageElement, previews: MarkdownPreviews, resolve?: ArtifactResolver) {
+  const src = apiResourceUrl(image.getAttribute('src')!)
+  let url: URL
+  try {
+    url = new URL(src, window.location.href)
   }
+  catch {
+    image.replaceWith(unavailable(image.alt))
+    return
+  }
+
+  // Older replies embedded the private download URL. Match the installation and
+  // chat before resolving its ID, then rebuild the URL just like a new embed.
+  if (/^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)) {
+    const local = url.origin === window.location.origin || url.origin === beaconOrigin
+    const sibling = installationSubdomains && url.hostname.endsWith(`.${new URL(beaconOrigin).hostname}`)
+    if (local || sibling) {
+      const target = artifactLink(url.href, window.location.origin)
+      const item = target ? resolve?.(target.id, 'url') : undefined
+      showArtifact(image, image.alt, target && item?.chatId === target.chatId ? item : undefined, previews)
+      return
+    }
+  }
+
+  if (url.origin === window.location.origin || !['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
+    image.src = src
+    return
+  }
+
+  const fallback = () => {
+    previews.failed.add(url.href)
+    const label = image.alt || 'Open image'
+    if (image.closest('a')) {
+      image.replaceWith(label)
+      return
+    }
+
+    const link = document.createElement('a')
+    link.href = url.href
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
+    link.textContent = label
+    image.replaceWith(link)
+  }
+
+  if (previews.failed.has(url.href)) {
+    fallback()
+    return
+  }
+
+  image.addEventListener('error', fallback, { once: true })
+  image.src = src
 }
