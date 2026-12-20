@@ -2808,6 +2808,43 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retirement_waits_for_an_append_queued_behind_the_log_lock() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = crate::config::id();
+    let path = controller.file(&id, "log");
+    atomic_write(&path, b"").await.unwrap();
+
+    let held = controller.log_lock.lock().await;
+    let append = controller.append(&id, true, b"last", LogPurpose::Diagnostic);
+    tokio::pin!(append);
+    assert!(futures_util::poll!(&mut append).is_pending());
+
+    // Reconnect after the attempt has left the active set.
+    let request = Request::builder()
+        .uri(format!("/runs/{id}/logs?cursor=1"))
+        .header("authorization", "Bearer synthetic-private-controller-token")
+        .body(Body::empty())
+        .unwrap();
+    let response = handler(State(controller.clone()), request).await.unwrap();
+    let mut stream = response.into_body().into_data_stream();
+    let heartbeat = stream.next().await.unwrap().unwrap();
+    assert_eq!(heartbeat, b"{\"type\":\"heartbeat\"}\n".as_slice());
+
+    drop(held);
+    append.await.unwrap();
+    let length = tokio::fs::metadata(path).await.unwrap().len();
+    for kind in ["log", "end"] {
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+        assert_eq!(packet["offset"], length);
+    }
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn retired_cursor_waits_for_a_detached_final_write_even_on_reconnect() {
     use futures_util::StreamExt;
 

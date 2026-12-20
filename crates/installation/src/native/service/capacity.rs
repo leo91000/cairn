@@ -1282,10 +1282,13 @@ impl Controller {
             if attempt.stop.is_cancelled() {
                 return None;
             }
+            // Cancellation can retire the attempt while the stop reason is
+            // being prepared. Keep its cursor open through the diagnostic.
+            let diagnostic = self.log_changes.begin_write(id);
             attempt.stop.cancel();
-            Some(attempt.expires)
+            Some((attempt.expires, diagnostic))
         });
-        if let Some(expires) = requested {
+        if let Some((expires, _diagnostic)) = requested {
             let reason = if self.expired(id, expires).await {
                 "time_limit"
             } else {

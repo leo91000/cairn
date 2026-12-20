@@ -61,7 +61,7 @@ enum LogPurpose {
     CapacityNotice,
 }
 
-// Readers and admitted writes own the signals. Keep subscription and writes
+// Readers and pending writes own the signals. Keep subscription and writes
 // independent of the active-attempt lock, which spans registration I/O.
 #[derive(Default)]
 struct LogChanges(std::sync::Mutex<HashMap<String, Weak<LogSignal>>>);
@@ -1692,6 +1692,8 @@ impl Controller {
         bytes: &[u8],
         purpose: LogPurpose,
     ) -> Result<()> {
+        // Retirement can race even the wait for the journal lock.
+        let pending = self.log_changes.begin_write(id);
         let mut log = self.log_lock.clone().lock_owned().await;
         if purpose == LogPurpose::CapacityNotice {
             // These are independent controller events. Only splice one into
@@ -1746,7 +1748,6 @@ impl Controller {
             stderr,
             data: STANDARD.encode(bytes),
         };
-        let pending = self.log_changes.begin_write(id);
         log.epoch = uuid::Uuid::new_v4();
         let stdout_boundary = if !stderr && purpose == LogPurpose::Execution {
             bytes.last().map(|last| *last == b'\n')
