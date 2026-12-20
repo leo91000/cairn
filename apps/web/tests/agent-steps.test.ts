@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   actionSentence,
   agentSteps,
+  captureOrder,
   eventAnchor,
   pageMembers,
   pageRange,
@@ -223,7 +224,7 @@ it('retains the update when a later failure moves before the whole page', () => 
 it('preserves the displayed order without flagging previous pages as updates', () => {
   const calls = artifacts(Array.from({ length: 100 }, (_, i) => command(`echo ${i}`, 0)))
   const page = pageMembers(agentSteps(calls.slice(-30)))
-  const order = new Map(calls.map((item, index) => [eventAnchor(item), index]))
+  const order = captureOrder(calls)
   const moved = { ...calls.at(-1)!, sourceIds: ['chat:0', ...calls.at(-1)!.sourceIds!] }
   const restored = readingOrder([moved, ...calls.slice(0, -1)], order)
   expect(restored).toEqual([...calls.slice(0, -1), moved])

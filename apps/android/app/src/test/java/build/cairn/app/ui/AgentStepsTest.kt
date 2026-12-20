@@ -229,6 +229,15 @@ class AgentStepsTest {
         val steps = agentSteps(extended, members)
         assertEquals(listOf(1, 3, 1), steps.map { it.items.size })
         assertEquals(StepRange(1, 2), pageRange(steps, members))
+
+        val restored =
+            readingOrder(
+                listOf(failure) + reads,
+                mapOf(103L to 0, 104L to 1),
+                mapOf(run.first to run.to),
+            )
+        assertEquals(reads + failure, restored)
+        assertEquals(listOf(3, 1), agentSteps(restored, members).map { it.items.size })
     }
 
     @Test

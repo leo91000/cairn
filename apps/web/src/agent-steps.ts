@@ -62,12 +62,24 @@ export function eventAnchor(item: ActivityArtifact) {
   return item.sourceIds?.at(-1) ?? item.id
 }
 
+/** A folded row can later be replaced by all of its calls at the same slot. */
+export function captureOrder(items: ActivityArtifact[]) {
+  const positions = new Map<string, number>()
+  const runs = new Map<string, string>()
+  items.forEach((item, index) => {
+    positions.set(eventAnchor(item), index)
+    if (item.folded)
+      runs.set(`${item.folded.chatId}:${item.folded.first}`, eventAnchor(item))
+  })
+  return { positions, runs }
+}
+
 /**
  * Restore the order seen by the reader if older starts moved known calls.
  * New items retain their slots, so interleaved arrivals can still be deferred.
  * The normal append path needs neither a copy nor a sort.
  */
-export function readingOrder(items: ActivityArtifact[], order: ReadonlyMap<string, number>) {
+export function readingOrder(items: ActivityArtifact[], { positions: order, runs }: ReturnType<typeof captureOrder>) {
   if (!order.size)
     return items
 
@@ -87,10 +99,21 @@ export function readingOrder(items: ActivityArtifact[], order: ReadonlyMap<strin
     if (index === undefined)
       continue
     if (index < previous) {
-      const known = items.filter(call => position(call) !== undefined)
-      known.sort((left, right) => position(left)! - position(right)!)
+      // Move each unfolded run as one unit. Its saved position belongs
+      // to the last call, while the other calls have no individual slot.
+      const indices = new Map(items.map((call, i) => [eventAnchor(call), i]))
+      const slots: { index?: number, calls: ActivityArtifact[] }[] = []
+      for (let first = 0; first < items.length;) {
+        const endId = runs.get(eventAnchor(items[first]!))
+        const last = endId ? indices.get(endId) ?? first : first
+        const end = Math.max(first, last)
+        slots.push({ index: position(items[end]!), calls: items.slice(first, end + 1) })
+        first = end + 1
+      }
+
+      const known = slots.filter(slot => slot.index !== undefined).sort((a, b) => a.index! - b.index!)
       let next = 0
-      return items.map(call => position(call) === undefined ? call : known[next++]!)
+      return slots.flatMap(slot => slot.index === undefined ? slot.calls : known[next++]!.calls)
     }
 
     previous = index

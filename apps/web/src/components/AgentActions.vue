@@ -13,6 +13,7 @@ import { expandFoldedKey } from '../activity-details'
 import {
   actionSentence,
   agentSteps,
+  captureOrder,
   eventAnchor,
   pageMembers,
   pageRange,
@@ -59,7 +60,7 @@ const openedAnchor = computed(() => opened.value ? eventAnchor(opened.value.item
 watch([openedAnchor, pageAnchor], ([detail, page]) => emit('anchor', { event: detail ?? page, sheet: detail !== null }), { flush: 'sync' })
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
-const order = shallowRef(new Map<string, number>())
+const order = shallowRef(captureOrder([]))
 const ordered = computed(() => readingOrder(props.artifacts, order.value))
 const shown = computed(() => ordered.value.filter(artifact => !running(artifact)))
 // A parallel call may finish on this page or an earlier one.
@@ -129,7 +130,7 @@ function showThrough(limit: number, source = steps.value) {
       seenThrough.value = Math.max(seenThrough.value, item.eventId ?? 0)
   }
 
-  order.value = new Map(ordered.value.map((item, index) => [eventAnchor(item), index]))
+  order.value = captureOrder(ordered.value)
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
 }
@@ -152,7 +153,7 @@ function toggle() {
     pageAnchor.value = null
     pending.value.clear()
     members.value.clear()
-    order.value = new Map()
+    order.value = captureOrder([])
   }
   else {
     showThrough(steps.value.length)

@@ -10,9 +10,11 @@ import {
 import {
   actionSentence,
   agentSteps,
+  captureOrder,
   pageMembers,
   pageRange,
   pendingCalls,
+  readingOrder,
   stepIndex,
 } from '../src/agent-steps'
 import { LiveTimeline, unfoldEvents } from '../src/live-timeline'
@@ -446,4 +448,21 @@ it('uses folded endpoints as anchors without splitting consecutive reads', () =>
   const steps = agentSteps(extended, members)
   expect(steps.map(step => step.items.length)).toEqual([1, 3, 1])
   expect(pageRange(steps, members)).toEqual({ start: 1, end: 2 })
+})
+
+it('restores a whole unfolded run when a parallel command moves before it', () => {
+  const parallel = { id: 'parallel', type: 'command_execution', command: 'echo done' }
+  const done = event(9, { ...parallel, exit_code: 0 })
+  const run = folded(8, 4, { command_execution: 3 })
+  const order = captureOrder(artifacts([run, done]))
+  const reads = [4, 6, 8].map(id => event(id, {
+    id: `r${id}`,
+    type: 'command_execution',
+    command: `cat file${id}`,
+    exit_code: 0,
+  }))
+  const loaded = artifacts([event(1, parallel, 'item.started'), ...reads, done])
+  const restored = readingOrder(loaded, order)
+  expect(restored.map(call => call.command)).toEqual(['cat file4', 'cat file6', 'cat file8', 'echo done'])
+  expect(agentSteps(restored).map(step => step.items.length)).toEqual([3, 1])
 })

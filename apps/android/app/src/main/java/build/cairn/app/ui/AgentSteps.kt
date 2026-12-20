@@ -129,6 +129,7 @@ private fun ActivityPresentation.matchesEvent(id: Long) =
 internal fun readingOrder(
     items: List<ActivityPresentation>,
     order: Map<Long, Int>,
+    runs: Map<Long, Long> = emptyMap(),
 ): List<ActivityPresentation> {
     if (order.isEmpty()) return items
     fun position(item: ActivityPresentation) =
@@ -137,8 +138,23 @@ internal fun readingOrder(
     for (item in items) {
         val index = position(item) ?: continue
         if (index < previous) {
-            val known = items.filter { position(it) != null }.sortedBy(::position).iterator()
-            return items.map { if (position(it) == null) it else known.next() }
+            // The last call holds the saved slot of an unfolded run.
+            // Keep the entire run in that slot when restoring the order.
+            val indices = items.indices.associateBy { items[it].eventId }
+            val slots = mutableListOf<List<ActivityPresentation>>()
+            var first = 0
+            while (first < items.size) {
+                val last = runs[items[first].eventId]?.let(indices::get) ?: first
+                val end = maxOf(first, last) + 1
+                slots.add(items.subList(first, end))
+                first = end
+            }
+            val known =
+                slots
+                    .filter { position(it.last()) != null }
+                    .sortedBy { position(it.last()) }
+                    .iterator()
+            return slots.flatMap { if (position(it.last()) == null) it else known.next() }
         }
         previous = index
     }
@@ -296,12 +312,16 @@ internal fun AgentActions(
 ) {
     // Lazy rows may leave composition while expanded. Save just the event IDs
     // and rebuild the lookup with the rest of the saved page.
+    var orderedRuns by rememberSaveable(key) { mutableStateOf<Map<Long, Long>>(emptyMap()) }
     var orderedIds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     val order =
         remember(orderedIds) {
             buildMap { orderedIds.forEachIndexed { index, id -> put(id, index) } }
         }
-    val ordered = remember(presentations, order) { readingOrder(presentations, order) }
+    val ordered =
+        remember(presentations, order, orderedRuns) {
+            readingOrder(presentations, order, orderedRuns)
+        }
     val shown = if (hideRunning) ordered.filter { !it.isRunning() } else ordered
     if (shown.isEmpty()) return
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
@@ -335,6 +355,7 @@ internal fun AgentActions(
         pending = longArrayOf()
         members = emptyMap()
         orderedIds = longArrayOf()
+        orderedRuns = emptyMap()
     }
 
     fun showThrough(limit: Int, source: List<AgentStep> = steps) {
@@ -348,6 +369,10 @@ internal fun AgentActions(
         val last = page.last().items.last()
         if (!expanded) seenThrough = presentations.maxOf { it.eventId }
         seenThrough = maxOf(seenThrough, page.maxOf { step -> step.items.maxOf { it.eventId } })
+        orderedRuns =
+            hashMapOf<Long, Long>().apply {
+                for (item in ordered) item.folded?.let { put(it.first, item.eventId) }
+            }
         orderedIds = LongArray(ordered.size) { ordered[it].eventId }
         members = pageMembers(page)
         pageAnchor = last.eventId
