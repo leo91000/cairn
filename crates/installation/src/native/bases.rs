@@ -705,7 +705,7 @@ impl Bases {
             .map_err(Error::internal)?
             .admit(unit.saturating_add(1024))?;
         atomic_write(&contents.join(".cairn-seed-complete"), b"native-base-v1").await?;
-        workspace::own_tree_with_stop(contents, inputs.uid, inputs.gid, stop).await?;
+        workspace::own_tree_with_stop(contents, inputs.uid, inputs.gid, stop)?;
         admission.lock().map_err(Error::internal)?.admit(0)?;
         #[cfg(test)]
         if matches!(self.build_fixture, BuildFixture::DirectorySync) {
