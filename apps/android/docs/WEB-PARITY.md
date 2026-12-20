@@ -218,6 +218,13 @@ Voir [Cairn Live](../../../docs/LIVE.md).
 Les deux applications résolvent `![description](artifact:<id>)` parmi les
 versions de la conversation sur l’installation active. Un clic ouvre le
 fichier. Une version supprimée ou inconnue reste signalée comme indisponible.
+Les aperçus réservent leur place dès le premier affichage selon les dimensions
+connues, ou en 16:9 par défaut. Un indicateur animé laisse place au média en
+fondu ou à un message d’erreur avec accès au fichier. Le web ajoute un reflet
+et un léger zoom, désactivés si la réduction des animations est demandée.
+L’action vidéo se trouve dans le cadre, en haut à droite ou sous le message
+d’erreur. Elle disparaît pendant la lecture sur le web. Sur Android, toute
+la vignette reste tactile.
 Le web lit aussi les vidéos sur place et remplace les images externes en
 échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
 lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
