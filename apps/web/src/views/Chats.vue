@@ -767,7 +767,8 @@ const canFoldComposer = computed(() => !!detail.value && timeline.value.length >
 const compactComposer = computed(() => canFoldComposer.value && !writing.value)
 
 watch(streamPath, () => {
-  writing.value = false
+  // History navigation can reuse the focused field across conversations.
+  writing.value = document.activeElement === composerForm.value?.querySelector('textarea')
 })
 
 function beginWriting() {
@@ -2632,6 +2633,7 @@ function key(event: KeyboardEvent) {
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"
                     @focus="beginWriting"
+                    @input="beginWriting"
                     @click="beginWriting"
                     @keydown="key"
                     @skills-open="refreshSkills().catch(() => {})"

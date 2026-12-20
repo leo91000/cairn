@@ -1120,6 +1120,7 @@ internal fun ChatPage(
             delivery.sending.isEmpty() &&
             quota == null &&
             chat.wakeup == null &&
+            chat.execution?.stoppable != true &&
             !planRequested &&
             attachments.isEmpty() &&
             rejected.isEmpty() &&

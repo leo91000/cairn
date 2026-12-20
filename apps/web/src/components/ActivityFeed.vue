@@ -1384,13 +1384,10 @@ defineExpose({
                         <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
                         <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                        <Icon
-                          v-if="chat && entry.delivery == null"
-                          :name="CheckCheck"
-                          data-testid="message-delivered"
-                          :size="15"
-                          class="text-accent"
-                        />
+                        <span v-if="chat && entry.delivery == null" data-testid="message-delivered">
+                          <Icon :name="CheckCheck" :size="15" class="text-accent" />
+                          <span class="sr-only">Message delivered</span>
+                        </span>
                       </p>
                     </div>
                     <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
@@ -1425,7 +1422,7 @@ defineExpose({
                       />
                       <span class="truncate font-semibold text-ink">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
                       <!-- On phones, the count's 44 px touch target stays clear of the time. -->
-                      <span class="flex shrink-0 items-center gap-3 phone:gap-6">
+                      <span class="reply-time flex shrink-0 items-center gap-3 phone:gap-6">
                         <button
                           v-if="chat && entry.itemId && replyCount(entry)"
                           type="button"

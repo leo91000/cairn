@@ -739,10 +739,10 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .chat-dock .chat-composer {
+  .chat-page:not(.restoring-motion) .chat-dock .chat-composer {
     transition: max-width var(--duration-base) var(--ease-settle), width var(--duration-base) var(--ease-settle), border-color var(--duration-quick);
   }
-  .composer-tools {
+  .chat-page:not(.restoring-motion) .chat-dock .composer-tools {
     transition: margin-top var(--duration-base) var(--ease-settle);
   }
 }
@@ -757,10 +757,11 @@
   mask-image: linear-gradient(to bottom, black calc(100% - 78px), #000b calc(100% - 36px), transparent);
 }
 
+/* Keep the padding inside each row when content-visibility changes so the
+   browser's scroll anchor sees the same edges before and after a jump. */
 .chat-page .chat-message {
-  position: relative;
-  margin-block: 20px;
-  padding-block: 0;
+  margin-block: 12px;
+  padding-block: 8px;
 }
 
 .chat-page .user-bubble {
@@ -806,6 +807,22 @@
 .chat-page .reply-byline > .message-actions { flex-shrink: 0; }
 .chat-page .reply-byline { min-height: 28px; }
 .chat-page .activity-mount { container-type: inline-size; }
+/* Keep the agent and timestamp in one column when the question count and
+   both 44px message actions would otherwise squeeze out the name. */
+@container (max-width: 380px) {
+  .chat-page .reply-byline {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) auto auto;
+    grid-template-rows: 1fr 1fr;
+    row-gap: 0;
+  }
+  .chat-page .reply-initial { grid-row: 1 / 3; }
+  .chat-page .reply-time { display: contents; }
+  .chat-page .reply-time time { grid-column: 2; grid-row: 2; }
+  .chat-page .reply-time button { grid-column: 3; grid-row: 1 / 3; }
+  .chat-page .reply-byline > .flex-1 { display: none; }
+  .chat-page .reply-byline > .message-actions { grid-column: 4; grid-row: 1 / 3; }
+}
 @container (min-width: 980px) {
   .chat-page .chat-latest {
     left: calc(50% + 414px);
@@ -825,7 +842,6 @@
     padding-inline: 7px;
     padding-top: 0;
   }
-  .chat-page .chat-message { margin-block: 18px; }
   .chat-page .user-bubble { padding: 11px 13px 8px; }
   .chat-composer .composer-tools { gap: 2px; }
   .chat-composer [data-testid="plan-toggle"] { padding-inline: 6px; }
