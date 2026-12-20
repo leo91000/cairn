@@ -8,6 +8,7 @@ import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
@@ -539,7 +540,7 @@ abstract class ChatJourneyCases {
             compose.onNode(hasText("Modèle du serveur") and isSelectable()).assertIsSelected()
             // Unknown default effort adds "Par défaut" at stop 0, so "max" is at stop 3.
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-                androidx.compose.ui.semantics.SemanticsActions.SetProgress
+                SemanticsActions.SetProgress
             ) {
                 it(3f)
             }
@@ -563,11 +564,14 @@ abstract class ChatJourneyCases {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose
-                    .onNodeWithContentDescription("Vue mobile")
-                    .performScrollTo()
-                    .assertIsDisplayed()
-                    .performClick()
+                // performScrollTo can leave the image in the blurred strip under the composer.
+                // Center the tap in the history's unobscured viewport.
+                val image = compose.onNodeWithContentDescription("Vue mobile").performScrollTo()
+                val viewport = history.fetchSemanticsNode().boundsInRoot
+                val distance = image.fetchSemanticsNode().boundsInRoot.center.y - viewport.center.y
+                history.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, distance) }
+                assertTrue(viewport.contains(image.fetchSemanticsNode().boundsInRoot.center))
+                image.assertIsDisplayed().performClick()
                 waitText("projet.png")
                 compose.onNodeWithTag("artifact-page:image").assertIsSelected()
                 assertFalse(calls.any { it.second.contains("foreign") })
