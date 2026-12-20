@@ -810,6 +810,7 @@ test('expanding a reply table during loading keeps artifact previews interactive
   await player.dispatchEvent('error')
   await expect(dialog.getByRole('link', { name: 'Preview unavailable · Open Movie' })).toBeVisible()
   await dialog.getByRole('button', { name: 'Close table' }).click()
+  await expect(page.locator('dialog.reply-overlay')).toHaveCount(0)
   const grid = page.locator('.chat-message .reply-grid')
   await expect(grid.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
 
@@ -825,6 +826,7 @@ test('expanding a reply table during loading keeps artifact previews interactive
 
   await expect(dialog.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
   await dialog.getByRole('button', { name: 'Close table' }).click()
+  await expect(page.locator('dialog.reply-overlay')).toHaveCount(0)
 
   await grid.evaluate(element => element.style.width = '340px')
   await grid.locator('img').dispatchEvent('error')
