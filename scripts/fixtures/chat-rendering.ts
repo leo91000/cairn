@@ -11,6 +11,7 @@ import {
   shallowRef,
 } from 'vue'
 import { activityEntries, ActivityGroups } from '../../apps/web/src/activity'
+import { activityPathKey } from '../../apps/web/src/activity-details'
 import ActivityArtifactCard from '../../apps/web/src/components/ActivityArtifactCard.vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import AgentActions from '../../apps/web/src/components/AgentActions.vue'
@@ -292,7 +293,12 @@ async function freshMarkdownHtml(content: string, compact = false) {
 const reply = shallowRef<TimelineEntry>()
 const published = shallowRef<Deliverable[]>([])
 
-async function publishReport(html = false) {
+async function publishReport(format: 'markdown' | 'html' | 'video' = 'markdown') {
+  const file = {
+    markdown: { name: 'report.md', kind: 'markdown', mediaType: 'text/markdown' },
+    html: { name: 'report.html', kind: 'code', mediaType: 'text/plain' },
+    video: { name: 'report.mp4', kind: 'video', mediaType: 'video/mp4' },
+  } as const
   published.value = [{
     id: 'report',
     messageId: null,
@@ -300,10 +306,8 @@ async function publishReport(html = false) {
     key: 'report',
     version: 1,
     title: 'Report',
-    name: html ? 'report.html' : 'report.md',
+    ...file[format],
     group: '',
-    kind: html ? 'code' : 'markdown',
-    mediaType: html ? 'text/plain' : 'text/markdown',
     size: 120,
     createdAt: Date.now(),
     url: '/files/report',
@@ -437,9 +441,9 @@ async function showSteps(steps: StepFixture[], active = false) {
 }
 
 /** An activity card of a subagent's steps; later calls change the call shown. */
-async function showCard(step: StepFixture) {
+async function showCard(step: StepFixture, detail?: ActivityArtifact['detail']) {
   const first = !shownCard.value
-  shownCard.value = artifact(step)
+  shownCard.value = { ...artifact(step), detail }
   if (first) {
     const root = document.querySelector<HTMLElement>('#app')!
     root.replaceChildren()
@@ -450,7 +454,7 @@ async function showCard(step: StepFixture) {
         expanded: cardExpanded.value,
         onToggle: () => { cardExpanded.value = !cardExpanded.value },
       }),
-    }).mount(root)
+    }).provide(activityPathKey, () => '/chats/measurement/stream').mount(root)
   }
 
   await nextTick()

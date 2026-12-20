@@ -1,16 +1,22 @@
 package build.cairn.app.ui
 
 import android.graphics.Bitmap
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
@@ -131,6 +137,17 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String, allowHtml: Boolean)
     val preview = file.previewStatus == "ready"
     val video = file.kind == "video"
     val load = preview || (!video && file.size <= inlineLimit && file.mediaType != "image/svg+xml")
+    val pending = file.previewStatus == "pending"
+
+    // Keep the first reservation when a pending thumbnail replaces the original.
+    val ratio =
+        remember(api, file.chatId, file.id) {
+            if (!load && !pending && !(video && file.previewStatus == "unavailable"))
+                return@remember null
+            val width = file.width ?: 0L
+            val height = file.height ?: 0L
+            if (width > 0 && height > 0) width.toFloat() / height else 16f / 9f
+        }
     key(api, file.chatId, file.id, preview) {
         var bitmap by remember { mutableStateOf<Bitmap?>(null) }
         var failed by remember { mutableStateOf(false) }
@@ -152,18 +169,87 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String, allowHtml: Boolean)
             shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.surfaceContainer,
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                bitmap?.let {
-                    Image(it.asImageBitmap(), alt, Modifier.fillMaxWidth().heightIn(max = 360.dp))
+            if (ratio != null) {
+                InlinePreview(ratio, bitmap, failed || (!load && !pending), alt, video)
+            } else {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (video) Icon(Icons.Default.PlayArrow, "Lire")
+                    Text(alt)
                 }
-                if (bitmap == null || video)
-                    Row(
-                        Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (video) Icon(Icons.Default.PlayArrow, "Lire")
-                        Text(if (failed) "$alt · Aperçu indisponible" else alt)
-                    }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InlinePreview(
+    ratio: Float,
+    bitmap: Bitmap?,
+    failed: Boolean,
+    alt: String,
+    video: Boolean = false,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val height = (maxWidth / ratio).coerceIn(96.dp, 360.dp)
+        Crossfade(
+            targetState = bitmap to failed,
+            modifier = Modifier.fillMaxWidth().height(height),
+            label = "Aperçu du fichier",
+        ) { (image, error) ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                when {
+                    image != null ->
+                        Image(
+                            image.asImageBitmap(),
+                            if (video) null else alt,
+                            Modifier.fillMaxSize(),
+                        )
+                    error ->
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Default.Warning,
+                                null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text("Aperçu indisponible", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                "Ouvrir $alt",
+                                Modifier.padding(horizontal = 12.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    else ->
+                        CircularProgressIndicator(
+                            Modifier.size(40.dp).semantics {
+                                contentDescription = "Chargement de $alt"
+                            },
+                            strokeWidth = 3.dp,
+                        )
+                }
+            }
+        }
+        if (video && !failed) {
+            Surface(
+                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.inverseSurface,
+                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.PlayArrow, "Lire", Modifier.size(18.dp))
+                    Text(
+                        alt,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

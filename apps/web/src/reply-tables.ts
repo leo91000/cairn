@@ -1,5 +1,6 @@
 import { notify } from './api'
 import { Copy, Maximize2, X } from './icons'
+import { cloneReplyTable, MarkdownPreviews } from './markdown-media'
 import { tableCsv, tableHtml } from './table-csv'
 import { iconBase } from './ui'
 
@@ -100,7 +101,13 @@ export class ReplyTables {
   private paneWidths = new WeakMap<HTMLElement, number>()
   private sharedWidths = new WeakMap<HTMLTableElement, number>()
   private picked = new WeakMap<HTMLTableElement, number>()
-  private modal?: { original: HTMLElement, dialog: HTMLDialogElement, grid: HTMLElement }
+  private modal?: {
+    original: HTMLElement
+    dialog: HTMLDialogElement
+    grid: HTMLElement
+    previews: MarkdownPreviews
+  }
+
   private viewport?: HTMLElement
   private resize = new ResizeObserver(() => {
     for (const panel of this.panels.keys()) {
@@ -185,7 +192,7 @@ export class ReplyTables {
         const pane = expanded.lastElementChild!
         const original = grid.lastElementChild!.firstElementChild as HTMLTableElement
         const next = document.createElement('div')
-        next.append(original.cloneNode(true))
+        next.append(cloneReplyTable(original, this.modal.previews))
         this.reconcile(pane as HTMLElement, next, animate)
         const copy = pane.firstElementChild as HTMLTableElement
         this.picked.set(copy, this.picked.get(original) ?? -1)
@@ -290,7 +297,13 @@ export class ReplyTables {
         body.append(expanded)
         dialog.append(body)
         root.parentElement!.append(dialog)
-        this.modal = { original: grid, dialog, grid: expanded }
+        // The expanded players have their own network and playback lifecycle.
+        this.modal = {
+          original: grid,
+          dialog,
+          grid: expanded,
+          previews: new MarkdownPreviews(),
+        }
         dialog.addEventListener('close', () => {
           dialog.remove()
           if (this.modal?.dialog === dialog) {

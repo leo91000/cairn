@@ -399,6 +399,68 @@ test('an outcome stays settled through fullscreen and a late publication', async
   expect(await animations()).toBe(0)
 })
 
+test('a failed activity detail keeps its retry button clickable', async ({ page }) => {
+  let requests = 0
+  await page.route('**/chats/measurement/event-content', (route) => {
+    requests++
+    return route.fulfill({ status: 500, json: { error: 'Details unavailable' } })
+  })
+  await page.evaluate(() => window.chatRendering.showCard(
+    { id: 'check', status: 'done' },
+    {
+      chatId: 'measurement',
+      eventId: 1,
+      type: 'item.completed',
+      createdAt: 0,
+    },
+  ))
+  await page.getByRole('button', { expanded: false }).first().click()
+  const retry = page.getByTestId('artifact-error').getByRole('button', { name: 'Retry' })
+  await expect(retry).toBeVisible()
+  const before = requests
+  await retry.click()
+  await expect.poll(() => requests).toBeGreaterThan(before)
+})
+
+for (const [kind, destination] of [['reference', 'artifact:report'], ['legacy URL', '/api/chats/measurement/artifacts/report']]) {
+  test(`a second streamed ${kind} loads independently without replacing the first video`, async ({ page }) => {
+    const gate = Promise.withResolvers<void>()
+    let hold = false
+    await page.route('**/artifacts/report', async (route) => {
+      if (hold)
+        await gate.promise
+      await route.fulfill({ path: 'tests/fixtures/artifacts/walkthrough.mp4', contentType: 'video/mp4' })
+    })
+
+    const first = '![First](artifact:report)'
+    await page.evaluate(async (first) => {
+      window.chatRendering.startConversation('Video')
+      await window.chatRendering.publishReport('video')
+      await window.chatRendering.streamReply(first)
+    }, first)
+    const players = page.locator('.artifact-frame video')
+    await expect(page.locator('.artifact-frame[data-state="ready"]')).toHaveCount(1)
+    const original = await players.first().elementHandle()
+    const both = `${first}\n\n![Second](${destination})`
+    hold = true
+    try {
+      await page.evaluate(text => window.chatRendering.streamReply(text), both)
+      await expect(page.getByRole('status', { name: 'Loading Second' })).toBeVisible()
+      expect(await original.evaluate(element => element.isConnected)).toBe(true)
+    }
+    finally {
+      gate.resolve()
+    }
+
+    await expect(page.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+
+    await players.nth(1).evaluate(player => player.dispatchEvent(new Event('error')))
+    await page.evaluate(text => window.chatRendering.streamReply(text), `${both}\n\nMore text`)
+    await expect(page.getByRole('link', { name: 'Preview unavailable · Open Second' })).toBeVisible()
+    expect(await original.evaluate(element => element.isConnected)).toBe(true)
+  })
+}
+
 test('a report arrives once even when the answer later moves its rail', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report'))
   await page.waitForTimeout(800)
@@ -414,7 +476,7 @@ test('a report arrives once even when the answer later moves its rail', async ({
       return rails[0]!.parentElement!.getAnimations({ subtree: true })
     }
 
-    await window.chatRendering.publishReport(true)
+    await window.chatRendering.publishReport('html')
     const arriving = railAnimations()
     await Promise.all(arriving.map(animation => animation.finished))
     const settled = railAnimations().length

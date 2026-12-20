@@ -15,9 +15,10 @@ import { isDiagramLanguage } from '../diagram'
 import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
 import { Check, Copy, ExternalLink } from '../icons'
+import { inlinePage } from '../inline-page'
 import { useLiveMoments } from '../live-moments'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
-import { markdownMedia } from '../markdown-media'
+import { markdownMedia, MarkdownPreviews } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 import { prepareReplyTables } from '../reply-tables'
 import { streamCaret } from '../stream-caret'
@@ -39,8 +40,7 @@ const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
-// Live snapshots may replace the file list without changing a failed media source.
-const failedPreviews = new Set<string>()
+const previews = new MarkdownPreviews()
 let highlights: HighlightCache | undefined
 let diagrams: DiagramCache | undefined
 // Sources whose figure shows its code; re-renders while streaming keep the reader's choice.
@@ -158,7 +158,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   let rawHtml = false
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
-  const renderMedia = markdownMedia(codeRenderer, failedPreviews, props.reply)
+  const renderMedia = markdownMedia(codeRenderer, previews, props.reply ? inlinePage : undefined)
   const tableAttribute = `data-table-${crypto.randomUUID()}`
   const renderTable = codeRenderer.table.bind(codeRenderer)
   if (props.reply)
