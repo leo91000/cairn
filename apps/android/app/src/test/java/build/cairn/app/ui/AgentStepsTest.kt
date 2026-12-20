@@ -508,6 +508,44 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `another turn cannot hide a stopped command or close its sheet`() {
+        val done = command(1, "echo done")
+        val unfinished =
+            item(2, "command_execution", started = true) {
+                put("command", "pnpm test")
+                put("status", "in_progress")
+            }
+        val cancelled =
+            ChatEvent(id = 3, createdAt = 3, type = "status", text = "cancelled", timeline = true)
+        val next =
+            ChatEvent(id = 4, createdAt = 4, type = "turn.started", text = "", timeline = true)
+        val alone = timelineEntries(listOf(unfinished, cancelled, next), chat = true).single()
+        assertTrue(!alone.hiddenByWorkingIndicator())
+
+        val cache = ActivityPresentationCache()
+        val before = timelineEntries(listOf(done, unfinished), chat = true).single()
+        assertTrue(cache.present(before).last().isRunning())
+        var active by mutableStateOf(false)
+        compose.setContent {
+            val events =
+                if (active) listOf(done, unfinished, cancelled, next)
+                else listOf(done, unfinished, cancelled)
+            val group = timelineEntries(events, chat = true).single()
+            CairnTheme {
+                AgentActions(group.key, cache.present(group), hideRunning = active, active = active)
+            }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onNodeWithText("Arrêté").performClick()
+        compose.onNodeWithText("Arrêté · étape 2 sur 2").assertExists()
+        compose.runOnIdle { active = true }
+        compose.onNodeWithText("Arrêté · étape 2 sur 2").assertExists()
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        compose.onNodeWithText("Arrêté").assertExists()
+        compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
     fun `a group with only the running step shows nothing while the agent works`() {
         compose.setContent {
             CairnTheme { AgentActions("activity:7", presentations.takeLast(1), hideRunning = true) }

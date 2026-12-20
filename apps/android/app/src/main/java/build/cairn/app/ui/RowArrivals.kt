@@ -41,7 +41,8 @@ internal fun TimelineEntry.hiddenByWorkingIndicator(): Boolean =
         agents.isEmpty() &&
         events.isNotEmpty() &&
         events.all {
-            (it.type == "item.started" || it.item().string("status") == "in_progress") &&
+            it.id !in interruptedCalls &&
+                (it.type == "item.started" || it.item().string("status") == "in_progress") &&
                 presentActivity(it).isRunning()
         }
 

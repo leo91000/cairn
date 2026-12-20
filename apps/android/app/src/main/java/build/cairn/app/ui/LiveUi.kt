@@ -387,7 +387,14 @@ internal fun TimelineRow(
     else {
         val cache = remember(entry.key) { ActivityPresentationCache() }
         val presentations =
-            remember(entry.events, entry.sourceIds, entry.callStarts, entry.notices, entry.card) {
+            remember(
+                entry.events,
+                entry.sourceIds,
+                entry.callStarts,
+                entry.interruptedCalls,
+                entry.notices,
+                entry.card,
+            ) {
                 cache.present(entry)
             }
         AgentActions(entry.key, presentations, hideRunning, timelineKeys, active = active)
@@ -422,7 +429,10 @@ internal class ActivityPresentationCache {
                                     sourceIds = sources,
                                 ))
                 next[event.id] = current
-                current.second
+                val action = current.second
+                if (event.id in entry.interruptedCalls && action.isRunning())
+                    action.copy(state = SubagentState.STOPPED.label)
+                else action
             }
         previous = next
 

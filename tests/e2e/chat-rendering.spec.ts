@@ -2512,6 +2512,18 @@ test('interactive replies label disclosures around required fields', async ({ pa
   await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })
 
+test('a later turn leaves an interrupted command and its open sheet in place', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.interruptedCall())
+  await page.getByTestId('agent-actions').getByRole('button').first().click()
+  await page.getByTestId('agent-step').filter({ hasText: 'stopped' }).click()
+  const sheet = page.getByTestId('agent-step-sheet')
+  await expect(sheet).toContainText('Stopped · step 2 of 2')
+  await page.evaluate(() => window.chatRendering.interruptedCall(true))
+  await expect(sheet).toContainText('Stopped · step 2 of 2')
+  await expect(page.getByTestId('agent-step')).toHaveCount(2)
+  await expect(page.getByTestId('agent-actions-success')).toHaveCount(0)
+})
+
 test('an inactive agent’s last unfinished call is stopped in the page and the detail sheet', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.showSteps([{ id: 'check', status: 'running' }], false))
   await page.getByTestId('agent-actions').getByRole('button').first().click()

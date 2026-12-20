@@ -271,6 +271,8 @@ function status(step: (typeof steps.value)[number]) {
     return code === undefined ? 'Failed' : `Exit ${code}`
   }
 
+  if (step.stopped)
+    return 'stopped'
   return step.running ? unfinishedState.value.toLowerCase() : ''
 }
 
@@ -302,7 +304,8 @@ function stepState(step: (typeof steps.value)[number]) {
         <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
       </span>
       <Icon
-        v-if="expanded && !counts.failures && shown.every(item => item.status !== 'running')"
+        v-if="expanded && !counts.failures && shown.every(item => item.status !== 'running' && item.statusLabel !== 'Stopped')"
+        data-testid="agent-actions-success"
         :name="CircleCheck"
         :size="17"
         class="text-accent"

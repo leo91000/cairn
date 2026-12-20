@@ -455,6 +455,75 @@ async function showCard(step: StepFixture) {
   await nextTick()
 }
 
+const nextTurn = ref(false)
+
+async function interruptedCall(resume = false) {
+  if (resume) {
+    nextTurn.value = true
+    await nextTick()
+    return
+  }
+
+  const root = document.getElementById('app')!
+  const groups = new ActivityGroups()
+  const events: ChatEvent[] = [
+    {
+      id: 1,
+      chatId: 'test',
+      createdAt: 1,
+      type: 'item.completed',
+      text: '',
+      payload: {
+        item: {
+          id: 'a',
+          type: 'command_execution',
+          command: 'echo done',
+          exit_code: 0,
+        },
+      },
+    },
+    {
+      id: 2,
+      chatId: 'test',
+      createdAt: 2,
+      type: 'item.started',
+      text: '',
+      payload: {
+        item: {
+          id: 'b',
+          type: 'command_execution',
+          command: 'pnpm test',
+          status: 'in_progress',
+        },
+      },
+    },
+    {
+      id: 3,
+      chatId: 'test',
+      createdAt: 3,
+      type: 'status',
+      text: 'cancelled',
+      timeline: true,
+    },
+    {
+      id: 4,
+      chatId: 'test',
+      createdAt: 4,
+      type: 'turn.started',
+      text: '',
+      timeline: true,
+    },
+  ]
+  createApp({
+    render() {
+      const entries = activityEntries(nextTurn.value ? events : events.slice(0, 3), true, groups)
+      const group = entries.find(entry => entry.kind === 'group')!
+      return h(AgentActions, { key: group.id, artifacts: group.artifacts, active: nextTurn.value })
+    },
+  }).mount(root)
+  await nextTick()
+}
+
 async function foldedTail(mixed = false) {
   function command(id: number, failed = false): ChatEvent {
     return {
@@ -518,6 +587,7 @@ async function foldedTail(mixed = false) {
 }
 
 const harness = {
+  interruptedCall,
   foldedTail,
   showSteps,
   showCard,

@@ -517,6 +517,7 @@ export function proposedPlanApproval(events: ChatEvent[], cards: TimelineEntry[]
 export function activityEntries(events: ChatEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = [], steps = false): ActivityEntry[] {
   const entries: ActivityEntry[] = []
   const artifacts = new Map<string, ActivityArtifact>()
+  const unfinished = new Map<string, Set<ActivityArtifact>>()
   const proposals = new Map<string, Extract<ActivityEntry, { kind: 'proposal' }>>()
   const proposalsByTurnItem = new Map<string, Extract<ActivityEntry, { kind: 'proposal' }>>()
   const proposalRequests = new Map<Extract<ActivityEntry, { kind: 'proposal' }>, string>()
@@ -843,6 +844,19 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
 
     // Keep ended children stopped in the history when a later execution starts.
     const ended = ['turn.completed', 'turn.failed'].includes(event.type) || (event.type === 'status' && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(event.text))
+    // Only the owning turn can keep a call running. A later turn must not hide an
+    // interrupted step from the page or sheet the reader has open.
+    if (ended || event.type === 'turn.started') {
+      for (const call of unfinished.get(event.chatId) ?? []) {
+        if (call.status === 'running') {
+          call.status = 'info'
+          call.statusLabel = 'Stopped'
+        }
+      }
+
+      unfinished.delete(event.chatId)
+    }
+
     if (ended) {
       for (const [key, agent] of subagents) {
         if (key.startsWith(`${event.chatId}:`) && agent.subagent?.state === 'running') {
@@ -1016,6 +1030,11 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     const previous = artifacts.get(id)
     if (previous)
       artifact.time = Math.min(previous.time, artifact.time)
+    if (!parent && !steps && !artifact.subagent && artifact.status === 'running') {
+      const calls = unfinished.get(event.chatId) ?? new Set<ActivityArtifact>()
+      calls.add(previous ?? artifact)
+      unfinished.set(event.chatId, calls)
+    }
 
     if (!running && artifact.kind !== 'subagent') {
       // A standalone completion may report a duration without a start event.
@@ -1034,6 +1053,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
       // The latest snapshot decides whether details still need reading.
       Object.assign(previous, artifact, {
         sourceIds,
+        statusLabel: artifact.statusLabel,
         detail: artifact.detail,
         durationMs: running ? undefined : durationMs,
       })

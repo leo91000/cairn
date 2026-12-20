@@ -298,7 +298,12 @@ internal fun agentSteps(
     var index = 0
     while (index < items.size) {
         val p = items[index]
-        if (p.kind == ActivityKind.READ && !p.failed && !p.isRunning()) {
+        if (
+            p.kind == ActivityKind.READ &&
+                !p.failed &&
+                !p.isRunning() &&
+                p.state != SubagentState.STOPPED.label
+        ) {
             var end = index
             while (
                 end - index + 1 < MAX_READS_PER_STEP &&
@@ -307,6 +312,7 @@ internal fun agentSteps(
                         it.kind == ActivityKind.READ &&
                             !it.failed &&
                             !it.isRunning() &&
+                            it.state != SubagentState.STOPPED.label &&
                             sameReadStep(membership[items[end].eventId], membership[it.eventId])
                     }
             ) end++
@@ -515,7 +521,14 @@ internal fun AgentActions(
                         }
                         Spacer(Modifier.width(10.dp))
                     }
-                    if (expanded && shown.none { it.failed || it.isRunning() }) {
+                    if (
+                        expanded &&
+                            shown.none {
+                                it.failed ||
+                                    it.isRunning() ||
+                                    it.state == SubagentState.STOPPED.label
+                            }
+                    ) {
                         Icon(
                             CairnIcons.Check,
                             null,

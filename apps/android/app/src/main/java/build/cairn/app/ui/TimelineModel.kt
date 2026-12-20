@@ -101,6 +101,8 @@ internal data class TimelineEntry(
     val sourceIds: Map<Long, List<Long>> = emptyMap(),
     /** Earliest observed start for calls folded across multiple snapshots. */
     val callStarts: Map<Long, Long> = emptyMap(),
+    /** Calls left unfinished at their own turn boundary, even when a new turn is active. */
+    val interruptedCalls: Set<Long> = emptySet(),
     /** Subagents started one after another work as a team, shown apart from the agent's steps. */
     val agents: List<Subagent> = emptyList(),
     /** A scheduled wait, shown as one card from its scheduling to its resumption. */
@@ -132,6 +134,7 @@ internal fun timelineEntries(
         val folded = mutableListOf<ChatEvent>()
         val sources = mutableListOf<MutableList<Long>>()
         val callStarts = mutableMapOf<Long, Long>()
+        val lastBoundary = mutableMapOf<String, Long>()
         val positions = mutableMapOf<List<String>, Int>()
         val proposals = mutableMapOf<List<String>, Int>()
         val proposalRequests = mutableMapOf<Int, String>()
@@ -146,11 +149,13 @@ internal fun timelineEntries(
                 }
                 continue
             }
-            when (event.type) {
-                "turn.started",
-                "turn.completed",
-                "turn.failed" -> positions.clear()
-            }
+            val turnBoundary =
+                event.type == "turn.started" ||
+                    event.type == "turn.completed" ||
+                    event.type == "turn.failed"
+            if (turnBoundary) positions.clear()
+            if (turnBoundary || (event.type == "status" && event.text in TERMINAL_STATUSES))
+                lastBoundary[event.chatId] = event.id
             val item = event.item()
             val id = item.string("id")
             val itemType = item.string("type")
@@ -228,6 +233,17 @@ internal fun timelineEntries(
                         activity,
                         false,
                         sourceIds = activity.associate { it.id to sourceIds.getValue(it.id) },
+                        interruptedCalls =
+                            activity.mapNotNullTo(mutableSetOf()) { event ->
+                                val boundary =
+                                    lastBoundary[event.chatId] ?: return@mapNotNullTo null
+                                val latest = sourceIds.getValue(event.id).last()
+                                event.id.takeIf {
+                                    latest < boundary &&
+                                        (event.type == "item.started" ||
+                                            event.item().string("status") == "in_progress")
+                                }
+                            },
                         callStarts =
                             activity
                                 .mapNotNull { e -> callStarts[e.id]?.let { e.id to it } }

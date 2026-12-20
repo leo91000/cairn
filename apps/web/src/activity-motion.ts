@@ -3,7 +3,7 @@
  * conversation opened on finished work shows its timeline at rest. Android mirrors this in
  * ActivityMotion.kt.
  */
-export type StepPhase = 'running' | 'failed' | 'done'
+export type StepPhase = 'running' | 'failed' | 'done' | 'stopped'
 
 export interface StepSnapshot {
   id: string
@@ -19,9 +19,11 @@ export interface StepChanges {
   finished: string[]
 }
 
-export function stepPhase(step: { failed: boolean, running: boolean }): StepPhase {
+export function stepPhase(step: { failed: boolean, running: boolean, stopped?: boolean }): StepPhase {
   if (step.failed)
     return 'failed'
+  if (step.stopped)
+    return 'stopped'
   return step.running ? 'running' : 'done'
 }
 

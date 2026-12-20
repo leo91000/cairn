@@ -49,6 +49,7 @@ internal fun revealOut(moving: Boolean): ExitTransition =
 internal enum class StepPhase {
     RUNNING,
     FAILED,
+    STOPPED,
     DONE,
 }
 
@@ -58,6 +59,7 @@ internal val AgentStep.phase
     get() =
         when {
             failed -> StepPhase.FAILED
+            stopped -> StepPhase.STOPPED
             running -> StepPhase.RUNNING
             else -> StepPhase.DONE
         }
