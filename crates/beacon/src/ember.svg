@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="24" height="24" aria-hidden="true">
+  <defs>
+    <linearGradient id="basalt" x2="30%" y2="100%">
+      <stop stop-color="#94baff"/>
+      <stop offset=".55" stop-color="#345292"/>
+      <stop offset="1" stop-color="#0b1638"/>
+    </linearGradient>
+    <radialGradient id="lapis" cx="77%" cy="20%" r="80%">
+      <stop stop-color="#ffbc47"/>
+      <stop offset=".55" stop-color="#467dff"/>
+      <stop offset="1" stop-color="#1338b8"/>
+    </radialGradient>
+    <linearGradient id="amber" x2="35%" y2="100%">
+      <stop stop-color="#ffe4c5"/>
+      <stop offset=".65" stop-color="#f78100"/>
+      <stop offset="1" stop-color="#ffcc47"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#basalt)" d="M7 86 Q12 69 44 62 L79 54 Q94 53 101 79 Q107 99 82 100 Q58 102 25 100 Q2 99 7 86Z"/>
+  <path fill="url(#lapis)" d="M11 45 Q19 27 43 33 L70 38 Q90 45 67 52 L32 60 Q5 62 11 45Z"/>
+  <path fill="url(#amber)" d="M44 21 Q63 -1 76 12 Q89 29 70 32 L47 28 Q40 27 44 21Z"/>
+</svg>

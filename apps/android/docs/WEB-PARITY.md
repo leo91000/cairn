@@ -1,5 +1,12 @@
 # Android 0.6.0 / web parity
 
+## Identité visuelle Ember
+
+Les deux applications affichent les trois pierres sculptées de Cairn. Android
+utilise une icône adaptative et conserve le texte natif à côté du symbole.
+Le web utilise le lettrage vectoriel. Les petites icônes de notification et
+le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
+
 ## Réponses en direct
 
 Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau

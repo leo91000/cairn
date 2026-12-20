@@ -12,7 +12,7 @@ globalThis.addEventListener('push', (event) => {
     event.waitUntil(globalThis.registration.showNotification(data.title.slice(0, 120), {
       body: data.body.slice(0, 300),
       icon: '/icons/icon-192.png',
-      badge: '/icons/icon-192.png',
+      badge: '/icons/badge.png',
       tag: `${data.installationId}:rule-${data.ruleId}`,
       renotify: true,
       data: { url: `/installations/${data.installationId}/?rule=${data.ruleId}` },
@@ -27,7 +27,7 @@ globalThis.addEventListener('push', (event) => {
     event.waitUntil(globalThis.registration.showNotification(data.title.slice(0, 120), {
       body: data.body.slice(0, 300),
       icon: '/icons/icon-192.png',
-      badge: '/icons/icon-192.png',
+      badge: '/icons/badge.png',
       tag: `${data.installationId}:node-${data.alertId}`,
       data: { url: `/installations/${data.installationId}/chats/${data.chatId}` },
     }))
@@ -39,7 +39,7 @@ globalThis.addEventListener('push', (event) => {
   event.waitUntil(globalThis.registration.showNotification('Your agent has a question', {
     body: 'Open the chat to answer.',
     icon: '/icons/icon-192.png',
-    badge: '/icons/icon-192.png',
+    badge: '/icons/badge.png',
     tag: `${data.installationId}:question-${data.questionId}`,
     data: { url: `/installations/${data.installationId}/chats/${data.chatId}?question=${data.questionId}` },
   }))

@@ -818,7 +818,7 @@ internal fun CairnLogo() {
         modifier =
             Modifier.size(40.dp)
                 .background(
-                    CairnLightColors.primary,
+                    colorResource(R.color.cairn_brand),
                     RoundedCornerShape(10.dp),
                 )
                 .border(
