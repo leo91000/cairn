@@ -33,6 +33,15 @@ async function main() {
     let sessionId
     let interruptedPrompt
 
+    function reportCompactQuota() {
+      const refusal = {
+        ...capacity,
+        reason: 'QUOTA_EXHAUSTED',
+        quotaResetTimeStamp: '2030-11-28T08:35:49Z',
+      }
+      process.stderr.write(`AGY_ERROR: ${JSON.stringify(refusal)}\n`)
+    }
+
     for await (const line of lines) {
       const request = JSON.parse(line)
       const respond = result => send({ id: request.id, result })
@@ -70,12 +79,7 @@ async function main() {
         const text = request.params.prompt.map(block => block.text).join('\n')
         const update = update => send({ method: 'session/update', params: { sessionId, update } })
         if (text === '/compact' && existsSync('compact-quota')) {
-          const refusal = {
-            ...capacity,
-            reason: 'QUOTA_EXHAUSTED',
-            quotaResetTimeStamp: '2030-11-28T08:35:49Z',
-          }
-          process.stderr.write(`AGY_ERROR: ${JSON.stringify(refusal)}\n`)
+          reportCompactQuota()
           respond({ stopReason: 'end_turn', usage: { outputTokens: 0 } })
           continue
         }
@@ -835,7 +839,7 @@ async function main() {
         if (interruptedPrompt.compact) {
           if (existsSync('compact-closed'))
             process.exit(0)
-          const result = existsSync('compact-completed')
+          const result = existsSync('compact-completed') || existsSync('compact-late-quota')
             ? { stopReason: 'end_turn', usage: { outputTokens: 32 } }
             : { stopReason: 'cancelled' }
           send({ id: interruptedPrompt.id, result })
@@ -1011,6 +1015,10 @@ async function main() {
         respond({})
       }
     }
+
+    // The worker can flush its last diagnostic when the ACP client finishes writing.
+    if (interruptedPrompt?.compact && existsSync('compact-late-quota'))
+      reportCompactQuota()
   }
 }
 
