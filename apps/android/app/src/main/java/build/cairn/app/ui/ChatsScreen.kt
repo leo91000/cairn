@@ -22,9 +22,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1865,7 +1863,7 @@ internal fun ChatPage(
                                         rails = rails,
                                     )
                                 }
-                                LazyColumn(
+                                ConversationHistory(
                                     Modifier.fillMaxSize()
                                         // A conversation just created has no reading position to
                                         // restore: it shows its first message rising at once.
@@ -1873,27 +1871,14 @@ internal fun ChatPage(
                                         .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
                                         .historyFollowGesture(followGesture)
-                                        .onReadingTap(if (writing) ::closeComposer else null)
-                                        .underComposer(overlap),
+                                        .onReadingTap(if (writing) ::closeComposer else null),
                                     state = listState,
-                                    overscrollEffect = rememberHistoryOverscroll(),
-                                    // The indicator's row comes last: its spacing is part of
-                                    // the bottom padding, so adding or removing it moves nothing.
-                                    contentPadding =
-                                        PaddingValues(
-                                            start = 16.dp,
-                                            top = 16.dp,
-                                            end = 16.dp,
-                                            bottom =
-                                                overlap +
-                                                    if (workingRow && (id != null || launching))
-                                                        4.dp
-                                                    else 16.dp,
-                                        ),
-                                    // As on the web, a short conversation starts at the top,
-                                    // where its reply is written.
-                                    verticalArrangement =
-                                        Arrangement.spacedBy(12.dp, Alignment.Top),
+                                    gesture = followGesture,
+                                    overlap = overlap,
+                                    // The working indicator already contributes its own spacing.
+                                    bottomSpacing =
+                                        if (workingRow && (id != null || launching)) 4.dp
+                                        else 16.dp,
                                 ) {
                                     if (id == null && !launching)
                                         item(key = "new-conversation") {
