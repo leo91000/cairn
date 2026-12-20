@@ -5,6 +5,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import build.cairn.app.data.TimelineCard
 import build.cairn.contracts.TimelineContent
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -49,8 +52,8 @@ class ConversationPanelTest {
                         source = 1,
                         turn = 1,
                         attempt = 0,
-                        createdAt = 1000,
-                        updatedAt = 1000,
+                        createdAt = 86401000,
+                        updatedAt = 86401000,
                         content =
                             TimelineContent.A(
                                 attachments = emptyList(),
@@ -81,6 +84,9 @@ class ConversationPanelTest {
         compose.onNodeWithText("VS Code Web ↗").assertExists()
         compose.onNodeWithText("Dernier message").assertDoesNotExist()
         compose.onNodeWithText("Aller à un message").performClick()
+        // The queued messages arrived a day later. Group them by the day they were sent.
+        val sent = DateTimeFormatter.ofPattern("d MMM yyyy").withZone(ZoneId.systemDefault())
+        compose.onNodeWithText(sent.format(Instant.ofEpochMilli(1000))).assertExists()
         compose.onNodeWithText("Charger les messages précédents").performClick()
         compose.onNode(hasSetTextAction()).performTextInput("DEMANDE")
         compose.onNodeWithText("Dernier message").assertDoesNotExist()

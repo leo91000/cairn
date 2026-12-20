@@ -25,6 +25,7 @@ import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.Deliverable
 import build.cairn.app.data.fileSize
 import build.cairn.app.data.path
+import build.cairn.contracts.TimelineContent
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -61,11 +62,12 @@ internal fun ConversationPanel(
     val prompts =
         remember(timeline) {
             timeline.asReversed().mapNotNull { item ->
-                val card = item.card?.takeIf { it.userMessage } ?: return@mapNotNull null
+                val card = item.card ?: return@mapNotNull null
+                val message = card.content as? TimelineContent.A ?: return@mapNotNull null
                 Prompt(
                     item.key,
                     card.messageText().trim().ifEmpty { "Pièce jointe" },
-                    card.createdAt,
+                    message.sentAt,
                 )
             }
         }

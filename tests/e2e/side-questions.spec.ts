@@ -136,6 +136,11 @@ test('asks side questions about a running reply without steering, queuing or rec
   await panel.getByRole('button', { name: 'How side questions work' }).click()
   await expect(panel.getByText('Claude Code answers from the conversation so far and denies requested tools')).toBeVisible()
   await panel.getByRole('button', { name: 'How side questions work' }).click()
+  // The docked thread stays open when another selection replaces the first.
+  await askAboutSelection(page, message, 0, 10)
+  await expect(panel.getByRole('textbox')).toBeFocused()
+  await askAboutSelection(page, message)
+  await expect(panel.getByRole('textbox')).toBeFocused()
   await expect(panel.getByText('trace the component boundaries', { exact: true })).toBeVisible()
   await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Which boundaries?')
   await page.screenshot({ path: test.info().outputPath('side-question-desktop-light.png'), animations: 'disabled' })
@@ -275,6 +280,11 @@ test('keeps a reply filter when asking more than once', async ({ page, workspace
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
   await expect(panel.getByRole('status').filter({ hasText: 'Answered' })).toHaveCount(3)
   await expect(questionTexts.filter({ hasText: /^Third question$/ })).toBeVisible()
+  await page.setViewportSize({ width: 1440, height: 540 })
+  await questionTexts.last().scrollIntoViewIfNeeded()
+  await panel.getByRole('button', { name: 'How side questions work' }).click()
+  await expect(panel.getByText(/Claude Code answers from/)).toBeInViewport()
+  await panel.getByRole('button', { name: 'How side questions work' }).click()
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   expect(new Set(detail.sideQuestions.map((question: { itemId: string }) => question.itemId)).size).toBe(1)
   expect(detail.sideQuestions[0].itemId).not.toBe('')
@@ -519,6 +529,32 @@ test('a filtered panel leaves hidden answers unread', async ({ page, workspace }
   await page.getByRole('button', { name: /Side questions · Answer ready/ }).click()
   await expect(panel.getByText('fixture:side-slow Question B', { exact: true }).first()).toBeVisible()
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+})
+
+test('a short phone viewport keeps Ask visible for a quoted multiline draft', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  try {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    await askAboutSelection(page, page.locator('.activity-message').filter({ hasText: reply }), 0, 80)
+    const panel = page.getByRole('dialog', { name: 'Side questions' })
+    await panel.getByRole('textbox').fill('Long draft\n'.repeat(12))
+    await page.evaluate(() => {
+      Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 240 })
+      window.visualViewport!.dispatchEvent(new Event('resize'))
+    })
+    await expect.poll(async () => (await panel.boundingBox())!.height).toBe(240)
+    const ask = panel.getByRole('button', { name: 'Ask', exact: true })
+    const bounds = (await ask.boundingBox())!
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(240)
+    await ask.click()
+    await expect(panel.getByRole('status').filter({ hasText: 'Answered' })).toHaveCount(1)
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  }
 })
 
 test('a pending side question can be withdrawn while the reply continues', async ({ page, workspace }) => {

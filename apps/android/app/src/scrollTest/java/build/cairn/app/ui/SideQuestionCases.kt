@@ -217,6 +217,7 @@ abstract class SideQuestionCases {
                 compose.runOnIdle { side.ask("reply-1", "la migration d’abord") }
                 // The answer renders as Markdown, like replies.
                 compose.onAllNodesWithTag("side-question-answer").assertCountEquals(1)
+                compose.onNodeWithText("Claude Code · Répondue").assertExists()
                 compose.onNodeWithText("Réponse en cours…").assertExists()
                 compose
                     .onNode(hasSetTextAction() and hasText("Votre question sur ce passage"))

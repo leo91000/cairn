@@ -176,6 +176,8 @@ function ask(about: { itemId: string, replyEventId: number | null, quote: string
   draftRevision++
   if (!open.value)
     openedFromDefault.value = false
+  else
+    void nextTick(() => field.value?.focus({ preventScroll: true }))
   itemId.value = about.itemId
   replyEventId.value = about.replyEventId
   quote.value = about.quote
@@ -216,6 +218,12 @@ function spoken(question: ChatSideQuestion) {
     failed: 'Not answered',
     cancelled: 'Withdrawn',
   }[question.status]
+}
+
+function toggleExplanation() {
+  explain.value = !explain.value
+  if (explain.value && history.value)
+    history.value.scrollTop = 0
 }
 
 function key(event: KeyboardEvent) {
@@ -344,7 +352,7 @@ defineExpose({
           :class="iconButton"
           aria-label="How side questions work"
           :aria-expanded="explain"
-          @click="explain = !explain"
+          @click="toggleExplanation"
         >
           <Icon :name="Info" :size="16" />
         </button>
@@ -457,7 +465,7 @@ defineExpose({
             v-model="text"
             rows="2"
             maxlength="4000"
-            class="min-h-10 max-h-36 resize-none border-0! bg-transparent! p-2! text-sm! shadow-none! [field-sizing:content] phone:text-lg!"
+            class="min-h-10 max-h-[min(144px,calc(var(--visible-height,100dvh)*0.22))] resize-none border-0! bg-transparent! p-2! text-sm! shadow-none! [field-sizing:content] phone:text-lg!"
             :aria-label="quote ? 'Your question about this passage' : itemId ? 'Your question about this reply' : 'Your question'"
             :placeholder="itemId ? 'What would you like to clarify?' : 'Ask a side question…'"
             :autofocus="asking"

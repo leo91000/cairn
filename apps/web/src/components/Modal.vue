@@ -244,7 +244,8 @@ onBeforeUnmount(close)
     height: 100%;
     max-height: none;
     padding: 0;
-    overflow: hidden;
+    /* Even a keyboard taller than the remaining space must leave actions reachable. */
+    overflow-y: auto;
   }
 }
 </style>

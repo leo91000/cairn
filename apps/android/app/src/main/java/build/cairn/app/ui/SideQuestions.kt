@@ -652,7 +652,7 @@ private fun SideQuestionRow(
             Text(
                 when (question.status) {
                     "pending" -> "Réponse en cours…"
-                    "answered" -> "Répondue"
+                    "answered" -> "${engine(question.provider)} · Répondue"
                     "failed" -> "Sans réponse"
                     else -> "Retirée"
                 },
