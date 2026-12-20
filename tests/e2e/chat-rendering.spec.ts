@@ -401,6 +401,37 @@ test('an outcome stays settled through fullscreen and a late publication', async
   expect(await animations()).toBe(0)
 })
 
+test('a second streamed reference loads independently without replacing the first video', async ({ page }) => {
+  const gate = Promise.withResolvers<void>()
+  let hold = false
+  await page.route('**/artifacts/report', async (route) => {
+    if (hold)
+      await gate.promise
+    await route.fulfill({ path: 'tests/fixtures/artifacts/walkthrough.mp4', contentType: 'video/mp4' })
+  })
+
+  const first = '![First](artifact:report)'
+  await page.evaluate(async (first) => {
+    window.chatRendering.startConversation('Video')
+    await window.chatRendering.publishReport('video')
+    await window.chatRendering.streamReply(first)
+  }, first)
+  const players = page.locator('.artifact-frame video')
+  await expect(page.locator('.artifact-frame[data-state="ready"]')).toHaveCount(1)
+  const original = await players.first().elementHandle()
+  hold = true
+  try {
+    await page.evaluate(text => window.chatRendering.streamReply(text), `${first}\n\n![Second](artifact:report)`)
+    await expect(page.getByRole('status', { name: 'Loading Second' })).toBeVisible()
+    expect(await original.evaluate(element => element.isConnected)).toBe(true)
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await expect(page.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+})
+
 test('a report arrives once even when the answer later moves its rail', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report'))
   await page.waitForTimeout(800)

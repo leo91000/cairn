@@ -14,6 +14,18 @@ export type ArtifactResolver = (id: string, source: 'reference' | 'url') => Deli
 export class MarkdownPreviews {
   failed = new Set<string>()
   ready = new Set<string>()
+  private occurrences = new Map<string, number>()
+
+  beginRender() {
+    this.occurrences.clear()
+  }
+
+  slot(src: string) {
+    const index = this.occurrences.get(src) ?? 0
+    this.occurrences.set(src, index + 1)
+    return `${src}#${index}`
+  }
+
   sizes = new Map<string, { width: number, ratio: number }>()
 
   size(item: Deliverable) {
@@ -49,6 +61,7 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
     for (const placeholder of container.querySelectorAll(`span[${marker}]`))
       placeholder.textContent = references[Number(placeholder.getAttribute(marker))]!.alt
     beforePreviews()
+    previews.beginRender()
     prepareImages(container, previews, resolve)
     if (!references.length)
       return
@@ -65,6 +78,7 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
 const renderCopies = new WeakMap<Element, (copy: Element, previews: MarkdownPreviews) => void>()
 
 export function cloneReplyTable(table: HTMLTableElement, previews: MarkdownPreviews) {
+  previews.beginRender()
   const copy = table.cloneNode(true) as HTMLTableElement
   const frames = copy.querySelectorAll('.artifact-frame')
   table.querySelectorAll('.artifact-frame').forEach((frame, index) => {
@@ -175,27 +189,43 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
   }
 
   frame.append(media)
-  if (!previews.ready.has(src)) {
+  if (!image)
+    frame.append(link)
+
+  const slot = previews.slot(src)
+  const loading = () => {
+    frame.dataset.state = 'loading'
     const loader = document.createElement('span')
     loader.className = 'artifact-loader'
     loader.setAttribute('role', 'status')
     loader.setAttribute('aria-label', `Loading ${label}`)
     icon.className = `${iconBase} ${artifactIcon(item)}`
     loader.append(icon)
-    frame.append(loader)
+    media.after(loader)
     media.addEventListener(image ? 'load' : 'loadedmetadata', () => {
       if (!media.isConnected)
         return
-      previews.ready.add(src)
+      previews.ready.add(slot)
       loader.remove()
       frame.dataset.state = 'ready'
     }, { once: true })
   }
 
-  if (!image)
-    frame.append(link)
+  // A ready slot is a hint for DOM comparison only. If reconciliation mounts
+  // a replacement (e.g. a new poster), it must wait for its own load event.
+  if (previews.ready.has(slot)) {
+    frame.dataset.state = 'ready'
+    queueMicrotask(() => {
+      if (media.isConnected) {
+        previews.ready.delete(slot)
+        loading()
+      }
+    })
+  }
+  else {
+    loading()
+  }
 
-  frame.dataset.state = previews.ready.has(src) ? 'ready' : 'loading'
   // Reconciliation discards duplicate players in the inert document. Their
   // cancelled loads must not mark the visible player as unavailable.
   media.addEventListener('error', () => {

@@ -292,7 +292,7 @@ async function freshMarkdownHtml(content: string, compact = false) {
 const reply = shallowRef<TimelineEntry>()
 const published = shallowRef<Deliverable[]>([])
 
-async function publishReport() {
+async function publishReport(kind: 'markdown' | 'video' = 'markdown') {
   published.value = [{
     id: 'report',
     messageId: null,
@@ -300,10 +300,10 @@ async function publishReport() {
     key: 'report',
     version: 1,
     title: 'Report',
-    name: 'report.md',
+    name: kind === 'video' ? 'report.mp4' : 'report.md',
     group: '',
-    kind: 'markdown',
-    mediaType: 'text/markdown',
+    kind,
+    mediaType: kind === 'video' ? 'video/mp4' : 'text/markdown',
     size: 120,
     createdAt: Date.now(),
     url: '/files/report',
@@ -343,6 +343,7 @@ function startConversation(question: string, reportOutcome = false) {
           }
         : null,
       sending: sending.value,
+      chatId: 'measurement',
       deliverables: published.value,
     }),
   }).mount(root)
