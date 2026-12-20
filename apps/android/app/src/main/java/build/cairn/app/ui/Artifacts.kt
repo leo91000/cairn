@@ -59,6 +59,7 @@ import androidx.core.graphics.createBitmap
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.DeleteChatArtifactsInput
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -803,6 +804,19 @@ private const val SOURCE_BYTES = 1024 * 1024
 private const val MARKDOWN_BYTES = 2 * 1024 * 1024
 private const val HTML_BYTES = 25 * 1024 * 1024
 
+// Markdown's limit is in bytes. Inspect the first excluded byte so an excerpt
+// never ends in the middle of a UTF-8 sequence.
+internal fun readMarkdownPreview(file: File): String {
+    val size = file.length()
+    val bytes = ByteArray(minOf(size, MARKDOWN_BYTES + 1L).toInt())
+    DataInputStream(file.inputStream()).use { it.readFully(bytes) }
+    if (size <= MARKDOWN_BYTES) return bytes.decodeToString()
+
+    var end = MARKDOWN_BYTES
+    while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+    return bytes.decodeToString(endIndex = end)
+}
+
 // Keep the original character budget for attachments and source excerpts. A byte
 // cut could split a UTF-8 character or shorten an existing non-ASCII preview.
 internal fun readTextExcerpt(file: File, maxChars: Int): String =
@@ -897,7 +911,8 @@ internal fun FileContent(
             val page = kind == "code" && extension in listOf("html", "htm")
             if (page && !active) return
             val markdown = kind == "markdown" || mime.contains("markdown")
-            val textLimit = if (runPages && kind == "markdown") MARKDOWN_BYTES else SOURCE_BYTES
+            val publishedMarkdown = runPages && kind == "markdown"
+            val textLimit = if (publishedMarkdown) MARKDOWN_BYTES else SOURCE_BYTES
             val pageLimit = if (runPages) HTML_BYTES else SOURCE_BYTES
             val size = remember(current) { current.length() }
             val truncated = size > textLimit
@@ -908,7 +923,9 @@ internal fun FileContent(
                 loaded =
                     try {
                         withContext(Dispatchers.IO) {
-                            readTextExcerpt(current, minOf(size, textLimit.toLong()).toInt())
+                            if (publishedMarkdown) readMarkdownPreview(current)
+                            else
+                                readTextExcerpt(current, minOf(size, SOURCE_BYTES.toLong()).toInt())
                         }
                     } catch (_: IOException) {
                         unavailable = true

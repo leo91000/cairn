@@ -92,6 +92,25 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun markdownPreviewStopsAtTwoMiBWithoutSplittingUtf8() {
+        val file = File.createTempFile("report", ".md")
+        try {
+            val limit = 2 * 1024 * 1024
+            val exact = "é".repeat(limit / 2)
+            file.writeText(exact)
+            assertEquals(exact, readMarkdownPreview(file))
+            file.appendText("hidden")
+            assertEquals(exact, readMarkdownPreview(file))
+
+            val prefix = "x" + exact.dropLast(1)
+            file.writeText(prefix + "🌄hidden")
+            assertEquals(prefix, readMarkdownPreview(file))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun textExcerptsPreserveMultibyteCharacters() {
         val file = File.createTempFile("excerpt", ".txt")
         try {
