@@ -1119,6 +1119,9 @@ async fn models_are_paginated_cached_and_keep_last_known_options_when_codex_is_d
     let service = Service::new(configuration).await.unwrap();
     let catalog = service.models.list(&service).await.unwrap();
     assert_eq!(catalog["models"].as_array().unwrap().len(), 3);
+    assert_eq!(catalog["models"][0]["model"], "fixture-fast");
+    assert_eq!(catalog["models"][1]["model"], "fixture-deep");
+    assert_eq!(catalog["models"][2]["model"], "fixture-hidden");
     assert_eq!(catalog["stale"], false);
     assert!(
         catalog["models"]
