@@ -685,6 +685,43 @@ pub(super) async fn read_line_bytes(
 struct StepText {
     content: String,
     visible: bool,
+    preview_too_large: bool,
+}
+
+impl StepText {
+    fn headless_preview(
+        &mut self,
+        id: &str,
+        used: &mut usize,
+        force: bool,
+    ) -> Result<Option<Value>> {
+        if !force && self.preview_too_large {
+            return Ok(None);
+        }
+
+        let event = json!({
+            "type": "item.updated",
+            "item": { "id": id, "type": "agent_message", "text": self.content },
+        });
+        if !force {
+            // Short previews need no second encoding. Allow six JSON bytes per
+            // input byte plus the fixed envelope, nonce and signed step index.
+            let bytes = if self.content.len() <= HEADLESS_IMMEDIATE_BYTES {
+                6 * self.content.len() + 128
+            } else {
+                serde_json::to_vec(&event)?.len() + 1
+            };
+            if *used + bytes > HEADLESS_PREVIEW_BUDGET {
+                // Only this step is known to be too large. Its text can only
+                // grow, but a later step may still fit the remaining budget.
+                self.preview_too_large = true;
+                return Ok(None);
+            }
+            *used += bytes;
+        }
+
+        Ok(Some(event))
+    }
 }
 
 struct Turn<'a> {
@@ -1013,31 +1050,13 @@ impl Turn<'_> {
         let Some(index) = self.pending_headless_preview else {
             return Ok(());
         };
-        if !force && self.headless_preview_bytes >= HEADLESS_PREVIEW_BUDGET {
-            return Ok(());
+        let id = self.item_id(index);
+        let step = self.items.get_mut(&index).expect("pending answer");
+        if let Some(event) = step.headless_preview(&id, &mut self.headless_preview_bytes, force)? {
+            self.pending_headless_preview = None;
+            emit(&self.events, event).await?;
         }
-        let content = &self.items[&index].content;
-        let event = json!({
-            "type": "item.updated",
-            "item": { "id": self.item_id(index), "type": "agent_message", "text": content },
-        });
-        if !force {
-            // Short previews need no second encoding. Allow six JSON bytes per
-            // input byte plus the fixed envelope, nonce and signed step index.
-            let bytes = if content.len() <= HEADLESS_IMMEDIATE_BYTES {
-                6 * content.len() + 128
-            } else {
-                serde_json::to_vec(&event)?.len() + 1
-            };
-            self.headless_preview_bytes += bytes;
-            if self.headless_preview_bytes > HEADLESS_PREVIEW_BUDGET {
-                // Keep the tail available for a tool transition or interruption.
-                return Ok(());
-            }
-        }
-
-        self.pending_headless_preview = None;
-        emit(&self.events, event).await
+        Ok(())
     }
 
     async fn on_step(&mut self, step: &Value) -> Result<()> {
@@ -2472,8 +2491,8 @@ async fn drive(
         }
         tokio::select! {
             () = cancel.cancelled(), if !stopping => continue,
-            _ = previews.tick(), if !stopping && turn.pending_headless_preview.is_some()
-                && turn.headless_preview_bytes < HEADLESS_PREVIEW_BUDGET => {
+            _ = previews.tick(), if !stopping && turn.pending_headless_preview
+                .is_some_and(|index| !turn.items[&index].preview_too_large) => {
                 turn.publish_headless_preview(false).await?;
                 previews.reset_after(headless_preview_interval(turn.headless_preview_bytes));
             }
@@ -2655,6 +2674,40 @@ mod tests {
         let (result, ()) = tokio::join!(prepare_before_stop(&cancel, preparing), stop);
 
         assert_eq!(result.unwrap_err().message, STOPPED);
+    }
+
+    #[test]
+    fn oversized_preview_leaves_room_for_the_next_headless_answer() {
+        let mut used = HEADLESS_PREVIEW_BUDGET - 1_000;
+        let mut large = StepText {
+            content: "\0".repeat(200),
+            ..StepText::default()
+        };
+        assert!(
+            large
+                .headless_preview("one", &mut used, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(large.preview_too_large);
+        large.content.push_str(" tail");
+        let forced = large
+            .headless_preview("one", &mut used, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forced["item"]["text"], large.content);
+        assert_eq!(used, HEADLESS_PREVIEW_BUDGET - 1_000);
+
+        let mut next = StepText {
+            content: "AB".into(),
+            ..StepText::default()
+        };
+        let update = next
+            .headless_preview("two", &mut used, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(update["item"]["text"], "AB");
+        assert!(used > HEADLESS_PREVIEW_BUDGET - 1_000);
     }
 
     #[test]
