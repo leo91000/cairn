@@ -97,7 +97,7 @@ struct Turn<'a> {
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
     streams: HashMap<usize, Value>,
-    /// Only consecutive deltas for one block can share a preview.
+    /// The one block with unpublished growth, and its idle deadline.
     pending_preview: Option<(usize, tokio::time::Instant)>,
     /// Published byte counts by message and block index survive a stream replay.
     streamed_bytes: HashMap<String, HashMap<usize, usize>>,
@@ -153,7 +153,10 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
-    async fn emit(&self, value: Value) -> Result<()> {
+    async fn emit(&mut self, value: Value) -> Result<()> {
+        // Preserve visible order without turning ignored frames or deduplicated
+        // progress notices into full copies of the current answer.
+        self.flush_preview().await?;
         emit(&self.events, value).await
     }
 
@@ -492,7 +495,7 @@ impl Turn<'_> {
         self.side_failed(question, error).await
     }
 
-    async fn side_failed(&self, question: &str, error: &str) -> Result<()> {
+    async fn side_failed(&mut self, question: &str, error: &str) -> Result<()> {
         let error = if crate::chats::side_questions::error_fits(error) {
             error
         } else {
@@ -509,15 +512,12 @@ impl Turn<'_> {
     /// Handles one stream-json line. Answers whether the request is complete.
     async fn handle(&mut self, value: &Value) -> Result<bool> {
         let kind = text(value, "type");
-        if kind == "stream_event" {
-            // Child deltas are not projected and must not force parent snapshots.
-            if value["parent_tool_use_id"].is_null() {
-                self.on_stream_event(&value["event"]).await?;
-            }
-            return Ok(false);
+        // A control exchange or result can end the turn or block on stdin
+        // without projecting an event of its own.
+        if matches!(kind, "control_request" | "control_response" | "result") {
+            self.flush_preview().await?;
         }
 
-        self.flush_preview().await?;
         match kind {
             "system" if value["subtype"] == "init" => {
                 let session = text(value, "session_id");
@@ -561,6 +561,9 @@ impl Turn<'_> {
             "rate_limit_event" => self.rate_limit(&value["rate_limit_info"]).await?,
             "user" => self.on_user(value).await?,
             "assistant" => self.on_assistant(value).await?,
+            "stream_event" if value["parent_tool_use_id"].is_null() => {
+                self.on_stream_event(&value["event"]).await?;
+            }
             "control_request" => self.on_control_request(value).await?,
             "control_response" => return self.on_control_response(value).await,
             "result" => return self.on_result(value).await,
@@ -571,7 +574,7 @@ impl Turn<'_> {
 
     /// Claude Code retries a failed API request itself. The turn goes on: this is not a failure,
     /// and nothing for Cairn to retry or wait for.
-    async fn engine_retry(&self, value: &Value) -> Result<()> {
+    async fn engine_retry(&mut self, value: &Value) -> Result<()> {
         let delay = value["retry_delay_ms"].as_u64().unwrap_or(0);
         let reason = text(value, "error");
         let reason = if !reason.is_empty()
@@ -1324,7 +1327,7 @@ impl Turn<'_> {
             || self.unprojected_tools.values().any(|tool| tool.active)
     }
 
-    async fn report_tool_activity_change(&self, was_active: bool) -> Result<()> {
+    async fn report_tool_activity_change(&mut self, was_active: bool) -> Result<()> {
         let active = self.unprojected_tool_activity();
         if active != was_active {
             self.emit(json!({ "type": "chat.unprojected_tools", "active": active }))
@@ -1340,24 +1343,19 @@ impl Turn<'_> {
         let item = &self.streams[&index];
         let published = self.streamed_bytes.get_mut(&self.stream_message).unwrap();
         published.insert(index, text(item, "text").len());
-        self.emit(json!({ "type": "item.updated", "item": item }))
-            .await
+        emit(
+            &self.events,
+            json!({ "type": "item.updated", "item": item }),
+        )
+        .await
     }
 
     async fn on_stream_event(&mut self, event: &Value) -> Result<()> {
         let index = event["index"].as_u64().unwrap_or(0) as usize;
-        let kind = text(event, "type");
-        if kind != "content_block_delta"
-            || self
-                .pending_preview
-                .is_some_and(|(pending, _)| pending != index)
-        {
-            self.flush_preview().await?;
-        }
-
         let was_active = self.unprojected_tool_activity();
-        match kind {
+        match text(event, "type") {
             "message_start" => {
+                self.flush_preview().await?;
                 self.stream_message = text(&event["message"], "id").into();
                 if let std::collections::hash_map::Entry::Vacant(message) =
                     self.streamed_bytes.entry(self.stream_message.clone())
@@ -1374,6 +1372,7 @@ impl Turn<'_> {
                 self.streams.clear();
             }
             "content_block_start" => {
+                self.flush_preview().await?;
                 let block = &event["content_block"];
                 if matches!(
                     text(block, "type"),
@@ -1418,9 +1417,6 @@ impl Turn<'_> {
                 }
             }
             "content_block_delta" => {
-                let Some(item) = self.streams.get_mut(&index) else {
-                    return Ok(());
-                };
                 let delta = &event["delta"];
                 let delta = if delta["type"] == "thinking_delta" {
                     text(delta, "thinking")
@@ -1431,6 +1427,9 @@ impl Turn<'_> {
                     return Ok(());
                 }
 
+                let Some(item) = self.streams.get_mut(&index) else {
+                    return Ok(());
+                };
                 let bytes = match &mut item["text"] {
                     Value::String(content) => {
                         content.push_str(delta);
@@ -1446,6 +1445,13 @@ impl Turn<'_> {
                 // the high-water mark, which survives both block and message restarts.
                 let published = self.streamed_bytes[&self.stream_message][&index];
                 if bytes > published {
+                    if self
+                        .pending_preview
+                        .is_some_and(|(pending, _)| pending != index)
+                    {
+                        self.flush_preview().await?;
+                    }
+
                     let idle_deadline = tokio::time::Instant::now() + TEXT_IDLE_FLUSH;
                     self.pending_preview = Some((index, idle_deadline));
                     // As for Codex, ordinary snapshots repeat at most 256 old
@@ -1457,6 +1463,7 @@ impl Turn<'_> {
                 }
             }
             "content_block_stop" => {
+                self.flush_preview().await?;
                 if let Some(input) = self
                     .tool_inputs
                     .get_mut(&self.stream_message)
@@ -1465,7 +1472,11 @@ impl Turn<'_> {
                     input.active = false;
                 }
             }
+            "message_delta" if event["delta"]["stop_reason"].is_string() => {
+                self.flush_preview().await?;
+            }
             "message_stop" => {
+                self.flush_preview().await?;
                 if let Some(inputs) = self.tool_inputs.get_mut(&self.stream_message) {
                     for input in inputs.values_mut() {
                         input.active = false;

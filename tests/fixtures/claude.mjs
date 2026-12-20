@@ -1115,6 +1115,17 @@ else {
           append(fragment)
           sent++
           if (prompt === 'fixture:preview-interleaved') {
+            out({ type: 'future_frame' })
+            stream({ type: 'future_event' })
+            if (sent > 1) {
+              out({
+                type: 'system',
+                subtype: 'informational',
+                tool_use_id: 'tool',
+                content: 'Working',
+              })
+            }
+
             out({
               type: 'stream_event',
               parent_tool_use_id: 'child',

@@ -2285,6 +2285,15 @@ async fn fine_stream_previews_bound_repeated_bytes_and_keep_the_final_answer() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
     let events = run_events(&c, plan(&root, "fixture:preview-interleaved")).await;
+    let notices: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "engine.notice")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(events[notices[0] - 1]["item"]["text"], "🌱🌱");
+
     let answer = "🌱".repeat(6000);
     let updates: Vec<_> = events
         .iter()
