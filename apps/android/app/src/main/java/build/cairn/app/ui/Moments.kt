@@ -1,6 +1,5 @@
 package build.cairn.app.ui
 
-import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -21,7 +20,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -44,15 +42,6 @@ internal const val MOMENT_QUICK_MS = 160
 
 /** Deliverables joining a strip arrive one after another, 60 ms apart. */
 internal const val CASCADE_STAGGER_MS = 60
-
-/** Whether the system animator duration scale turns animations off. */
-@Composable
-internal fun animationsOff(): Boolean {
-    val resolver = LocalContext.current.contentResolver
-    return remember(resolver) {
-        Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-    }
-}
 
 /** Tells whether a moment changing now was observed live, once its conversation has opened. */
 internal class MomentsOpening(private val clock: () -> Long) {

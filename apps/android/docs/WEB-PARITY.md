@@ -659,6 +659,42 @@ message instead of the loading outline and its "Connexion…" status. Step summa
 duration scale stretches or shortens their motion, and turning animations off keeps them
 still. Public MCP and `cairn_installation` are unchanged: these are presentation-only changes.
 
+Sending a message in an open conversation flies the new bubble from the composer's top to its
+place (rising and scaling 0.96→1, 420 ms, settle easing) instead of the generic arrival; a new
+conversation's first message keeps its rise. While a reply streams, a steady caret follows its
+last words (the last paragraph, list item or heading, never code or tables); it is not part of
+the text, so it is never selected or copied, and it fades over 160 ms once the reply is
+complete. A row added to a streamed table fades in as it rises 4 px/dp (160 ms). The web draws
+the caret with a CSS `::after`; Android draws it on the text view's canvas.
+
+Agent steps and activity cards animate only what changes live. Opening or closing the steps
+timeline or a card's details animates its height and fade (260 ms) with a rotating chevron. In
+an open timeline, a step joining the end fades in, rises and draws its connector from the top
+(420 ms); a step that fails shakes its mark twice (260 ms), and one that finishes pops its mark
+from 0.6 to 1 on the spring curve. The folded summary crossfades in place. Diff counts carry a
+small green/coral bar of the added share that animates only when the counts change while shown.
+On the web the bar sits beside the card's header counts and grows in when counts first appear;
+on Android it sits beside DiffView's counts in the details and appears at its final width.
+
+Plans, subagents and waiting groups announce changes they show live. A step that finishes
+fills its segment from the left, pops its circle with a spring and then draws its check; a plan
+that completes crossfades its header list into a popping check. The plan bar's ring and a
+waiting group's k/n ring sweep to their new share (420 ms, settle easing); a subagent that
+reports back fades its colour and pops its pill or dot once (0.9→1).
+
+Key moments move only when they change while the conversation is open (700 ms after it opens;
+on the web also not while history catches up). The question banner and recovery notice open and
+close their height with a fade and small rise, the question count crossfades and recovery
+attempts recolour; an outcome appearing live settles its warning once with a spring, its
+evidence opens and closes and its chevron turns; deliverables joining a rail arrive in a 60 ms
+cascade (fade, 8 px/dp rise, 0.97→1), while a new version keeps its card. On Android a strip
+that first appears with its message arrives with that row rather than cascading its cards, and
+the read-only question notice's count changes in place.
+
+In all of these, states already finished when shown rest without replay. Reduced motion (web)
+turns the motion off; Android follows the system animator duration scale through Compose and
+snaps every change when it is 0. Public MCP and `cairn_installation` are unchanged.
+
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
 For clients using CIMD, both consent screens show the client document's domain
