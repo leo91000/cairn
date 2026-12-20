@@ -38,6 +38,30 @@ import build.cairn.app.diagnostics.Performance
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+// Keep the navigation bar inside the chat canvas. Only the controls need its bottom
+// inset. Scaffold already accounts for the IME and continues to position the snackbar.
+internal val LocalChatBottomInset = compositionLocalOf { 0.dp }
+
+@Composable
+private fun WorkspaceBody(
+    padding: PaddingValues,
+    chat: Boolean,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val bodyPadding =
+        remember(padding, chat) {
+            if (chat)
+                object : PaddingValues by padding {
+                    override fun calculateBottomPadding() = 0.dp
+                }
+            else padding
+        }
+    val bottom = if (chat) padding.calculateBottomPadding() else 0.dp
+    CompositionLocalProvider(LocalChatBottomInset provides bottom) {
+        Column(Modifier.padding(bodyPadding), content = content)
+    }
+}
+
 /** Top-level destinations reached from the dock; everything else is a pushed screen. */
 private val topLevel = setOf("fil", "rules", "atelier")
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
@@ -515,7 +539,7 @@ private fun WorkspaceApp(
                             )
                     },
                 ) { padding ->
-                    Column(Modifier.padding(padding)) {
+                    WorkspaceBody(padding, chat = route.startsWith("chat/")) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)

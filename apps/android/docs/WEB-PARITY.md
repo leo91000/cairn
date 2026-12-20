@@ -840,8 +840,9 @@ In an idle conversation the composer rests on one line. Focusing the message or 
 the chevron reveals the model and Plan controls. Returning to the transcript folds the
 field without discarding text. New conversations, pending work, recovery and attachments
 retain their visible controls. The web blurs the feed behind the field with backdrop-filter.
-Android 12 and later blur the overlapping strip of history with RenderEffect. Older
-devices leave the background opaque. Both clients use the blue message surface, the
+Android 12 and later blur the history behind the whole measured footer with RenderEffect,
+including while the agent works. The backdrop extends to the bottom edge while the field
+stays above system gestures and the keyboard. Older devices leave the background opaque. Both clients use the blue message surface, the
 agent’s initial, and show known step times. The web keeps copy and fork beside the
 reply heading and Android retains the native action row. The disclosure changes only
 presentation. Sending, steering, waiting, planning and selecting a model use the existing

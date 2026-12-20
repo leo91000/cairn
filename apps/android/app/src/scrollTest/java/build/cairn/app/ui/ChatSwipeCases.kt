@@ -396,11 +396,18 @@ abstract class ChatSwipeCases {
         waitForChat(name)
     }
 
+    protected fun withRunningChat(test: () -> Unit) =
+        withChats(single = true, running = true) {
+            open("Chat récent")
+            test()
+        }
+
     private fun withChats(
         single: Boolean = false,
         sideAnswer: Boolean = false,
         paginated: Boolean = false,
         slowNeighbor: Boolean = false,
+        running: Boolean = false,
         test: () -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -496,7 +503,14 @@ abstract class ChatSwipeCases {
                                                                     "text",
                                                                     "Réponse **$it** de ${chat.title}. " +
                                                                         "Du contenu sélectionnable pour faire défiler l’historique. "
-                                                                            .repeat(12),
+                                                                            .repeat(
+                                                                                if (
+                                                                                    running &&
+                                                                                        it == 13
+                                                                                )
+                                                                                    80
+                                                                                else 12
+                                                                            ),
                                                                 )
                                                             }
                                                     )
@@ -504,7 +518,16 @@ abstract class ChatSwipeCases {
                                         )
                                     }
                             val detailChat =
-                                if (sideAnswer && chat != null)
+                                if (running && chat != null)
+                                    chat.copy(
+                                        status = "running",
+                                        execution =
+                                            ConversationExecution(
+                                                chatId = chat.id,
+                                                status = "running",
+                                            ),
+                                    )
+                                else if (sideAnswer && chat != null)
                                     chat.copy(
                                         sideQuestions =
                                             listOf(
@@ -524,7 +547,7 @@ abstract class ChatSwipeCases {
                                 else chat
                             val state =
                                 if (chat == null) LiveState(chats = chats)
-                                else LiveState(chat = detailChat)
+                                else LiveState(chat = detailChat, execution = detailChat?.execution)
                             val batch =
                                 timelineBatch(
                                     events,
