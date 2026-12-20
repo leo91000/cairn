@@ -324,20 +324,28 @@ impl Service {
         let selection_chat = chat_id.clone();
         // Only a reply that announced side questions, with some to receive, reads them.
         let announced = side_open && run["sideQuestions"] == true;
-        let Some((mut candidates, message_count, side_turn)) = self
+        let Some((mut candidates, message_count, side_turn, quiet)) = self
             .store
             .read(move |db| {
                 let Some(current) = steering_run(db, &selecting)? else {
                     return Ok(None);
                 };
-                let mut candidates = steering_candidates(db, &selection_chat, paused, &current)?;
+                let quiet = !paused
+                    && !side_open
+                    && current["status"] == RunStatus::Running
+                    && !db.has_pending_messages(&selection_chat)?;
+                let mut candidates = if quiet {
+                    Vec::new()
+                } else {
+                    steering_candidates(db, &selection_chat, paused, &current)?
+                };
                 let message_count = candidates.len();
                 let mut side_turn = String::new();
                 if announced {
                     candidates.extend(side_questions::deliveries(db, &selection_chat, &current)?);
                     side_turn = text(&current["chatExecution"], "messageId").to_owned();
                 }
-                Ok(Some((candidates, message_count, side_turn)))
+                Ok(Some((candidates, message_count, side_turn, quiet)))
             })
             .await?
         else {
@@ -374,6 +382,12 @@ impl Service {
             .join("runs")
             .join(&chat.id)
             .join("chat-input");
+        // No claim or replacement is needed. A concurrent arrival stays
+        // pending for the next tick, and we never overwrite a newer publication.
+        if quiet && side_questions::inbox_already_empty(&directory).await? {
+            return Ok(());
+        }
+
         // Nor may this write restore side questions an attempt removed meanwhile, or hand
         // one turn's side questions to the next.
         side_questions::publish_inbox(
