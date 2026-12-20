@@ -20,9 +20,7 @@ import build.cairn.app.ui.AppUpdatePrompt
 import build.cairn.app.ui.CairnApp
 import build.cairn.app.ui.CairnTheme
 import build.cairn.app.ui.LocalAppUpdates
-import build.cairn.app.ui.LocalReplyExport
 import build.cairn.app.ui.cairnDarkTheme
-import build.cairn.app.ui.rememberReplyExport
 import build.cairn.app.update.UpdateViewModel
 
 class MainActivity : ComponentActivity() {
@@ -58,10 +56,7 @@ class MainActivity : ComponentActivity() {
             val updates =
                 if (BuildConfig.BUILD_TYPE == "preview") null else viewModel<UpdateViewModel>()
             CairnTheme(preference) {
-                CompositionLocalProvider(
-                    LocalAppUpdates provides updates,
-                    LocalReplyExport provides rememberReplyExport(vm),
-                ) {
+                CompositionLocalProvider(LocalAppUpdates provides updates) {
                     if (updates != null) AppUpdatePrompt(updates)
                     CairnApp(
                         sharedUrl,

@@ -73,12 +73,6 @@ crate::capabilities::operations! {
         "Read a bounded older window of raw conversation events backwards from before, bound to the retained history token returned by get_chat or read_chat_timeline. Continue with before: oldest while hasOlder is true. Use read_chat_content with eventId for truncated events.";
     "read_chat_activity", "read", ReadChatActivityInput => ChatActivityPage,
         "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_chat_content.";
-    "read_reply_workspace", "read", ReplyWorkspaceInput => ReplyWorkspaceOutput,
-        "Read an interactive block workspace in a chat. args.op=guide returns the commands. list returns your saved views and the chat's shared views, which other people wrote. query reads one bounded page; pluginList starts a read of an installed plugin's resources, loaded with query; policy shows the limits. Each agent conversation keeps its own private views.";
-    "manage_reply_workspace", "manage", ReplyWorkspaceInput => ReplyWorkspaceOutput,
-        "Save or delete your view of an interactive block, publish or revoke your shared view, comment or resolve in a chat. Call read_reply_workspace with args.op=guide first. Use expectedRevision and a fresh requestId; reuse it only to retry after a lost response. Shared decisions, artifact writes and the policy need a person in the Cairn apps and are refused here.";
-    "preview_interactive_reply", "read", PreviewInteractiveReplyInput => PreviewInteractiveReplyOutput,
-        "Call with {} for the cairn-ui format and limits. Supply a JSON document as source (optional bind references resolve to authorized snapshots) plus optional sample values by component ID to validate, calculate and get Markdown to include in a reply. This preview cannot send messages or perform actions. Never include secrets.";
     "read_chat_timeline", "read", ReadChatTimelineInput => ChatTimelineOutput,
         "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use userMessage cards as question bookmarks and compare updated agentMessage text for new lines. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
     "read_chat_content", "read", ReadChatContentInput => ChatContentOutput,
@@ -97,12 +91,6 @@ impl ChatOperation {
                 "type": "boolean",
                 "description": "True when steering was requested or defaulted and the saved mode is queue.",
             });
-        }
-        if self.name == "manage_reply_workspace"
-            && let Some(scheme) = operation["_meta"]["securitySchemes"].get_mut(0)
-        {
-            // Managing a workspace returns the refreshed list, so public MCP requires both scopes.
-            scheme["scopes"] = json!(["read", "manage"]);
         }
         operation
     }
@@ -127,55 +115,10 @@ impl ChatOperation {
         let mcp_send =
             self.name == "send_chat_message" && !matches!(context, ResumeContext::Human(_));
         let reader = super::personal::listing_reader(&context);
-        let preview_context = context.clone();
-        let mut caller_agent = None;
         let (bearer, origin) = match context {
             ResumeContext::Human(account) => (None, crate::native::policy::Origin::Human(account)),
             ResumeContext::Public(scopes, _) => {
-                if self.name == "manage_reply_workspace" {
-                    let op = input
-                        .get("args")
-                        .and_then(|args| args.get("op"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if op == "list"
-                        || op == "guide"
-                        || op == "query"
-                        || op == "policy"
-                        || op == "pluginList"
-                    {
-                        return Err(
-                            Error::forbidden("Use the appropriate workspace scope.").unliftable()
-                        );
-                    }
-                    if op == "decide" {
-                        return Err(Error::forbidden(
-                            "Only a person can record the shared decision in Cairn.",
-                        )
-                        .unliftable());
-                    }
-                    if matches!(
-                        op,
-                        "prepare" | "execute" | "cancel" | "status" | "configure"
-                    ) {
-                        return Err(Error::forbidden(
-                            "A person confirms artifact writes and the workspace policy in the Cairn apps.",
-                        )
-                        .unliftable());
-                    }
-                    let missing: Vec<&str> = ["read", "manage"]
-                        .into_iter()
-                        .filter(|req| !scopes.iter().any(|s| s == req))
-                        .collect();
-                    if !missing.is_empty() {
-                        let label = if missing.len() == 1 {
-                            format!("The {} scope is required.", missing[0])
-                        } else {
-                            format!("The {} scopes are required.", missing.join(" and "))
-                        };
-                        return Err(Error::forbidden(label));
-                    }
-                } else if !scopes.iter().any(|scope| scope == self.scope) {
+                if !scopes.iter().any(|scope| scope == self.scope) {
                     return Err(Error::forbidden(format!(
                         "The {} scope is required.",
                         self.scope
@@ -185,7 +128,6 @@ impl ChatOperation {
             }
             ResumeContext::Installation(bearer) => {
                 let run = crate::installation_mcp::authorize(s, &bearer).await?;
-                caller_agent = run["snapshot"]["agent"]["id"].as_str().map(str::to_owned);
                 (
                     Some(bearer),
                     crate::native::policy::Origin::Run(
@@ -194,76 +136,6 @@ impl ChatOperation {
                 )
             }
         };
-        if matches!(self.name, "read_reply_workspace" | "manage_reply_workspace") {
-            let request: ReplyWorkspaceInput = decode(input)?;
-            crate::validation::uuid(&request.chat_id)?;
-            let chat = request.chat_id;
-            let args = serde_json::to_value(request.args)?;
-            if crate::validation::encoded_size(&args)? > 128 * 1024 {
-                return Err(Error::bad("Limit the workspace request to 128 KiB."));
-            }
-            let actor = match &origin {
-                crate::native::policy::Origin::Run(id) => format!("agent:{id}"),
-                _ => reader.ok_or_else(|| Error::forbidden("A verified account is required."))?,
-            };
-            let manage = self.name == "manage_reply_workspace";
-            let member = member_account.is_some();
-            let operation = crate::validation::text(&args, "op");
-            let data = match operation {
-                "guide" if !manage => json!({
-                    "notebook":include_str!("../../../../packages/interactive/notebook.md"),
-                    "operations":include_str!("../../../../packages/interactive/operations.md"),
-                }),
-                "list" | "save" | "delete" | "comment" | "resolve" | "decide" | "publish"
-                | "revoke" => {
-                    if (operation != "list") != manage {
-                        return Err(
-                            Error::forbidden("Use the appropriate workspace scope.").unliftable()
-                        );
-                    }
-                    // Writes meet the switch inside the notebook transaction, after
-                    // a possible replay of the same request.
-                    crate::interactive_reply::operations::admit_notebook(
-                        s,
-                        caller_agent.clone(),
-                        false,
-                        false,
-                    )
-                    .await?;
-                    Box::pin(crate::interactive_reply::notebook::invoke(
-                        s,
-                        preview_context,
-                        &actor,
-                        &chat,
-                        args,
-                        manage,
-                        member,
-                        caller_agent,
-                    ))
-                    .await?
-                }
-                _ if member => {
-                    return Err(Error::forbidden("Owner access is required for operations."));
-                }
-                _ => {
-                    Box::pin(crate::interactive_reply::operations::invoke(
-                        s,
-                        preview_context,
-                        &actor,
-                        &chat,
-                        args,
-                        manage,
-                    ))
-                    .await?
-                }
-            };
-            return Ok(json!({"data":data}));
-        }
-        if self.name == "preview_interactive_reply" {
-            let access =
-                crate::interactive_reply::Access::Management(s, preview_context, member_account);
-            return crate::interactive_reply::authorized(input, access).await;
-        }
         if self.name == "upload_chat_attachment" {
             use base64::Engine;
             let input: UploadChatAttachmentInput = decode(input)?;

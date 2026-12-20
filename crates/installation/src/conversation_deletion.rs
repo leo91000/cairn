@@ -386,8 +386,6 @@ async fn files(s: &Service, chat: &Value) -> Result<()> {
 
 /// Deletes every record of a conversation and its run.
 fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
-    crate::interactive_reply::notebook::forget(db, cid)?;
-    crate::interactive_reply::operations::forget(db, cid)?;
     let [side_questions, open_side_questions, used_side_questions] =
         crate::chats::side_question_prefixes(cid);
     for prefix in [side_questions, open_side_questions] {
@@ -404,6 +402,27 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
             used_side_questions,
             format!("{used_side_questions}\u{10ffff}")
         ],
+    )?;
+    // Older installations can still have private notes, proposals and receipts.
+    // Include both the conversation's records and its agent's notes in other chats.
+    for prefix in [
+        "reply-notebook",
+        "reply-action",
+        "reply-action-id",
+        "reply-proposal",
+        "reply-plugin-read",
+    ] {
+        let start = format!("{prefix}:{cid}:");
+        db.0.execute(
+            "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
+            rusqlite::params![start, format!("{start}\u{10ffff}")],
+        )?;
+    }
+    let agent = crate::auth::digest(&format!("agent:{cid}"));
+    db.0.execute(
+        "DELETE FROM kv WHERE key >= 'reply-notebook:' AND key < 'reply-notebook;' \
+         AND (instr(key, ?1) > 0 OR instr(key, ?2) > 0)",
+        rusqlite::params![format!(":private:{agent}:"), format!(":receipt:{agent}:")],
     )?;
     // Physical purge already fenced execution and deleted/forgot every disk.
     // Retire admission that never reached checkpoint publication as well.
@@ -546,7 +565,11 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                let note = format!("reply-notebook:elsewhere:private:{}:block", crate::auth::digest("agent:chat"));
                 let keys = [
+                    note.as_str(),
+                    "reply-notebook:chat:revision",
+                    "reply-proposal:chat:proposal",
                     "turn-speed:run",
                     "turn-returned:run",
                     "turn-settled:run",
@@ -568,7 +591,9 @@ mod tests {
                 }))?;
                 db.set("message-returned:returned", &json!("alice"), None)?;
                 db.set("message-returned:elsewhere", &json!("alice"), None)?;
+                db.set("reply-notebook:elsewhere:revision", &json!(3), None)?;
                 forget(db, "chat", "run")?;
+                assert_eq!(db.kv("reply-notebook:elsewhere:revision")?, Some(json!(3)));
                 for key in keys {
                     assert!(db.kv(key)?.is_none(), "{key}");
                 }

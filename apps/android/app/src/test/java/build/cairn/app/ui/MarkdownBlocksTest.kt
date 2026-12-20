@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.Deliverable
+import build.cairn.app.data.path
 import io.noties.markwon.Markwon
 import io.noties.markwon.core.spans.LinkSpan
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
@@ -334,6 +335,16 @@ class MarkdownBlocksTest {
         assertEquals("Démo", blocks[1].text.toString())
         val clip = Deliverable(chatId = "here", id = "clip", key = "demo", kind = "video")
         assertEquals(clip, media.resolve("here", listOf(clip)))
+        val page = clip.copy(kind = "code", name = "demo.HTML")
+        assertNull(media.resolve("here", listOf(page)))
+        assertEquals(page, media.resolve("here", listOf(page), allowHtml = true))
+        assertNull(media.resolve("other", listOf(page), allowHtml = true))
+        assertNull(
+            media.resolve("here", listOf(page.copy(name = "demo.html.txt")), allowHtml = true)
+        )
+        assertNull(
+            ArtifactSpan("legacy", page.path()).resolve("here", listOf(page), allowHtml = true)
+        )
         assertNull(media.resolve("other", listOf(clip)))
         assertNull(media.resolve("here", emptyList()))
         assertNull(media.resolve("here", listOf(clip.copy(kind = "file"))))

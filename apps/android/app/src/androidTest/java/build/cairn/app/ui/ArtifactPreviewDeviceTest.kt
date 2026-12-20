@@ -354,6 +354,33 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    fun inlineHtmlStartsInertAndReturnsToStaticContentOnStop() {
+        var paused = false
+        val selected = mutableStateOf(true)
+        compose.setContent {
+            InlineHtmlPreview(
+                "<body style='background:lime'><script>document.body.style.background='red'</script>",
+                "demo.html",
+                false,
+                selected = selected.value,
+                pauseFollow = { paused = true },
+            ) {}
+        }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.runOnIdle { assertTrue(paused) }
+        compose.waitUntil(15000) { screenContains(Color.RED) }
+        compose.runOnIdle { selected.value = false }
+        compose.onNodeWithText("Arrêter").assertDoesNotExist()
+        compose.runOnIdle { selected.value = true }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.waitUntil(15000) { screenContains(Color.RED) }
+        compose.onNodeWithText("Arrêter").performClick()
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+    }
+
+    @Test
     fun htmlRendersWithoutExecutingScriptsOrLoadingNetworkResources() {
         MockWebServer().use { server ->
             server.start()

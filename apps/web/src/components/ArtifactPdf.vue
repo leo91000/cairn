@@ -13,10 +13,10 @@ import { ChevronLeft, ChevronRight } from '../icons'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 
-const props = defineProps<{ url: string, title: string, initialPage?: number }>()
+const props = defineProps<{ url: string, title: string }>()
 GlobalWorkerOptions.workerSrc = workerUrl
 const canvas = ref<HTMLCanvasElement>()
-const page = ref(props.initialPage ?? 1)
+const page = ref(1)
 const pages = ref(0)
 const scale = ref(1)
 const busy = ref(true)
@@ -90,7 +90,6 @@ onBeforeUnmount(() => {
   <div>
     <div class="sticky top-0 z-1 mb-4 flex items-center justify-center gap-3 rounded-lg bg-raised/95 p-2 text-xs backdrop-blur">
       <button
-        v-if="initialPage === undefined"
         :class="iconButton"
         aria-label="Previous PDF page"
         :disabled="page <= 1 || busy"
@@ -100,7 +99,6 @@ onBeforeUnmount(() => {
       </button>
       <span role="status">{{ pages ? `Page ${page} of ${pages}` : 'Loading PDF…' }}</span>
       <button
-        v-if="initialPage === undefined"
         :class="iconButton"
         aria-label="Next PDF page"
         :disabled="page >= pages || busy"
