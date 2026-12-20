@@ -181,13 +181,17 @@ with socket.socket(fileno=0) as control:
     /// A successful non-consuming wait proves this pidfd is our child,
     /// including when it is still running and no exit status is available.
     fn child_exit_state(&self) -> Option<bool> {
+        Self::pidfd_exit_state(self.descriptor.as_raw_fd())
+    }
+
+    fn pidfd_exit_state(fd: RawFd) -> Option<bool> {
         let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // A readable pidfd alone is insufficient: a tracer can hold a zombie's
         // exit status. Check that we can reap it without consuming that status.
         let result = unsafe {
             libc::waitid(
                 libc::P_PIDFD,
-                self.descriptor.as_raw_fd() as libc::id_t,
+                fd as libc::id_t,
                 &raw mut status,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT | libc::__WALL,
             )
@@ -654,15 +658,7 @@ fn supervise(
     for stream in &output {
         nonblocking(stream.as_raw_fd())?;
     }
-    let mut descriptors = vec![
-        libc::pollfd {
-            fd: -1,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        1 + output.len()
-    ];
-    descriptors[0].fd = control.as_raw_fd();
+    let mut descriptors = Vec::new();
 
     let mut known = HashMap::new();
     let mut tail = Tail::default();
@@ -836,22 +832,42 @@ fn supervise(
                 check_force_deadline(started.elapsed(), &known, &killed)?;
             }
         }
-        // A stop is latched. Polling a subsequent EOF would spin through grace.
+        // A reap can expose a newly adopted child after the last inventory.
+        if stopped && reaped && known.is_empty() {
+            continue;
+        }
+
+        // A latched stop must not spin on EOF. Wake on child exits instead so
+        // nested adoptions don't each cost another 20 ms of the close budget.
+        descriptors.clear();
+        descriptors.push(poll_input(if stopped { -1 } else { control.as_raw_fd() }));
+        for stream in &output {
+            descriptors.push(poll_input(stream.as_raw_fd()));
+        }
         if stopped {
-            descriptors[0].fd = -1;
+            for process in known.values() {
+                descriptors.push(poll_input(process.descriptor.as_raw_fd()));
+            }
         }
-        // A job can reopen a pipe via /proc/self/fd after closing every writer.
-        // Retry EOF pipes once per pass so a persistent HUP cannot spin.
-        for (pipe, stream) in descriptors[1..].iter_mut().zip(&output) {
-            pipe.fd = stream.as_raw_fd();
-        }
-        wait_for_control(&mut descriptors, &mut tail)?;
+        wait_for_activity(&mut descriptors, output.len(), &mut tail)?;
+    }
+}
+
+fn poll_input(fd: RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
     }
 }
 
 // Service ready pipes between inventory passes. Output must neither trigger a
 // /proc scan per wakeup nor reset the wait for reaping and termination checks.
-fn wait_for_control(descriptors: &mut [libc::pollfd], tail: &mut Tail) -> io::Result<()> {
+fn wait_for_activity(
+    descriptors: &mut [libc::pollfd],
+    pipe_count: usize,
+    tail: &mut Tail,
+) -> io::Result<()> {
     let next_pass = Instant::now() + Duration::from_millis(20);
     loop {
         let remaining = next_pass.saturating_duration_since(Instant::now());
@@ -877,7 +893,18 @@ fn wait_for_control(descriptors: &mut [libc::pollfd], tail: &mut Tail) -> io::Re
             return Ok(());
         }
 
-        for pipe in &mut descriptors[1..] {
+        let (pipes, children) = descriptors[1..].split_at_mut(pipe_count);
+        for child in children {
+            if child.revents != 0 {
+                if Process::pidfd_exit_state(child.fd) == Some(true) {
+                    return Ok(());
+                }
+                // A tracer can hold a readable zombie. Retry next pass.
+                child.fd = -1;
+            }
+        }
+
+        for pipe in pipes {
             if pipe.revents != 0 {
                 drain(pipe, tail)?;
             }
@@ -995,7 +1022,8 @@ fn drain(pipe: &mut libc::pollfd, tail: &mut Tail) -> io::Result<()> {
             continue;
         }
         if count == 0 {
-            // HUP may arrive with more than a batch queued. Skip only at EOF until the next pass.
+            // A job can reopen a pipe via /proc/self/fd. Skip it only until
+            // the next inventory pass so persistent HUP cannot spin.
             pipe.fd = -1;
             return Ok(());
         }
@@ -1753,6 +1781,43 @@ mod tests {
         assert_eq!(result.exit_code, Some(0));
         assert!(result.log_truncated);
         assert_eq!(result.log_tail, "\0".repeat(LOG_LIMIT - 5) + "final");
+    }
+
+    #[test]
+    fn immediate_stop_reaps_nested_children_within_registry_close_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("ready");
+        // Without cgroup.kill each generation becomes ours only after its
+        // parent dies. A 20 ms delay per generation would exhaust the two
+        // seconds left in Registry::close after TERM grace.
+        let command = r#"exec /usr/bin/python3 -IS -c '
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for _ in range(108):
+    if os.fork():
+        time.sleep(9)
+        os._exit(0)
+open(os.environ["READY"], "w").close()
+time.sleep(9)
+'"#;
+        let (child, control) = launch_with_helper(
+            "pidfd_helper",
+            command,
+            14_000,
+            [("READY".into(), marker.to_string_lossy().into_owned())].into(),
+        );
+        let start = Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stop = Instant::now();
+        control.shutdown(std::net::Shutdown::Write).unwrap();
+        let result = receipt(child, control);
+        assert!(marker.exists());
+        assert!(result.stopped);
+        assert_eq!(result.signal, Some(libc::SIGKILL));
+        assert!(stop.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
