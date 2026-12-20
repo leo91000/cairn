@@ -311,13 +311,23 @@ internal fun presentActivity(event: ChatEvent, observedStart: Long? = null): Act
             ?: (presentation.item?.get("started_at") as? JsonPrimitive)?.longOrNull
             ?: presentation.folded?.startedAt
             ?: event.createdAt
+    val elapsed = (event.createdAt - startedAt).coerceAtLeast(0)
+    val reported =
+        (presentation.item?.get("duration_ms") as? JsonPrimitive)
+            ?.takeUnless { it.isString }
+            ?.longOrNull
+            ?.takeIf { it in 1..9007199254740991L }
     return presentation.copy(
         chatId = event.chatId,
         eventId = event.id,
         callId = event.id,
         startedAt = startedAt,
         durationMs =
-            if (presentation.isRunning()) null else (event.createdAt - startedAt).coerceAtLeast(0),
+            when {
+                presentation.isRunning() -> null
+                elapsed > 0 -> elapsed
+                else -> reported ?: 0L
+            },
     )
 }
 

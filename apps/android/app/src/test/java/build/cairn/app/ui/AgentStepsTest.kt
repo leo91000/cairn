@@ -161,6 +161,18 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `a stopped read cannot show a completed group`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it")) }
+        val step =
+            agentSteps(
+                    listOf(reads.first(), reads.last().copy(state = SubagentState.STOPPED.label))
+                )
+                .single()
+        compose.setContent { CairnTheme { StepRow(step, last = true) {} } }
+        compose.onNodeWithText("Arrêté").assertExists()
+    }
+
+    @Test
     fun `refresh shows a newly failed call before the visible page`() {
         val calls = (1L..32L).map { presentActivity(command(it, "echo task-$it")) }
         var failed by mutableStateOf(false)

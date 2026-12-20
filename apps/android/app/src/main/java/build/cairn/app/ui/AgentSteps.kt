@@ -82,6 +82,9 @@ internal data class AgentStep(
 
     val running
         get() = items.any { it.isRunning() }
+
+    val stopped
+        get() = items.any { it.state == SubagentState.STOPPED.label }
 }
 
 private val ActivityPresentation.stepId
@@ -738,6 +741,7 @@ internal fun StepRow(
                     ?.takeIf { it != 0 }
                     ?.let { "Code $it" } ?: "Échec"
             step.running -> "en cours"
+            step.stopped -> SubagentState.STOPPED.label
             else -> ""
         }
     Surface(
@@ -893,7 +897,11 @@ internal fun StepSheet(step: AgentStep, index: Int, total: Int, close: () -> Uni
                     Text(step.title, style = MaterialTheme.typography.titleMedium)
                     Text(
                         listOfNotNull(
-                                if (step.failed) "Échec" else step.lead.state,
+                                when {
+                                    step.failed -> "Échec"
+                                    step.stopped -> SubagentState.STOPPED.label
+                                    else -> step.lead.state
+                                },
                                 step.items
                                     .firstNotNullOfOrNull { it.exitCode }
                                     ?.takeIf { step.failed }

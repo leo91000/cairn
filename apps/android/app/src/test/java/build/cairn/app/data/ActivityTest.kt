@@ -68,19 +68,19 @@ class ActivityTest {
     }
 
     @Test
-    fun `unfolding a tail past the group limit is one history revision`() {
+    fun `unfolding a tail past the page size keeps one summary and one history revision`() {
         val pages = OlderPages()
         val snapshot = LiveSnapshot(events = listOf(call(1), folded(2, 31)), history = "chat")
         val expanded = checkNotNull(pages.expand(31, (2L..31L).map { call(it) }, snapshot))
         val rows = build.cairn.app.ui.timelineEntries(expanded.events, chat = true)
-        assertEquals(listOf(30, 1), rows.map { it.events.size })
+        assertEquals((1L..31L).toList(), rows.single().events.map { it.id })
         assertEquals(1L, pages.historyRevision)
         pages.display(snapshot)
         assertEquals(1L, pages.historyRevision)
     }
 
     @Test
-    fun `prepending to a partial group marks both a changed summary and a split as history`() {
+    fun `prepending calls preserves one summary across the page boundary and marks a history revision`() {
         for (count in listOf(1, 29)) {
             val pages = OlderPages()
             val current =
@@ -95,7 +95,7 @@ class ActivityTest {
                 )
             val merged = checkNotNull(pages.apply(page, current, current))
             val rows = build.cairn.app.ui.timelineEntries(merged.events, chat = true)
-            assertEquals(if (count == 1) listOf(3) else listOf(30, 1), rows.map { it.events.size })
+            assertEquals((first..31L).toList(), rows.single().events.map { it.id })
             assertEquals(1L, pages.historyRevision)
         }
     }

@@ -337,8 +337,12 @@ internal fun Subagent.withOpenedSteps(opened: List<ChatEvent>): Subagent {
                 item.string("replaces_id").takeIf { it.isNotBlank() }?.let { builder.itemIds += it }
                 builder.update(item, event)
             }
-            event.timeline != true ->
-                steps["$id:${itemId.ifBlank { "event:${event.id}" }}"] = presentActivity(event)
+            event.timeline != true -> {
+                val key = "$id:${itemId.ifBlank { "event:${event.id}" }}"
+                val previous = steps[key] as? ActivityPresentation
+                val start = previous?.startedAt?.let { minOf(it, event.startedAt(item)) }
+                steps[key] = presentActivity(event, start)
+            }
         }
     }
     // A subagent that stopped will not finish the step it was taking.

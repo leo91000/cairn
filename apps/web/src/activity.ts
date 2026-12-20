@@ -994,8 +994,6 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     if (steps && itemId)
       artifact.sourceIds = [JSON.stringify([event.chatId, text(item.parent_id), itemId])]
     artifact.time = startedAt ?? event.createdAt
-    if (startedAt !== undefined && !running && artifact.kind !== 'subagent')
-      artifact.durationMs = Math.max(0, event.createdAt - startedAt)
     if (artifact.subagent) {
       const resolved = aliases.get(`${event.chatId}:${itemId}`) ?? itemId
       const replaced = [...aliases].filter(([key, value]) => value === resolved && key.startsWith(`${event.chatId}:`)).map(([key]) => key.slice(event.chatId.length + 1))
@@ -1016,16 +1014,28 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
 
     // A subagent's steps load when it is opened: the conversation shows its latest one only.
     const previous = artifacts.get(id)
+    if (previous)
+      artifact.time = Math.min(previous.time, artifact.time)
+
+    if (!running && artifact.kind !== 'subagent') {
+      // A standalone completion may report a duration without a start event.
+      const elapsed = event.createdAt - artifact.time
+      if (elapsed > 0)
+        artifact.durationMs = elapsed
+      else if (typeof item.duration_ms === 'number' && Number.isSafeInteger(item.duration_ms) && item.duration_ms > 0)
+        artifact.durationMs = item.duration_ms
+      else if (previous || startedAt !== undefined)
+        artifact.durationMs = 0
+    }
+
     if (previous) {
-      const durationMs = artifact.kind === 'subagent' ? artifact.durationMs : undefined
       const sourceIds = [...previous.sourceIds ?? [], ...artifact.sourceIds ?? []]
-      const time = Math.min(previous.time, artifact.time)
+      const durationMs = artifact.durationMs ?? Math.max(0, event.createdAt - artifact.time)
       // The latest snapshot decides whether details still need reading.
       Object.assign(previous, artifact, {
         sourceIds,
-        time,
         detail: artifact.detail,
-        durationMs: running ? undefined : durationMs ?? Math.max(0, event.createdAt - time),
+        durationMs: running ? undefined : durationMs,
       })
       if (parent)
         parent.latestStep = previous
