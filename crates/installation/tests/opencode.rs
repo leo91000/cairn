@@ -482,7 +482,7 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
 
 #[tokio::test]
 async fn missing_or_queued_first_prompt_recovers_beyond_the_turn_history_limit() {
-    for queued in [true, false] {
+    for (queued, reconcile) in [(true, false), (false, false), (false, true)] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         connect(&s).await;
@@ -519,7 +519,20 @@ async fn missing_or_queued_first_prompt_recovers_beyond_the_turn_history_limit()
         std::fs::write(&path, history.to_string()).unwrap();
         input["sessionId"] = session.clone();
         input["execution"]["recovery"] = true.into();
+        input["reconcileNativeInput"] = reconcile.into();
         input["opencodeConfig"] = json!({});
+        if reconcile {
+            // A key found outside the restorable turn window must never
+            // become permission to resend the original request.
+            let mut older = history.clone();
+            older[session.as_str().unwrap()]["messages"][0]["id"] = original_id.clone();
+            std::fs::write(&path, older.to_string()).unwrap();
+            assert!(run(&s, input.clone()).await.0.is_err());
+            let unchanged: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let key = session.as_str().unwrap();
+            assert_eq!(unchanged[key]["messages"], older[key]["messages"]);
+            std::fs::write(&path, history.to_string()).unwrap();
+        }
         run(&s, input).await.0.unwrap();
         let history: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let messages = history[session.as_str().unwrap()]["messages"]

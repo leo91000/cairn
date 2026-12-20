@@ -2093,6 +2093,9 @@ fn finish_recovery_in(
         id,
         crate::runs::RunChanges {
             recovery_pending: Some(false),
+            resume_available: checkpoint
+                .is_some_and(|saved| saved.native_history.is_some())
+                .then_some(false),
             ..Default::default()
         },
     )?;

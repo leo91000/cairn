@@ -5760,6 +5760,7 @@ async fn an_admission_prepared_before_merge_cannot_register_after_resume() {
 #[tokio::test]
 async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing() {
     let (_root, service, _, id, _) = fixture().await;
+    let run_id = id.clone();
     service
         .store
         .transaction(move |db| {
@@ -5768,6 +5769,7 @@ async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing(
                 &id,
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Running),
+                    resume_available: Some(true),
                     session_id: Some(Some("saved-session".into())),
                     boundary: Some(json!({
                         "chatExecution": { "messageId": "input", "recovery": true },
@@ -5794,6 +5796,7 @@ async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing(
             assert!(ready, "{:?}", state.error);
             assert_eq!(state.status, RunStatus::Queued);
             assert!(!state.recovery_pending);
+            assert!(!state.resume_available);
             let next = RunCheckpoint::load_in(db, &id)?.unwrap();
             assert!(next.native_replay_refused());
             assert_eq!(next.controller_recoveries(), 1);
@@ -5819,6 +5822,14 @@ async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing(
         })
         .await
         .unwrap();
+    service.worker.cancel(&service, &run_id).await.unwrap();
+    let stopped = service.store.run_state(&run_id).await.unwrap();
+    assert_eq!(stopped.status, RunStatus::Cancelled);
+    assert!(!stopped.resume_available);
+    assert_eq!(
+        stopped.summary,
+        "Run stopped. Send a new message to continue."
+    );
     service.shutdown.cancel();
 }
 

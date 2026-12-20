@@ -513,7 +513,11 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         pause_conversation(db, id)?;
     }
     let running_without_owner = !is_active && run.status == RunStatus::Running;
-    let checkpoint = if running_without_owner || record.boundary["waitInputId"].is_string() {
+    let queued_without_owner = !is_active && run.status == RunStatus::Queued;
+    let checkpoint = if running_without_owner
+        || queued_without_owner
+        || record.boundary["waitInputId"].is_string()
+    {
         RunCheckpoint::load_in(db, id)?
     } else {
         None
@@ -521,9 +525,12 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
     let claimed_wait = checkpoint
         .as_ref()
         .is_some_and(|saved| saved.wait_launch_claimed(&record.boundary));
+    let native_claim = checkpoint
+        .as_ref()
+        .is_some_and(RunCheckpoint::native_replay_refused);
     let recover_unowned_execution = running_without_owner
         && checkpoint.as_ref().is_some_and(|saved| {
-            ((stop == Stop::Takeover || claimed_wait)
+            ((stop == Stop::Takeover || claimed_wait || native_claim)
                 && (saved.runner_id().is_some() || saved.process().is_some()))
                 || saved.initial_native_input().is_some()
                 || (saved.managed() && saved.antigravity_controller_turn.is_some())
@@ -545,12 +552,14 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         let patch = crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
             finished_at: Some(Some(now())),
-            resume_available: claimed_wait.then_some(false),
+            resume_available: (claimed_wait || native_claim).then_some(false),
             summary: Some(
                 if stop == Stop::Takeover {
                     "Stopped to resume the scheduled wait."
                 } else if claimed_wait {
                     super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE
+                } else if native_claim {
+                    "Run stopped. Send a new message to continue."
                 } else {
                     "Cancelled before execution."
                 }

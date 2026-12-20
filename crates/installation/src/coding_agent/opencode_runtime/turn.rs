@@ -909,7 +909,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    fn observe_user(&mut self, info: &Value) -> Result<()> {
+    fn observe_user(&self, info: &Value) -> Result<()> {
         if self.receipt.unexpected_user(info) {
             return Err(Error::bad_gateway(
                 "OpenCode created an unsupported continuation. Automatic compaction is disabled for this integration. Start a new conversation; working files were preserved.",
@@ -1285,6 +1285,8 @@ impl Turn<'_> {
     // V2 returns a newest-first transcript without parent IDs. Pair the
     // latest answer with the user immediately preceding it in transcript order.
     async fn messages(&self, queued: &HashSet<String>) -> Result<Vec<Value>> {
+        const TURN_LIMIT: usize = 2000;
+
         let reconcile = self.plan["reconcileNativeInput"] == true;
         let mut seen_users = HashSet::new();
         let mut cursors = HashSet::new();
@@ -1295,6 +1297,7 @@ impl Turn<'_> {
             .map(|(_, wire)| wire.as_str())
             .filter(|wire| !queued.contains(*wire))
             .collect::<HashSet<_>>();
+        let mut scanning_older_pages = false;
         let mut limit = 32;
         let mut after = String::new();
         let mut rows = Vec::new();
@@ -1319,13 +1322,18 @@ impl Turn<'_> {
             let uncertain =
                 || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
             if reconcile {
-                let cursor = &page["cursor"]["next"];
-                if !page["cursor"].is_object()
-                    || (!cursor.is_null()
-                        && (cursor.as_str().is_none_or(str::is_empty)
-                            || !cursors.insert(cursor.clone())))
-                {
+                if !page["cursor"].is_object() {
                     return Err(uncertain());
+                }
+                let cursor = &page["cursor"]["next"];
+                if !cursor.is_null() {
+                    let key = cursor
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(uncertain)?;
+                    if cursors.len() >= 100_000 || !cursors.insert(blake3::hash(key.as_bytes())) {
+                        return Err(uncertain());
+                    }
                 }
             }
             let messages = page["data"]
@@ -1334,9 +1342,18 @@ impl Turn<'_> {
             if reconcile {
                 for row in messages.iter() {
                     let id = text(row, "id");
+                    if scanning_older_pages && row["type"] == "user" {
+                        // A late match would require a larger turn than we
+                        // can restore. Never misclassify it as missing.
+                        if remaining.contains(id) {
+                            return Err(uncertain());
+                        }
+                        self.observe_user(row)?;
+                    }
                     if text(row, "type").is_empty()
                         || (row["type"] == "user"
-                            && (!valid_id(id, "msg_") || !seen_users.insert(id.to_owned())))
+                            && (!valid_id(id, "msg_")
+                                || (!scanning_older_pages && !seen_users.insert(id.to_owned()))))
                         || (row["type"] != "user"
                             && self.receipt.submissions.iter().any(|(_, wire)| wire == id))
                     {
@@ -1360,12 +1377,14 @@ impl Turn<'_> {
                 }
             }
             let empty = messages.is_empty();
-            for row in messages.iter_mut() {
-                if let Some(fields) = row.as_object_mut() {
-                    fields.remove("files");
+            if !scanning_older_pages {
+                for row in messages.iter_mut() {
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.remove("files");
+                    }
                 }
+                rows.append(messages);
             }
-            rows.append(messages);
             let Some(cursor) = page["cursor"]["next"].as_str() else {
                 break;
             };
@@ -1375,10 +1394,16 @@ impl Turn<'_> {
             if remaining.is_empty() || (historical && !reconcile) || empty {
                 break;
             }
-            if rows.len() >= 2000 {
-                return Err(Error::bad_gateway(
-                    "OpenCode turn exceeded the transcript limit.",
-                ));
+            if rows.len() >= TURN_LIMIT {
+                // A receipt predating its POST may have no corresponding
+                // turn at all. Scan older pages for the exact key without
+                // retaining a whole session or relying on timestamps.
+                if !reconcile || self.receipt.submissions.len() != 1 {
+                    return Err(Error::bad_gateway(
+                        "OpenCode turn exceeded the transcript limit.",
+                    ));
+                }
+                scanning_older_pages = true;
             }
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("cursor", cursor)
