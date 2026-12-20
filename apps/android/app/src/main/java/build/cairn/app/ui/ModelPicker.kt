@@ -104,13 +104,64 @@ internal fun resumeSelectionReasoning(
 
 internal fun providerLabel(value: String) = codingAgent(value).label
 
+private fun deProvider(value: String): String {
+    val label = providerLabel(value)
+    return if (label.firstOrNull()?.lowercaseChar() in "aeiouyàâéèêëîïôùûü") "d’$label"
+    else "de $label"
+}
+
+private fun stripContextVariant(value: String): String {
+    val lower = value.lowercase()
+    if (lower.endsWith(']')) {
+        val open = lower.lastIndexOf('[')
+        if (open > 0 && open < lower.length - 1) return lower.substring(0, open)
+    }
+    return lower
+}
+
+private fun claudeModelFamily(model: String): String? {
+    val base = stripContextVariant(model)
+    if (!base.startsWith("claude-")) return null
+    return base.removePrefix("claude-").split('-').firstOrNull { part ->
+        part.isNotEmpty() && part.all { it in 'a'..'z' }
+    }
+}
+
+/**
+ * Whether [item] is Claude's direct concrete or family alias for [resolvedModel], excluding hybrid
+ * mode aliases such as `opusplan` or `opusplan[1m]`.
+ */
+internal fun isClaudeDirectDefaultAlias(item: CodingAgentModel, resolvedModel: String): Boolean {
+    if (resolvedModel.isBlank() || item.model == "default" || item.resolvedModel != resolvedModel)
+        return false
+    if (item.model.equals(resolvedModel, ignoreCase = true)) return true
+    val family = claudeModelFamily(resolvedModel)
+    return family != null && stripContextVariant(item.model) == family
+}
+
+internal fun findCatalogModel(
+    models: List<CodingAgentModel>,
+    provider: String,
+    value: String,
+): CodingAgentModel? {
+    if (value.isBlank()) return null
+    val exact = models.find { it.matches(value) }
+    if (exact != null || provider != "claude") return exact
+    val claudeDefault = models.find { it.model == "default" }
+    if (claudeDefault == null || claudeDefault.resolvedModel != value) return null
+    return models.find {
+        it != claudeDefault && !it.hidden && isClaudeDirectDefaultAlias(it, value)
+    } ?: claudeDefault
+}
+
 internal fun selectedModel(
     catalog: ModelCatalog,
     model: String,
     defaultModel: String,
+    provider: String = "",
 ): CodingAgentModel? {
     val name = model.ifBlank { defaultModel }
-    return if (name.isNotBlank()) catalog.models.find { it.matches(name) }
+    return if (name.isNotBlank()) findCatalogModel(catalog.models, provider, name)
     else catalog.models.find { it.isDefault }
 }
 
@@ -262,38 +313,27 @@ internal fun ModelPicker(
         !codingAgent(provider).requiresModel || (inheriting && inheritedModel.isNotBlank())
     val defaultEntry =
         if (!allowsDefaultModel) null
-        else if (inheritedModel.isNotBlank()) catalog.models.find { it.matches(inheritedModel) }
+        else if (inheritedModel.isNotBlank())
+            findCatalogModel(catalog.models, provider, inheritedModel)
         else catalog.models.find { it.isDefault }
-    // Claude lists both its "default" alias and the concrete family alias (e.g. "opus") for the
-    // same resolved model. Merge only the "default" alias with its matching family alias so
-    // distinct non-default aliases sharing a resolved model (such as opus and opusplan) stay
-    // separate.
+    // Claude lists both its "default" alias and the direct family alias (e.g. "opus") for the same
+    // resolved model. Merge only the "default" alias with its direct family/concrete alias so
+    // distinct hybrid aliases sharing a resolved model (such as opusplan) stay separate.
     val mergedDefaultAlias =
         if (provider == "claude" && !defaultEntry?.resolvedModel.isNullOrBlank()) {
-            if (defaultEntry?.model == "default")
-                catalog.models.find {
-                    it != defaultEntry &&
-                        !it.hidden &&
-                        it.resolvedModel == defaultEntry.resolvedModel
-                }
+            val resolved = defaultEntry!!.resolvedModel!!
+            if (defaultEntry.model == "default")
+                catalog.models.find { !it.hidden && isClaudeDirectDefaultAlias(it, resolved) }
             else
                 catalog.models.find {
                     it.model == "default" &&
                         !it.hidden &&
-                        it.resolvedModel == defaultEntry?.resolvedModel
+                        !it.resolvedModel.isNullOrBlank() &&
+                        isClaudeDirectDefaultAlias(defaultEntry, it.resolvedModel)
                 }
         } else null
-    val hasUnaliasedClaudeDefaultPin =
-        provider == "claude" &&
-            defaultEntry?.model == "default" &&
-            mergedDefaultAlias == null &&
-            !defaultEntry.resolvedModel.isNullOrBlank() &&
-            catalog.models.none { it.model == defaultEntry.resolvedModel }
-    val chosen =
-        selectedModel(catalog, model, inheritedModel)
-            ?: defaultEntry?.takeIf {
-                hasUnaliasedClaudeDefaultPin && model.ifBlank { inheritedModel } == it.resolvedModel
-            }
+    val explicitMatch = findCatalogModel(catalog.models, provider, model)
+    val chosen = selectedModel(catalog, model, inheritedModel, provider)
     // A pinned route offers its own reasoning levels; Auto offers those all routes share.
     val route = chosen?.route(model.ifBlank { inheritedModel })
     val selected =
@@ -407,12 +447,18 @@ internal fun ModelPicker(
                         .find { it.model == "default" }
                         ?.takeIf { claudeDefault ->
                             claudeDefault != defaultEntry &&
-                                !claudeDefault.resolvedModel.isNullOrBlank() &&
-                                catalog.models.any {
-                                    it != claudeDefault &&
-                                        !it.hidden &&
-                                        it.resolvedModel == claudeDefault.resolvedModel
+                                !claudeDefault.resolvedModel.isNullOrBlank()
+                        }
+                        ?.let { claudeDefault ->
+                            val alias =
+                                catalog.models.find {
+                                    !it.hidden &&
+                                        isClaudeDirectDefaultAlias(
+                                            it,
+                                            claudeDefault.resolvedModel!!,
+                                        )
                                 }
+                            alias?.let { claudeDefault to it }
                         }
                 else null
             val defaultPinModel =
@@ -431,9 +477,9 @@ internal fun ModelPicker(
                 val filtered =
                     catalog.models.filter { item ->
                         if (item == mergedDefaultAlias) return@filter false
-                        if (item == redundantClaudeDefault && model != item.model)
+                        if (item == redundantClaudeDefault?.first && explicitMatch != item)
                             return@filter false
-                        !item.hidden || item.matches(model) || item == defaultEntry
+                        !item.hidden || item == explicitMatch || item == defaultEntry
                     }
                 if (defaultEntry != null && defaultEntry in filtered) {
                     add(defaultEntry)
@@ -454,7 +500,7 @@ internal fun ModelPicker(
                     else conversationDefault || inheritedModel.isNotBlank()
             val followDefaultLabel =
                 if (inheritedModel.isNotBlank()) "Suivre le défaut de l’installation"
-                else "Suivre le défaut de ${providerLabel(provider)}"
+                else "Suivre le défaut ${deProvider(provider)}"
             val reasoningDefaultNote =
                 if (followsReasoningDefault && inheritedReasoning.isNotBlank()) {
                     if (field) "défaut installation"
@@ -682,7 +728,7 @@ internal fun ModelPicker(
                     )
                 if (visible.size > 6) SearchField("Rechercher un modèle", query) { query = it }
                 val fallback =
-                    selectedModel(catalog, "", inheritedModel)?.let {
+                    selectedModel(catalog, "", inheritedModel, provider)?.let {
                         it.displayName.ifBlank { it.model }
                     } ?: inheritedModel
                 if (allowsDefaultModel && defaultEntry == null && query.isBlank())
@@ -703,7 +749,7 @@ internal fun ModelPicker(
                             fallback
                                 .ifBlank { null }
                                 ?.let { "$it · choisi par ${providerLabel(provider)}" }
-                                ?: "Suivre le réglage par défaut de ${providerLabel(provider)}",
+                                ?: "Suivre le réglage par défaut ${deProvider(provider)}",
                         model.isBlank(),
                         enabled,
                         badge = if (!hasInheritedModelBadge) "Recommandé" else "",
@@ -717,10 +763,9 @@ internal fun ModelPicker(
                     val isSelected =
                         if (isDefaultChoice)
                             model.isBlank() ||
-                                item.matches(model) ||
-                                (mergedDefaultAlias != null && mergedDefaultAlias.matches(model)) ||
-                                (hasUnaliasedClaudeDefaultPin && model == item.resolvedModel)
-                        else model.isNotBlank() && item.matches(model)
+                                explicitMatch == item ||
+                                (mergedDefaultAlias != null && explicitMatch == mergedDefaultAlias)
+                        else model.isNotBlank() && explicitMatch == item
                     val routes =
                         item.routes.filter {
                             !it.hidden || it.model == model.ifBlank { inheritedModel }
@@ -736,10 +781,7 @@ internal fun ModelPicker(
                     val cardBadge =
                         when {
                             isDefaultChoice && hasInheritedModelBadge -> inheritedBadge
-                            item.isDefault ||
-                                (provider == "claude" &&
-                                    !redundantClaudeDefault?.resolvedModel.isNullOrBlank() &&
-                                    item.resolvedModel == redundantClaudeDefault?.resolvedModel) ->
+                            item.isDefault || item == redundantClaudeDefault?.second ->
                                 if (provider == "opencode" || provider == "antigravity")
                                     "Défaut du fournisseur"
                                 else "Recommandé"
@@ -819,11 +861,7 @@ internal fun ModelPicker(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                if (
-                    model.isNotBlank() &&
-                        catalog.models.none { it.matches(model) } &&
-                        !(hasUnaliasedClaudeDefaultPin && model == defaultEntry?.resolvedModel)
-                )
+                if (model.isNotBlank() && explicitMatch == null)
                     ModelCard(
                         model,
                         "Modèle enregistré · absent du catalogue",

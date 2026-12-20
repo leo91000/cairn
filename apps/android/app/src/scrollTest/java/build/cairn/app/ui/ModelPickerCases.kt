@@ -515,6 +515,167 @@ abstract class ModelPickerCases {
     }
 
     @Test
+    fun claudePinned1mDefaultResolvesInInheritedChatsAndUnderOtherInstallationDefault() {
+        val claude1m =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M context)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                        CodingAgentModel(
+                            model = "sonnet",
+                            displayName = "Sonnet 5.5",
+                            resolvedModel = "claude-sonnet-5-5",
+                            defaultReasoningEffort = "high",
+                            supportedReasoningEfforts =
+                                listOf("low", "high").map { ReasoningOption(reasoningEffort = it) },
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        var defaultModel by mutableStateOf("claude-opus-5-5[1m]")
+        var field by mutableStateOf(false)
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        claude1m,
+                        model,
+                        "",
+                        defaultModel = defaultModel,
+                        inherit = true,
+                        provider = "claude",
+                        field = field,
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        // Chat inheriting an agent that pinned Claude's unaliased [1m] default keeps one card and
+        // its reasoning options.
+        compose
+            .onNodeWithTag("model-picker")
+            .assertTextContains("Opus 5.5 (1M context)")
+            .performClick()
+        compose.onNode(hasText("Opus 5.5 (1M context)") and isSelectable()).assertIsSelected()
+        compose.onNodeWithText("Défaut agent").assertExists()
+        compose.onNodeWithTag("reasoning-slider").assertExists()
+        compose.onNodeWithText("Modèle enregistré · absent du catalogue").assertDoesNotExist()
+        compose.onNodeWithText("Terminé").performClick()
+
+        // Agent settings with a different installation default ("sonnet") still resolves a pinned
+        // "claude-opus-5-5[1m]" to the default catalog row instead of treating it as missing.
+        compose.runOnIdle {
+            field = true
+            defaultModel = "sonnet"
+            model = "claude-opus-5-5[1m]"
+        }
+        compose
+            .onNodeWithTag("model-picker")
+            .assertTextContains("Opus 5.5 (1M context)")
+            .performClick()
+        compose.onNode(hasText("Opus 5.5 (1M context)") and isSelectable()).assertIsSelected()
+        compose.onNodeWithTag("reasoning-slider").assertExists()
+        compose.onNodeWithText("Modèle enregistré · absent du catalogue").assertDoesNotExist()
+    }
+
+    @Test
+    fun claudeDefaultDoesNotMergeHybridOpusplanOrStampRecommendedOnIt() {
+        val hybridCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opusplan",
+                            displayName = "Opus Plan",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "sonnet",
+                            displayName = "Sonnet 5.5",
+                            resolvedModel = "claude-sonnet-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        var defaultModel by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        hybridCatalog,
+                        model,
+                        "",
+                        defaultModel = defaultModel,
+                        inherit = defaultModel.isNotBlank(),
+                        provider = "claude",
+                        field = true,
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        // `default` merges with `opus`, keeps `opusplan` visible, and pins `opus` (never opusplan).
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertExists()
+        compose.onAllNodes(hasText("Opus 5.5") and isSelectable()).assertCountEquals(1)
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn().performClick()
+        compose.runOnIdle { assertEquals("opus", model) }
+        compose.onNodeWithText("Terminé").performClick()
+
+        // When another model is the installation default, `Recommended` moves only to `opus`.
+        compose.runOnIdle {
+            model = ""
+            defaultModel = "sonnet"
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertExists()
+        compose.onAllNodesWithText("Recommandé").assertCountEquals(1)
+        compose
+            .onNode(hasText("Opus 5.5") and hasText("Recommandé") and isSelectable())
+            .assertExists()
+        compose
+            .onNode(hasText("Opus Plan") and hasText("Recommandé") and isSelectable())
+            .assertDoesNotExist()
+    }
+
+    @Test
     fun inheritedNonStandardSpeedStaysRecoverableAfterChoosingStandardOnModelWithoutTier() {
         val speedCatalog =
             ModelCatalog(

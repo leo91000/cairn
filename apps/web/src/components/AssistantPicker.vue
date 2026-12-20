@@ -32,6 +32,7 @@ import {
   Search,
   X,
 } from '../icons'
+import { findCatalogModel, isClaudeDirectDefaultAlias } from '../model-selection'
 import { modelCatalogs } from '../models'
 import {
   effectiveSpeed,
@@ -119,41 +120,31 @@ const effectiveModel = computed(() => model.value || inheritedModel.value || cat
 // A model offered by several providers is one entry. Its own id runs on the first available
 // route; a route's id pins that provider.
 const routeOf = (item: CodingAgentModel, value: string) => item.routes?.find(route => route.model === value)
-const matches = (item: CodingAgentModel, value: string) => item.model === value || !!routeOf(item, value)
 const allowsDefaultModel = computed(() => !current.value.requiresModel || (inheriting.value && !!inheritedModel.value))
 const defaultEntry = computed(() => {
   if (!allowsDefaultModel.value)
     return undefined
   if (inheritedModel.value)
-    return catalog.value.models.find(item => matches(item, inheritedModel.value))
+    return findCatalogModel(catalog.value.models, provider.value, inheritedModel.value)
   return catalog.value.models.find(item => item.isDefault)
 })
-// Claude lists both its "default" alias and the concrete family alias (e.g. "opus") for the same
-// resolved model. Merge only the "default" alias with its matching family alias so distinct
-// non-default aliases sharing a resolved model (such as opus and opusplan) stay separate.
+// Claude lists both its "default" alias and the direct family alias (e.g. "opus") for the same
+// resolved model. Merge only the "default" alias with its direct family/concrete alias so distinct
+// hybrid aliases sharing a resolved model (such as opusplan) stay separate.
 const mergedDefaultAlias = computed(() => {
   const entry = defaultEntry.value
   if (provider.value !== 'claude' || !entry?.resolvedModel)
     return undefined
   if (entry.model === 'default')
-    return catalog.value.models.find(item => item !== entry && !item.hidden && item.resolvedModel === entry.resolvedModel)
-  return catalog.value.models.find(item => item.model === 'default' && !item.hidden && item.resolvedModel === entry.resolvedModel)
+    return catalog.value.models.find(item => !item.hidden && isClaudeDirectDefaultAlias(item, entry.resolvedModel!))
+  return catalog.value.models.find(item => item.model === 'default' && !item.hidden && !!item.resolvedModel && isClaudeDirectDefaultAlias(entry, item.resolvedModel))
 })
-const hasUnaliasedClaudeDefaultPin = computed(() =>
-  provider.value === 'claude'
-  && defaultEntry.value?.model === 'default'
-  && !mergedDefaultAlias.value
-  && !!defaultEntry.value.resolvedModel
-  && !catalog.value.models.some(item => item.model === defaultEntry.value?.resolvedModel),
-)
-const selected = computed(() =>
-  catalog.value.models.find(item => matches(item, effectiveModel.value))
-  ?? (hasUnaliasedClaudeDefaultPin.value && effectiveModel.value === defaultEntry.value?.resolvedModel ? defaultEntry.value : undefined),
-)
+const explicitMatch = computed(() => findCatalogModel(catalog.value.models, provider.value, model.value))
+const selected = computed(() => findCatalogModel(catalog.value.models, provider.value, effectiveModel.value))
 const route = computed(() => selected.value && routeOf(selected.value, effectiveModel.value))
 const fallback = computed(() => {
   const value = inheritedModel.value || catalog.value.models.find(model => model.isDefault)?.model || ''
-  const item = catalog.value.models.find(item => matches(item, value))
+  const item = findCatalogModel(catalog.value.models, provider.value, value)
   return item?.displayName || item?.model || inheritedModel.value
 })
 const modelLabel = computed(() => [selected.value?.displayName || selected.value?.model || effectiveModel.value || 'Default model', route.value?.providerName].filter(Boolean).join(' · '))
@@ -187,9 +178,8 @@ const redundantClaudeDefault = computed(() => {
   const claudeDefault = catalog.value.models.find(item => item.model === 'default')
   if (!claudeDefault || claudeDefault === defaultEntry.value || !claudeDefault.resolvedModel)
     return undefined
-  return catalog.value.models.some(item => item !== claudeDefault && !item.hidden && item.resolvedModel === claudeDefault.resolvedModel)
-    ? claudeDefault
-    : undefined
+  const alias = catalog.value.models.find(item => !item.hidden && isClaudeDirectDefaultAlias(item, claudeDefault.resolvedModel!))
+  return alias ? { entry: claudeDefault, alias } : undefined
 })
 const defaultPinModel = computed(() => {
   const entry = defaultEntry.value
@@ -206,9 +196,9 @@ const visible = computed(() => {
   const list = catalog.value.models.filter((item) => {
     if (item === merged)
       return false
-    if (item === redundant && model.value !== item.model)
+    if (item === redundant?.entry && explicitMatch.value !== item)
       return false
-    return !item.hidden || matches(item, model.value) || item === def
+    return !item.hidden || item === explicitMatch.value || item === def
   })
   if (def) {
     const index = list.indexOf(def)
@@ -224,11 +214,7 @@ const models = computed(() => {
   const words = query.value.trim().toLowerCase()
   return words ? visible.value.filter(item => `${item.displayName} ${item.model}`.toLowerCase().includes(words)) : visible.value
 })
-const missing = computed(() =>
-  !!model.value
-  && !catalog.value.models.some(item => matches(item, model.value))
-  && !(hasUnaliasedClaudeDefaultPin.value && model.value === defaultEntry.value?.resolvedModel),
-)
+const missing = computed(() => !!model.value && !explicitMatch.value)
 const inheritedLabel = computed(() => props.variant === 'field'
   ? 'Installation default'
   : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default')
@@ -258,7 +244,7 @@ const defaultOwner = computed(() => {
 function cardBadge(item: CodingAgentModel, isDefaultChoice: boolean) {
   if (isDefaultChoice && hasInheritedModelBadge.value)
     return inheritedLabel.value
-  if (item.isDefault || (provider.value === 'claude' && !!redundantClaudeDefault.value?.resolvedModel && item.resolvedModel === redundantClaudeDefault.value.resolvedModel))
+  if (item.isDefault || item === redundantClaudeDefault.value?.alias)
     return provider.value === 'opencode' || provider.value === 'antigravity' ? 'Provider default' : 'Recommended'
   return ''
 }
@@ -275,9 +261,8 @@ function isDefaultCardSelected() {
   const entry = defaultEntry.value
   if (!entry)
     return false
-  return matches(entry, model.value)
-    || (!!mergedDefaultAlias.value && matches(mergedDefaultAlias.value, model.value))
-    || (hasUnaliasedClaudeDefaultPin.value && model.value === entry.resolvedModel)
+  return explicitMatch.value === entry
+    || (!!mergedDefaultAlias.value && explicitMatch.value === mergedDefaultAlias.value)
 }
 
 const choices = computed(() => [
@@ -299,7 +284,7 @@ const choices = computed(() => [
     : []),
   ...models.value.map((item) => {
     const isDefaultChoice = item === defaultEntry.value
-    const chosen = isDefaultChoice ? isDefaultCardSelected() : !!model.value && matches(item, model.value)
+    const chosen = isDefaultChoice ? isDefaultCardSelected() : !!model.value && explicitMatch.value === item
     return {
       value: isDefaultChoice ? '' : item.model,
       pinValue: isDefaultChoice ? defaultPinModel.value : item.model,
@@ -778,7 +763,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                       @click="chooseReasoningEffort(effort.reasoningEffort)"
                     >
                       <Icon v-if="reasoning === effort.reasoningEffort || (!reasoning && hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort)" :name="Check" :size="12" />{{ effortLabel(effort.reasoningEffort) }}<span
-                        v-if="hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort && reasoning"
+                        v-if="hasKnownDefaultEffort && effort.reasoningEffort === defaultEffort && reasoning && reasoning !== defaultEffort"
                         class="size-1.5 rounded-full bg-accent/70"
                         aria-hidden="true"
                       />
@@ -837,7 +822,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                         @click="chooseSpeed(STANDARD_SPEED)"
                       >
                         <Icon v-if="speed === STANDARD_SPEED || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED)" :name="Check" :size="12" />Standard<span
-                          v-if="hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED && speed"
+                          v-if="hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED && speed && speed !== defaultSpeedValue"
                           class="size-1.5 rounded-full bg-accent/70"
                           aria-hidden="true"
                         />
@@ -854,7 +839,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                         @click="chooseSpeed(tier.id)"
                       >
                         <Icon v-if="speed === tier.id || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === tier.id)" :name="Check" :size="12" /><Icon :name="Gauge" :size="12" />{{ tier.name }}<span
-                          v-if="hasKnownDefaultSpeed && defaultSpeedValue === tier.id && speed"
+                          v-if="hasKnownDefaultSpeed && defaultSpeedValue === tier.id && speed && speed !== defaultSpeedValue"
                           class="size-1.5 rounded-full bg-accent/70"
                           aria-hidden="true"
                         />

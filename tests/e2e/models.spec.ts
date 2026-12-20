@@ -94,7 +94,7 @@ test('selects live models and supported reasoning for agents and queued chat tur
   await expect(page.getByRole('button', { name: 'Stop response', exact: true })).toBeInViewport()
   await workspace.api(`/api/chats/${chatId}/messages`, 'POST', { id: crypto.randomUUID(), text: 'finish now', mode: 'steer' })
   await expect.poll(() => workspace.service.chats.detail(chatId).execution?.summary).toContain('Investigate the keyboard shortcuts')
-  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-deep', reasoning: 'medium' })
+  expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-deep', reasoning: '' })
 })
 
 test('keeps the Codex speed across models, for agents and queued chat turns', async ({ page, workspace }, testInfo) => {

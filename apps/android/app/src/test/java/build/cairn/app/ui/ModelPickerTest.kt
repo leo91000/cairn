@@ -136,6 +136,38 @@ class ModelPickerTest : ModelPickerCases() {
         assertEquals("auto/sonnet", resumeSelectionModelId(selected, "", ""))
     }
 
+    @Test
+    fun resumeSelectionResolvesPinnedUnaliasedClaude1mDefaultModel() {
+        val catalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M context)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "high",
+                        ),
+                    ),
+            )
+        val selected = selectedModel(catalog, "", "claude-opus-5-5[1m]", "claude")
+
+        assertEquals("default", selected?.model)
+        assertEquals("medium", selected?.defaultReasoningEffort)
+        assertEquals(
+            "claude-opus-5-5[1m]",
+            resumeSelectionModelId(selected, "", "claude-opus-5-5[1m]"),
+        )
+    }
+
     private fun capture(name: String, tag: String = "model-settings-sheet") {
         val file = java.io.File("build/reports/model-picker/$name.png")
         file.parentFile!!.mkdirs()
