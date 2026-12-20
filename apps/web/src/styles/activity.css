@@ -692,11 +692,6 @@
   margin: 0 8px;
 }
 
-.chat-dock .composer-entry :is(textarea, .skill-mirror) {
-  font-size: 16px !important;
-  line-height: 24px;
-}
-
 .chat-dock .composer-entry textarea {
   min-height: 30px;
   field-sizing: content;
@@ -722,7 +717,6 @@
 }
 
 .chat-dock .is-compact .composer-entry textarea {
-  padding-block: 10px !important;
   height: 44px;
   min-height: 44px;
   overflow: hidden;

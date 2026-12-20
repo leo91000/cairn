@@ -358,6 +358,7 @@ internal fun ChatPage(
     val composerFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }
+    var focusAfterHandoff by remember(id) { mutableStateOf(false) }
     var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     // Approval uses the latest durable source, not the row chosen for reading.
@@ -1989,10 +1990,9 @@ internal fun ChatPage(
                                                                             combined
                                                                         )
                                                                     persistDraft()
-                                                                    if (fullscreen)
-                                                                        fullscreen = false
-                                                                    else if (selected)
-                                                                        composerFocus.requestFocus()
+                                                                    writing = true
+                                                                    focusAfterHandoff = true
+                                                                    fullscreen = false
                                                                 }
                                                             },
                                                     canImplement =
@@ -2494,17 +2494,25 @@ internal fun ChatPage(
                                         lifecycle,
                                         composerEnabled,
                                         composerFocusRequest,
+                                        focusAfterHandoff,
+                                        selected,
                                     ) {
-                                        if (
+                                        val focusNew =
                                             id == null &&
-                                                composerEnabled &&
                                                 focusedComposerRequest != composerFocusRequest
+                                        // A fullscreen draft handoff mounts the field again. Wait
+                                        // until it
+                                        // can receive focus, just as when opening a new
+                                        // conversation.
+                                        if (
+                                            selected &&
+                                                composerEnabled &&
+                                                (focusAfterHandoff || focusNew)
                                         ) {
-                                            // Wait for the outgoing screen or dialog to release
-                                            // focus.
                                             lifecycle.withResumed {
                                                 if (composerFocus.requestFocus()) {
                                                     focusedComposerRequest = composerFocusRequest
+                                                    focusAfterHandoff = false
                                                 }
                                             }
                                         }

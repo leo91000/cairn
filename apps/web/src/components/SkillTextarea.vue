@@ -163,7 +163,7 @@ defineExpose({ focus: () => textarea.value?.focus() })
         </li>
       </ul>
     </div>
-    <div v-if="highlighted && !compact" aria-hidden="true" class="skill-mirror pointer-events-none absolute inset-0 overflow-hidden text-sm text-transparent phone:text-[16px]">
+    <div v-if="highlighted && !compact" aria-hidden="true" class="skill-mirror pointer-events-none absolute inset-0 overflow-hidden text-[16px] leading-6 text-transparent">
       <div :style="{ transform: `translateY(${-scrollTop}px)` }">
         <template v-for="(segment, index) in segments" :key="index">
           <mark v-if="segment.skill" class="skill-token" v-text="segment.text" /><span v-else v-text="segment.text" />
@@ -177,7 +177,8 @@ defineExpose({ focus: () => textarea.value?.focus() })
       aria-autocomplete="list"
       :aria-controls="open ? listId : undefined"
       :aria-activedescendant="open && matches.length ? `${listId}-${active}` : undefined"
-      class="relative block max-h-40 min-h-14 w-full resize-none border-0! bg-transparent! p-0! text-sm! phone:text-[16px]! shadow-none! outline-none! focus:ring-0!"
+      class="relative block max-h-40 min-h-14 w-full resize-none border-0! bg-transparent! text-[16px]! leading-6! shadow-none! outline-none! focus:ring-0!"
+      :class="compact ? 'px-0! py-2.5!' : 'p-0!'"
       @keydown="key"
       @input="track"
       @click="track"

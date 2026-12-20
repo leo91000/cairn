@@ -1001,10 +1001,19 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
         // Use the text below it when anchoring is enabled, the viewport
         // size is stable, and the movement clears the old preview.
         const pastPreview = top - pausedEnd.top > pausedEnd.firstBottom
-        if (resized || !firstShrank || !pastPreview || bounds.top >= viewport.bottom)
+        if (resized || !pastPreview || bounds.top >= viewport.bottom)
           break
         const previous = element.previousElementSibling
-        if (!previous || previous.getBoundingClientRect().bottom > viewport.top || !canAnchorTo(element, el))
+        if (!previous || previous.getBoundingClientRect().bottom > viewport.top)
+          break
+        // The shrinking block can be below the old first line. In that case
+        // the first line measures only part of the gesture. Accept an exact
+        // return measured by the line just beyond the gap.
+        const travelled = offset - anchorOffset(element, top, false)
+        const crossedShrink = travelled > top - pausedEnd.top + 1
+        if (crossedShrink && Math.abs(end - pausedEnd.top - travelled) <= 1)
+          return true
+        if (!firstShrank || !canAnchorTo(element, el))
           break
       }
 

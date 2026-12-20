@@ -34,6 +34,11 @@ test('typing $ suggests skills, inserts one with the keyboard and invokes it for
   await expect(menu).toHaveCount(0)
   await expect(composer).toHaveValue('Please $review ')
   await expect(page.locator('.skill-token')).toHaveText('$review')
+  for (const property of ['font-size', 'line-height']) {
+    const field = await composer.evaluate((el, name) => getComputedStyle(el).getPropertyValue(name), property)
+    await expect(page.locator('.skill-mirror')).toHaveCSS(property, field)
+  }
+
   await page.locator('form.chat-composer').screenshot({ path: test.info().outputPath('skill-token-desktop.png'), animations: 'disabled' })
   // Escape dismisses the list without changing the draft; `$5` never opens it.
   await composer.pressSequentially('then $d')
