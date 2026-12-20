@@ -1921,6 +1921,94 @@ async fn command_previews_redact_secrets_before_cutting_and_file_changes_stay_bo
 }
 
 #[tokio::test]
+async fn stdout_preserves_empty_lines_split_utf8_and_unterminated_tails() {
+    for fail in [false, true] {
+        let chunks = [
+            Ok(bytes::Bytes::from_static(b"\n\nx\r\n\xf0\x9f")),
+            Ok(bytes::Bytes::from_static(b"\x8c\xb1\n{\xff\nend")),
+            if fail {
+                Err(std::io::Error::other("pipe failed"))
+            } else {
+                Ok(bytes::Bytes::new())
+            },
+        ];
+        let reader = tokio_util::io::StreamReader::new(futures_util::stream::iter(chunks));
+        let (sender, mut receiver) = mpsc::channel(1);
+        let reading = tokio::spawn(read_output(reader, false, sender, Vec::new()));
+
+        for expected in ["", "", "x\r", "🌱", "{�", "end"] {
+            let frame = receiver.recv().await.unwrap();
+            assert_eq!(frame.kind, OutputKind::Stdout);
+            assert_eq!(frame.raw, expected);
+        }
+        reading.await.unwrap();
+        assert!(receiver.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn stdout_stops_reading_at_a_blocked_send_when_receiver_closes() {
+    let mut input = vec![b'\n'; 8193];
+    input[8192] = b'x';
+    let mut reader = input.as_slice();
+    let (sender, receiver) = mpsc::channel(1);
+    {
+        let mut reading = std::pin::pin!(read_output(&mut reader, false, sender, Vec::new()));
+        assert!(futures_util::poll!(&mut reading).is_pending());
+        assert_eq!(receiver.len(), 1);
+        drop(receiver);
+        reading.await;
+    }
+    assert_eq!(reader, b"x");
+}
+
+#[tokio::test]
+async fn stdout_can_classify_an_object_after_truncating_leading_whitespace() {
+    let item = json!({
+        "type": "item.updated",
+        "item": { "id": "reply", "type": "agent_message", "text": "tail" },
+    });
+    let spaces = " ".repeat(LINE_LIMIT);
+    let input = format!("{spaces}\t  {item}\n{}🌱\n\n", "a".repeat(LINE_LIMIT - 1));
+    let (sender, mut receiver) = mpsc::channel(4);
+    read_output(input.as_bytes(), false, sender, Vec::new()).await;
+
+    let first = receiver.recv().await.unwrap();
+    assert_eq!(
+        first.raw.strip_prefix(&spaces),
+        Some(item.to_string().as_str())
+    );
+    assert_eq!(
+        receiver.recv().await.unwrap().raw,
+        "a".repeat(LINE_LIMIT - 1)
+    );
+    assert_eq!(receiver.recv().await.unwrap().raw, "");
+    assert!(receiver.recv().await.is_none());
+}
+
+#[test]
+fn stdout_only_the_first_non_whitespace_byte_selects_the_bound() {
+    for (first, bound) in [
+        (b'{', TOOL_FRAME_LIMIT),
+        (b'[', LINE_LIMIT),
+        (0xff, LINE_LIMIT),
+    ] {
+        let mut line = Vec::new();
+        let mut limit = None;
+        append_fragment(&mut line, &mut limit, b" \t\r");
+        append_fragment(&mut line, &mut limit, &[b' ', first]);
+        append_fragment(&mut line, &mut limit, b"{x");
+        assert_eq!(limit, Some(bound));
+        assert_eq!(line, [b' ', b'\t', b'\r', b' ', first, b'{', b'x']);
+
+        // Exercise the same cap without allocating a 100 MB frame.
+        append_bounded(&mut line, b"abc", 9);
+        append_bounded(&mut line, b"def", 9);
+        assert_eq!(&line[7..], b"ab");
+    }
+}
+
+#[tokio::test]
 async fn oversized_tool_frames_are_recorded_without_losing_the_following_event() {
     let mut fixture = Fixture::new().await;
     let large = json!({

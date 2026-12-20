@@ -342,6 +342,39 @@ fn shown_notice(event: &Value) -> bool {
         && (matches!(text(event, "level"), "warning" | "suggestion") || event["stopsTurn"] == true)
 }
 
+fn append_bounded(line: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    let take = bytes.len().min(limit - line.len());
+    let len = line.len() + take;
+    if len > line.capacity() {
+        // Keep the same power-of-two growth as byte pushes, even for uneven reads.
+        line.reserve(len.next_power_of_two() - line.len());
+    }
+    line.extend_from_slice(&bytes[..take]);
+}
+
+fn append_fragment(line: &mut Vec<u8>, limit: &mut Option<usize>, bytes: &[u8]) {
+    if let Some(bound) = *limit {
+        return append_bounded(line, bytes, bound);
+    }
+
+    // Leading whitespace has the ordinary limit even if a later '{' raises it.
+    let rest = bytes.trim_ascii_start();
+    let whitespace = bytes.len() - rest.len();
+    if whitespace > 0 {
+        append_bounded(line, &bytes[..whitespace], LINE_LIMIT);
+    }
+
+    if let Some(first) = rest.first() {
+        let bound = if *first == b'{' {
+            TOOL_FRAME_LIMIT
+        } else {
+            LINE_LIMIT
+        };
+        *limit = Some(bound);
+        append_bounded(line, rest, bound);
+    }
+}
+
 // Separate pipe readers keep stderr draining even while stdout applies database backpressure.
 pub(super) async fn read_output(
     mut reader: impl AsyncRead + Unpin,
@@ -355,37 +388,31 @@ pub(super) async fn read_output(
 
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
-    let mut object_frame = None;
+    let mut limit = None;
     loop {
         let n = match reader.read(&mut bytes).await {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        for byte in &bytes[..n] {
-            if *byte != b'\n' {
-                if object_frame.is_none() && !byte.is_ascii_whitespace() {
-                    object_frame = Some(*byte == b'{');
-                }
-                let limit = if object_frame == Some(true) {
-                    TOOL_FRAME_LIMIT
-                } else {
-                    LINE_LIMIT
-                };
-                if line.len() < limit {
-                    line.push(*byte);
-                }
-                continue;
-            }
+
+        let mut remaining = &bytes[..n];
+        while let Some(end) = memchr::memchr(b'\n', remaining) {
+            append_fragment(&mut line, &mut limit, &remaining[..end]);
+            remaining = &remaining[end + 1..];
+
             if events.send(Output::line(&line, &secrets)).await.is_err() {
                 return;
             }
+
             if line.capacity() > LINE_LIMIT {
                 line = Vec::new();
             } else {
                 line.clear();
             }
-            object_frame = None;
+            limit = None;
         }
+
+        append_fragment(&mut line, &mut limit, remaining);
     }
     if !line.is_empty() {
         // The receiver only disappears once the run stopped listening.

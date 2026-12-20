@@ -69,6 +69,7 @@ hyper-util = { workspace = true, features = [
   "tokio"
 ] }
 bytes = { workspace = true }
+memchr = "2"
 tempfile = { workspace = true }
 uuid = { workspace = true, features = [
   "v4",
