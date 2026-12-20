@@ -14,6 +14,7 @@ import {
   deliverableIdentity,
   EASE_SPRING,
   expandIn,
+  firstMark,
   joined,
   liveMoments,
   OPENING_GRACE,
@@ -180,5 +181,13 @@ describe('live moments', () => {
   it('mirrors the spring token', () => {
     const declaration = signal.split('\n').find(line => line.trim().startsWith('--ease-spring:'))
     expect(declaration?.split(':')[1]?.replace(';', '').trim()).toBe(EASE_SPRING)
+  })
+})
+
+describe('firstMark', () => {
+  it('marks a moment once, even when its card mounts again', () => {
+    expect(firstMark('outcome:a:1')).toBe(true)
+    expect(firstMark('outcome:a:1')).toBe(false)
+    expect(firstMark('outcome:a:2')).toBe(true)
   })
 })

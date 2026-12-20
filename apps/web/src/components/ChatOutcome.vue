@@ -1,7 +1,3 @@
-<script lang="ts">
-// Shared by every card, so a card mounted again elsewhere in the feed does not mark it twice.
-</script>
-
 <script setup lang="ts">
 import type { TaskOutcome } from '../../../../packages/contracts/contracts'
 import { ref, useId } from 'vue'
@@ -11,7 +7,7 @@ import {
   FileText,
   Info,
 } from '../icons'
-import { useLiveMoments } from '../live-moments'
+import { firstMark, useLiveMoments } from '../live-moments'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
 import MotionCollapse from './MotionCollapse.vue'
@@ -20,15 +16,12 @@ import MotionCollapse from './MotionCollapse.vue'
 // Reformat the reported time without remounting an expanded evidence panel.
 const props = defineProps<{ outcome: TaskOutcome, agent: string, timeContext: string }>()
 
-const markedOutcomes = new Set<string>()
-
 const expanded = ref(false)
 const evidenceId = useId()
 // A card that appears while the conversation is open marks its warning once; one it opens with is
 // already there, and a card moving next to the message that reported it does not mark it again.
 const outcomeKey = `${props.outcome.messageId}:${props.outcome.reportedAt}`
-const appearing = useLiveMoments()() && !markedOutcomes.has(outcomeKey)
-markedOutcomes.add(outcomeKey)
+const appearing = firstMark(outcomeKey) && useLiveMoments()()
 </script>
 
 <template>

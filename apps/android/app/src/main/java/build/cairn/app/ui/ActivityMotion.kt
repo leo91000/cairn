@@ -1,6 +1,5 @@
 package build.cairn.app.ui
 
-import android.provider.Settings
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
@@ -18,7 +17,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.platform.LocalContext
 
 /** The web's `--duration-quick` and `--duration-base`; `--duration-slow` is [ARRIVAL_MS]. */
 internal const val QUICK_MS = 160
@@ -32,13 +30,7 @@ internal val SpringEasing = CubicBezierEasing(0.34f, 1.4f, 0.64f, 1f)
  * duration scale in the app; reading it here also keeps every activity motion still when it is 0,
  * as reduced motion does on the web, without timing anything twice.
  */
-@Composable
-internal fun motionAllowed(): Boolean {
-    val resolver = LocalContext.current.contentResolver
-    return remember(resolver) {
-        Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
-    }
-}
+@Composable internal fun motionAllowed(): Boolean = !animationsOff()
 
 internal fun <T> settle(moving: Boolean, duration: Int = BASE_MS): FiniteAnimationSpec<T> =
     if (moving) tween(duration, easing = ArrivalEasing) else snap()

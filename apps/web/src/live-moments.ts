@@ -139,3 +139,14 @@ export function joined(previous: string[], current: string[]) {
   const known = new Set(previous)
   return current.filter(identity => !known.has(identity))
 }
+
+const marked = new Set<string>()
+
+/** Whether a moment is marked for the first time: a card mounted again elsewhere is not. */
+export function firstMark(key: string) {
+  if (marked.has(key))
+    return false
+
+  marked.add(key)
+  return true
+}
