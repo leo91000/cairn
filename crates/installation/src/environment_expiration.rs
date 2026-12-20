@@ -1468,6 +1468,7 @@ fn detach_environment_in(
     }
     if native_replay_refused {
         fresh.native_resume = checkpoint.native_resume;
+        fresh.native_history.clone_from(&checkpoint.native_history);
     }
     fresh.store_in(db, run_id)?;
 

@@ -396,7 +396,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             || saved.native_resume_quota_required == Some(true)
             || (saved.native_steering_ready != Some(true)
                 && native_uncertain
-                && saved.native_recovery_turn.is_some())
+                && (saved.native_recovery_turn.is_some() || saved.native_history.is_some()))
     });
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
@@ -779,6 +779,7 @@ pub(super) fn continue_run(
     checkpoint.native_resume_quota_required =
         (checkpoint.native_resume.is_some() && wakeup_id.is_some()).then_some(true);
     checkpoint.native_initial_turn = None;
+    checkpoint.native_history = None;
     checkpoint.native_recovery_turn = None;
     checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;

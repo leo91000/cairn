@@ -828,6 +828,16 @@ pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, mode: &Value
     context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
     let notice = native_privileges(mode);
+    if chat["reconcileNativeInput"] == true {
+        let plan_boundary = if chat["planning"] == true {
+            format!("{}\n\n", crate::chats::PLAN_TURN)
+        } else {
+            String::new()
+        };
+        chat["nativeHistoryPrompt"] = format!(
+            "{notice}\n\n{plan_boundary}Continue the interrupted conversation from its last completed step. Preserve completed work and verify external effects before repeating any action."
+        ).into();
+    }
     chat["instructions"] = format!("{notice}\n\n{}", prompt(&context, true)).into();
     chat["execution"]["text"] = format!("{notice}\n\n{}", text(&chat["execution"], "text")).into();
 }
@@ -885,6 +895,7 @@ mod tests {
             });
             for mode in ["protected", "administrator"] {
                 let mut chat = serde_json::json!({ "instructions": "stale mode instructions", "execution": { "text": "continue the task", "recovery": true } });
+                chat["reconcileNativeInput"] = true.into();
                 super::native_chat_privileges(
                     &mut chat,
                     &run,
@@ -896,6 +907,9 @@ mod tests {
                     "Effective node mode: Native protected."
                 };
                 assert!(chat["instructions"].as_str().unwrap().starts_with(expected));
+                let prompt = chat["nativeHistoryPrompt"].as_str().unwrap();
+                assert!(prompt.starts_with(expected));
+                assert!(!prompt.contains("continue the task"));
                 assert!(
                     chat["execution"]["text"]
                         .as_str()
