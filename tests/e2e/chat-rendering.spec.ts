@@ -402,19 +402,28 @@ test('an outcome stays settled through fullscreen and a late publication', async
 test('a report arrives once even when the answer later moves its rail', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report'))
   await page.waitForTimeout(800)
-  const rail = page.locator('.artifact-rail')
-  const animations = () => rail.evaluate(element => element.parentElement!.getAnimations({ subtree: true }).length)
   await page.route('**/artifacts/report', route => route.fulfill({ contentType: 'text/plain', body: '<p>Report contents</p>' }))
-  // Observe the arrival before a browser round trip can outlast the animation.
-  const arrivals = await page.evaluate(async () => {
+
+  // A Playwright round trip can outlast the arrival. Sample both updates in the page.
+  const counts = await page.evaluate(async () => {
+    function railAnimations() {
+      const rails = document.querySelectorAll('.artifact-rail')
+      if (rails.length !== 1)
+        throw new Error(`Expected one report rail, found ${rails.length}`)
+
+      return rails[0]!.parentElement!.getAnimations({ subtree: true })
+    }
+
     await window.chatRendering.publishReport(true)
-    return document.querySelector('.artifact-rail')!.parentElement!.getAnimations({ subtree: true }).length
+    const arriving = railAnimations()
+    await Promise.all(arriving.map(animation => animation.finished))
+    const settled = railAnimations().length
+
+    await window.chatRendering.streamReply('Here is the report.\n\n![Report](artifact:report)', true)
+    return { arriving: arriving.length, settled, moved: railAnimations().length }
   })
-  expect(arrivals).toBe(1)
-  await expect.poll(animations).toBe(0)
-  await page.evaluate(() => window.chatRendering.streamReply('Here is the report.\n\n![Report](artifact:report)', true))
+  expect(counts).toEqual({ arriving: 1, settled: 0, moved: 0 })
   await expect(page.frameLocator('cairn-html-preview iframe').locator('body')).toHaveText('Report contents')
-  expect(await animations()).toBe(0)
 })
 
 test('one caret follows the final words at any list depth', async ({ page }) => {
@@ -1805,16 +1814,30 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
     await page.getByTestId('agent-actions').getByRole('button').first().click()
     await expect(page.getByTestId('agent-actions').getByRole('button')).toHaveCount(1)
     await settle()
-    const before = await page.getByTestId('agent-actions').boundingBox()
-    await page.evaluate(() => window.chatRendering.showSteps([
-      { id: 'a', status: 'done' },
-      { id: 'b', status: 'error' },
-      { id: 'c', status: 'done' },
-      { id: 'd', status: 'done' },
-    ]))
-    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity'] : [])
-    await expect(page.getByTestId('agent-actions-summary')).toHaveCount(moving ? 2 : 1)
-    expect(await page.getByTestId('agent-actions').boundingBox()).toEqual(before)
+    const crossfade = await page.evaluate(async () => {
+      const box = () => document.querySelector('[data-testid="agent-actions"]')!.getBoundingClientRect().toJSON()
+      const before = box()
+      await window.chatRendering.showSteps([
+        { id: 'a', status: 'done' },
+        { id: 'b', status: 'error' },
+        { id: 'c', status: 'done' },
+        { id: 'd', status: 'done' },
+      ])
+
+      // Sample both summaries in the same frame. The old one can leave before the next Playwright call.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const summaries = document.querySelectorAll('[data-testid="agent-actions-summary"]')
+      return {
+        before,
+        during: box(),
+        transitions: Array.from(summaries, summary => summary.getAnimations().map(animation =>
+          animation instanceof CSSTransition ? animation.transitionProperty : null)),
+        animationCount: document.getAnimations().length,
+      }
+    })
+    expect(crossfade.transitions).toEqual(moving ? [['opacity'], ['opacity']] : [[]])
+    expect(crossfade.animationCount).toBe(moving ? 2 : 0)
+    expect(crossfade.during).toEqual(crossfade.before)
     await settle()
     await expect(page.getByTestId('agent-actions-summary')).toHaveText(/4 steps/)
   })
