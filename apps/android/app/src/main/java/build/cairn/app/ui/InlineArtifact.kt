@@ -123,7 +123,8 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
     // Keep the first reservation when a pending thumbnail replaces the original.
     val ratio =
         remember(api, file.chatId, file.id) {
-            if (!load && !pending) return@remember null
+            if (!load && !pending && !(video && file.previewStatus == "unavailable"))
+                return@remember null
             val width = file.width ?: 0L
             val height = file.height ?: 0L
             if (width > 0 && height > 0) width.toFloat() / height else 16f / 9f

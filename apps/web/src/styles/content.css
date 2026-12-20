@@ -23,6 +23,7 @@
 
 /* Only the frame participates in layout, even before a lazy request starts. */
 .artifact-frame {
+  container: preview / inline-size;
   position: relative;
   display: block;
   max-width: 100%;
@@ -95,6 +96,19 @@
   color: var(--color-ink);
   text-decoration: none;
   pointer-events: none;
+}
+
+/* Narrow table cells keep a visible action with the full accessible name. */
+@container preview (width < 150px) {
+  .artifact-explanation,
+  .artifact-name,
+  .artifact-open > span { display: none; }
+
+  .markdown .artifact-frame a.artifact-open {
+    justify-content: center;
+    width: 36px;
+    padding-inline: 0;
+  }
 }
 
 .artifact-loader {

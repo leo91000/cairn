@@ -752,6 +752,69 @@ test('inline artifact loads and failures leave the following text in place', asy
   }
 })
 
+test('expanding a reply table during loading keeps artifact previews interactive', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chatId, publish } = await deliverableChat(workspace)
+  const photo = await publish('Image', 'image.png', 'image', await readFile('tests/fixtures/artifacts/thumbnail.png'))
+  const video = await publish('Clip', 'video.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const answer = `| Photo | Clip | A | B |\n| --- | --- | --- | --- |\n| ![Photo](artifact:${photo.id}) | ![Movie](artifact:${video.id}) | 1 | 2 |`
+  workspace.service.store.event(chatId, 'item.completed', answer, {
+    type: 'item.completed',
+    item: { id: 'preview-table', type: 'agent_message', text: answer },
+  })
+
+  await useRelayForHttpMocks(page)
+  let gate = Promise.withResolvers<void>()
+  await page.route(`**/chats/${chatId}/artifacts/*`, async (route) => {
+    await gate.promise
+    await route.continue()
+  })
+
+  const dialog = page.getByRole('dialog', { name: 'Expanded table' })
+  try {
+    await page.goto(workspacePath('/'))
+    await authenticateWorkspace(page)
+    await page.goto(workspacePath(`/chats/${chatId}`))
+    await page.getByRole('button', { name: 'Expand table' }).click()
+    await expect(dialog.locator('.artifact-loader')).toHaveCount(2)
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await expect(dialog.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+  const player = dialog.locator('video')
+  const open = dialog.getByRole('link', { name: 'Open video · Movie' })
+  await player.dispatchEvent('play')
+  await expect(open).toBeHidden()
+  await player.dispatchEvent('pause')
+  await expect(open).toBeVisible()
+  await player.dispatchEvent('error')
+  await expect(dialog.getByRole('link', { name: 'Preview unavailable · Open Movie' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Close table' }).click()
+  const grid = page.locator('.chat-message .reply-grid')
+  await expect(grid.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+
+  // A new player still needs metadata when the inline player is already ready.
+  gate = Promise.withResolvers<void>()
+  try {
+    await grid.getByRole('button', { name: 'Expand table' }).click()
+    await expect(dialog.getByRole('status', { name: 'Loading Movie' })).toBeVisible()
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await expect(dialog.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Close table' }).click()
+
+  await grid.evaluate(element => element.style.width = '340px')
+  await grid.locator('img').dispatchEvent('error')
+  await grid.locator('video').dispatchEvent('error')
+  await expect(grid.locator('.artifact-error .underline')).toBeVisible()
+  await expect(grid.getByRole('link', { name: 'Preview unavailable · Open Movie' }).locator('i')).toBeVisible()
+})
+
 test('agent Markdown embeds scoped versions and replaces inaccessible images', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const { chatId, publish } = await deliverableChat(workspace)

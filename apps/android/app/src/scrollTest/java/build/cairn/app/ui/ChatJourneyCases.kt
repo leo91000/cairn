@@ -135,6 +135,16 @@ abstract class ChatJourneyCases {
                     previewStatus = "ready",
                     createdAt = 1789315200001,
                 )
+            val failedClip =
+                Deliverable(
+                    id = "clip",
+                    chatId = chatId,
+                    key = "clip",
+                    kind = "video",
+                    name = "clip.mp4",
+                    mediaType = "video/mp4",
+                    previewStatus = "unavailable",
+                )
             val pictureBytes =
                 java.io
                     .ByteArrayOutputStream()
@@ -176,7 +186,7 @@ abstract class ChatJourneyCases {
                                         put(
                                             "text",
                                             if (inlineMedia)
-                                                "Voici la capture.\n\n![Vue mobile](artifact:image)\n\n![Autre](artifact:foreign)\n\n![Invalide](artifact:../image)"
+                                                "Voici la capture.\n\n![Démo](artifact:clip)\n\n![Vue mobile](artifact:image)\n\n![Autre](artifact:foreign)\n\n![Invalide](artifact:../image)"
                                             else
                                                 "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/chats/$chatId/artifacts/report-v2).",
                                         )
@@ -337,10 +347,11 @@ abstract class ChatJourneyCases {
                                             chat = chat,
                                             execution = chat.execution,
                                             artifacts =
-                                                listOf(
+                                                listOfNotNull(
                                                     artifact.copy(id = "report-v1", version = 1),
                                                     artifact,
                                                     picture,
+                                                    failedClip.takeIf { inlineMedia },
                                                 ),
                                         ),
                                         listOfNotNull(
@@ -556,6 +567,8 @@ abstract class ChatJourneyCases {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                history.performScrollToNode(hasText("Ouvrir Démo"))
+                compose.onNodeWithText("Aperçu indisponible").assertExists()
                 history.performScrollToNode(hasText("Autre · Fichier indisponible"))
                 compose.onNodeWithText("Invalide · Fichier indisponible").assertExists()
                 compose.waitUntil(10000) {

@@ -60,6 +60,19 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
   }
 }
 
+// cloneNode omits event handlers. Recreate only frames we generated from
+// resolved artifacts, never a lookalike supplied as raw Markdown HTML.
+const renderCopies = new WeakMap<Element, (copy: Element, previews: MarkdownPreviews) => void>()
+
+export function cloneReplyTable(table: HTMLTableElement, previews: MarkdownPreviews) {
+  const copy = table.cloneNode(true) as HTMLTableElement
+  const frames = copy.querySelectorAll('.artifact-frame')
+  table.querySelectorAll('.artifact-frame').forEach((frame, index) => {
+    renderCopies.get(frame)?.(frames[index]!, previews)
+  })
+  return copy
+}
+
 function showArtifact(placeholder: Element, alt: string, item: Deliverable | undefined, previews: MarkdownPreviews) {
   if (!item || (item.kind !== 'image' && item.kind !== 'video')) {
     placeholder.replaceWith(unavailable(alt))
@@ -100,6 +113,7 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     caption.className = 'truncate'
     caption.textContent = `Open video · ${label}`
     link.className = 'artifact-open'
+    link.setAttribute('aria-label', caption.textContent)
     link.append(expand, caption)
     placeholder.replaceWith(frame)
 
@@ -117,6 +131,12 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
       media.addEventListener(event, () => fade?.cancel())
   }
 
+  if (frame.closest('table')) {
+    renderCopies.set(frame, (copy, expanded) => {
+      showArtifact(image ? copy.parentElement! : copy, alt, item, expanded)
+    })
+  }
+
   const icon = document.createElement('i')
   icon.setAttribute('aria-hidden', 'true')
   const fallback = () => {
@@ -128,12 +148,18 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     badge.append(icon)
     const message = document.createElement('span')
     message.className = 'artifact-error'
-    message.append(badge, 'Preview unavailable')
+    const explanation = document.createElement('span')
+    explanation.className = 'artifact-explanation'
+    explanation.textContent = 'Preview unavailable'
+    message.append(badge, explanation)
     link.setAttribute('aria-label', `Preview unavailable · Open ${label}`)
     if (image) {
       const action = document.createElement('span')
       action.className = 'max-w-full truncate text-accent underline'
-      action.textContent = `Open ${label}`
+      const name = document.createElement('span')
+      name.className = 'artifact-name'
+      name.textContent = ` ${label}`
+      action.append('Open', name)
       message.append(action)
     }
     else {
