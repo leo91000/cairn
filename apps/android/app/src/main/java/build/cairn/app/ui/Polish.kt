@@ -111,6 +111,20 @@ internal object CairnIcons {
             moveTo(9f, 17f)
             lineTo(13f, 17f)
         }
+    val PanelRight =
+        line("PanelRight") {
+            moveTo(5f, 4f)
+            lineTo(19f, 4f)
+            quadTo(21f, 4f, 21f, 6f)
+            lineTo(21f, 18f)
+            quadTo(21f, 20f, 19f, 20f)
+            lineTo(5f, 20f)
+            quadTo(3f, 20f, 3f, 18f)
+            lineTo(3f, 6f)
+            quadTo(3f, 4f, 5f, 4f)
+            moveTo(14f, 4f)
+            lineTo(14f, 20f)
+        }
     val Layers =
         line("Layers") {
             moveTo(3f, 7f)

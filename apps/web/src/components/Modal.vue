@@ -8,6 +8,7 @@ import {
   ref,
   useId,
   watch,
+  watchEffect,
 } from 'vue'
 import { state } from '../api'
 import { X } from '../icons'
@@ -24,6 +25,8 @@ const props = withDefaults(defineProps<{
   workbench?: boolean
   sheet?: boolean
   drawer?: boolean
+  floating?: boolean
+  mobileFullscreen?: boolean
   headless?: boolean
   initialFocus?: () => HTMLElement | null | undefined
   returnFocus?: DialogReturnFocus
@@ -66,6 +69,29 @@ watch(() => props.open, (open) => {
     show()
   }
 }, { flush: 'post' })
+// A virtual keyboard can shrink and pan the visual viewport without resizing
+// the layout viewport. Keep the dialog inside it, leaving pinch zoom to the browser.
+watchEffect((cleanup) => {
+  const element = dialog.value
+  const viewport = window.visualViewport
+  if (!props.mobileFullscreen || !element || !viewport)
+    return
+
+  const resize = () => {
+    const zoomed = viewport.scale !== 1
+    element.style.setProperty('--visible-top', zoomed ? '0px' : `${viewport.offsetTop}px`)
+    element.style.setProperty('--visible-height', zoomed ? '100dvh' : `${viewport.height}px`)
+  }
+
+  resize()
+  viewport.addEventListener('resize', resize)
+  viewport.addEventListener('scroll', resize)
+  cleanup(() => {
+    viewport.removeEventListener('resize', resize)
+    viewport.removeEventListener('scroll', resize)
+  })
+})
+
 onBeforeUnmount(close)
 </script>
 
@@ -76,7 +102,7 @@ onBeforeUnmount(close)
       class="modal m-auto border border-line rounded-[15px] max-w-[min(560px,_calc(100vw_-_28px))] w-full max-h-[calc(100dvh_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] bg-raised text-ink [box-shadow:0_25px_90px_light-dark(#12112335,_#00000035)] p-0"
       :aria-labelledby="headless ? undefined : titleId"
       :aria-label="headless ? title : undefined"
-      :class="{ wide, drawer, workbench, 'mobile-sheet': sheet || drawer }"
+      :class="{ wide, drawer, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
       @cancel.prevent="emit('close')"
       @click="
         (e) => {
@@ -187,5 +213,39 @@ onBeforeUnmount(close)
     padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
   }
   .mobile-sheet::backdrop { background: #0a091080; backdrop-filter: blur(3px); }
+}
+.drawer.floating {
+  inset: env(safe-area-inset-top) 12px env(safe-area-inset-bottom) auto;
+  margin: auto 0;
+  width: min(340px, calc(100vw - 24px));
+  height: fit-content;
+  border-radius: 22px;
+}
+.drawer.floating .modal-inner {
+  height: auto;
+  max-height: calc(100dvh - 26px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .drawer.floating[open] { animation-name: drawer-in; }
+}
+@media (max-width: 640px), (pointer: coarse) and (max-width: 1024px) {
+  .drawer.mobile-fullscreen {
+    inset: var(--visible-top, 0px) 0 auto;
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    height: var(--visible-height, 100dvh);
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .drawer.mobile-fullscreen .modal-inner {
+    height: 100%;
+    max-height: none;
+    padding: 0;
+    /* Even a keyboard taller than the remaining space must leave actions reachable. */
+    overflow-y: auto;
+  }
 }
 </style>

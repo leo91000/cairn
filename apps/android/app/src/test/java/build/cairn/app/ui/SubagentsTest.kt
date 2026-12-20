@@ -639,6 +639,7 @@ class SubagentsTest {
                 chat = true,
             )
         assertEquals(listOf("Earlier", "New"), currentSubagents(timeline).map { it.name })
+        assertFalse(canGroupSubagents(currentSubagents(timeline), subagentTeams(timeline)))
         assertEquals(
             listOf(listOf("Earlier", "Done"), listOf("New")),
             subagentTeams(timeline).map { team -> team.map { it.name } },
