@@ -58,6 +58,13 @@ class StreamingCaretTest {
     }
 
     @Test
+    fun `streaming Markdown outside a reply has no caret`() {
+        compose.setContent { CairnTheme("dark") { Markdown("Le train reste", streaming = true) } }
+        compose.waitUntil(20000) { views().size == 1 }
+        compose.runOnIdle { assertEquals(0f, views().single().caretAlpha) }
+    }
+
+    @Test
     fun `a streaming reply ends on a caret that fades once it is complete`() {
         var streaming by mutableStateOf(true)
         val view = reply { streaming }

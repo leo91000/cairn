@@ -854,7 +854,8 @@ conversation's first message keeps its rise. While a reply streams, a steady car
 last words (the last paragraph, list item or heading, never code or tables); it is not part of
 the text, so it is never selected or copied, and it fades over 160 ms once the reply is
 complete. A row added to a streamed table fades in as it rises 4 px/dp (160 ms). The web draws
-the caret with a CSS `::after`; Android draws it on the text view's canvas.
+the caret with a CSS `::after`. Android draws it on the text view's canvas only for agent
+replies. Generic Markdown on Android can stream without adding a caret.
 
 Agent steps and activity cards animate only what changes live. Opening or closing the steps
 timeline or a card's details animates its height and fade (260 ms) with a rotating chevron. In

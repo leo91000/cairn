@@ -677,7 +677,8 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
                         copyText,
                         streaming = streaming,
                         animate = animate && liveMoments(),
-                        caret = streaming && index == blocks.lastIndex && block.endsInProse(),
+                        caret =
+                            reply && streaming && index == blocks.lastIndex && block.endsInProse(),
                     )
                 }
             }
