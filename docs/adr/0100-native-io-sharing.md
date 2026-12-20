@@ -2,9 +2,9 @@
 
 Cette décision remplace uniquement les débits fixes de
 [l’ADR-0088 sur les répertoires natifs](0088-native-directories-and-direct-vm-images.md).
-Une exécution seule sur un pool rapide peut utiliser le débit libre. Dès que deux
-exécutions font des entrées-sorties, y compris une petite lecture interactive,
-le contrôleur rétablit les plafonds de protection de systemd.
+Une exécution seule sur un pool rapide peut utiliser le débit libre. Plusieurs transferts soutenus
+peuvent se partager le plafond collectif de systemd. Une petite lecture
+interactive d’une autre exécution rétablit les plafonds individuels.
 
 ## Choix
 
@@ -12,8 +12,20 @@ Le contrôleur observe les services des exécutions et la charge du disque
 ainsi que celle du loop en accès direct le cas échéant. Il relève progressivement les limites de débit sollicitées
 dans les cgroups du service et de sa slice. Une limite par service couvre tous
 ses descendants, même si une exécution lance plusieurs dizaines de lecteurs.
-Nous acceptons de laisser du débit libre pendant la concurrence pour protéger
-les échanges interactifs sur les disques lents. La détection prend au moins
+Pendant la concurrence, la slice reste à son plafond de protection. Pour
+deux ou trois exécutions, le contrôleur divise ce plafond à parts égales
+si chacune utilise durablement au moins 60 % de son débit de protection
+sur deux intervalles consécutifs. La part dépend du nombre de services,
+indépendamment du nombre de processus et de sous-groupes. À partir de quatre
+exécutions, cette part ne dépasse plus la protection individuelle.
+
+Un lot d’écriture tamponnée peut attendre derrière la limite avant même
+que `io.stat` signale sa progression. Le passage de `file_writeback` à
+16 MiB ou plus permet à une exécution seule d’emprunter le premier palier
+pendant une seconde au maximum sur ce seul indice. Ce compteur couvre tous
+les périphériques du service. Les hausses du plafond collectif exigent
+toujours une progression sur le pool et son disque.
+La détection prend au moins
 une observation et les requêtes déjà en file peuvent encore retarder un pair.
 
 Un changement d’ordonnanceur seul a dégradé la latence sur support lent en VM.

@@ -12,13 +12,13 @@ fn wait_for(timeout: Duration, condition: impl Fn() -> bool) {
 
 struct Fixture<'a> {
     slice: &'a Path,
-    load: Option<std::process::Child>,
+    loads: Vec<std::process::Child>,
 }
 
 impl Drop for Fixture<'_> {
     fn drop(&mut self) {
         let _ = fs::write(self.slice.join("cgroup.kill"), "1");
-        if let Some(load) = self.load.as_mut() {
+        for load in &mut self.loads {
             let _ = load.kill();
             let _ = load.wait();
         }
@@ -54,8 +54,11 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();
     let slice = Path::new("/sys/fs/cgroup/cairn-io-qualification");
     fs::create_dir(slice).unwrap();
-    let mut fixture = Fixture { slice, load: None };
-    fs::write(slice.join("cgroup.subtree_control"), "+io").unwrap();
+    let mut fixture = Fixture {
+        slice,
+        loads: Vec::new(),
+    };
+    fs::write(slice.join("cgroup.subtree_control"), "+io +memory").unwrap();
     let service = |digit| {
         let path = slice.join(format!(
             "cairn-native-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}.service"
@@ -80,7 +83,7 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
     file.as_file().sync_all().unwrap();
     let governor = start(&mount, slice.to_owned(), ratio).unwrap();
-    fixture.load = Some(
+    let load = |group: &Path| {
         Command::new("/bin/bash")
             .args([
                 "-ec",
@@ -88,11 +91,12 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
             for i in {1..1024}; do dd if="$2" iflag=direct bs=1M of=/dev/null status=none; done"#,
                 "reader",
             ])
-            .arg(&reader)
+            .arg(group)
             .arg(file.path())
             .spawn()
-            .unwrap(),
-    );
+            .unwrap()
+    };
+    fixture.loads.push(load(&reader));
     wait_for(Duration::from_secs(5), boosted);
 
     // Reassert the systemd budget while the service is still consuming it.
@@ -114,7 +118,13 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     assert!(read.success());
     wait_for(Duration::from_millis(500), defaults);
     wait_for(Duration::from_secs(5), boosted);
+    fixture.loads.push(load(&peer));
+    let shared = [SLICE / 2, ATTEMPT];
+    wait_for(Duration::from_secs(5), || {
+        limits(&reader) == shared && limits(&peer) == shared && limits(slice) == [SLICE; 2]
+    });
     drop(governor);
+    assert_eq!(limits(&peer), [ATTEMPT; 2]);
     assert!(defaults());
     drop(fixture);
     assert!(!slice.exists());

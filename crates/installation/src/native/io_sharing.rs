@@ -1,4 +1,4 @@
-//! Temporarily lend idle bandwidth to one busy attempt.
+//! Lend idle bandwidth to a single attempt or split the protected slice among bulk transfers.
 //! systemd retains the conservative configuration on both units. Only the
 //! running kernel cgroups change, never the loop or backing disk's queue.
 use std::{
@@ -253,22 +253,48 @@ fn change(path: &Path, id: &str, previous: Pair, next: Pair) -> Result<()> {
     set(path, id, previous, next)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Loan {
-    path: PathBuf,
-    rates: Pair,
-}
+type Loans = HashMap<PathBuf, Pair>;
 
-impl Loan {
-    fn caps(&self, base: u64) -> Pair {
-        self.rates.map(|rate| rate.max(base))
-    }
+// A single batch can be waiting at io.max before the first io.stat charge.
+// memory.stat covers all devices, so this signal alone can only lend the
+// existing slice limit, for a bounded time. Never use it to raise the slice.
+const WRITEBACK_BATCH: u64 = 16 * MIB;
+
+struct ActiveAttempt {
+    path: PathBuf,
+    delta: Pair,
+    recent: [bool; 2],
+    batch: bool,
+    sustained: [bool; 2],
 }
 
 #[derive(Default)]
 struct Demand {
     bytes: Pair,
     last: [Option<Instant>; 2],
+    writeback: u64,
+    batch: Option<Instant>,
+    bulk: [bool; 2],
+}
+
+impl Demand {
+    fn pending_batch(&mut self, path: &Path, now: Instant) -> Result<bool> {
+        let memory = fs::read_to_string(path.join("memory.stat"))?;
+        let pending = memory
+            .lines()
+            .find_map(|line| line.strip_prefix("file_writeback "))
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| Error::other("invalid native writeback counter"))?;
+        if pending >= WRITEBACK_BATCH && self.writeback < WRITEBACK_BATCH {
+            self.batch = Some(now);
+        } else if pending < WRITEBACK_BATCH {
+            self.batch = None;
+        }
+        self.writeback = pending;
+        Ok(self
+            .batch
+            .is_some_and(|start| now.duration_since(start) < Duration::from_secs(1)))
+    }
 }
 
 #[derive(Default)]
@@ -289,8 +315,8 @@ impl Policy {
         &mut self,
         slice: &Path,
         pool: &Pool,
-        current: Option<&Loan>,
-    ) -> Result<Option<Loan>> {
+        current: Option<&Loans>,
+    ) -> Result<Option<Loans>> {
         let stats = pool.stats()?;
         self.decide(slice, &pool.id, current, stats, Instant::now())
     }
@@ -299,10 +325,10 @@ impl Policy {
         &mut self,
         slice: &Path,
         id: &str,
-        current: Option<&Loan>,
+        current: Option<&Loans>,
         stats: [Stats; 2],
         now: Instant,
-    ) -> Result<Option<Loan>> {
+    ) -> Result<Option<Loans>> {
         let previous = self.previous.replace((stats, now));
         // Disk pressure can coincide with a peer arriving, a service being
         // collected, or a shorter retry. Remember it independently of demand.
@@ -317,8 +343,7 @@ impl Policy {
 
         // io.stat at the service root includes all delegated Docker leaves.
         // Count even a single 4 KiB operation as an active peer.
-        let mut busy = None;
-        let mut active = 0;
+        let mut busy = Vec::new();
         let mut attempts = HashMap::new();
         for entry in slice.read_dir()? {
             let entry = entry?;
@@ -348,13 +373,27 @@ impl Policy {
                     *last = Some(now);
                 }
             }
+            let batch = demand.pending_batch(&path, now)?;
             let recent = demand
                 .last
                 .map(|t| t.is_some_and(|last| now.duration_since(last) < ACTIVE));
-            if recent.contains(&true) {
-                active += 1;
-                busy = Some((path.clone(), delta, recent));
+            let bulk = delta.map(|bytes| {
+                previous.is_some_and(|(_, time)| {
+                    let elapsed = now.duration_since(time);
+                    !elapsed.is_zero()
+                        && bytes as f64 >= ATTEMPT as f64 * 0.6 * elapsed.as_secs_f64()
+                })
+            });
+            if recent.contains(&true) || demand.writeback >= WRITEBACK_BATCH {
+                busy.push(ActiveAttempt {
+                    path: path.clone(),
+                    delta,
+                    recent,
+                    batch,
+                    sustained: std::array::from_fn(|i| bulk[i] && demand.bulk[i]),
+                });
             }
+            demand.bulk = bulk;
             demand.bytes = bytes;
             attempts.insert(path, demand);
         }
@@ -366,7 +405,11 @@ impl Policy {
         let quiet = stats[0]
             .quiet_bytes(prev[0])
             .zip(stats[1].quiet_bytes(prev[1]));
-        if active != 1 || elapsed > SAMPLE * 2 || self.retry.is_some_and(|t| t > now) {
+        if busy.is_empty()
+            || elapsed.is_zero()
+            || elapsed > SAMPLE * 2
+            || self.retry.is_some_and(|t| t > now)
+        {
             return Ok(None);
         }
         let Some((pool_bytes, disk_bytes)) = quiet else {
@@ -374,17 +417,52 @@ impl Policy {
             return Ok(None);
         };
         // The two block layers are sampled sequentially. Allow a few requests
-        // in transit, but yield to substantial activity outside this attempt.
-        let (path, delta, recent) = busy.expect("one active attempt");
-        let used = delta[0].saturating_add(delta[1]);
+        // in transit, but yield to substantial activity outside these attempts.
+        let used = busy.iter().fold(0u64, |sum, attempt| {
+            sum.saturating_add(attempt.delta[0])
+                .saturating_add(attempt.delta[1])
+        });
         if disk_bytes > pool_bytes.saturating_add(4 * MIB)
             || pool_bytes > used.saturating_add(4 * MIB)
             || (used > 0 && (pool_bytes == 0 || disk_bytes == 0))
         {
             return Ok(None);
         }
+
+        if busy.len() > 1 {
+            // Never raise the parent with a peer. Only active bulk users
+            // that sustained demand over two samples can share spare room.
+            let share = SLICE / busy.len() as u64;
+            if share <= ATTEMPT
+                || busy
+                    .iter()
+                    .any(|attempt| !attempt.sustained.contains(&true))
+            {
+                return Ok(None);
+            }
+            let loans = busy
+                .into_iter()
+                .map(|attempt| {
+                    (
+                        attempt.path,
+                        attempt
+                            .sustained
+                            .map(|heavy| if heavy { share } else { ATTEMPT }),
+                    )
+                })
+                .collect();
+            return Ok(Some(loans));
+        }
+
+        let ActiveAttempt {
+            path,
+            delta,
+            recent,
+            batch,
+            ..
+        } = busy.pop().expect("one active attempt");
         let previous = match current {
-            Some(loan) if loan.path == path => loan.rates,
+            Some(loans) if loans.len() == 1 && loans.contains_key(&path) => loans[&path],
             Some(_) => return Ok(None),
             None => [ATTEMPT; 2],
         };
@@ -392,11 +470,12 @@ impl Policy {
         // and throttled writeback, but grow each limit only on observed use.
         let rates = std::array::from_fn(|i| {
             let rate = previous[i];
-            if delta[i] == 0 && recent[i] {
-                return rate;
-            }
             let speed = delta[i].min(pool_bytes).min(disk_bytes) as f64 / elapsed.as_secs_f64();
-            if speed < ATTEMPT as f64 * 0.6 {
+            if i == 1 && batch && rate <= SLICE && speed < rate as f64 * 0.7 {
+                SLICE
+            } else if delta[i] == 0 && recent[i] {
+                rate
+            } else if speed < ATTEMPT as f64 * 0.6 {
                 ATTEMPT
             } else if speed >= rate as f64 * 0.7 {
                 (rate * 2).clamp(SLICE, MAX)
@@ -406,14 +485,14 @@ impl Policy {
                 rate
             }
         });
-        Ok((rates != [ATTEMPT; 2]).then_some(Loan { path, rates }))
+        Ok((rates != [ATTEMPT; 2]).then_some(Loans::from([(path, rates)])))
     }
 }
 
 struct Governor {
     pool: Pool,
     slice: PathBuf,
-    loan: Option<Loan>,
+    loans: Loans,
     // Track these separately. A failure updating the parent must undo
     // both the new child limit and the previous parent limit.
     parent: Pair,
@@ -421,9 +500,6 @@ struct Governor {
 
 impl Governor {
     fn restore(&mut self) -> Result<()> {
-        let Some(loan) = &self.loan else {
-            return Ok(());
-        };
         let id = &self.pool.id;
         let reset = |path: &Path, applied: Pair, base| -> Result<()> {
             if applied != [base; 2]
@@ -441,30 +517,41 @@ impl Governor {
             }
             Ok(())
         };
-        let parent = reset(&self.slice, self.parent, SLICE);
-        let child = reset(&loan.path, loan.caps(ATTEMPT), ATTEMPT);
-        parent.and(child)?;
+        // Try every child even when a sibling or the parent could not be reset.
+        let mut result = reset(&self.slice, self.parent, SLICE);
+        for (path, rates) in &self.loans {
+            result = result.and(reset(path, *rates, ATTEMPT));
+        }
+        result?;
         self.parent = [SLICE; 2];
-        self.loan = None;
+        self.loans.clear();
         Ok(())
     }
 
-    fn apply(&mut self, next: Loan) -> Result<()> {
-        let child = self
-            .loan
-            .as_ref()
-            .map_or([ATTEMPT; 2], |loan| loan.caps(ATTEMPT));
+    fn apply(&mut self, next: Loans) -> Result<()> {
+        if self.loans.len() != next.len() || self.loans.keys().any(|path| !next.contains_key(path))
+        {
+            self.restore()?;
+        }
         let id = &self.pool.id;
-        let parent = next.caps(SLICE);
-        change(&next.path, id, child, next.caps(ATTEMPT))?;
-        self.loan = Some(next);
+        let mut parent = [SLICE; 2];
+        for (path, rates) in next {
+            let previous = self.loans.get(&path).copied().unwrap_or([ATTEMPT; 2]);
+            change(&path, id, previous, rates)?;
+            // Record each successful change before attempting the next one.
+            self.loans.insert(path, rates);
+            for i in 0..2 {
+                parent[i] = parent[i].max(rates[i]);
+            }
+        }
         change(&self.slice, id, self.parent, parent)?;
         self.parent = parent;
         Ok(())
     }
 
     fn tick(&mut self, policy: &mut Policy) -> Result<()> {
-        match policy.sample(&self.slice, &self.pool, self.loan.as_ref())? {
+        let current = (!self.loans.is_empty()).then_some(&self.loans);
+        match policy.sample(&self.slice, &self.pool, current)? {
             Some(next) => self.apply(next),
             None => self.restore(),
         }
@@ -494,7 +581,7 @@ pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Moni
     let mut governor = Governor {
         pool: Pool::open(mount, ratio)?,
         slice,
-        loan: None,
+        loans: Loans::new(),
         parent: [SLICE; 2],
     };
     let (stop, receiver) = mpsc::channel();
@@ -540,6 +627,7 @@ mod tests {
             "cairn-native-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}.service"
         ));
         fs::create_dir(&path).unwrap();
+        fs::write(path.join("memory.stat"), "file_writeback 0\n").unwrap();
         fs::write(
             path.join("io.stat"),
             format!("7:11 rbytes=999 wbytes=0\n{ID}\n"),
@@ -621,7 +709,7 @@ mod tests {
         fs::create_dir(writer.join("runner")).unwrap();
         let mut policy = Policy::default();
         let start = Instant::now();
-        let mut sample = |tick, current: Option<&Loan>| {
+        let mut sample = |tick, current: Option<&Loans>| {
             let bytes = u64::from(tick) * 6 * MIB;
             let stats = Stats {
                 bytes,
@@ -638,12 +726,112 @@ mod tests {
         };
         assert_eq!(sample(0, None), None);
         let loan = sample(1, None).unwrap();
-        assert_eq!(loan.caps(ATTEMPT), [ATTEMPT, SLICE]);
-        assert_eq!(loan.caps(SLICE), [SLICE; 2]);
+        assert_eq!(loan[&writer], [ATTEMPT, SLICE]);
         fs::write(reader.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
         assert_eq!(sample(2, Some(&loan)), None);
         assert_eq!(sample(4, None), None);
         assert_eq!(sample(5, None), Some(loan));
+    }
+
+    #[test]
+    fn buffered_writeback_can_borrow_only_the_slice_and_expires_without_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = service(root.path(), 'a');
+        let memory = writer.join("memory.stat");
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut sample = |tick, current: Option<&Loans>| {
+            policy.decide(
+                root.path(),
+                ID,
+                current,
+                [Stats::default(); 2],
+                start + SAMPLE * tick,
+            )
+        };
+        assert_eq!(sample(0, None).unwrap(), None);
+        fs::write(&memory, "file_dirty 134217728\nfile_writeback 4096\n").unwrap();
+        assert_eq!(sample(1, None).unwrap(), None);
+        fs::write(&memory, "file_writeback 134217728\n").unwrap();
+        let loan = Loans::from([(writer.clone(), [ATTEMPT, SLICE])]);
+        for tick in 2..12 {
+            let current = (tick > 2).then_some(&loan);
+            assert_eq!(sample(tick, current).unwrap().as_ref(), Some(&loan));
+        }
+        assert_eq!(sample(12, Some(&loan)).unwrap(), None);
+        fs::write(&memory, "file_writeback bad\n").unwrap();
+        assert!(sample(13, None).is_err());
+    }
+
+    #[test]
+    fn bulk_transfers_share_the_slice_until_an_interactive_peer_arrives() {
+        let root = tempfile::tempdir().unwrap();
+        let reader = service(root.path(), 'a');
+        let writer = service(root.path(), 'b');
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut sample = |tick, current: Option<&Loans>| {
+            let bytes = u64::from(tick) * 6 * MIB;
+            fs::write(
+                reader.join("io.stat"),
+                format!("{ID} rbytes={bytes} wbytes=0"),
+            )
+            .unwrap();
+            fs::write(
+                writer.join("io.stat"),
+                format!("{ID} rbytes=0 wbytes={bytes}"),
+            )
+            .unwrap();
+            let stats = Stats {
+                bytes: 2 * bytes,
+                ..Stats::default()
+            };
+            policy
+                .decide(root.path(), ID, current, [stats; 2], start + SAMPLE * tick)
+                .unwrap()
+        };
+        assert_eq!(sample(0, None), None);
+        assert_eq!(sample(1, None), None);
+        let loans = sample(2, None).unwrap();
+        assert_eq!(loans[&reader], [SLICE / 2, ATTEMPT]);
+        assert_eq!(loans[&writer], [ATTEMPT, SLICE / 2]);
+        let peer = service(root.path(), 'c');
+        fs::write(peer.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
+        assert_eq!(sample(3, Some(&loans)), None);
+        assert_eq!(sample(5, None), None);
+        assert_eq!(sample(6, None), Some(loans));
+    }
+
+    #[test]
+    fn restore_attempts_every_sibling_after_partial_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let first = service(root.path(), 'a');
+        let other = service(root.path(), 'b');
+        let mut governor = Governor {
+            pool: Pool {
+                id: ID.into(),
+                block: PathBuf::new(),
+                disk: PathBuf::new(),
+                ratio: 10,
+            },
+            slice: root.path().to_owned(),
+            loans: Loans::from([
+                (first.clone(), [SLICE / 2, ATTEMPT]),
+                (other.clone(), [SLICE / 2, ATTEMPT]),
+            ]),
+            parent: [SLICE; 2],
+        };
+        caps(&other, SLICE / 2, ATTEMPT);
+        assert!(governor.restore().is_err());
+        assert!(
+            fs::read_to_string(other.join("io.max"))
+                .unwrap()
+                .starts_with("7:1 rbps=67108864")
+        );
+        caps(&first, SLICE / 2, ATTEMPT);
+        caps(&other, ATTEMPT, ATTEMPT);
+        governor.restore().unwrap();
+        assert!(governor.loans.is_empty());
     }
 
     #[test]
@@ -652,7 +840,7 @@ mod tests {
         let child = service(root.path(), 'a');
         let mut policy = Policy::default();
         let start = Instant::now();
-        let mut sample = |tick, bytes, transferred, current: Option<&Loan>| {
+        let mut sample = |tick, bytes, transferred, current: Option<&Loans>| {
             fs::write(
                 child.join("io.stat"),
                 format!("{ID} rbytes={bytes} wbytes={bytes}"),
@@ -680,9 +868,9 @@ mod tests {
         assert_eq!(sample(0, 0, 0, None), None);
         assert_eq!(sample(1, 6 * MIB, 0, None), None);
         let loan = sample(2, 12 * MIB, 12 * MIB, None).unwrap();
-        assert_eq!(loan.rates, [SLICE; 2]);
+        assert_eq!(loan[&child], [SLICE; 2]);
         let next = sample(3, 36 * MIB, 60 * MIB, Some(&loan)).unwrap();
-        assert_eq!(next.caps(SLICE), [2 * SLICE; 2]);
+        assert_eq!(next[&child], [2 * SLICE; 2]);
     }
 
     #[test]
@@ -867,20 +1055,14 @@ mod tests {
         let mut governor = Governor {
             pool,
             slice: slice.to_owned(),
-            loan: Some(Loan {
-                path: path.clone(),
-                rates: [old, ATTEMPT],
-            }),
+            loans: Loans::from([(path.clone(), [old, ATTEMPT])]),
             parent: [old, SLICE],
         };
         caps(&path, old, ATTEMPT);
         // Model a failed parent write after the child has been raised.
         assert!(
             governor
-                .apply(Loan {
-                    path: path.clone(),
-                    rates: [old * 2, ATTEMPT]
-                })
+                .apply(Loans::from([(path.clone(), [old * 2, ATTEMPT])]))
                 .is_err()
         );
         assert!(
@@ -906,20 +1088,14 @@ mod tests {
         caps(slice, SLICE, SLICE);
         caps(&path, ATTEMPT, ATTEMPT);
         governor
-            .apply(Loan {
-                path: path.clone(),
-                rates: [old, ATTEMPT],
-            })
+            .apply(Loans::from([(path.clone(), [old, ATTEMPT])]))
             .unwrap();
         caps(&path, ATTEMPT / 2, ATTEMPT);
         caps(slice, SLICE, SLICE);
         // systemd reasserted the parent. The operator narrowed the child.
         assert!(
             governor
-                .apply(Loan {
-                    path: path.clone(),
-                    rates: [old, ATTEMPT]
-                })
+                .apply(Loans::from([(path.clone(), [old, ATTEMPT])]))
                 .is_err()
         );
         drop(governor);
