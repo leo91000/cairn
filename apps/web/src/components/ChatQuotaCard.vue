@@ -35,7 +35,7 @@ const guidance = computed(() => {
 </script>
 
 <template>
-  <section class="chat-quota my-4 rounded-xl border border-line bg-surface px-4 py-3" :aria-label="quota.refusalTitle ?? 'Coding agent quota reached'" role="status">
+  <section class="chat-quota my-4 rounded-card border border-line bg-surface px-4 py-3" :aria-label="quota.refusalTitle ?? 'Coding agent quota reached'" role="status">
     <div class="flex flex-wrap items-center gap-x-4 gap-y-3">
       <div class="flex min-w-0 flex-1 items-start gap-3">
         <Icon

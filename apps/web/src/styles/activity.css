@@ -27,7 +27,7 @@
 .activity-toolbar-controls .icon-button {
   min-width: 40px;
   min-height: 40px;
-  border-radius: 9px;
+  border-radius: var(--radius-lg);
 }
 
 .activity-message {
@@ -637,6 +637,10 @@
   transition: none !important;
 }
 
+:is(.chat-page, .activity-fullscreen-host, .subagent-panel) :is(.ui-notice, .markdown pre.reply-code, .markdown .diagram) {
+  border-radius: var(--radius-card);
+}
+
 .chat-page {
   padding-bottom: 0;
   gap: 0;
@@ -651,18 +655,25 @@
   padding-bottom: max(16px, env(safe-area-inset-bottom));
 }
 
+/* Size the notices and the composer together. The desktop gutters take 20px per side. */
+.chat-dock.is-compact {
+  width: calc(100% - 24px);
+  max-width: 660px;
+}
+
 .chat-dock > * {
   pointer-events: auto;
+}
+
+.chat-dock > .ui-notice {
+  min-height: 54px;
+  align-items: center;
 }
 
 .chat-composer {
   --glass-edge: light-dark(#14365a38, #b4ceef45);
   --glass-shadow: light-dark(#222b5026, #0006);
-  margin-inline: auto;
-  width: 100%;
-  max-width: 780px;
   border-color: var(--glass-edge);
-  border-radius: 24px;
   background: var(--color-surface);
   box-shadow: 0 10px 32px -6px var(--glass-shadow), inset 0 1px #ffffff18;
 }
@@ -699,12 +710,6 @@
   padding-top: 0;
 }
 
-.chat-composer.is-compact {
-  width: calc(100% - 24px);
-  max-width: 620px;
-  border-radius: 30px;
-}
-
 .is-compact .composer-body {
   padding: 0 2px;
 }
@@ -713,7 +718,7 @@
   margin-inline: 44px;
 }
 
-.chat-dock .is-compact .composer-entry textarea {
+.chat-dock.is-compact .composer-entry textarea {
   height: 44px;
   min-height: 44px;
   overflow: hidden;
@@ -730,8 +735,11 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .chat-page:not(.restoring-motion) .chat-dock {
+    transition: max-width var(--duration-base) var(--ease-settle), width var(--duration-base) var(--ease-settle);
+  }
   .chat-page:not(.restoring-motion) .chat-dock .chat-composer {
-    transition: max-width var(--duration-base) var(--ease-settle), width var(--duration-base) var(--ease-settle), border-color var(--duration-quick);
+    transition: border-color var(--duration-quick);
   }
   .chat-page:not(.restoring-motion) .chat-dock .composer-tools {
     transition: margin-top var(--duration-base) var(--ease-settle);
@@ -764,7 +772,6 @@
 :is(.chat-page, .activity-fullscreen-host) .user-bubble {
   background: var(--color-soft);
   border: 1px solid color-mix(in srgb, var(--color-accent) 14%, transparent);
-  border-radius: 20px 20px 5px 20px;
   padding: 12px 17px 9px;
 }
 
@@ -788,7 +795,6 @@
 :is(.chat-page, .activity-fullscreen-host) .agent-actions {
   border: 1px solid var(--color-line);
   background: color-mix(in srgb, var(--color-surface) 72%, transparent);
-  border-radius: 17px;
   margin-block: 16px;
 }
 
@@ -828,7 +834,7 @@
 }
 :is(.chat-page, .activity-fullscreen-host) .reply-grid .markdown-table {
   border: 1px solid var(--color-line);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
 }
 :is(.chat-page, .activity-fullscreen-host) .reply-grid thead th { background: var(--color-variant); }
 :is(.chat-page, .activity-fullscreen-host) .activity-message .markdown .reply-grid :is(th, td):first-child { padding-left: 0.8em; }
@@ -847,7 +853,7 @@
 .chat-message .message-actions {
   width: fit-content;
   padding: 1px 3px;
-  border-radius: 18px;
+  border-radius: var(--radius-card);
   color: var(--color-muted);
 }
 .chat-message .message-actions:focus-within, .chat-message .message-actions:hover {

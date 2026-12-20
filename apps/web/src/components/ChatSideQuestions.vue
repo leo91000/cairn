@@ -323,7 +323,7 @@ defineExpose({
         </button>
       </div>
       <ol class="space-y-3" aria-label="Asked side questions">
-        <li v-for="question in shown" :key="question.id" class="side-question rounded-xl border border-line p-3.5">
+        <li v-for="question in shown" :key="question.id" class="side-question rounded-card border border-line p-3.5">
           <blockquote v-if="question.quote" class="mb-2 line-clamp-3 border-l-2 border-line pl-2.5 text-xs text-muted">
             {{ question.quote }}
           </blockquote>

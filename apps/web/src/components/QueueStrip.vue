@@ -86,7 +86,7 @@ function then(action: (message: ChatMessage) => void) {
       >
         <button
           type="button"
-          class="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl py-1.5 text-left hover:bg-hover/50"
+          class="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-1.5 text-left hover:bg-hover/50"
           :aria-label="`Queued message options: ${preview(message)}`"
           @click="selected = message.id"
         >
@@ -137,7 +137,7 @@ function then(action: (message: ChatMessage) => void) {
         {{ headline }}
       </p>
       <MessageAttachments v-if="chosen.attachments?.length" :attachments="chosen.attachments" class="mb-2" />
-      <p v-if="chosen.text || !chosen.attachments?.length" class="mb-2! max-h-55 overflow-auto rounded-[14px] bg-variant p-3 text-base whitespace-pre-wrap wrap-anywhere">
+      <p v-if="chosen.text || !chosen.attachments?.length" class="mb-2! max-h-55 overflow-auto rounded-card bg-variant p-3 text-base whitespace-pre-wrap wrap-anywhere">
         {{ preview(chosen) }}
       </p>
       <button
@@ -187,7 +187,7 @@ function then(action: (message: ChatMessage) => void) {
   min-height: 56px;
   align-items: center;
   gap: 16px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 8px 4px;
   text-align: left;
 }
