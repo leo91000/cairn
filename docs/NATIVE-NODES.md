@@ -276,7 +276,7 @@ heartbeats separately. A 409 on heartbeat does not trigger a download.
 Only a validated manifest with changed artifact digests starts preparation.
 The supervisor still verifies the artifacts and drains work before switching.
 
-After a transport failure, HTTP 408 or HTTP 5xx, the supervisor retries after
+After a transport failure or HTTP 408, 429 or 5xx, the supervisor retries after
 3, 6, 12 and then at most 15 seconds between attempts. Other failures, including
 protocol refusal and integrity errors, retain the five-minute delay. A successful
 cycle resets the backoff. Manager downtime, transfer time, drain and startup

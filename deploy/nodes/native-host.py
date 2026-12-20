@@ -751,36 +751,45 @@ UPDATE_FAILURE_INTERVAL = 300
 
 def transient_update_error(error):
     if isinstance(error, urllib.error.HTTPError):
-        return error.code == 408 or 500 <= error.code < 600
+        return error.code in (408, 429) or 500 <= error.code < 600
     return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException))
+
+
+def next_retry(previous):
+    return min(previous * 2, RELEASE_INTERVAL) if previous else INITIAL_RETRY
 
 
 def wait_for_drain(manager, token):
     # Completing maintenance on a lost status response would cancel the
     # manager's drain generation while its background task may still be busy.
     deadline = time.monotonic() + 280
-    retry = INITIAL_RETRY
+    retry = 0
     while time.monotonic() < deadline and not STOP:
         try:
             status = json_request(manager, '/internal/nodes/maintenance', {'action': 'status'}, token)
+            if STOP or time.monotonic() >= deadline:
+                break
+            if retry and status.get('maintenance') == 'draining':
+                # The record survives a manager restart, its task does not.
+                # The manager coalesces this request if the task is still live.
+                json_request(manager, '/internal/nodes/maintenance', {'action': 'drain'}, token)
         except (OSError, http.client.HTTPException) as error:
             if not transient_update_error(error):
                 raise
+            retry = next_retry(retry)
             delay = retry
-            retry = min(retry * 2, RELEASE_INTERVAL)
         else:
-            if STOP or time.monotonic() >= deadline:
-                break
             if status.get('maintenance') == 'ready-to-update' and not status.get('maintenanceError'):
                 return
             delay = 1
-            retry = INITIAL_RETRY
+            retry = 0
 
         for _ in range(delay):
             if STOP or time.monotonic() >= deadline:
                 break
             time.sleep(1)
-    raise RuntimeError('Native update drain did not finish; preserving current version.')
+    failure = TimeoutError if retry else RuntimeError
+    raise failure('Native update drain did not finish; preserving current version.')
 
 
 def run():
@@ -793,7 +802,7 @@ def run():
     current = (INSTALL / 'current').resolve(strict=True)
     child = None
     pending_update = ROOT / 'update-pending.json'
-    retry = INITIAL_RETRY
+    retry = 0
     try:
         child = start_node(current)
         if not health(current):
@@ -839,14 +848,14 @@ def run():
                     except (OSError, ValueError, http.client.HTTPException):
                         pass
                 if transient_update_error(error):
+                    retry = next_retry(retry)
                     delay = retry
-                    retry = min(retry * 2, RELEASE_INTERVAL)
                 else:
                     delay = UPDATE_FAILURE_INTERVAL
-                    retry = INITIAL_RETRY
+                    retry = 0
             else:
                 delay = RELEASE_INTERVAL
-                retry = INITIAL_RETRY
+                retry = 0
 
             for _ in range(delay):
                 if STOP:

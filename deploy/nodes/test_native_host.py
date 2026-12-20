@@ -487,6 +487,7 @@ class NativeHostTests(unittest.TestCase):
                 (response(503), 15),
                 (current, 15),
                 (response(502), 3),
+                (response(429), 6),
                 (response(422), 300),
                 (response(403), 300),
                 (release(size=0), 300),
@@ -527,19 +528,22 @@ class NativeHostTests(unittest.TestCase):
                     elapsed += seconds
 
                 def status(manager, path, body, token):
-                    self.assertEqual(body, {'action': 'status'})
-                    checks.append(elapsed)
-                    if recovers and elapsed >= 9:
-                        return {'maintenance': 'ready-to-update' if elapsed >= 10 else 'draining'}
-                    raise TimeoutError()
+                    checks.append((elapsed, body['action']))
+                    if not recovers or elapsed < 9:
+                        raise TimeoutError()
+                    # A restart persisted 'draining' but lost the background task.
+                    if body['action'] == 'status' and (9, 'drain') in checks:
+                        return {'maintenance': 'ready-to-update'}
+                    return {'maintenance': 'draining'}
 
                 with patch.object(host, 'json_request', status), patch.object(host.time, 'sleep', sleep), \
                         patch.object(host.time, 'monotonic', lambda: elapsed):
                     if recovers:
                         host.wait_for_drain('https://manager.example.test', 'synthetic-node-token')
-                        self.assertEqual(checks, [0, 3, 9, 10])
+                        self.assertEqual(checks, [(0, 'status'), (3, 'status'), (9, 'status'),
+                                                  (9, 'drain'), (10, 'status')])
                     else:
-                        with self.assertRaisesRegex(RuntimeError, 'drain did not finish'):
+                        with self.assertRaisesRegex(TimeoutError, 'drain did not finish'):
                             host.wait_for_drain('https://manager.example.test', 'synthetic-node-token')
                         self.assertEqual(elapsed, 280)
 
