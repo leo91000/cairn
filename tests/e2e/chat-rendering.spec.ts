@@ -383,10 +383,16 @@ test('fullscreen activity keeps its gutters clear of display cutouts', async ({ 
 test('an outcome stays settled through fullscreen and a late publication', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report', true))
   await page.waitForTimeout(800)
-  await page.evaluate(() => window.chatRendering.streamReply('Report ready.', true))
+
+  // The mark can disappear at animation end before Playwright's next round trip.
+  const initialMarkCount = await page.evaluate(async () => {
+    await window.chatRendering.streamReply('Report ready.', true)
+    return document.querySelectorAll('.chat-outcome .outcome-mark').length
+  })
+  expect(initialMarkCount).toBe(1)
+
   const outcome = page.locator('.chat-outcome')
   const animations = () => outcome.evaluate(element => element.getAnimations({ subtree: true }).length)
-  await expect(outcome.locator('.outcome-mark')).toHaveCount(1)
   await expect.poll(animations).toBe(0)
   await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
   expect(await animations()).toBe(0)
@@ -2608,16 +2614,30 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
     await page.getByTestId('agent-actions').getByRole('button').first().click()
     await expect(page.getByTestId('agent-actions').getByRole('button')).toHaveCount(1)
     await settle()
-    const before = await page.getByTestId('agent-actions').boundingBox()
-    await page.evaluate(() => window.chatRendering.showSteps([
-      { id: 'a', status: 'done' },
-      { id: 'b', status: 'error' },
-      { id: 'c', status: 'done' },
-      { id: 'd', status: 'done' },
-    ]))
-    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity'] : [])
-    await expect(page.getByTestId('agent-actions-summary')).toHaveCount(moving ? 2 : 1)
-    expect(await page.getByTestId('agent-actions').boundingBox()).toEqual(before)
+    const crossfade = await page.evaluate(async () => {
+      const box = () => document.querySelector('[data-testid="agent-actions"]')!.getBoundingClientRect().toJSON()
+      const before = box()
+      await window.chatRendering.showSteps([
+        { id: 'a', status: 'done' },
+        { id: 'b', status: 'error' },
+        { id: 'c', status: 'done' },
+        { id: 'd', status: 'done' },
+      ])
+
+      // Sample both summaries in the same frame. The old one can leave before the next Playwright call.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const summaries = document.querySelectorAll('[data-testid="agent-actions-summary"]')
+      return {
+        before,
+        during: box(),
+        transitions: Array.from(summaries, summary => summary.getAnimations().map(animation =>
+          animation instanceof CSSTransition ? animation.transitionProperty : null)),
+        animationCount: document.getAnimations().length,
+      }
+    })
+    expect(crossfade.transitions).toEqual(moving ? [['opacity'], ['opacity']] : [[]])
+    expect(crossfade.animationCount).toBe(moving ? 2 : 0)
+    expect(crossfade.during).toEqual(crossfade.before)
     await settle()
     await expect(page.getByTestId('agent-actions-summary')).toHaveText(/4 steps/)
   })
