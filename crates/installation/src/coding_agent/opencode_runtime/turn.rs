@@ -848,8 +848,18 @@ impl Turn<'_> {
     }
 
     async fn continue_history(&self, notice: Option<String>) -> Result<()> {
+        let prompt = if self.plan["reconcileNativeInput"] == true {
+            self.plan["nativeHistoryPrompt"]
+                .as_str()
+                .filter(|prompt| !prompt.is_empty())
+                .ok_or_else(|| {
+                    Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE)
+                })?
+        } else {
+            "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action."
+        };
         let mut input = json!({
-            "text": "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action.",
+            "text": prompt,
             "delivery": "steer",
         });
         if let Some(id) = notice {

@@ -1351,7 +1351,11 @@ impl Chat<'_> {
 
         let from_history = continuing && plan["reconcileNativeInput"] == true;
         let message = if from_history {
-            "Continue the interrupted conversation from its last completed step. Preserve completed work and verify external effects before repeating any action.".to_owned()
+            plan["nativeHistoryPrompt"]
+                .as_str()
+                .filter(|prompt| !prompt.is_empty())
+                .ok_or_else(uncertain_input)?
+                .to_owned()
         } else if continuing {
             let mut pending = text(&plan["execution"], "text").to_owned();
             if plan["planning"] == true {

@@ -2197,6 +2197,7 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
             "output": root.path().join("reply.md"), "inputDirectory": root.path(),
             "writableRoots": [], "reconcileNativeInput": true,
             "requireNativeInput": case == "acknowledged",
+            "nativeHistoryPrompt": "Effective node mode: Native protected. Continue the interrupted conversation.",
             "planning": case == "recovered-plan",
             "execution": {
                 "messageId": "input", "text": "Pending request",
@@ -2249,6 +2250,7 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
                     .unwrap()
                     .starts_with("cairn-runtime-resume:")
             );
+            assert_eq!(input["content"][0]["text"], plan["nativeHistoryPrompt"]);
             assert!(
                 !input["content"][0]["text"]
                     .as_str()
