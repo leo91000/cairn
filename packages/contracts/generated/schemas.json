@@ -8908,6 +8908,23 @@
       ],
       "type": "object"
     },
+    "ReplyWorkspaceInput": {
+      "additionalProperties": false,
+      "description": "Bounded workspace commands. See the notebook and operation catalogues.",
+      "properties": {
+        "args": {
+          "$ref": "#/definitions/InteractiveReplyData"
+        },
+        "chatId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "chatId",
+        "args"
+      ],
+      "type": "object"
+    },
     "ResolveChatDeliveryInput": {
       "additionalProperties": false,
       "properties": {
@@ -12343,6 +12360,8 @@
     "ReplaceAgentPluginGrantsInput": "deserialize",
     "ReplaceHookRuleInput": "deserialize",
     "ReplaceProjectInput": "deserialize",
+    "ReplyWorkspaceInput": "deserialize",
+    "ReplyWorkspaceOutput": "serialize",
     "ResolveChatDeliveryInput": "deserialize",
     "ResolvePluginResourceInput": "deserialize",
     "ResolvePluginResourceOutput": "serialize",
@@ -19505,6 +19524,18 @@
         "message",
         "resetsAt",
         "current"
+      ],
+      "type": "object"
+    },
+    "ReplyWorkspaceOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "$ref": "#/definitions/InteractiveReplyData"
+        }
+      },
+      "required": [
+        "data"
       ],
       "type": "object"
     },

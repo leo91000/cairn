@@ -2278,3 +2278,125 @@ test('interactive replies label disclosures around required fields', async ({ pa
   await disclosure.press('Enter')
   await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })
+
+test('interactive replies explore maps, traces and state machines by keyboard, pointer and reduced motion', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const source = JSON.stringify({
+    version: 1,
+    id: 'explore',
+    summary: 'Explore',
+    nodes: [
+      {
+        kind: 'map',
+        id: 'sites',
+        label: 'Sites',
+        source: 'Simulated',
+        intervalMs: 500,
+        features: [
+          {
+            id: 'paris',
+            label: 'Paris',
+            shape: 'point',
+            layer: 'Offices',
+            points: [[2.35, 48.86]],
+          },
+          {
+            id: 'london',
+            label: 'London',
+            shape: 'point',
+            layer: 'Offices',
+            points: [[-0.13, 51.51]],
+          },
+          {
+            id: 'rail',
+            label: 'Rail',
+            shape: 'path',
+            layer: 'Routes',
+            points: [[2.35, 48.86], [-0.13, 51.51]],
+          },
+        ],
+      },
+      {
+        kind: 'trace',
+        id: 'request',
+        label: 'Request',
+        source: 'Trace 7f3',
+        spans: [
+          {
+            id: 'get',
+            label: 'GET /items',
+            start: 0,
+            duration: 120,
+          },
+          {
+            id: 'sql',
+            label: 'Query',
+            start: 15,
+            duration: 80,
+            parent: 'get',
+            logs: ['slow query'],
+            source: 'db.rs:42',
+          },
+        ],
+      },
+      {
+        kind: 'machine',
+        id: 'order',
+        label: 'Order states',
+        source: 'Spec v3',
+        states: [
+          { id: 'open', label: 'Open', next: ['paid'] },
+          { id: 'paid', label: 'Paid', next: ['open'] },
+        ],
+      },
+    ],
+  })
+  await page.evaluate(text => window.setReply(text), `\`\`\`cairn-ui\n${source}\n\`\`\``)
+
+  // Map: the list, the scene, layers, measuring and keyboard zoom and advance.
+  const map = page.getByRole('region', { name: 'Sites' })
+  await expect(map.locator('[data-mark="rail"]')).toHaveCount(1)
+  await map.getByRole('button', { name: /^2 · London/ }).click()
+  await expect(map.getByRole('button', { name: /^2 · London/ })).toHaveAttribute('aria-pressed', 'true')
+  await map.getByRole('button', { name: 'Measure from here' }).click()
+  await map.getByRole('button', { name: /^1 · Paris/ }).click()
+  await expect(map.locator('[aria-live="polite"]')).toContainText(/km \(London\)/)
+  await map.getByRole('button', { name: 'Routes', exact: true }).click()
+  await expect(map.getByRole('button', { name: 'Routes', exact: true })).toHaveAttribute('aria-pressed', 'false')
+  await expect(map.locator('[data-mark="rail"]')).toHaveCount(0)
+  // The last visible layer stays on.
+  await expect(map.getByRole('button', { name: 'Offices', exact: true })).toBeDisabled()
+  await map.getByRole('button', { name: 'Routes', exact: true }).click()
+  const scene = map.getByRole('group', { name: /Enter advances/ })
+  await scene.focus()
+  await page.keyboard.press('+')
+  await expect(map.getByRole('button', { name: '2×' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(map.getByRole('button', { name: 'Pan left' })).toBeVisible()
+  await page.keyboard.press('Enter')
+  await expect(map.getByRole('button', { name: /^2 · London/ })).toHaveAttribute('aria-pressed', 'true')
+
+  // Playback is an explicit gesture that advances on its own and can pause.
+  await map.getByRole('button', { name: /^1 · Paris/ }).click()
+  await map.getByRole('button', { name: 'Play' }).click()
+  await expect(map.getByRole('button', { name: /^3 · Rail/ })).toHaveAttribute('aria-pressed', 'true')
+
+  // Trace: modes and drill-down into source and logs.
+  const trace = page.getByRole('region', { name: 'Request' })
+  await trace.getByRole('button', { name: /Query/ }).click()
+  await trace.getByText('Source and correlated logs').click()
+  await expect(trace.locator('pre')).toContainText('slow query')
+  await trace.getByRole('button', { name: 'flame' }).click()
+  await expect(trace.getByRole('button', { name: 'flame' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(trace.getByText(/Each level divides/)).toBeVisible()
+
+  // Machine: transitions follow the declared next states.
+  const machine = page.getByRole('region', { name: 'Order states' })
+  await machine.getByRole('button', { name: 'Paid' }).click()
+  await expect(machine.locator('[aria-live="polite"]')).toContainText('Paid')
+
+  // Reduced motion: no playback, manual advance only.
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await expect(map.getByText('Reduced motion · Advance manually')).toBeVisible()
+  await expect(map.getByRole('button', { name: 'Play' })).toBeDisabled()
+})

@@ -1205,3 +1205,18 @@ pub struct PreviewInteractiveReplyOutput {
     #[ts(optional)]
     pub markdown: Option<String>,
 }
+
+/// Bounded workspace commands. See the notebook and operation catalogues.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyWorkspaceInput {
+    pub chat_id: String,
+    // The op selects a registered command and its strict argument schema.
+    pub args: InteractiveReplyData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyWorkspaceOutput {
+    pub data: InteractiveReplyData,
+}

@@ -105,13 +105,13 @@ fun nextLiveState(previous: LiveState?, state: LiveState?, changes: ChatChanges?
     return next
 }
 
-/** The saved stream paths of conversations that left the list: deleted, or no longer shared. */
-fun leftChatPaths(previous: List<Chat>?, chats: List<Chat>?): List<String> {
+/** Conversations deleted or no longer shared: their saved copy and workspaces go. */
+fun leftChats(previous: List<Chat>?, chats: List<Chat>?): List<String> {
     if (previous == null || chats == null) return emptyList()
     val listed = chats.mapTo(HashSet()) { it.id }
     // Both lists come from this device's own list stream, which only moves forward: unlike a list
     // another web tab saved, a conversation missing from the newer one is gone.
-    return previous.filter { it.id !in listed }.map { savedChatPath(it.id) }
+    return previous.filter { it.id !in listed }.map { it.id }
 }
 
 /** Where a conversation opened by its identifier is saved. */

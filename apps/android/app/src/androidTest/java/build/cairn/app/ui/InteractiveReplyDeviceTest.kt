@@ -12,6 +12,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
@@ -88,6 +91,68 @@ class InteractiveReplyDeviceTest {
         val unicode = "Équipe ⛵ 🧑‍💻"
         val output = ReplyRuntime.evaluate(assets, buildJsonObject { put("text", unicode) })
         assertEquals(unicode, output?.items("parts")?.single()?.string("text"))
+    }
+
+    @Test
+    fun workspaceProgramCallsTheEvaluatorInQuickJs() = runBlocking {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val source =
+            """{"version":1,"id":"quote","summary":"Quote","nodes":[{"kind":"number","id":"qty","label":"Quantity","value":2,"min":1,"max":10}]}"""
+        val block = buildJsonObject {
+            put("id", "quote")
+            put("revision", "r")
+            put("source", source)
+            put("values", JsonObject(emptyMap()))
+            put("scenarios", JsonArray(emptyList()))
+            put("anchor", "")
+            put("draft", "Quote\nQuantity: 2")
+            put("valid", true)
+        }
+        fun input(event: String, model: JsonObject, response: JsonObject? = null) =
+            buildJsonObject {
+                put("event", event)
+                put("model", model)
+                put("block", block)
+                put("owner", true)
+                put("chat", "chat")
+                put("uuid", "00000000-0000-4000-8000-000000000001")
+                put("now", 1_700_000_000_000)
+                put("fr", true)
+                if (response != null) put("response", response)
+            }
+        val opened =
+            requireNotNull(ReplyRuntime.workspace(assets, input("open", JsonObject(emptyMap()))))
+        assertEquals(
+            "list",
+            opened.getValue("request").jsonObject.getValue("args").jsonObject.string("op"),
+        )
+        val saved = buildJsonObject {
+            put("blockId", "quote")
+            put("revision", 1)
+            put("source", source)
+            put("values", buildJsonObject { put("qty", 5) })
+            put("note", "")
+            put("pinned", false)
+            put("updatedAt", 1_700_000_000_000)
+            put("expiresAt", 1_702_592_000_000)
+        }
+        val book = buildJsonObject {
+            put("actor", "owner")
+            put("private", buildJsonArray { add(saved) })
+            put("shared", JsonArray(emptyList()))
+        }
+        val received =
+            requireNotNull(
+                ReplyRuntime.workspace(
+                    assets,
+                    input("received", opened.getValue("model").jsonObject, book),
+                )
+            )
+        val texts = received.items("view").map { it.string("text") }
+        val tab = received.items("view").single { it.string("action") == "tab:private" }
+        assertEquals("Ma vue", tab.string("text"))
+        assertTrue(tab.flag("selected"))
+        assertTrue(texts.any { it.startsWith("Avec modifications\nQuote\nQuantity: 5") })
     }
 
     private fun await(text: String) {
@@ -200,6 +265,106 @@ class InteractiveReplyDeviceTest {
         await("Zoom · 2×")
         compose.onAllNodesWithText("Désélectionner").onLast().performScrollTo().performClick()
         await("ms · Somme · 11")
+    }
+
+    @Test
+    fun mapsTracesAndMachinesExploreLocally() {
+        val source =
+            """
+            {"version":1,"id":"explore","summary":"Explore","nodes":[
+              {"kind":"map","id":"sites","label":"Sites","source":"Simulated","features":[
+                {"id":"paris","label":"Paris","shape":"point","layer":"Offices","points":[[2.35,48.86]]},
+                {"id":"london","label":"London","shape":"point","layer":"Offices","points":[[-0.13,51.51]]},
+                {"id":"rail","label":"Rail","shape":"path","layer":"Routes","points":[[2.35,48.86],[-0.13,51.51]]}]},
+              {"kind":"trace","id":"request","label":"Request","source":"Trace 7f3","spans":[
+                {"id":"get","label":"GET /items","start":0,"duration":120},
+                {"id":"sql","label":"Query","start":15,"duration":80,"parent":"get","logs":["slow query"],"source":"db.rs:42"}]},
+              {"kind":"machine","id":"order","label":"Order states","source":"Spec v3","states":[
+                {"id":"open","label":"Open","next":["paid"]},
+                {"id":"paid","label":"Paid","next":["open"]}]}
+            ]}
+            """
+                .trimIndent()
+        val drafts = ReplyDrafts()
+        compose.setContent {
+            CairnTheme("light") {
+                Column(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    AgentReply("```cairn-ui\n$source\n```", false, "chat" to "explore", drafts) {
+                        fail("Exploring must never submit a message")
+                    }
+                }
+            }
+        }
+        // Map: list selection, measuring from a marker and hiding a layer.
+        await("2 · London")
+        compose.onNodeWithText("2 · London").performSemanticsAction(SemanticsActions.OnClick)
+        // Each gesture is evaluated by QuickJS off the main thread: wait for its result.
+        await("Mesurer à partir d’ici")
+        compose.onNodeWithText("Mesurer à partir d’ici").performScrollTo().performClick()
+        await("Effacer la distance")
+        compose.onNodeWithText("1 · Paris").performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodesWithText("km (London)", substring = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("Routes").performScrollTo().performClick()
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodes(hasText("Offices") and isNotEnabled())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("Routes").performScrollTo().performClick()
+        // The map's zoom chips come first; the trace has its own.
+        compose.onAllNodesWithText("2×")[0].performScrollTo().performClick()
+        // A zoom level is a radio button among the levels, and the chosen one is selected.
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodes(
+                    hasText("2×") and
+                        isSelected() and
+                        SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
+                )
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        // Panning uses round arrow buttons named by their content description.
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithContentDescription("Gauche").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Trace: drill-down into the source and logs, then the flame view.
+        // Rows sit in their own scrolling list, which performScrollTo cannot bring on screen
+        // inside the outer column: use the accessibility click, as TalkBack would.
+        compose
+            .onNodeWithText("2 · Query", substring = true)
+            .performSemanticsAction(SemanticsActions.OnClick)
+        await("Source et journaux associés")
+        compose.onNodeWithText("Source et journaux associés").performScrollTo().performClick()
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodesWithText("slow query", substring = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("Flammes").performScrollTo().performClick()
+        await("Chaque niveau répartit la largeur du parent selon les durées relatives.")
+
+        // Playback waits for a gesture; without animations the block says so.
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled())
+            await("Animations réduites · Avance manuelle")
+
+        // Machine: transitions follow the declared next states.
+        compose.onNode(hasText("Paid") and hasClickAction()).performScrollTo().performClick()
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodes(hasText("Open") and hasClickAction())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onAllNodes(hasText("Paid") and hasClickAction()).assertCountEquals(0)
     }
 
     @Test

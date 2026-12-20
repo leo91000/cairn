@@ -1,0 +1,485 @@
+/* Playful interactive replies: soft tone pills, emoji icons, rounded cards and chunky buttons.
+   Component classes sit in the components layer, so call-site utilities still win. */
+@layer components {
+  /* A tilted gradient badge holding a decorative emoji. */
+  .reply-badge {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 2.125rem;
+    height: 2.125rem;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #ffd57a, #ff9f7a);
+    box-shadow: 0 4px 10px -6px light-dark(#a3401f99, #0000);
+    font-size: 1.05rem;
+    line-height: 1;
+    transform: rotate(-6deg);
+  }
+
+  .reply-pill {
+    display: inline-flex;
+    max-width: 100%;
+    align-items: center;
+    gap: 0.375rem;
+    border-radius: 999px;
+    padding: 0.25rem 0.625rem;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .reply-callout {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    border-radius: 12px;
+    padding: 0.625rem 0.75rem;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .reply-card {
+    min-width: 0;
+    border: 1px solid var(--color-line);
+    border-radius: 16px;
+    background: var(--color-inset);
+    padding: 12px 14px;
+    box-shadow: var(--shadow-soft);
+  }
+
+  /* Buttons: secondary by default, primary "3D", quiet, danger and chip. 44 px targets. */
+  .reply-btn {
+    display: inline-flex;
+    min-height: 2.75rem;
+    max-width: 100%;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border: 1px solid var(--color-line);
+    border-radius: 999px;
+    background-color: var(--color-surface);
+    padding: 0.5rem 0.9rem;
+    color: var(--color-ink);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.25;
+    text-align: start;
+    overflow-wrap: anywhere;
+    transition: transform 0.18s ease-out, box-shadow 0.18s ease-out, background-color 0.18s ease-out, color 0.18s ease-out;
+  }
+  /* aria-disabled marks workspace buttons that keep focus while a request is in flight; :where
+     keeps the hover rules at their old specificity. */
+  .reply-btn:enabled:not(:where([aria-disabled="true"])):hover { background-color: var(--color-hover); }
+  .reply-btn:enabled:not(:where([aria-disabled="true"])):active { transform: translateY(2px); }
+  .reply-btn:is(:disabled, [aria-disabled="true"]) { color: var(--color-muted); opacity: 0.6; cursor: default; }
+  .reply-btn:focus-visible { outline: 3px solid var(--color-focus-ring); outline-offset: 2px; }
+
+  .reply-btn-primary {
+    border-color: transparent;
+    background-color: var(--color-primary);
+    color: var(--color-on-primary);
+    box-shadow: 0 3px 0 var(--color-primary-edge);
+  }
+  .reply-btn-primary:enabled:not(:where([aria-disabled="true"])):hover { background-color: var(--color-primary-hover); }
+  .reply-btn-primary:enabled:not(:where([aria-disabled="true"])):active { box-shadow: 0 1px 0 var(--color-primary-edge); }
+  .reply-btn-primary:is(:disabled, [aria-disabled="true"]) { border-color: var(--color-line); background-color: var(--color-hover); color: var(--color-muted); box-shadow: none; opacity: 1; }
+
+  .reply-btn-quiet { border-color: transparent; background-color: transparent; color: var(--color-accent); }
+  .reply-btn-quiet:enabled:not(:where([aria-disabled="true"])):hover { background-color: var(--color-soft); }
+  .reply-btn-danger { border-color: transparent; background-color: transparent; color: var(--color-peach-ink); }
+  .reply-btn-danger:enabled:not(:where([aria-disabled="true"])):hover { background-color: var(--color-peach); }
+
+  /* A small sky pill inside a transparent border, keeping the 44 px target. */
+  .reply-chip {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    border: 6px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--color-sky);
+    padding: 0.25rem 0.7rem;
+    color: var(--color-sky-ink);
+    font-size: 12.5px;
+  }
+  .reply-chip:enabled:not(:where([aria-disabled="true"])):hover { filter: brightness(0.96); }
+  .reply-chip[aria-pressed="false"] { background-color: var(--color-hover); color: var(--color-muted); }
+
+  /* Round icon buttons (play, zoom, pan). The text stays the accessible name. */
+  .reply-round {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    border: 1px solid var(--color-line);
+    border-radius: 999px;
+    background-color: var(--color-surface);
+    color: var(--color-ink);
+    font-size: 13px;
+    font-weight: 700;
+    transition: transform 0.18s ease-out, box-shadow 0.18s ease-out, background-color 0.18s ease-out;
+  }
+  .reply-round:enabled:hover { background-color: var(--color-hover); }
+  .reply-round:enabled:active { transform: translateY(2px); }
+  .reply-round[aria-pressed="true"] { border-color: var(--color-accent); background-color: var(--color-soft); color: var(--color-accent); }
+  .reply-round:disabled { opacity: 0.55; }
+  /* The round play button keeps the primary fill and "3D" lip over the round defaults. */
+  .reply-round.reply-btn-primary { border-color: transparent; background-color: var(--color-primary); color: var(--color-on-primary); box-shadow: 0 3px 0 var(--color-primary-edge); }
+  .reply-round.reply-btn-primary:enabled:hover { background-color: var(--color-primary-hover); }
+  .reply-round.reply-btn-primary:enabled:active { box-shadow: 0 1px 0 var(--color-primary-edge); }
+  .reply-round.reply-btn-primary:disabled { border-color: var(--color-line); background-color: var(--color-hover); color: var(--color-muted); box-shadow: none; opacity: 1; }
+
+  /* Tone pairs, after the buttons so tinted chips keep their tone. warn uses the sun colours, info lilac and danger peach. */
+  .reply-tone-sky { background-color: var(--color-sky); color: var(--color-sky-ink); }
+  .reply-tone-ok { background-color: var(--color-mint); color: var(--color-mint-ink); }
+  .reply-tone-sun, .reply-tone-warn { background-color: var(--color-sun); color: var(--color-sun-ink); }
+  .reply-tone-danger { background-color: var(--color-peach); color: var(--color-peach-ink); }
+  .reply-tone-info { background-color: var(--color-lilac); color: var(--color-lilac-ink); }
+
+  /* Segmented control: an inset track holding pill tabs. */
+  .reply-segments {
+    display: flex;
+    min-width: 0;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    border: 1px solid var(--color-line);
+    border-radius: 14px;
+    background: var(--color-inset);
+    padding: 4px;
+  }
+  .reply-segment {
+    display: inline-flex;
+    min-height: 2.75rem;
+    max-width: 100%;
+    align-items: center;
+    gap: 0.375rem;
+    border-radius: 10px;
+    padding: 0.375rem 0.75rem;
+    color: var(--color-muted);
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    transition: background-color 0.2s ease-out, color 0.2s ease-out, box-shadow 0.2s ease-out;
+  }
+  .reply-segment:not(:where(:disabled, [aria-disabled="true"])):hover { color: var(--color-ink); }
+  .reply-segment:is(:disabled, [aria-disabled="true"]) { opacity: 0.55; cursor: default; }
+  /* Workspace tabs share each row evenly when they wrap on narrow panels. */
+  [data-reply-workspace] .reply-segment { flex: 1 1 auto; justify-content: center; }
+  @media (width <= 640px) {
+    .reply-segment { gap: 0.25rem; padding-inline: 0.5rem; font-size: 12.5px; }
+  }
+  .reply-segment:is([aria-current="true"], [aria-selected="true"], [aria-pressed="true"], :has(:checked)) {
+    /* On dark surfaces a plain surface pill barely differs from the track: use the accent tint. */
+    background-color: light-dark(#fff, var(--dark-accent-surface));
+    color: var(--color-accent);
+    box-shadow: 0 2px 6px -2px light-dark(#14365a40, #000a);
+  }
+
+  /* Disclosures as soft rounded cards with a rotating chevron. */
+  .reply-details {
+    border: 1px solid var(--color-line);
+    border-radius: 16px;
+    background: var(--color-inset);
+    padding-inline: 14px;
+  }
+  .reply-details[open] { padding-bottom: 12px; }
+  .reply-details > summary {
+    display: flex;
+    min-height: 2.75rem;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+    list-style: none;
+    font-weight: 600;
+  }
+  .reply-details > summary::-webkit-details-marker { display: none; }
+  .reply-details > summary::after {
+    content: "";
+    flex: none;
+    width: 0.45rem;
+    height: 0.45rem;
+    margin-inline-start: auto;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 0.2s ease-out;
+  }
+  .reply-details[open] > summary::after { transform: rotate(45deg); }
+  .reply-details > summary:focus-visible { outline: 3px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 8px; }
+
+  /* Values pop when they change (reply-value-pop), not when they first render. */
+  .reply-value {
+    display: inline-block;
+    border-radius: 999px;
+    background-color: var(--color-sky);
+    padding: 0.1rem 0.75rem;
+    color: var(--color-sky-ink);
+    font-family: var(--font-heading);
+    font-size: 1.05rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+  .reply-value-pop { animation: reply-pop 0.22s ease-out; }
+
+  .reply-track { height: 10px; overflow: hidden; border-radius: 999px; background-color: var(--color-hover); }
+  .reply-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--color-accent), var(--color-lilac-ink));
+    transition: width 0.22s ease-out;
+  }
+
+  .reply-dot { width: 0.5rem; height: 0.5rem; border-radius: 999px; background-color: var(--color-control); transition: background-color 0.2s ease-out, width 0.2s ease-out; }
+  .reply-dot-on { width: 1.1rem; background-color: var(--color-accent); }
+
+  /* Chat bubbles in the workspace discussion. */
+  .reply-avatar {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    border-radius: 999px;
+    font-family: var(--font-heading);
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+  }
+  .reply-bubble {
+    min-width: 0;
+    max-width: min(100%, 36rem);
+    border: 1px solid transparent;
+    border-radius: 4px 16px 16px 16px;
+    background-color: var(--color-surface);
+    padding: 0.55rem 0.8rem;
+  }
+  .reply-card .reply-bubble { background-color: var(--color-surface); }
+  .reply-bubble-ok { border-color: light-dark(#9fd9b8, #2c6b4c); }
+  .reply-bubble-decision { border: 1.5px solid light-dark(#9fd9b8, #2c6b4c); background-color: var(--color-mint); color: var(--color-ink); }
+  .reply-card .reply-bubble-decision { background-color: var(--color-mint); }
+
+  .reply-mono {
+    border-radius: 10px;
+    background-color: var(--color-surface);
+    padding: 0.5rem 0.65rem;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .reply-mono-added { background-color: var(--color-mint); color: var(--color-mint-ink); }
+  .reply-mono-removed { background-color: var(--color-peach); color: var(--color-peach-ink); }
+
+  /* Tables: rounded container, tinted header, zebra rows, sky hover. */
+  .reply-table { border: 1px solid var(--color-line); border-radius: 14px; }
+  .reply-table thead th { background-color: var(--color-sky); color: var(--color-sky-ink); border-bottom-color: var(--color-line); }
+  /* Zebra by data row, so an expanded detail row keeps the striping in step. */
+  .reply-table tbody tr.reply-stripe { background-color: var(--color-inset); }
+  .reply-table tbody tr:hover { background-color: var(--color-sky); }
+  .reply-table td { border-bottom-color: var(--color-line); }
+
+  /* Explorer: map canvas, pins, trace waterfall and state flow. */
+  .reply-map {
+    --reply-water: light-dark(#dcebf5, #172a3b);
+    --reply-land: light-dark(#e7f2ea, #1d3328);
+    background:
+      radial-gradient(ellipse 34% 44% at 27% 36%, var(--reply-land) 0 78%, transparent 100%),
+      radial-gradient(ellipse 28% 34% at 74% 68%, var(--reply-land) 0 74%, transparent 100%),
+      radial-gradient(ellipse 14% 16% at 88% 16%, var(--reply-land) 0 70%, transparent 100%),
+      var(--reply-water);
+  }
+  /* Marks sit in an inset box whose margins hold a selected pin above its point (32 px at
+     scale 1.2), its label below and half a pin on each side. The SVG stretches with the box
+     to stay aligned with the pins, so its strokes keep a constant screen width. */
+  .reply-map-scene { position: absolute; inset: 38px 18px 30px; }
+  .reply-map-scene > svg :is(polygon, polyline) { vector-effect: non-scaling-stroke; }
+  .reply-pin { position: absolute; width: 0; height: 0; }
+  .reply-pin > svg {
+    position: absolute;
+    left: -12px;
+    top: -30px;
+    width: 24px;
+    height: 32px;
+    filter: drop-shadow(0 3px 2px #0003);
+    transform-origin: 50% 100%;
+    transition: transform 0.2s ease-out;
+  }
+  .reply-pin-selected { z-index: 1; }
+  .reply-pin-selected > svg { transform: scale(1.2); }
+  .reply-pin-selected::before {
+    content: "";
+    position: absolute;
+    left: -11px;
+    top: -6px;
+    width: 22px;
+    height: 12px;
+    border-radius: 50%;
+    background-color: color-mix(in srgb, var(--color-halo) 55%, transparent);
+  }
+  .reply-pin-label {
+    position: absolute;
+    top: 6px;
+    left: 0;
+    z-index: 2;
+    max-width: 9rem;
+    overflow: hidden;
+    border-radius: 8px;
+    background-color: var(--color-surface);
+    padding: 1px 7px;
+    color: var(--color-ink);
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    box-shadow: 0 2px 6px light-dark(#0000001f, #0006);
+    transform: translateX(-50%);
+  }
+  .reply-pin-label[data-align="start"] { transform: translateX(-14px); }
+  .reply-pin-label[data-align="end"] { transform: translateX(calc(14px - 100%)); }
+  .reply-pin-label-selected { outline: 3px solid var(--color-halo); outline-offset: 1px; z-index: 3; }
+
+  .reply-lane { position: relative; height: 28px; overflow: hidden; border-radius: 9px; background-color: var(--color-surface); }
+  .reply-bar {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    display: flex;
+    min-width: 3px;
+    align-items: center;
+    overflow: hidden;
+    border-radius: 6px;
+    padding-inline: 7px;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+    transition: left 0.2s ease-out, width 0.2s ease-out;
+  }
+  .reply-dragging .reply-bar { transition: none; }
+  .reply-bar-selected { box-shadow: 0 0 0 3px var(--color-halo); }
+  .reply-bar-outside { position: absolute; top: 50%; color: var(--color-muted); font-size: 11px; font-weight: 600; white-space: nowrap; transform: translateY(-50%); }
+
+  .reply-state {
+    display: inline-flex;
+    max-width: 100%;
+    align-items: center;
+    gap: 0.4rem;
+    border: 2px solid var(--color-line);
+    border-radius: 16px;
+    background-color: var(--color-surface);
+    padding: 0.55rem 0.9rem;
+    font-family: var(--font-heading);
+    font-weight: 800;
+    overflow-wrap: anywhere;
+  }
+  .reply-state-current {
+    border-color: var(--color-halo);
+    background-color: var(--color-sun);
+    color: var(--color-sun-ink);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-halo) 22%, transparent);
+    animation: reply-pulse 1.8s ease-out infinite;
+  }
+  .reply-arrow {
+    position: relative;
+    flex: 1 0 1.75rem;
+    max-width: 6rem;
+    height: 2px;
+    margin-inline: 0.5rem 0.75rem;
+    background: repeating-linear-gradient(90deg, var(--color-muted) 0 6px, transparent 6px 11px);
+  }
+  .reply-arrow::after {
+    content: "";
+    position: absolute;
+    inset-inline-end: -8px;
+    top: -5px;
+    border: 6px solid transparent;
+    border-inline-start-color: var(--color-muted);
+  }
+
+  /* Inputs, selects and sliders inside interactive replies and the workspace. */
+  :where([data-interactive-reply], [data-reply-workspace]) :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select) {
+    border-color: var(--color-control);
+    border-radius: 12px;
+    background-color: var(--color-inset);
+    color: var(--color-ink);
+    font-size: 13px;
+  }
+  :where([data-interactive-reply], [data-reply-workspace]) :is(input, textarea, select):focus {
+    border-color: var(--color-accent);
+    background-color: var(--color-surface);
+    box-shadow: var(--shadow-focus);
+  }
+  :where([data-interactive-reply]) input[type="range"] {
+    height: 2.75rem;
+    appearance: none;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    padding: 0;
+  }
+  :where([data-interactive-reply]) input[type="range"]::-webkit-slider-runnable-track {
+    height: 8px;
+    border-radius: 999px;
+    background:
+      linear-gradient(90deg, var(--color-accent), var(--color-lilac-ink)) 0 / var(--fill, 0%) 100% no-repeat,
+      var(--color-hover);
+  }
+  :where([data-interactive-reply]) input[type="range"]::-moz-range-track { height: 8px; border-radius: 999px; background: var(--color-hover); }
+  :where([data-interactive-reply]) input[type="range"]::-moz-range-progress { height: 8px; border-radius: 999px; background: linear-gradient(90deg, var(--color-accent), var(--color-lilac-ink)); }
+  :where([data-interactive-reply]) input[type="range"]::-webkit-slider-thumb {
+    width: 22px;
+    height: 22px;
+    margin-top: -7px;
+    appearance: none;
+    border: 3px solid var(--color-accent);
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 6px -1px light-dark(#14365a66, #0009);
+    transition: transform 0.15s ease-out;
+  }
+  :where([data-interactive-reply]) input[type="range"]::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: 3px solid var(--color-accent);
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 6px -1px light-dark(#14365a66, #0009);
+  }
+  :where([data-interactive-reply]) input[type="range"]:enabled:active::-webkit-slider-thumb { transform: scale(1.1); }
+  :where([data-interactive-reply]) input[type="range"]:focus { box-shadow: none; }
+  :where([data-interactive-reply]) input[type="range"]:focus-visible { outline: 3px solid var(--color-focus-ring); outline-offset: 2px; }
+  :where([data-interactive-reply]) input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--shadow-focus); }
+}
+
+/* Switches turn mint when on inside replies. UiSwitch styles are scoped and unlayered, and its
+   scoped `.ui-switch:checked[data-v-…]` has three classes' weight: the repeated class outweighs it
+   whatever order the bundle puts the two rules in. */
+[data-interactive-reply] .ui-switch.ui-switch:checked { background: var(--color-series-2); }
+
+@keyframes reply-pop {
+  0% { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+
+@keyframes reply-pulse {
+  0%, 100% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-halo) 22%, transparent); }
+  50% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--color-halo) 8%, transparent); }
+}
+
+/* Unlayered, so it wins over every rule above: no transition, animation or press scaling. */
+@media (prefers-reduced-motion: reduce) {
+  :is(.reply-btn, .reply-round, .reply-segment, .reply-fill, .reply-dot, .reply-bar, .reply-pin > svg),
+  .reply-details > summary::after {
+    transition: none;
+  }
+  .reply-value-pop, .reply-state-current { animation: none; }
+  .reply-btn:enabled:active, .reply-round:enabled:active { transform: none; }
+  .reply-btn-primary:enabled:not(:where([aria-disabled="true"])):active { box-shadow: 0 3px 0 var(--color-primary-edge); }
+  /* Vendor thumbs stay in rules of their own: a browser drops a whole list naming one it lacks. */
+  :where([data-interactive-reply]) input[type="range"]::-webkit-slider-thumb { transition: none; }
+  :where([data-interactive-reply]) input[type="range"]:enabled:active::-webkit-slider-thumb { transform: none; }
+  :where([data-interactive-reply]) input[type="range"]::-moz-range-thumb { transition: none; }
+}

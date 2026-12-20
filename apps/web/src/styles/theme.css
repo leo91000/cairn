@@ -91,6 +91,42 @@
   --shadow-pop: 0 24px 70px -20px light-dark(#16151d55, #000);
   --color-bubble: light-dark(#16151d, #21354c);
   --color-on-bubble: light-dark(#f4f2ec, #f3f2f7);
+  /* Playful interactive replies: soft tone pairs (background / ink) for pills, chips and callouts. */
+  --color-sky: light-dark(#dfeefc, #1d3247);
+  --color-sky-ink: light-dark(#1f5a94, #9cc8f2);
+  --color-mint: light-dark(#dff3e8, #173a2a);
+  --color-mint-ink: light-dark(#1d6b45, #8fd9b2);
+  --color-sun: light-dark(#fff1cc, #3d3114);
+  --color-sun-ink: light-dark(#7a5a12, #f5d27a);
+  --color-peach: light-dark(#fde3d8, #45261b);
+  --color-peach-ink: light-dark(#a3401f, #f2a88c);
+  --color-lilac: light-dark(#ebe6fb, #2c2645);
+  --color-lilac-ink: light-dark(#5a46a8, #c3b5f5);
+  /* Reply series: charts, explorer layers, trace depth and avatars, in this order. */
+  --color-series-0: light-dark(#14365a, #8db8e8);
+  /* Light values keep 3:1 against the inset (#f9f8f4) and the map water (#dcebf5). */
+  --color-series-1: light-dark(#b4501f, #e8743b);
+  --color-series-2: light-dark(#24845a, #2f9e6a);
+  --color-series-3: light-dark(#7a62d6, #a593f0);
+  --color-series-4: light-dark(#8a6a0c, #d9a21b);
+  /* Charts only (seven series at most): teal and rose, 3:1 against the inset and the map water in
+     both themes. Avatars and explorer layers keep the first five. */
+  --color-series-5: light-dark(#0f7a82, #2fb3b5);
+  --color-series-6: light-dark(#b8336f, #e86a9e);
+  /* Text drawn on a series fill. */
+  --color-on-series-0: light-dark(#ffffff, #0f0f14);
+  --color-on-series-1: light-dark(#ffffff, #16151d);
+  --color-on-series-2: light-dark(#ffffff, #16151d);
+  --color-on-series-3: light-dark(#ffffff, #16151d);
+  --color-on-series-4: light-dark(#ffffff, #16151d);
+  --color-on-series-5: light-dark(#ffffff, #16151d);
+  --color-on-series-6: light-dark(#ffffff, #16151d);
+  /* The darker lip under filled "3D" primary buttons. */
+  --color-primary-edge: light-dark(#0c2440, #1d4a8a);
+  /* The selection ring of explorer marks and rows: a deep amber in light keeps 3:1 against the
+     surface (5.0:1), the inset (4.7:1) and the map water (4.1:1). */
+  --color-halo: light-dark(#a35f00, #f5b84a);
+  --shadow-soft: 0 1px 0 light-dark(#00000008, #0000), 0 8px 24px -16px light-dark(#14365a40, #0000);
 }
 
 @custom-variant phone (@media (width <= 640px));

@@ -3,17 +3,21 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.*
@@ -53,12 +57,19 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
         state.edit(id, JsonObject(controls + (field to value)))
     }
 
+    val palette = replyPalette()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ReplyIcon(if ("scene" in node) "📈" else "🗂")
+        Text(node.string("label"), Modifier.semantics { heading() }, style = replyHeading(15))
+    }
     Text(
-        node.string("label"),
-        Modifier.semantics { heading() },
-        style = MaterialTheme.typography.titleMedium,
+        "Source · ${node.string("source")}",
+        style = MaterialTheme.typography.bodySmall,
+        color = palette.muted,
     )
-    Text("Source · ${node.string("source")}", style = MaterialTheme.typography.bodySmall)
     if ("scene" in node) {
         ReplyPlot(node, pane, controls, node.elements("selected"), enabled, ::update, ::select)
     }
@@ -73,26 +84,44 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                         }
                         .joinToString(", ")
             }
-        if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodySmall)
+        if (summary.isNotEmpty())
+            Text(
+                summary,
+                Modifier.fillMaxWidth()
+                    .background(palette.sky.background, ReplyFieldShape)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.sky.ink,
+            )
         FlowRow {
-            TextButton({ select(emptyList()) }, enabled = selectable) { Text("Désélectionner") }
-            TextButton(
+            ReplyButton(
+                "Désélectionner",
+                { select(emptyList()) },
+                style = ReplyButtonStyle.Quiet,
+                icon = "✖",
+                enabled = selectable,
+            )
+            ReplyButton(
+                if (controls.flag("drill")) "Tout afficher" else "Isoler la sélection",
                 { update("drill", JsonPrimitive(!controls.flag("drill"))) },
+                style = ReplyButtonStyle.Quiet,
+                icon = "🔍",
                 enabled = enabled,
-            ) {
-                Text(if (controls.flag("drill")) "Tout afficher" else "Isoler la sélection")
-            }
-            TextButton({
-                state.ask(
-                    node.string("label") +
-                        " · " +
-                        selected.joinToString(", ") { it.jsonPrimitive.content } +
-                        "\n" +
-                        summary
-                )
-            }) {
-                Text("Question sur la sélection")
-            }
+            )
+            ReplyButton(
+                "Question sur la sélection",
+                {
+                    state.ask(
+                        node.string("label") +
+                            " · " +
+                            selected.joinToString(", ") { it.jsonPrimitive.content } +
+                            "\n" +
+                            summary
+                    )
+                },
+                style = ReplyButtonStyle.Quiet,
+                icon = "❓",
+            )
         }
     }
     OutlinedTextField(
@@ -102,27 +131,42 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
         modifier = Modifier.fillMaxWidth(),
         singleLine = true,
         enabled = enabled,
+        leadingIcon = { ReplyIcon("🔎") },
+        shape = ReplyFieldShape,
+        colors = replyFieldColors(),
     )
     val filter = controls["filter"] as? JsonObject
     if (filter != null) {
         val label = columns.firstOrNull { it.string("id") == filter.string("column") }?.caption()
-        TextButton({ state.edit(id, JsonObject(controls - "filter")) }, enabled = enabled) {
-            Text(
-                "Effacer le filtre · $label = ${if(filter["value"] is JsonNull)"—" else filter.string("value")}"
-            )
-        }
+        ReplyButton(
+            "Effacer le filtre · $label = ${if(filter["value"] is JsonNull)"—" else filter.string("value")}",
+            { state.edit(id, JsonObject(controls - "filter")) },
+            style = ReplyButtonStyle.Chip,
+            icon = "✖",
+            enabled = enabled,
+        )
     }
-    Text(
-        "${rows.size} / ${node.string("total")} · Sélection : ${selected.size}",
-        style = MaterialTheme.typography.labelMedium,
-    )
-    TextButton(
-        {
-            state.edit(id, JsonObject(controls.filterKeys { it == "pending" || it == "committed" }))
-        },
-        enabled = enabled,
+    FlowRow(
+        verticalArrangement = Arrangement.Center,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Réinitialiser la vue")
+        ReplyPill(
+            "${rows.size} / ${node.string("total")} · Sélection : ${selected.size}",
+            palette.sky,
+        )
+        ReplyButton(
+            "Réinitialiser la vue",
+            {
+                state.edit(
+                    id,
+                    JsonObject(controls.filterKeys { it == "pending" || it == "committed" }),
+                )
+            },
+            style = ReplyButtonStyle.Quiet,
+            icon = "↺",
+            enabled = enabled,
+        )
     }
     ReplyAnalysis(node, pane, enabled) { spec ->
         state.edit(
@@ -136,15 +180,21 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
         state.edit(id, it)
     }
     if (rows.isEmpty()) {
-        Text("Aucun résultat")
+        Text("Aucun résultat", color = palette.muted)
         return
     }
 
     var inspect by pane.inspecting
     val width = 124.dp
     // Keep headings visible during vertical scroll and aligned with the body on small screens.
-    Column(Modifier.horizontalScroll(pane.horizontal)) {
-        Row {
+    val frame = RoundedCornerShape(14.dp)
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(frame)
+            .border(1.dp, palette.line, frame)
+            .horizontalScroll(pane.horizontal)
+    ) {
+        Row(Modifier.background(palette.sky.background)) {
             Spacer(Modifier.width(112.dp))
             columns.forEach { column ->
                 val field = column.string("id")
@@ -170,8 +220,13 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                                 else if (descending) "Décroissant" else "Croissant"
                         },
                     enabled = enabled,
+                    colors = ButtonDefaults.textButtonColors(contentColor = palette.sky.ink),
                 ) {
-                    Text(column.caption() + if (!active) "" else if (descending) " ↓" else " ↑")
+                    Text(
+                        column.caption() + if (!active) "" else if (descending) " ↓" else " ↑",
+                        style =
+                            MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    )
                 }
             }
         }
@@ -179,15 +234,19 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
             Modifier.width(width * columns.size + 112.dp).heightIn(max = 300.dp),
             state = pane.rows,
         ) {
-            items(rows, key = { it.string("id") }) { row ->
+            itemsIndexed(rows, key = { _, item -> item.string("id") }) { position, row ->
                 val key = row.getValue("id")
                 val checked = key in selected
                 val highlight = checked || key in node.elements("related")
                 Row(
                     modifier =
-                        if (highlight)
-                            Modifier.background(MaterialTheme.colorScheme.secondaryContainer)
-                        else Modifier,
+                        Modifier.background(
+                            when {
+                                highlight -> palette.sky.background
+                                position % 2 == 1 -> palette.inset
+                                else -> palette.surface
+                            }
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Checkbox(
@@ -240,6 +299,8 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                                 enabled = enabled,
                                 isError = invalid,
                                 singleLine = true,
+                                shape = ReplyFieldShape,
+                                colors = replyFieldColors(),
                             )
                         } else
                             Text(
@@ -265,13 +326,14 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
             val detail = columns.mapIndexed { index, col ->
                 "${col.caption()} · ${cells[index].displayValue(numbers)}"
             }
-            OutlinedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(10.dp)) {
+            ReplyCard(spacing = 2.dp) {
+                Column {
                     detail.forEachIndexed { index, text ->
-                        SelectionContainer { Text(text) }
+                        SelectionContainer { Text(text, color = palette.ink) }
                         val cell = cells[index].jsonPrimitive.content
                         if (cell.length <= 200)
-                            TextButton(
+                            ReplyButton(
+                                "Filtrer sur cette valeur",
                                 {
                                     update(
                                         "filter",
@@ -285,16 +347,23 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                                         },
                                     )
                                 },
+                                style = ReplyButtonStyle.Chip,
+                                icon = "🔎",
                                 enabled = enabled,
-                            ) {
-                                Text("Filtrer sur cette valeur")
-                            }
+                            )
                     }
                     FlowRow {
-                        TextButton({ context.copyReply(detail.joinToString("\n")) }) {
-                            Text("Copier la ligne")
-                        }
-                        TextButton({ inspect = "" }) { Text("Fermer") }
+                        ReplyButton(
+                            "Copier la ligne",
+                            { context.copyReply(detail.joinToString("\n")) },
+                            icon = "📋",
+                        )
+                        ReplyButton(
+                            "Fermer",
+                            { inspect = "" },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "✖",
+                        )
                     }
                 }
             }

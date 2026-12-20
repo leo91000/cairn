@@ -1,19 +1,26 @@
 <script lang="ts">
 import type { ReplyActions, ReplyBlock, ReplyValues } from '../interactive-reply'
+import type { WorkspaceBlock, WorkspaceOutput, WorkspacePartition } from '../reply-workspace'
 import {
   computed,
+  inject,
   nextTick,
   onBeforeUnmount,
   ref,
   shallowRef,
+  useId,
   watch,
 } from 'vue'
-import { notify } from '../api'
+import { routeLocationKey } from 'vue-router'
+import { notify, state } from '../api'
 import { countReplyEvent, evaluateReply } from '../interactive-reply'
+import { decisionChat } from '../reply-decision'
 import { exportReply } from '../reply-export'
+import { replyIcon } from '../reply-look'
+import { claimBlockLink, peekReplyWorkspace } from '../reply-workspace'
 import ReplyDecision from './ReplyDecision.vue'
 import ReplyNodeView from './ReplyNodeView.vue'
-import UiButton from './UiButton.vue'
+import ReplyWorkspace from './ReplyWorkspace.vue'
 
 function prefersText() {
   try {
@@ -40,6 +47,7 @@ const props = defineProps<{
   block: ReplyBlock
   canDraft?: boolean
   streaming?: boolean
+  messageId?: string
 }>()
 const emit = defineEmits<{ draft: [summary: string] }>()
 let edits: ReplyValues = {}
@@ -58,6 +66,47 @@ const collapsed = ref(false)
 const region = ref<HTMLElement>()
 const preview = shallowRef<ReturnType<typeof evaluateReply>>()
 const ready = computed(() => preview.value && 'nodes' in preview.value ? preview.value : null)
+const icon = computed(() => replyIcon(ready.value?.nodes))
+// The reference the latest "Ask about selection" named, while that selection is shown.
+const asked = ref('')
+const chatContext = inject(decisionChat, undefined)
+const workspaceId = useId()
+const workspaceOpen = ref(false)
+const workspacePanel = ref<InstanceType<typeof ReplyWorkspace>>()
+const highlighted = ref(false)
+// The web UI is English unless the document declares a French locale.
+const french = typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('fr')
+const workspacePartition = computed<WorkspacePartition | undefined>(() => {
+  const chat = chatContext?.()
+  const id = ready.value?.id
+  if (!chat?.id || !id || props.streaming)
+    return undefined
+  return {
+    installationId: state.installationId,
+    accountId: state.accountId,
+    role: state.installationRole,
+    chatId: chat.id,
+    messageId: props.messageId ?? '',
+    blockId: id,
+    revision: ready.value!.revision,
+  }
+})
+const workspaceBlock = computed<WorkspaceBlock | undefined>(() => {
+  const current = ready.value
+  if (!current)
+    return undefined
+  return {
+    id: current.id,
+    revision: current.revision,
+    source: props.block.source,
+    // Every edit replaces the preview, so this reads the edits it was evaluated with.
+    values: edits as Record<string, unknown>,
+    scenarios: baselines.value.map(scenario => ({ draft: scenario.draft, values: scenario.edits as Record<string, unknown> })),
+    anchor: selected.value ? asked.value : '',
+    draft: current.draft,
+    valid: current.valid,
+  }
+})
 
 function applySnapshot(snapshot: ReplyValues) {
   edits = snapshot
@@ -178,10 +227,11 @@ const actions: ReplyActions = {
     if (!ready.value)
       return
     selected.value = `About ${ready.value.id} · ${ready.value.revision}\n${selection.slice(0, 4000).replace(/[\uD800-\uDBFF]$/u, '')}`
+    asked.value = (selection.split('\n')[0] ?? '').slice(0, 512).replace(/[\uD800-\uDBFF]$/u, '')
     nextTick(() => region.value?.querySelector<HTMLElement>('[data-selection-review]')?.focus())
   },
   summary: () => ready.value?.draft ?? '',
-  change(id, value) {
+  change(id, value, automatic = false) {
     const next = { ...edits, [id]: value }
     const result = evaluateReply(props.block.source, next, { memo: ready.value?.memo ?? {} })
     if ('error' in result) {
@@ -192,7 +242,8 @@ const actions: ReplyActions = {
     }
 
     resetNotice.value = false
-    track()
+    if (!automatic)
+      track()
     edits = next
     editSource = props.block.source
     preview.value = result
@@ -219,6 +270,79 @@ const actions: ReplyActions = {
   },
 }
 
+const workspaceShown = computed(() => workspaceOpen.value && !collapsed.value)
+
+function toggleWorkspace() {
+  const partition = workspacePartition.value
+  if (workspaceShown.value) {
+    workspaceOpen.value = false
+    if (partition)
+      peekReplyWorkspace(partition)?.hide()
+  }
+  else {
+    collapsed.value = false
+    workspaceOpen.value = true
+  }
+}
+
+// Saved values come from the program after its compatibility check. Keep undo available.
+function restoreWorkspace(restore: NonNullable<WorkspaceOutput['restore']>) {
+  const values = restore.values as ReplyValues
+  const result = evaluateReply(props.block.source, values, { memo: {} })
+  if ('error' in result) {
+    notify(`Change not applied. ${result.error}`)
+    return
+  }
+
+  track()
+  applySnapshot(values)
+  baselines.value = restore.scenarios.slice(0, 3).map(scenario => ({ draft: scenario.draft, edits: scenario.values as ReplyValues }))
+}
+
+let cancelBlockLink = () => {}
+let highlightTimer: ReturnType<typeof setTimeout> | undefined
+
+// Follow a link to this block's workspace, on load or by navigating inside the app.
+function followBlockLink(partition: WorkspacePartition) {
+  cancelBlockLink()
+  cancelBlockLink = claimBlockLink(window.location.href, partition.blockId, () => void openLinkedWorkspace())
+}
+
+async function openLinkedWorkspace() {
+  collapsed.value = false
+  workspaceOpen.value = true
+  await nextTick()
+  region.value?.scrollIntoView({ block: 'center' })
+  workspacePanel.value?.focus()
+  highlighted.value = true
+  if (highlightTimer)
+    clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
+    highlighted.value = false
+    highlightTimer = undefined
+  }, 1600)
+}
+
+onBeforeUnmount(() => {
+  cancelBlockLink()
+  if (highlightTimer)
+    clearTimeout(highlightTimer)
+})
+
+// Reopen a panel left open before the message list re-rendered, or follow a link to it.
+watch(workspacePartition, (partition, previous) => {
+  if (!partition || (previous && previous.chatId === partition.chatId && previous.messageId === partition.messageId && previous.blockId === partition.blockId))
+    return
+  workspaceOpen.value = !!peekReplyWorkspace(partition)?.open
+  followBlockLink(partition)
+}, { immediate: true })
+
+const route = inject(routeLocationKey, undefined)
+watch(() => route?.fullPath, () => {
+  if (workspacePartition.value)
+    followBlockLink(workspacePartition.value)
+})
+
 async function copy() {
   try {
     await navigator.clipboard.writeText(ready.value?.draft || props.block.summary)
@@ -242,12 +366,14 @@ async function copy() {
       ref="region"
       data-interactive-reply
       aria-label="Interactive reply"
-      class="my-4 min-w-0 overflow-clip rounded-card border border-line bg-surface text-base leading-normal text-ink shadow-arcade"
+      class="my-4 min-w-0 overflow-clip rounded-[20px] border border-line bg-surface text-base leading-normal text-ink shadow-soft"
+      :class="{ 'ring-2 ring-accent': highlighted }"
+      :data-reply-block="ready?.id"
     >
-      <div class="flex flex-wrap items-center justify-between gap-1 border-b border-line bg-inset px-3 py-1 text-xs text-muted">
+      <div class="flex flex-wrap items-center justify-between gap-1 border-b border-line bg-inset px-2 py-1 text-xs text-muted">
         <button
           type="button"
-          class="flex min-h-11 items-center gap-2 font-semibold hover:text-ink"
+          class="flex min-h-11 items-center gap-2 rounded-full px-2 font-semibold hover:bg-hover hover:text-ink"
           :aria-expanded="!collapsed"
           @click="collapsed = !collapsed"
         >
@@ -258,14 +384,24 @@ async function copy() {
           v-if="wide || ready"
           ref="expandButton"
           type="button"
-          class="min-h-11 text-accent"
+          class="min-h-11 rounded-full px-3 font-semibold text-accent hover:bg-soft"
           @click="wide ? shrink() : expand()"
         >
-          {{ wide ? 'Return to chat' : 'Expand reply' }}
+          <span aria-hidden="true">{{ wide ? '↙' : '⤢' }}</span> {{ wide ? 'Return to chat' : 'Expand reply' }}
+        </button>
+        <button
+          v-if="workspacePartition && workspaceBlock"
+          type="button"
+          class="min-h-11 rounded-full px-3 font-semibold hover:bg-hover hover:text-ink aria-expanded:bg-soft aria-expanded:text-accent"
+          :aria-expanded="workspaceShown"
+          :aria-controls="workspaceShown ? workspaceId : undefined"
+          @click="toggleWorkspace"
+        >
+          <span aria-hidden="true">🧭</span> {{ french ? 'Espace de travail' : 'Workspace' }}
         </button>
         <button
           type="button"
-          class="min-h-11 rounded-lg px-2 hover:bg-hover"
+          class="min-h-11 rounded-full px-3 font-semibold hover:bg-hover hover:text-ink"
           :aria-pressed="textOnly"
           @click="toggleText"
         >
@@ -276,12 +412,15 @@ async function copy() {
         <p v-if="block.pending" role="status" class="min-h-14 text-muted">
           {{ streaming ? 'Receiving interactive reply…' : 'Incomplete interactive reply. Ask the agent to resend it.' }}
         </p>
-        <p v-if="block.summary" dir="auto" class="font-semibold">
-          {{ block.summary }}
-        </p>
+        <div v-if="block.summary" class="flex min-w-0 items-center gap-3">
+          <span class="reply-badge" aria-hidden="true">{{ icon }}</span>
+          <p dir="auto" class="min-w-0 font-heading text-[17px] leading-snug font-extrabold tracking-tight break-words">
+            {{ block.summary }}
+          </p>
+        </div>
         <div v-show="!collapsed" class="space-y-4">
-          <p v-if="resetNotice" role="status" class="text-sm text-warning">
-            This reply changed. Incompatible edits were reset. {{ lost }}
+          <p v-if="resetNotice" role="status" class="reply-callout reply-tone-sun">
+            <span aria-hidden="true">🪄</span><span>This reply changed. Incompatible edits were reset. {{ lost }}</span>
           </p>
           <div v-if="ready" :key="resetKey" class="space-y-4">
             <ReplyNodeView
@@ -291,128 +430,156 @@ async function copy() {
               :actions="actions"
               :errors="ready.errors"
             />
-            <div v-if="!ready.valid" class="rounded-lg bg-danger-surface p-3 text-sm text-danger" role="status">
-              <p>Check these values before adding the results.</p>
-              <button
-                v-for="(message, id) in ready.errors"
-                :key="id"
-                type="button"
-                class="block min-h-11 text-start underline"
-                @click="actions.jump(String(id))"
-              >
-                {{ message }}
-              </button>
+            <div v-if="!ready.valid" class="space-y-1 rounded-xl bg-sun p-3 text-sm text-sun-ink" role="status">
+              <p class="flex gap-2 font-semibold">
+                <span aria-hidden="true">⚠️</span><span>Check these values before adding the results.</span>
+              </p>
+              <div class="flex flex-wrap gap-1">
+                <button
+                  v-for="(message, id) in ready.errors"
+                  :key="id"
+                  type="button"
+                  class="reply-btn reply-chip bg-surface text-sun-ink underline decoration-dotted underline-offset-4"
+                  @click="actions.jump(String(id))"
+                >
+                  {{ message }}
+                </button>
+              </div>
             </div>
           </div>
-          <p v-else-if="preview && 'error' in preview" class="text-sm text-warning" role="status">
-            Interactive preview unavailable. {{ preview.error }} View the source or ask the agent to revise it.
+          <p v-else-if="preview && 'error' in preview" class="reply-callout reply-tone-sun" role="status">
+            <span aria-hidden="true">🧩</span><span>Interactive preview unavailable. {{ preview.error }} View the source or ask the agent to revise it.</span>
           </p>
           <div v-if="!block.pending" class="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            <p v-if="ready" class="w-full text-xs text-muted">
-              Local preview. Keep secrets out of fields. Adding results does not send them.
+            <p v-if="ready" class="flex w-full gap-1.5 text-xs text-muted">
+              <span aria-hidden="true">🔒</span><span>Local preview. Keep secrets out of fields. Adding results does not send them.</span>
             </p>
-            <UiButton v-if="ready" size="small" @click="track();reset()">
-              Reset
-            </UiButton>
-            <UiButton v-if="ready || block.summary" size="small" @click="copy">
-              Copy text
-            </UiButton>
-            <UiButton
+            <button
+              v-if="ready"
+              type="button"
+              class="reply-btn"
+              @click="track();reset()"
+            >
+              <span aria-hidden="true">↺</span> Reset
+            </button>
+            <button
+              v-if="ready || block.summary"
+              type="button"
+              class="reply-btn"
+              @click="copy"
+            >
+              <span aria-hidden="true">📋</span> Copy text
+            </button>
+            <button
               v-if="canDraft && ready"
-              variant="primary"
-              class="ms-auto max-w-full whitespace-normal"
+              type="button"
+              class="reply-btn reply-btn-primary ms-auto px-5"
               :disabled="!ready.valid || !ready.draft"
               @click="handoff(ready.draft)"
             >
-              Add results to draft
-            </UiButton>
+              <span aria-hidden="true">✨</span> Add results to draft
+            </button>
           </div>
           <template v-if="ready">
-            <div class="flex flex-wrap gap-3 text-sm text-accent">
+            <div class="flex flex-wrap gap-1">
               <button
                 type="button"
-                class="min-h-11 disabled:text-muted"
+                class="reply-btn reply-btn-quiet"
                 :disabled="!undo.length"
                 @click="travel(true)"
               >
-                Undo
+                <span aria-hidden="true">↶</span> Undo
               </button>
               <button
                 type="button"
-                class="min-h-11 disabled:text-muted"
+                class="reply-btn reply-btn-quiet"
                 :disabled="!redo.length"
                 @click="travel(false)"
               >
-                Redo
+                <span aria-hidden="true">↷</span> Redo
               </button>
               <button
                 type="button"
-                class="min-h-11 disabled:text-muted"
+                class="reply-btn reply-btn-quiet"
                 :disabled="!ready.valid || baselines.length >= 3"
                 @click="baselines = [...baselines, { edits, draft: ready.draft }]"
               >
-                Save scenario
+                <span aria-hidden="true">💾</span> Save scenario
               </button>
             </div>
             <div v-if="baselines.length" class="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr))]">
-              <div v-for="(scenario, index) in baselines" :key="index" class="rounded-lg border border-line p-3 text-sm">
-                <strong>Scenario {{ index + 1 }}</strong>
+              <div v-for="(scenario, index) in baselines" :key="index" class="reply-card text-sm">
+                <strong class="font-heading font-extrabold"><span aria-hidden="true">🧪 </span>Scenario {{ index + 1 }}</strong>
                 <p class="max-h-48 overflow-auto whitespace-pre-wrap">
                   {{ scenario.draft }}
                 </p>
-                <button type="button" class="me-3 min-h-11 text-accent" @click="track();applySnapshot(scenario.edits)">
-                  Use as copy
-                </button>
-                <button type="button" class="min-h-11 text-danger" @click="baselines = baselines.filter((_, i) => i !== index)">
-                  Delete
-                </button>
+                <div class="flex flex-wrap gap-1">
+                  <button type="button" class="reply-btn reply-btn-quiet" @click="track();applySnapshot(scenario.edits)">
+                    <span aria-hidden="true">↩</span> Use as copy
+                  </button>
+                  <button type="button" class="reply-btn reply-btn-danger" @click="baselines = baselines.filter((_, i) => i !== index)">
+                    <span aria-hidden="true">🗑</span> Delete
+                  </button>
+                </div>
               </div>
-              <div class="rounded-lg bg-soft p-3 text-sm">
-                <strong>Current</strong>
+              <div class="rounded-2xl bg-sky p-3.5 text-sm text-ink">
+                <strong class="font-heading font-extrabold"><span aria-hidden="true">📍 </span>Current</strong>
                 <p class="max-h-48 overflow-auto whitespace-pre-wrap">
                   {{ ready.draft || 'Complete the fields to compare.' }}
                 </p>
               </div>
             </div>
-            <details v-if="ready.explanation" class="text-sm">
-              <summary class="cursor-pointer">
+            <details v-if="ready.explanation" class="reply-details text-sm">
+              <summary>
                 How this was calculated
               </summary>
-              <pre class="max-h-64 overflow-auto whitespace-pre-wrap">{{ ready.explanation }}</pre>
+              <pre class="reply-mono max-h-64 overflow-auto">{{ ready.explanation }}</pre>
             </details>
             <div
               v-if="selected"
               data-selection-review
               tabindex="-1"
-              class="rounded-lg bg-inset p-3"
+              class="reply-card space-y-2 bg-lilac text-ink"
             >
               <p class="whitespace-pre-wrap">
                 {{ selected }}
               </p>
-              <UiButton v-if="canDraft" size="small" @click="handoff(selected)">
-                Draft question
-              </UiButton>
-              <UiButton size="small" @click="selected = ''">
-                Dismiss
-              </UiButton>
+              <div class="flex flex-wrap gap-1">
+                <button
+                  v-if="canDraft"
+                  type="button"
+                  class="reply-btn reply-btn-primary"
+                  @click="handoff(selected)"
+                >
+                  <span aria-hidden="true">❓</span> Draft question
+                </button>
+                <button type="button" class="reply-btn" @click="selected = ''">
+                  Dismiss
+                </button>
+              </div>
             </div>
-            <details class="text-sm">
-              <summary class="cursor-pointer">
+            <details class="reply-details space-y-2 text-sm">
+              <summary>
                 Review and export
               </summary>
-              <p class="py-2 text-xs text-muted">
+              <p class="pb-2 text-xs text-muted">
                 Visible values and selected rows · {{ ready.id }} · {{ ready.revision }}
               </p>
-              <pre class="max-h-52 overflow-auto whitespace-pre-wrap">{{ ready.review || 'Complete required fields or shorten your response.' }}</pre>
-              <UiButton v-if="canDraft && ready.review" size="small" @click="handoff(ready.review)">
-                Add structured reply to draft
-              </UiButton>
-              <div class="flex flex-wrap gap-3">
+              <pre class="reply-mono max-h-52 overflow-auto">{{ ready.review || 'Complete required fields or shorten your response.' }}</pre>
+              <button
+                v-if="canDraft && ready.review"
+                type="button"
+                class="reply-btn"
+                @click="handoff(ready.review)"
+              >
+                <span aria-hidden="true">📝</span> Add structured reply to draft
+              </button>
+              <div class="flex flex-wrap gap-1">
                 <button
                   v-for="format in (['markdown', 'csv', 'json', 'pdf'] as const)"
                   :key="format"
                   type="button"
-                  class="min-h-11 text-accent"
+                  class="reply-btn reply-chip"
                   :disabled="!ready.valid"
                   @click="download(format)"
                 >
@@ -421,12 +588,22 @@ async function copy() {
               </div>
             </details>
             <ReplyDecision :question-id="ready.questionId" :question-field="ready.questionField" :payload="!streaming && canDraft ? ready.review : ''" />
+            <ReplyWorkspace
+              v-if="workspaceOpen && workspacePartition && workspaceBlock"
+              :id="workspaceId"
+              ref="workspacePanel"
+              :partition="workspacePartition"
+              :block="workspaceBlock"
+              :owner="state.installationRole === 'owner'"
+              :fr="french"
+              @restore="restoreWorkspace"
+            />
           </template>
-          <details class="text-xs text-muted">
-            <summary class="cursor-pointer py-2">
+          <details class="reply-details text-xs text-muted">
+            <summary>
               View source
             </summary>
-            <pre class="max-h-64 overflow-auto whitespace-pre-wrap">{{ block.source }}</pre>
+            <pre class="reply-mono max-h-64 overflow-auto text-ink">{{ block.source }}</pre>
           </details>
         </div>
       </div>

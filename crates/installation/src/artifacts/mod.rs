@@ -39,7 +39,7 @@ const TRANSFER_INTERRUPTED: &str = "Artifact transfer was interrupted. Retry pub
 
 pub struct Artifacts {
     transfers: tokio::sync::Semaphore,
-    commit: tokio::sync::Mutex<()>,
+    pub(crate) commit: tokio::sync::Mutex<()>,
 }
 
 impl Default for Artifacts {
@@ -209,12 +209,12 @@ async fn receive(
     })
 }
 
-fn over_limit(existing: &[Deliverable], size: u64) -> bool {
+pub(crate) fn over_limit(existing: &[Deliverable], size: u64) -> bool {
     let stored: u64 = existing.iter().map(|v| v.size).sum();
     existing.len() >= MAX_VERSIONS || stored + size > MAX_TOTAL_BYTES
 }
 
-fn next_version(existing: &[Deliverable], key: &str) -> u64 {
+pub(crate) fn next_version(existing: &[Deliverable], key: &str) -> u64 {
     existing
         .iter()
         .filter(|v| v.key == key)
@@ -233,7 +233,7 @@ fn preview_status(kind: &str, media_type: &str) -> PreviewStatus {
     }
 }
 
-fn excerpt(kind: &str, sample: &[u8]) -> Option<String> {
+pub(crate) fn excerpt(kind: &str, sample: &[u8]) -> Option<String> {
     ["markdown", "code"]
         .contains(&kind)
         .then(|| String::from_utf8_lossy(sample).chars().take(400).collect())

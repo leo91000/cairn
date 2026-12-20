@@ -129,14 +129,11 @@ internal object ReplyRuntime {
                                             assets.open("reply.js").bufferedReader().use {
                                                 it.readText()
                                             }
-                                        val expression =
-                                            source
-                                                .substringAfter("export default ")
-                                                .trim()
-                                                .removeSuffix(";")
-                                        compile("($expression)(readInput())", "reply.js").also {
-                                            compiled = it
-                                        }
+                                        compile(
+                                                "(${moduleExpression(source)})(readInput())",
+                                                "reply.js",
+                                            )
+                                            .also { compiled = it }
                                     }
                             Json.parseToJsonElement(evaluate<String>(program)).jsonObject
                         }
@@ -151,7 +148,52 @@ internal object ReplyRuntime {
             if (result == null || "error" in result) failures.incrementAndGet()
             result
         }
+
+    private var workspaceCompiled: ByteArray? = null
+
+    /**
+     * Runs the fixed block workspace program in the same engine and context as the evaluator, which
+     * it receives as its `interactive` callback. Inputs and outputs are JSON values only.
+     */
+    suspend fun workspace(assets: AssetManager, input: JsonObject): JsonObject? =
+        withContext(worker) {
+            try {
+                quickJs {
+                    memoryLimit = 32L * 1024 * 1024
+                    // A render may evaluate a saved and the current document several times.
+                    evaluationTimeoutMillis = 2000
+                    function("readInput") { input.toString() }
+                    val program =
+                        workspaceCompiled
+                            ?: run {
+                                fun read(name: String) =
+                                    assets.open(name).bufferedReader().use { it.readText() }
+                                compile(
+                                        workspaceProgram(read("workspace.js"), read("reply.js")),
+                                        "workspace.js",
+                                    )
+                                    .also { workspaceCompiled = it }
+                            }
+                    Json.parseToJsonElement(evaluate<String>(program)).jsonObject
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } catch (_: LinkageError) {
+                null
+            }
+        }
 }
+
+/** The packaged programs are ES modules whose default export is one function expression. */
+internal fun moduleExpression(source: String) =
+    source.substringAfter("export default ").trim().removeSuffix(";")
+
+/** `workspace(input, interactive)` with the evaluator bound once as `interactive`. */
+internal fun workspaceProgram(workspace: String, reply: String) =
+    "((interactive) => (${moduleExpression(workspace)})(readInput(), interactive))" +
+        "(${moduleExpression(reply)})"
 
 internal fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
 
