@@ -416,6 +416,7 @@ internal fun ModelPicker(
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
             var discoveryAttempt by remember { mutableIntStateOf(0) }
+            var inventoryCycle by remember { mutableIntStateOf(0) }
             val checkingConnections = refreshCatalog != null && verified.size < codingAgents.size
             suspend fun refreshInventory() {
                 val request = ++nextConnectionRequest
@@ -427,6 +428,9 @@ internal fun ModelPicker(
             }
             if (refreshCatalog != null) {
                 Poll(discoveryAttempt, 300_000) {
+                    // This includes lifecycle restarts and periodic checks, even when
+                    // every availability call completes in the same frame.
+                    inventoryCycle++
                     verified.clear()
                     coroutineScope {
                         codingAgents.forEach { agent ->
@@ -579,8 +583,8 @@ internal fun ModelPicker(
             // Visiting an agent refreshes its inventory. Recheck on the next search and
             // always read rows from the same catalog used to resolve the selection.
             val searched =
-                remember(provider, discoveryAttempt) { mutableStateMapOf<String, Boolean>() }
-            LaunchedEffect(searchAgents, discoveryAttempt) {
+                remember(provider, inventoryCycle) { mutableStateMapOf<String, Boolean>() }
+            LaunchedEffect(searchAgents, inventoryCycle) {
                 if (searchCatalog != null) {
                     searchAgents
                         .filter { it !in searched }

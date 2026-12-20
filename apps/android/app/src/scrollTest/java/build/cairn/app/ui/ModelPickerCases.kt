@@ -157,7 +157,7 @@ abstract class ModelPickerCases {
     fun disconnectedAgentCanSearchOtherAgentsAfterTheirInventoryRefreshes() {
         var provider by mutableStateOf("codex")
         var model by mutableStateOf("saved")
-        val fresh = CompletableDeferred<ModelCatalog>()
+        var fresh = CompletableDeferred<ModelCatalog>()
         val claude =
             ModelCatalog(
                 connected = true,
@@ -194,6 +194,13 @@ abstract class ModelPickerCases {
         compose.onNode(result).assertDoesNotExist()
         compose.runOnIdle { assertEquals("saved", model) }
         fresh.complete(claude.copy(stale = true))
+        compose.waitUntil(10000) { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
+        // A new availability cycle must also refresh inventories for the active query.
+        compose.runOnIdle { fresh = CompletableDeferred() }
+        compose.onNodeWithTag("refresh-models").performScrollTo().performClick()
+        compose.onNodeWithText("Recherche en cours…").assertExists()
+        compose.onNode(result).assertDoesNotExist()
+        fresh.complete(claude)
         compose.waitUntil(10000) { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(result).performScrollTo().performClick()
         compose.runOnIdle { assertEquals("claude", provider) }
