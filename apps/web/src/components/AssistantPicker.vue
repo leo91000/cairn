@@ -89,6 +89,7 @@ const query = ref('')
 const requested = new Set<Provider>()
 const searching = ref(false)
 const searchInput = ref<HTMLInputElement>()
+const modelList = ref<HTMLElement>()
 const position = ref<CSSProperties>({})
 const catalog = computed(() => modelCatalogs[provider.value].catalog)
 const disconnected = computed(() => catalog.value.connected === false)
@@ -216,8 +217,8 @@ const visible = computed(() => {
   return list
 })
 
-function matches(item: CodingAgentModel, label: string) {
-  const text = `${label} ${item.displayName} ${item.model}`.toLowerCase()
+function matches(item: CodingAgentModel, label: string, alias?: CodingAgentModel) {
+  const text = [label, item.displayName, item.model, item.resolvedModel, alias?.model, alias?.displayName].join(' ').toLowerCase()
   return query.value.trim().toLowerCase().split(/\s+/).every(word => text.includes(word))
 }
 
@@ -370,9 +371,29 @@ const choices = computed(() => [
 ])
 
 const chosenOption = computed(() => choices.value.find(option => option.chosen))
-const results = computed(() => query.value.trim()
-  ? choices.value.filter(option => 'item' in option && matches(option.item, current.value.label))
-  : choices.value)
+const results = computed(() => {
+  if (!query.value.trim())
+    return choices.value
+  return choices.value.filter((option) => {
+    if (!('item' in option))
+      return false
+    const alias = option.isDefaultChoice
+      ? mergedDefaultAlias.value
+      : option.item === redundantClaudeDefault.value?.alias ? redundantClaudeDefault.value.entry : undefined
+    return matches(option.item, current.value.label, alias?.hidden ? undefined : alias)
+  })
+})
+
+watch([query, provider, chosenOption], () => {
+  const list = modelList.value
+  if (!list)
+    return
+  const selectedRow = list.querySelector<HTMLElement>('[data-model][aria-checked="true"]')
+  if (query.value.trim() || !selectedRow)
+    list.scrollTop = 0
+  else
+    selectedRow.scrollIntoView({ block: 'nearest' })
+}, { flush: 'post' })
 
 function navigateResults(event: KeyboardEvent) {
   if (event.isComposing || !dialog.value)
@@ -775,7 +796,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
               Retry
             </button>
           </p>
-          <div v-if="!disconnected || query" class="model-list">
+          <div v-if="!disconnected || query" ref="modelList" class="model-list">
             <div v-if="!disconnected" role="radiogroup" aria-label="Model">
               <template v-for="option in results" :key="option.pinValue || option.value || 'default'">
                 <div class="rounded-xl" :class="option.chosen ? 'bg-soft text-accent' : 'hover:bg-hover/60'">

@@ -534,11 +534,38 @@ internal fun ModelPicker(
             }
 
             val words = query.trim().split(Regex("\\s+"))
-            fun matches(value: String, item: CodingAgentModel): Boolean {
-                val text = "${providerLabel(value)} ${item.displayName} ${item.model}"
+            fun matches(
+                value: String,
+                item: CodingAgentModel,
+                alias: CodingAgentModel? = null,
+            ): Boolean {
+                val text =
+                    listOfNotNull(
+                            providerLabel(value),
+                            item.displayName,
+                            item.model,
+                            item.resolvedModel,
+                            alias?.model,
+                            alias?.displayName,
+                        )
+                        .joinToString(" ")
                 return words.all { text.contains(it, ignoreCase = true) }
             }
-            val models = if (disconnected) emptyList() else visible.filter { matches(provider, it) }
+            val models =
+                when {
+                    disconnected -> emptyList()
+                    query.isBlank() -> visible
+                    else ->
+                        visible.filter { item ->
+                            val alias =
+                                when (item) {
+                                    defaultEntry -> mergedDefaultAlias
+                                    redundantClaudeDefault?.second -> redundantClaudeDefault?.first
+                                    else -> null
+                                }
+                            matches(provider, item, alias?.takeUnless { it.hidden })
+                        }
+                }
             val searchAgents =
                 codingAgents
                     .map { it.provider }

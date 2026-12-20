@@ -408,9 +408,17 @@ test('searches connected agents and keeps model settings outside the filtered li
       models: [
         {
           ...model,
-          model: 'opus',
+          model: 'default',
           displayName: 'Opus',
+          resolvedModel: 'claude-opus-5-5[1m]',
           isDefault: true,
+        },
+        {
+          ...model,
+          model: 'opus[1m]',
+          displayName: 'Opus',
+          resolvedModel: 'claude-opus-5-5[1m]',
+          isDefault: false,
         },
         {
           ...model,
@@ -454,6 +462,13 @@ test('searches connected agents and keeps model settings outside the filtered li
           isDefault: false,
           serviceTiers: [],
         },
+        ...Array.from({ length: 14 }, (_, index) => ({
+          ...model,
+          model: `extra-${index}`,
+          displayName: `Extra ${index}`,
+          isDefault: false,
+          serviceTiers: [],
+        })),
       ],
     },
   }))
@@ -473,8 +488,13 @@ test('searches connected agents and keeps model settings outside the filtered li
   await menu.getByRole('radio', { name: 'Quick' }).click()
   await expect(ultra).toBeEnabled()
   await expect(ultra).toHaveAttribute('aria-checked', 'true')
-  await menu.getByRole('button', { name: 'Search models' }).click()
-  await menu.getByRole('searchbox').fill('claude sonnet')
+  await menu.getByRole('radio', { name: 'Extra 13' }).click()
+  const search = menu.getByRole('searchbox')
+  await search.fill('codex')
+  await expect(menu.getByRole('radio', { name: 'Quick' })).toBeInViewport()
+  await search.press('Enter')
+  await expect(ultra).toHaveAttribute('aria-checked', 'true')
+  await search.fill('claude sonnet')
   await expect(menu.getByRole('radio', { name: 'Quick' })).toHaveCount(0)
   await expect(ultra).toBeInViewport()
   await expect(menu.getByText('Some model results may be missing.')).toBeVisible()
@@ -482,6 +502,9 @@ test('searches connected agents and keeps model settings outside the filtered li
   await menu.getByRole('button', { name: 'Sonnet Claude Code' }).click()
   await expect(menu.getByRole('radio', { name: 'Sonnet', exact: true })).toHaveAttribute('aria-checked', 'true')
   await expect(speeds).toHaveCount(0)
-  await page.keyboard.press('Escape')
+  await menu.getByRole('button', { name: 'Search models' }).click()
+  await search.fill('opus[1m]')
+  await expect(menu.getByRole('radio', { name: 'Opus', exact: true })).toHaveCount(1)
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(picker).toHaveAccessibleName(/Claude Code · Sonnet · High reasoning/)
 })

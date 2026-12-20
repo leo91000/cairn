@@ -93,7 +93,17 @@ abstract class ModelPickerCases {
                 error = "Un compte est indisponible.",
                 models =
                     listOf(
-                        CodingAgentModel(model = "opus", displayName = "Opus", isDefault = true),
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                        ),
+                        CodingAgentModel(
+                            model = "opus[1m]",
+                            displayName = "Opus",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                        ),
                         CodingAgentModel(model = "sonnet", displayName = "Sonnet"),
                         CodingAgentModel(
                             model = "sonnet-old",
@@ -130,6 +140,11 @@ abstract class ModelPickerCases {
         compose.runOnIdle {
             assertEquals("claude", provider)
             assertEquals("sonnet", model)
+        }
+        compose.onNodeWithContentDescription("Rechercher un modèle").performClick()
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("opus[1m]")
+        compose.onAllNodes(hasText("Opus") and isSelectable()).assertCountEquals(1)
+        compose.runOnIdle {
             catalogs = catalogs + ("claude" to claude.copy(models = claude.models.take(1)))
         }
         compose.onNodeWithText("Codex").performScrollTo().performClick()
