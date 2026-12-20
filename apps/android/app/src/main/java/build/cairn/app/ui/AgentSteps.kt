@@ -122,6 +122,29 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
 private fun ActivityPresentation.matchesEvent(id: Long) =
     eventId == id || folded?.first == id || id in sourceIds
 
+/**
+ * Older starts can reorder known calls. Restore their order while reading without moving new
+ * arrivals or allocating a list on the normal append path.
+ */
+internal fun readingOrder(
+    items: List<ActivityPresentation>,
+    order: Map<Long, Int>,
+): List<ActivityPresentation> {
+    if (order.isEmpty()) return items
+    fun position(item: ActivityPresentation) =
+        order[item.eventId] ?: item.sourceIds.firstNotNullOfOrNull(order::get)
+    var previous = -1
+    for (item in items) {
+        val index = position(item) ?: continue
+        if (index < previous) {
+            val known = items.filter { position(it) != null }.sortedBy(::position).iterator()
+            return items.map { if (position(it) == null) it else known.next() }
+        }
+        previous = index
+    }
+    return items
+}
+
 /** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
 internal fun pageMembers(page: List<AgentStep>): Map<Long, Int?> {
     val members = hashMapOf<Long, Int?>()
@@ -257,7 +280,9 @@ internal fun AgentActions(
     hideRunning: Boolean,
     timelineKeys: TimelineKeys? = null,
 ) {
-    val shown = if (hideRunning) presentations.filter { !it.isRunning() } else presentations
+    var order by remember(key) { mutableStateOf<Map<Long, Int>>(emptyMap()) }
+    val ordered = remember(presentations, order) { readingOrder(presentations, order) }
+    val shown = if (hideRunning) ordered.filter { !it.isRunning() } else ordered
     if (shown.isEmpty()) return
     var pageAnchor by rememberSaveable(key) { mutableStateOf<Long?>(null) }
     val expanded = pageAnchor != null
@@ -270,8 +295,8 @@ internal fun AgentActions(
     var folds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
     val deferred =
-        remember(presentations, members, folds, hideRunning, seenThrough) {
-            pendingCalls(presentations, members, folds, hideRunning, seenThrough)
+        remember(ordered, members, folds, hideRunning, seenThrough) {
+            pendingCalls(ordered, members, folds, hideRunning, seenThrough)
         }
     val hidden = remember(pending, deferred) { pending.toMutableSet().also { it.addAll(deferred) } }
     if (hidden.size > pending.size) SideEffect { pending = hidden.toLongArray() }
@@ -290,6 +315,7 @@ internal fun AgentActions(
         pageAnchor = null
         pending = longArrayOf()
         members = emptyMap()
+        order = emptyMap()
     }
 
     fun showThrough(limit: Int, source: List<AgentStep> = steps) {
@@ -303,6 +329,7 @@ internal fun AgentActions(
         val last = page.last().items.last()
         if (!expanded) seenThrough = presentations.maxOf { it.eventId }
         seenThrough = maxOf(seenThrough, page.maxOf { step -> step.items.maxOf { it.eventId } })
+        order = buildMap { ordered.forEachIndexed { index, item -> put(item.eventId, index) } }
         folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
         members = pageMembers(page)
         pageAnchor = last.eventId

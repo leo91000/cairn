@@ -299,6 +299,22 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `an older start keeps earlier pages out of the update count`() {
+        val calls = (2L..101L).map { command(it, "echo task-$it") }
+        val cache = ActivityPresentationCache()
+        fun show(events: List<ChatEvent>) =
+            cache.present(timelineEntries(events, chat = true).single())
+        val initial = show(calls)
+        val members = pageMembers(agentSteps(initial.takeLast(30)))
+        val order = initial.mapIndexed { index, item -> item.eventId to index }.toMap()
+        val earlier = calls.last().copy(id = 1, type = "item.started")
+        val restored = readingOrder(show(listOf(earlier) + calls), order)
+        assertEquals(initial.map { it.eventId }, restored.map { it.eventId })
+        assertTrue(pendingCalls(restored, members, longArrayOf(), false).isEmpty())
+        assertEquals(StepRange(70, 100), pageRange(agentSteps(restored, members), members))
+    }
+
+    @Test
     fun `a thousand reads split into steps of at most thirty calls`() {
         val items = (1L..1001L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(items)

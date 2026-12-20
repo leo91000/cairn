@@ -50,6 +50,43 @@ export function eventAnchor(item: ActivityArtifact) {
   return item.sourceIds?.at(-1) ?? item.id
 }
 
+/**
+ * Restore the order seen by the reader if older starts moved known calls.
+ * New items retain their slots, so interleaved arrivals can still be deferred.
+ * The normal append path needs neither a copy nor a sort.
+ */
+export function readingOrder(items: ActivityArtifact[], order: ReadonlyMap<string, number>) {
+  if (!order.size)
+    return items
+
+  function position(item: ActivityArtifact) {
+    if (!item.sourceIds)
+      return order.get(item.id)
+    for (const id of item.sourceIds) {
+      const index = order.get(id)
+      if (index !== undefined)
+        return index
+    }
+  }
+
+  let previous = -1
+  for (const item of items) {
+    const index = position(item)
+    if (index === undefined)
+      continue
+    if (index < previous) {
+      const known = items.filter(call => position(call) !== undefined)
+      known.sort((left, right) => position(left)! - position(right)!)
+      let next = 0
+      return items.map(call => position(call) === undefined ? call : known[next++]!)
+    }
+
+    previous = index
+  }
+
+  return items
+}
+
 /** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
 export function pageMembers(steps: AgentStep[]) {
   const members = new Map<string, number | null>()

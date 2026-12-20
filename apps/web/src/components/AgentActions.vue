@@ -18,6 +18,7 @@ import {
   pageMembers,
   pageRange,
   pendingCalls,
+  readingOrder,
   sheetStep,
   STEP_PAGE_SIZE,
   stepCounts,
@@ -59,7 +60,9 @@ const openedAnchor = computed(() => opened.value ? eventAnchor(opened.value.item
 watch([openedAnchor, pageAnchor], ([detail, page]) => emit('anchor', { event: detail ?? page, sheet: detail !== null }), { flush: 'sync' })
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
-const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
+const order = shallowRef(new Map<string, number>())
+const ordered = computed(() => readingOrder(props.artifacts, order.value))
+const shown = computed(() => ordered.value.filter(artifact => !running(artifact)))
 // A parallel call may finish on this page or an earlier one.
 const pending = ref(new Set<string>())
 const seenThrough = ref(0)
@@ -105,8 +108,10 @@ const visible = computed(() => steps.value.slice(start.value, end.value))
 const newer = computed(() => steps.value.length - end.value)
 const openedIndex = computed(() => stepIndex(steps.value, openedAnchor.value))
 const openedStep = computed(() => {
+  if (!opened.value)
+    return undefined
   const current = steps.value[openedIndex.value]
-  return opened.value && current ? sheetStep(opened.value, current, listed.value) : undefined
+  return current ? sheetStep(opened.value, current, listed.value) : undefined
 })
 
 function showThrough(limit: number, source = steps.value) {
@@ -126,12 +131,13 @@ function showThrough(limit: number, source = steps.value) {
       seenThrough.value = Math.max(seenThrough.value, item.eventId ?? 0)
   }
 
+  order.value = new Map(ordered.value.map((item, index) => [eventAnchor(item), index]))
   folds.value = foldedStarts(page)
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
 }
 
-watch([() => props.artifacts, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
+watch([ordered, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
   for (const id of pendingCalls(items, page, folds.value, active && !suspended, seenThrough.value))
     pending.value.add(id)
 }, { flush: 'sync' })
@@ -148,6 +154,7 @@ function toggle() {
     pageAnchor.value = null
     pending.value.clear()
     members.value.clear()
+    order.value = new Map()
   }
   else {
     showThrough(steps.value.length)
@@ -322,7 +329,7 @@ function stepState(step: (typeof steps.value)[number]) {
       </div>
       <section
         v-for="(artifact, index) in openedStep.items"
-        :key="eventAnchor(artifact)"
+        :key="eventAnchor(opened?.items[index] ?? artifact)"
         class="grid gap-3"
         :class="index ? 'border-t border-line pt-3' : ''"
         :aria-label="artifact.title"

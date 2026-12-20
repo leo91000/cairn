@@ -7,6 +7,7 @@ import {
   pageMembers,
   pageRange,
   pendingCalls,
+  readingOrder,
   sheetStep,
   stepCounts,
   updatePageEnd,
@@ -217,4 +218,15 @@ it('retains the update when a later failure moves before the whole page', () => 
   const pending = pendingCalls([moved, ...calls], page, new Set(), false, seen)
   expect(pending).toEqual(['chat:0'])
   expect(updatePageEnd(agentSteps([moved, ...calls]), page, new Set(pending))).toBe(30)
+})
+
+it('preserves the displayed order without flagging previous pages as updates', () => {
+  const calls = artifacts(Array.from({ length: 100 }, (_, i) => command(`echo ${i}`, 0)))
+  const page = pageMembers(agentSteps(calls.slice(-30)))
+  const order = new Map(calls.map((item, index) => [eventAnchor(item), index]))
+  const moved = { ...calls.at(-1)!, sourceIds: ['chat:0', ...calls.at(-1)!.sourceIds!] }
+  const restored = readingOrder([moved, ...calls.slice(0, -1)], order)
+  expect(restored).toEqual([...calls.slice(0, -1), moved])
+  expect(pendingCalls(restored, page, new Set(), false)).toEqual([])
+  expect(pageRange(agentSteps(restored, page), page)).toEqual({ start: 70, end: 100 })
 })
