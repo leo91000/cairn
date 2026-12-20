@@ -1127,12 +1127,7 @@ internal fun ChatPage(
             !showSkills
     val compact = canFoldComposer && !writing
     val bottomInset = LocalChatBottomInset.current
-    val floating =
-        android.os.Build.VERSION.SDK_INT >= 31 &&
-            chat != null &&
-            !fullscreen &&
-            !readOnly &&
-            !noAgent
+    val floating = chat != null && !fullscreen && !readOnly && !noAgent
     var footerHeight by remember(id) { mutableIntStateOf(0) }
     val overlap =
         if (floating) with(LocalDensity.current) { footerHeight.toDp() } + bottomInset else 0.dp
@@ -2401,10 +2396,8 @@ internal fun ChatPage(
                                             alpha = if (writing) 0.48f else 0.24f
                                         ),
                                     ),
-                                color =
-                                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(
-                                        alpha = if (floating) 0.86f else 1f
-                                    ),
+                                // Keep the draft legible over the unfiltered history.
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             ) {
                                 Column(Modifier.padding(4.dp)) {
                                     // Queued follow-ups open the composer itself, sharing its

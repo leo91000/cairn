@@ -426,7 +426,26 @@ la limite collective.
 Deux ou trois exécutions qui transfèrent chacune au moins 60 % du débit
 de protection dans au moins un sens pendant deux intervalles consécutifs
 peuvent se partager les 256 MiB/s de la slice à parts égales. Seuls les sens
-soutenus sont relevés. Un pair peu actif, y compris une seule lecture de
+soutenus sont relevés.
+
+Quand un service lit et que l’autre écrit, chacun peut atteindre 256 MiB/s
+dans son sens. Le contrôleur utilise les débits observés en solo depuis moins
+de dix secondes, après deux mesures calmes à parts égales. Il réserve 20 % du
+débit le plus faible et partage le reste entre les deux services si cela
+améliore leur part. Sans historique, chaque service garde au plus 128 MiB/s
+pendant ce partage. La limite collective reste à 256 MiB/s par sens.
+
+Pendant le partage, un contrôle de pression toutes les 4 ms environ permet
+de réagir avant la prochaine décision de répartition. Le contrôleur confirme
+la pression sur deux mesures consécutives, sauf si la file atteint déjà
+quatre requêtes ou que la mesure a pris au moins 25 ms. Au débit maximal,
+le contrôleur réapplique la limite du sens actif pour lisser les rafales.
+Une slice systemd propre à chaque exécution maintient la protection du sens
+opposé pour le service et tous ses conteneurs. Elle se situe sous la slice
+commune et disparaît après arrêt de l’exécution. Le contrôleur vérifie les
+limites avant chaque réapplication et renonce au lissage si elles changent.
+
+Un pair peu actif, y compris une seule lecture de
 4 Kio dans les 300 dernières ms, quatre exécutions actives ou plus, du trafic
 extérieur important, une file chargée ou la perte des observations ramènent
 les limites à leur valeur de protection. Une saturation à faible débit suspend les essais pendant 30 s.

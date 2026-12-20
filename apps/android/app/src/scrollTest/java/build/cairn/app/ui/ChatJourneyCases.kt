@@ -564,7 +564,7 @@ abstract class ChatJourneyCases {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                // performScrollTo can leave the image in the blurred strip under the composer.
+                // performScrollTo can leave the image under the floating composer.
                 // Center the tap in the history's unobscured viewport.
                 val image = compose.onNodeWithContentDescription("Vue mobile").performScrollTo()
                 val viewport = history.fetchSemanticsNode().boundsInRoot
