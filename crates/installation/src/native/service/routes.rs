@@ -180,7 +180,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
-            controller.stop_attempt_turn(id, turn).await?;
+            controller.stop_attempt_turn(id, turn, None).await?;
             controller.stopped_result(id).await
         }
         ("GET", ["runs", id, "cleanup-status"]) => controller.cleanup_status(id).await?,
@@ -208,18 +208,22 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             uuid(id)?;
             if let Some(offset) = crate::runner::logs::offset(request.uri().query())? {
                 let path = controller.file(id, "log");
-                let (controller, id) = (controller.clone(), (*id).to_owned());
+                let signal = controller.log_changes.subscribe(id);
+                let changes = signal.changed.clone();
+                let active = controller.active.clone();
+                let id = (*id).to_owned();
                 return crate::runner::logs::response(
                     path,
                     offset,
                     crate::runner::prefix::requested(request.headers()),
+                    Some(changes),
                     move || {
-                        let (controller, id) = (controller.clone(), id.clone());
-                        async move {
-                            controller
-                                .active
-                                .try_lock()
-                                .is_ok_and(|active| !active.contains_key(&id))
+                        use crate::runner::logs::Status;
+
+                        match active.try_lock() {
+                            Ok(attempts) if attempts.contains_key(&id) => Status::Active,
+                            Ok(_) => signal.activity.lock().unwrap().after_retirement(),
+                            Err(_) => Status::Poll,
                         }
                     },
                 )

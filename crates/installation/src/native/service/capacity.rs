@@ -1158,11 +1158,12 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn stop_attempt(&self, id: &str) -> Result<()> {
-        self.stop_attempt_turn(id, None).await
-    }
-
-    pub(super) async fn stop_attempt_turn(&self, id: &str, turn: Option<&str>) -> Result<()> {
+    pub(super) async fn stop_attempt_turn(
+        &self,
+        id: &str,
+        turn: Option<&str>,
+        shutdown: Option<PendingWrite>,
+    ) -> Result<()> {
         use crate::background_jobs::controller::{
             STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, record_unregistered_turn,
         };
@@ -1257,14 +1258,16 @@ impl Controller {
         {
             let _admission = self.admission.lock().await;
         }
+        // Only the shutdown snapshot owns this diagnostic. A concurrent DELETE
+        // can finish waiting for admission after the attempt already ended.
+        if let Some(_diagnostic) = shutdown {
+            self.record_stop(id, "controller_shutdown", Value::Null)
+                .await;
+        }
         self.stop_admitted(id).await
     }
 
     pub(super) async fn stop_admitted(&self, id: &str) -> Result<()> {
-        if self.stop.is_cancelled() {
-            self.record_stop(id, "controller_shutdown", Value::Null)
-                .await;
-        }
         let written = tokio::time::timeout(
             Duration::from_secs(1),
             atomic_write(&self.file(id, "stopped"), b"1"),
@@ -1282,10 +1285,13 @@ impl Controller {
             if attempt.stop.is_cancelled() {
                 return None;
             }
+            // Cancellation can retire the attempt while the stop reason is
+            // being prepared. Keep its cursor open through the diagnostic.
+            let diagnostic = self.log_changes.begin_write(id);
             attempt.stop.cancel();
-            Some(attempt.expires)
+            Some((attempt.expires, diagnostic))
         });
-        if let Some(expires) = requested {
+        if let Some((expires, _diagnostic)) = requested {
             let reason = if self.expired(id, expires).await {
                 "time_limit"
             } else {

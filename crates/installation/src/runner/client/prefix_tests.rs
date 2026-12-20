@@ -14,9 +14,11 @@ async fn cursor(
     offset: u64,
     compress: bool,
 ) -> (axum::http::response::Parts, bytes::Bytes) {
-    let response = logs::response(path.to_owned(), offset, compress, || async { true })
-        .await
-        .unwrap();
+    let response = logs::response(path.to_owned(), offset, compress, None, || {
+        logs::Status::Finished
+    })
+    .await
+    .unwrap();
     let (head, body) = response.into_parts();
     let bytes = axum::body::to_bytes(body, 2_000_000).await.unwrap();
     (head, bytes)
