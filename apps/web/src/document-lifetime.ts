@@ -22,7 +22,7 @@ export function documentSignal(signal?: AbortSignal | null) {
   return signal ? AbortSignal.any([lifetime, signal]) : lifetime
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('pagehide', departDocument)
   window.addEventListener('pageshow', resumeDocument)
 }

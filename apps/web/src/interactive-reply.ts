@@ -129,7 +129,56 @@ export interface Repeating extends Base {
   value: Record<string, string>[]
 }
 
-export type ReplyNode = Repeating | (Base & Inspection) | Field | Dataset | (Base & (
+export interface ExplorerState {
+  focus?: string
+  zoom?: number
+  measure?: string
+  hidden?: string[]
+  mode?: string
+}
+
+export interface Explorer extends Base {
+  kind: 'map' | 'trace' | 'machine'
+  value: ExplorerState
+  explorer: {
+    source: string
+    interval: number
+    focus: string
+    zoom: number
+    selection: string
+    layers?: string[]
+    mode?: string
+    resourceUnit?: string
+    entries: {
+      id: string
+      label: string
+      detail?: string
+      caption?: string
+      level?: number
+      parent?: string
+      logs?: string[]
+      snippet?: string
+      source?: string
+      layer?: string
+      shape?: string
+      points?: number[][]
+      next?: string[]
+      // Spans keep their timing, and map features their measured distance in km.
+      duration?: number
+      resource?: number
+      distance?: number
+    }[]
+    marks: {
+      id: string
+      shape: 'point' | 'path' | 'region' | 'bar'
+      color: number
+      count?: number
+      xy: number[]
+    }[]
+  }
+}
+
+export type ReplyNode = Explorer | Repeating | (Base & Inspection) | Field | Dataset | (Base & (
   | { kind: 'stack' | 'row' | 'wrap' | 'grid' | 'card' | 'details' | 'steps' | 'tabs', children: ReplyNode[], columns?: number }
   | { kind: 'divider' | 'spacer' | 'text' | 'heading' | 'quote' | 'badge' | 'callout' | 'code' }
   | { kind: 'jump', target: string }
@@ -143,7 +192,7 @@ export type ReplyNode = Repeating | (Base & Inspection) | Field | Dataset | (Bas
   }
 ))
 
-export type ReplyValues = Record<string, Repeating['value'] | InspectionState | Field['value'] | TableState>
+export type ReplyValues = Record<string, ExplorerState | Repeating['value'] | InspectionState | Field['value'] | TableState>
 
 export interface Preview {
   discarded?: string[]
@@ -165,7 +214,8 @@ export interface Preview {
 export interface ReplyActions {
   ask: (selection: string) => void
   summary: () => string
-  change: (key: string, value: ReplyValues[string]) => void
+  /** An automatic change (explorer playback) is neither an undo step nor a new selection. */
+  change: (key: string, value: ReplyValues[string], automatic?: boolean) => void
   raw: (key: string) => ReplyValues[string] | undefined
   jump: (key: string) => void
 }

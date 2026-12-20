@@ -2,16 +2,24 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
 import java.text.NumberFormat
 import kotlinx.serialization.json.*
@@ -55,12 +63,15 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
     val children = node.items("children")
     val active = parentEnabled && !node.flag("disabled")
     val error = state.errors().string(id)
+    val palette = replyPalette()
     val color =
         when (node.string("tone")) {
             "accent" -> MaterialTheme.colorScheme.primary
-            "warning" -> MaterialTheme.colorScheme.error
+            "warning" -> palette.peach.ink
             else -> MaterialTheme.colorScheme.onSurface
         }
+    // As on the web: a warning is sun; other badges are sky and other callouts lilac.
+    val warning = node.string("tone") == "warning"
     val anchor = remember { BringIntoViewRequester() }
     val target = state.target
     LaunchedEffect(target) {
@@ -72,15 +83,10 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
 
     Column(
         Modifier.fillMaxWidth().bringIntoViewRequester(anchor),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (children.isNotEmpty() && label.isNotEmpty() && kind != "details")
-            Text(
-                label,
-                Modifier.semantics { heading() },
-                color = color,
-                style = MaterialTheme.typography.titleSmall,
-            )
+            Text(label, Modifier.semantics { heading() }, color = color, style = replyHeading(15))
         when (kind) {
             "stack" -> ReplyNodes(children, state, active)
             "row",
@@ -106,22 +112,21 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
                     }
                 }
             }
-            "card" ->
-                ElevatedCard {
-                    Box(Modifier.fillMaxWidth().padding(10.dp)) {
-                        ReplyNodes(children, state, active)
-                    }
-                }
+            "card" -> ReplyCard { ReplyNodes(children, state, active) }
             "details" -> {
                 val open = state.section()[id] == "open"
                 LaunchedEffect(target) {
                     if (target != null && target != id && node.containsTarget(target))
                         state.open(id, "open")
                 }
-                TextButton({ state.open(id, if (open) "" else "open") }, enabled = active) {
-                    Text((if (open) "Masquer " else "Afficher ") + label.ifBlank { "les détails" })
+                ReplyDisclosure(
+                    (if (open) "Masquer " else "Afficher ") + label.ifBlank { "les détails" },
+                    open,
+                    { state.open(id, if (open) "" else "open") },
+                    enabled = active,
+                ) {
+                    ReplyNodes(children, state, active)
                 }
-                if (open) ReplyNodes(children, state, active)
             }
             "repeat" -> ReplyRepeat(node, state)
             "steps" -> {
@@ -143,54 +148,76 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
                             .find { it.containsTarget(target) }
                             ?.let { state.open(id, it.string("id")) }
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ReplySegmented {
                     children.forEach { child ->
-                        FilterChip(
-                            selected = child == current,
-                            onClick = { state.open(id, child.string("id")) },
-                            label = { Text(child.string("label")) },
+                        ReplyChoice(
+                            child.string("label"),
+                            child == current,
+                            { state.open(id, child.string("id")) },
                             enabled = active,
+                            segmented = true,
+                            tab = true,
                         )
                     }
                 }
                 if (current != null) key(current.string("id")) { ReplyNode(current, state, active) }
             }
             "jump" ->
-                TextButton({ state.target = node.string("target") }, enabled = active) {
-                    Text(label)
-                }
-            "divider" -> HorizontalDivider()
+                ReplyButton(
+                    label,
+                    { state.target = node.string("target") },
+                    style = ReplyButtonStyle.Quiet,
+                    icon = "↪",
+                    enabled = active,
+                )
+            "divider" -> HorizontalDivider(color = palette.line)
             "spacer" -> Spacer(Modifier.height(12.dp))
             "text" -> SelectionContainer { Text(label, color = color) }
             "heading" ->
                 Text(
                     label,
                     Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium,
+                    style = replyHeading(17),
                     color = color,
                 )
             "code" ->
-                SelectionContainer { Text(label, fontFamily = FontFamily.Monospace, color = color) }
-            "quote" -> SelectionContainer { Text("« $label »", color = color) }
-            "badge",
-            "callout" ->
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                ) {
+                SelectionContainer {
                     Text(
                         label,
-                        Modifier.padding(8.dp),
+                        Modifier.fillMaxWidth()
+                            .background(palette.inset, ReplyFieldShape)
+                            .border(1.dp, palette.line, ReplyFieldShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
                         color = color,
-                        style =
-                            if (kind == "badge") MaterialTheme.typography.labelMedium
-                            else MaterialTheme.typography.bodyMedium,
                     )
                 }
+            "quote" ->
+                SelectionContainer {
+                    Text(
+                        "« $label »",
+                        Modifier.fillMaxWidth()
+                            .background(palette.inset, ReplyFieldShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        color = color,
+                        fontStyle = FontStyle.Italic,
+                    )
+                }
+            "badge" -> ReplyPill(label, if (warning) palette.sun else palette.sky)
+            "callout" ->
+                ReplyCallout(
+                    label,
+                    if (warning) palette.sun else palette.lilac,
+                    icon = if (warning) "⚠️" else "💡",
+                )
             "list" -> {
                 Text(label, style = MaterialTheme.typography.titleSmall)
                 node.getValue("items").jsonArray.forEach {
-                    Text("• " + it.jsonPrimitive.content, color = color)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReplyIcon("•", style = LocalTextStyle.current.copy(color = palette.accent))
+                        Text(it.jsonPrimitive.content, color = color)
+                    }
                 }
             }
             "metric",
@@ -202,27 +229,41 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
                 Column(
                     Modifier.semantics(mergeDescendants = true) {
                         liveRegion = LiveRegionMode.Polite
-                    }
+                    },
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(label, style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        "$value $unit".trimEnd(),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = color,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            label,
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.ink,
+                        )
+                        ReplyMetricValue(
+                            "$value $unit".trimEnd(),
+                            if (node.string("tone") == "warning") palette.peach else palette.sky,
+                        )
+                    }
                     if (kind != "metric" && node.number("value") != null) {
-                        val fraction = node.number("value")!! / node.number("max")!!
-                        LinearProgressIndicator(
-                            progress = { fraction.toFloat() },
-                            modifier = Modifier.fillMaxWidth(),
+                        ReplyProgress(
+                            node.number("value")!!.toFloat(),
+                            node.number("max")!!.toFloat(),
                         )
                         Text(
                             "0 – ${node.getValue("max").displayValue(numbers)} $unit",
                             style = MaterialTheme.typography.labelSmall,
+                            color = palette.muted,
                         )
                     }
                     if ("detail" in node)
-                        Text(node.string("detail"), style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            node.string("detail"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
                 }
             }
             "sourceTree",
@@ -232,16 +273,57 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
             "visual",
             "media",
             "upload" -> ReplyInspection(node, state, active)
+            "map",
+            "trace",
+            "machine" -> ReplyExplorer(node, state, active)
             "table",
             "chart" -> ReplyTable(node, state, active)
             else -> ReplyInput(node, state, active, error)
         }
-        if ("help" in node) Text(node.string("help"), style = MaterialTheme.typography.bodySmall)
-        if (error.isNotEmpty())
+        if ("help" in node)
             Text(
-                replyError(error, node.flag("customError")),
-                color = MaterialTheme.colorScheme.error,
+                node.string("help"),
                 style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
             )
+        if (error.isNotEmpty())
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                ReplyIcon(
+                    "•",
+                    style = MaterialTheme.typography.bodySmall.copy(color = palette.peach.ink),
+                )
+                Text(
+                    replyError(error, node.flag("customError")),
+                    color = palette.peach.ink,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
     }
+}
+
+/** A metric value in a pill that "pops" when it changes, unless animations are off. */
+@Composable
+private fun ReplyMetricValue(text: String, tone: ReplyTone) {
+    val scale = remember { Animatable(1f) }
+    var shown by remember { mutableStateOf(text) }
+    val motion = replyMotion()
+    LaunchedEffect(text) {
+        if (text == shown) return@LaunchedEffect
+        shown = text
+        if (motion) {
+            scale.snapTo(1.06f)
+            scale.animateTo(1f, tween(200))
+        }
+    }
+    Text(
+        text,
+        Modifier.graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+            }
+            .background(tone.background, CircleShape)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        style = replyHeading(18),
+        color = tone.ink,
+    )
 }

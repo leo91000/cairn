@@ -133,8 +133,8 @@ const transform = computed(() => ({
     </p>
     <template v-else-if="file">
       <p>{{ file.name }} · v{{ file.version }} {{ before ? ` / ${before.name} · v${before.version}` : '' }}</p>
-      <button class="min-h-11 text-accent underline" type="button" @click="opened = !opened; failed = false">
-        {{ opened ? 'Close preview' : 'Load preview' }}
+      <button class="reply-btn" type="button" @click="opened = !opened; failed = false">
+        <span aria-hidden="true">{{ opened ? '✖' : '🖼' }}</span> {{ opened ? 'Close preview' : 'Load preview' }}
       </button>
       <template v-if="opened">
         <div v-if="view.page" class="max-h-96 overflow-auto">
@@ -163,7 +163,7 @@ const transform = computed(() => ({
         </template>
       </template>
     </template>
-    <div v-if="urls.length && view.region" class="relative overflow-hidden" :class="{ 'grid grid-cols-2 gap-1': view.mode === 'split' }">
+    <div v-if="urls.length && view.region" class="relative overflow-hidden rounded-2xl" :class="{ 'grid grid-cols-2 gap-1': view.mode === 'split' }">
       <div
         v-for="(url, i) of urls"
         :key="i"
@@ -182,21 +182,21 @@ const transform = computed(() => ({
         </div>
       </div>
     </div>
-    <p v-if="failed" role="alert">
+    <p v-if="failed" role="alert" class="reply-callout reply-tone-danger">
       Preview unavailable. Choose a different file or retry.
     </p>
     <template v-if="node.kind === 'upload' && local">
       <template v-if="attach">
         <p>The agent will receive the entire original after you send the message. Add the region separately to include this note {{ view.selection }}</p>
-        <button type="button" class="min-h-11 px-2 text-accent underline" @click="stage">
-          Attach original to draft
+        <button type="button" class="reply-btn reply-btn-primary me-1" @click="stage">
+          <span aria-hidden="true">📎</span> Attach original to draft
         </button>
-        <button type="button" class="min-h-11 px-2 text-accent underline" @click="actions.ask(`${node.label} · ${local.name} ${view.selection}`)">
-          Add region note
+        <button type="button" class="reply-btn me-1" @click="actions.ask(`${node.label} · ${local.name} ${view.selection}`)">
+          <span aria-hidden="true">📝</span> Add region note
         </button>
       </template>
-      <button type="button" class="min-h-11 px-2 text-accent underline" @click="clear">
-        Remove
+      <button type="button" class="reply-btn reply-btn-danger" @click="clear">
+        <span aria-hidden="true">🗑</span> Remove
       </button>
     </template>
   </div>

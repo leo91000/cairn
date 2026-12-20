@@ -79,6 +79,21 @@ async fn record_lease_stop(path: &Path, attempt: &str, reason: &str) {
     }
 }
 
+// The installed Python supervisor can stay active while its node-daemon
+// child is already dead. Don't leave a workload with an unmonitored IO burst
+// until the next supervisor poll. Transient services cannot outlive this boot.
+async fn controller_alive(owner: &str) -> Result<bool> {
+    let (pid, start) = owner
+        .split_once(':')
+        .ok_or_else(|| Error::bad("Invalid native controller identity."))?;
+    let pid = pid
+        .parse()
+        .map_err(|_| Error::bad("Invalid native controller PID."))?;
+    Ok(crate::recovery::process_identity(pid)
+        .await?
+        .is_some_and(|identity| identity.start == start))
+}
+
 pub async fn serve(path: &Path, attempt: &str, stop: CancellationToken) -> Result<()> {
     crate::validation::uuid(attempt)?;
     if unsafe { libc::geteuid() } != 0 {
@@ -87,12 +102,14 @@ pub async fn serve(path: &Path, attempt: &str, stop: CancellationToken) -> Resul
         ));
     }
     let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await?;
+    let owner = std::env::var("CAIRN_NATIVE_CONTROLLER")
+        .map_err(|_| Error::bad("Missing native controller identity."))?;
     loop {
         if let Some(reason) = lease_stop_reason(path, boot.trim(), crate::nodes::boot_ms).await {
             record_lease_stop(path, attempt, reason).await;
             break;
         }
-        if stop.is_cancelled() {
+        if stop.is_cancelled() || !controller_alive(&owner).await? {
             break;
         }
         notify()?;
@@ -114,6 +131,33 @@ pub async fn serve(path: &Path, attempt: &str, stop: CancellationToken) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn controller_loss_includes_pid_reuse_and_an_unreaped_child() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let process = crate::recovery::process_identity(child.id())
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = format!("{}:{}", process.pid, process.start);
+        let alive = controller_alive(&owner).await;
+        let reused = controller_alive(&format!("{}:stale", process.pid)).await;
+        child.kill().unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+            while controller_alive(&owner).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        child.wait().unwrap();
+        assert!(alive.unwrap());
+        assert!(!reused.unwrap());
+        stopped.unwrap();
+        assert!(!controller_alive(&owner).await.unwrap());
+    }
 
     #[tokio::test]
     async fn guardian_preserves_an_earlier_quota_trigger_and_measurements() {

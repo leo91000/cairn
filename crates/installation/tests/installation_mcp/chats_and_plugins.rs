@@ -1646,3 +1646,184 @@ async fn both_read_tools_export_only_the_selected_reply_table() {
         );
     }
 }
+
+/// Who first reached an eligible conversation (ADR-0075), if anyone did.
+async fn reached_by(s: &Arc<Service>, chat: &str) -> Option<String> {
+    let chat = chat.to_owned();
+    s.store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT reached_by FROM conversation_writers WHERE chat_id=?",
+                [&chat],
+                |row| row.get::<_, Option<String>>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reply_workspaces_route_reads_and_writes_on_both_mcp_endpoints() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId").to_owned();
+    // An eligible conversation that no other writer has reached yet.
+    let eligible = chat.clone();
+    s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO conversation_writers(chat_id,account_id,agent_id,plugin_instructions,created_at) VALUES(?,NULL,?,'',0)",
+                rusqlite::params![eligible, MAIN_AGENT_ID],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let call = |internal: bool, name: &'static str, args: Value| {
+        let invoke = client.caller(internal, &["read", "manage"]);
+        let chat = chat.clone();
+        async move { invoke(name, json!({ "chatId": chat, "args": args })).await }
+    };
+    let refused = |response: &Value| response["result"]["isError"] == true;
+    for internal in [false, true] {
+        // The guide and policy are installation text: reading them records no
+        // other writer in the agent's conversation (ADR-0075).
+        let guide = call(internal, "read_reply_workspace", json!({ "op": "guide" })).await;
+        assert!(
+            result(&guide)["data"]["notebook"]
+                .as_str()
+                .unwrap()
+                .contains("Reply notebook")
+        );
+        assert_eq!(reached_by(&s, &chat).await, None);
+        // An operation read of the agent's own chat is an own-chat read, as with get_chat.
+        call(
+            internal,
+            "read_reply_workspace",
+            json!({ "op": "query", "kind": "plan" }),
+        )
+        .await;
+        assert_eq!(reached_by(&s, &chat).await, None);
+
+        // Each tool carries only its own kind of operation.
+        let block = if internal {
+            "agent_block"
+        } else {
+            "public_block"
+        };
+        let publish = json!({
+            "op": "publish", "requestId": uuid::Uuid::new_v4(), "blockId": block,
+            "expectedRevision": 0, "text": "Shared excerpt",
+        });
+        assert!(refused(
+            &call(internal, "read_reply_workspace", publish.clone()).await
+        ));
+        assert!(refused(
+            &call(internal, "manage_reply_workspace", json!({ "op": "list" })).await
+        ));
+
+        let published = call(internal, "manage_reply_workspace", publish).await;
+        let shared = result(&published)["data"]["shared"].as_array().unwrap();
+        let mine = shared.iter().find(|v| v["blockId"] == block).unwrap();
+        assert_eq!(
+            mine["author"].as_str().unwrap().starts_with("agent:"),
+            internal
+        );
+
+        // Views, comments and decisions come from other writers: the agent tool
+        // records the read. A public grant is not an agent execution.
+        let listed = call(internal, "read_reply_workspace", json!({ "op": "list" })).await;
+        assert_eq!(
+            result(&listed)["data"]["shared"].as_array().unwrap().len(),
+            shared.len()
+        );
+        assert_eq!(
+            reached_by(&s, &chat).await.as_deref(),
+            internal.then_some("agent")
+        );
+
+        // Only a person in the apps decides, writes artifacts or changes the policy.
+        let decide = json!({
+            "op": "decide", "requestId": uuid::Uuid::new_v4(), "blockId": block,
+            "expectedRevision": mine["revision"], "text": "Approved",
+        });
+        assert!(refused(
+            &call(internal, "manage_reply_workspace", decide).await
+        ));
+        let configure = json!({ "op": "configure", "revision": "", "enabled": false, "maxBytes": 10, "maxItems": 1 });
+        assert!(refused(
+            &call(internal, "manage_reply_workspace", configure).await
+        ));
+        let policy = call(internal, "read_reply_workspace", json!({ "op": "policy" })).await;
+        assert_eq!(result(&policy)["data"]["enabled"], true);
+    }
+
+    // Public MCP scope challenges advertise every missing scope and omit challenges on
+    // actor-only or wrong-tool refusals that no scope can lift.
+    let publish_args = json!({
+        "chatId": chat,
+        "args": {
+            "op": "publish",
+            "requestId": uuid::Uuid::new_v4(),
+            "blockId": "scoped_block",
+            "expectedRevision": 0,
+            "text": "Scoped",
+        },
+    });
+    let missing_both =
+        public_call(&s, &["run"], "manage_reply_workspace", publish_args.clone()).await;
+    assert_eq!(missing_both["result"]["isError"], true, "{missing_both}");
+    assert!(
+        missing_both["result"]["_meta"]["mcp/www_authenticate"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("scope=\"read manage\""),
+        "{missing_both}"
+    );
+    let missing_read = public_call(&s, &["manage"], "manage_reply_workspace", publish_args).await;
+    assert_eq!(missing_read["result"]["isError"], true, "{missing_read}");
+    assert!(
+        missing_read["result"]["_meta"]["mcp/www_authenticate"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("scope=\"read\""),
+        "{missing_read}"
+    );
+    for args in [
+        json!({
+            "op": "decide",
+            "requestId": uuid::Uuid::new_v4(),
+            "blockId": "public_block",
+            "expectedRevision": 1,
+            "text": "Approved",
+        }),
+        json!({
+            "op": "configure",
+            "revision": "",
+            "enabled": false,
+            "maxBytes": 10,
+            "maxItems": 1,
+        }),
+        json!({
+            "op": "list",
+        }),
+    ] {
+        let unliftable = public_call(
+            &s,
+            &["manage"],
+            "manage_reply_workspace",
+            json!({
+                "chatId": chat,
+                "args": args,
+            }),
+        )
+        .await;
+        assert_eq!(unliftable["result"]["isError"], true, "{unliftable}");
+        assert!(
+            unliftable["result"]["_meta"]["mcp/www_authenticate"].is_null(),
+            "{unliftable}"
+        );
+    }
+}

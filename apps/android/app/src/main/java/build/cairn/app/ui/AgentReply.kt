@@ -4,18 +4,25 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.ReplyDrafts
+import build.cairn.app.data.ReplyWorkspaceBlock
 import kotlinx.coroutines.flow.conflate
 import kotlinx.serialization.json.*
 
@@ -83,9 +90,20 @@ internal fun AgentReply(
 
 @Composable
 private fun ReplyLoading() {
-    Column(Modifier.fillMaxWidth().heightIn(min = 88.dp).padding(12.dp)) {
-        Text("Préparation de la réponse interactive…")
-        LinearProgressIndicator(Modifier.fillMaxWidth())
+    val palette = replyPalette()
+    Column(
+        Modifier.fillMaxWidth().heightIn(min = 88.dp).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ReplyIcon("✨")
+            Text("Préparation de la réponse interactive…", color = palette.muted)
+        }
+        LinearProgressIndicator(
+            Modifier.fillMaxWidth().clip(CircleShape),
+            color = palette.accent,
+            trackColor = palette.inset,
+        )
     }
 }
 
@@ -121,6 +139,8 @@ internal class ReplyState(
     val edits: () -> JsonObject,
     val errors: () -> JsonObject,
     val edit: (String, JsonElement) -> Unit,
+    /** Changes a value for playback, without an undo entry. Like an edit, it clears the notice. */
+    val play: (String, JsonElement) -> Unit,
     val open: (String, String) -> Unit,
 ) {
     var target by mutableStateOf<String?>(null)
@@ -278,9 +298,11 @@ private fun ReplyBlock(
                 ask = { selection ->
                     val report = rendered?.output
                     if (report != null)
-                        history.selection =
+                        history.select(
                             "À propos de ${report.string("id")} · ${report.string("revision")}\n" +
-                                selection.replyPrefix(4000)
+                                selection.replyPrefix(4000),
+                            selection.lineSequence().first().replyPrefix(512),
+                        )
                 },
                 summary = { rendered?.output?.string("draft").orEmpty() },
                 section = { sections },
@@ -295,6 +317,11 @@ private fun ReplyBlock(
                     edits = JsonObject(edits + (id to value))
                     drafts[position] = ReplyDrafts.Draft(editsSource, edits, sections)
                 },
+                play = { id, value ->
+                    notice = ""
+                    edits = JsonObject(edits + (id to value))
+                    drafts[position] = ReplyDrafts.Draft(editsSource, edits, sections)
+                },
                 open = { id, chosen ->
                     interact()
                     sections = sections + (id to chosen)
@@ -306,82 +333,203 @@ private fun ReplyBlock(
     DisposableEffect(state, revision, plain) {
         onDispose { state.release() }
     }
+
+    // Saved views, discussion and owner tools of a block with an ID, outside streaming.
+    val decision = LocalDecisionChat.current
+    val blockId = result?.string("id").orEmpty()
+    val blockRevision = result?.string("revision").orEmpty()
+    val workspaces =
+        decision?.vm?.replyWorkspaces?.takeIf {
+            blockId.isNotEmpty() && blockRevision.isNotEmpty() && !pending && !streaming && !plain
+        }
+    val workspace = workspaces?.find(position, blockRevision)
+    // A saved view applies only when this preview accepts its values, as on the web.
+    suspend fun restoreWorkspace(values: JsonObject, scenarios: JsonArray) {
+        val checked =
+            ReplyRuntime.evaluate(
+                context.assets,
+                buildJsonObject {
+                    put("source", source)
+                    put("values", values)
+                },
+            )
+        if (checked == null || "error" in checked) {
+            notice = "Modification non appliquée. " + checked?.string("error").orEmpty()
+            return
+        }
+        history.push(edits)
+        restore(values)
+        history.copies.clear()
+        scenarios.take(3).forEach { scenario ->
+            if (scenario is JsonObject)
+                history.copies.add(
+                    scenario.string("draft") to
+                        (scenario["values"] as? JsonObject ?: JsonObject(emptyMap()))
+                )
+        }
+    }
+    val palette = replyPalette()
     ReplyWorkspace(wide, { wide = false }) {
-        OutlinedCard(
+        Column(
             Modifier.fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .replyShadow(ReplyShellShape)
+                .clip(ReplyShellShape)
+                .background(palette.surface)
+                .border(1.dp, palette.line, ReplyShellShape)
                 .onPressDown(interact)
                 .onFocusChanged { if (it.hasFocus) interact() }
                 .focusGroup()
         ) {
             Column(
-                Modifier.fillMaxWidth().padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                Modifier.fillMaxWidth().padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    "Réponse interactive · Aperçu local",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                if (summary.isNotBlank()) SelectionContainer { Text(summary) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ReplyBadge(replyBlockIcon(result?.items("nodes").orEmpty()))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Réponse interactive · Aperçu local",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.muted,
+                        )
+                        if (summary.isNotBlank())
+                            SelectionContainer {
+                                Text(summary, style = replyHeading(16), color = palette.ink)
+                            }
+                    }
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (!wide && !plain && !pending)
-                        TextButton({
-                            wide = true
-                            expanded = true
-                        }) {
-                            Text("Agrandir")
-                        }
-                    TextButton({ expanded = !expanded }) {
-                        Text(if (expanded) "Réduire" else "Développer")
-                    }
+                        ReplyButton(
+                            "Agrandir",
+                            {
+                                wide = true
+                                expanded = true
+                            },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "⤢",
+                        )
+                    ReplyButton(
+                        if (expanded) "Réduire" else "Développer",
+                        { expanded = !expanded },
+                        style = ReplyButtonStyle.Quiet,
+                        icon = if (expanded) "▾" else "▸",
+                    )
                     if (!pending) {
-                        TextButton({ preferences.edit().putBoolean("textOnly", !plain).apply() }) {
-                            Text(if (plain) "Activer les réponses interactives" else "Texte seul")
-                        }
+                        ReplyButton(
+                            if (plain) "Activer les réponses interactives" else "Texte seul",
+                            { preferences.edit().putBoolean("textOnly", !plain).apply() },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = if (plain) "✨" else "📄",
+                        )
                     }
                     if (summary.isNotEmpty())
-                        TextButton({
-                            context.copyReply(
-                                if (valid && !plain) result.string("draft") else summary
-                            )
-                        }) {
-                            Text("Copier le texte")
-                        }
+                        ReplyButton(
+                            "Copier le texte",
+                            {
+                                context.copyReply(
+                                    if (valid && !plain) result.string("draft") else summary
+                                )
+                            },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "📋",
+                        )
+                    if (workspaces != null) {
+                        val workspaceShown = workspace?.open == true && expanded
+                        ReplyButton(
+                            "Espace de travail",
+                            {
+                                val opened = workspaces.state(position, blockRevision)
+                                if (workspaceShown) {
+                                    opened.open = false
+                                } else {
+                                    opened.open = true
+                                    expanded = true
+                                }
+                            },
+                            Modifier.semantics {
+                                stateDescription = if (workspaceShown) "Ouvert" else "Fermé"
+                            },
+                            style =
+                                if (workspaceShown) ReplyButtonStyle.Chip
+                                else ReplyButtonStyle.Quiet,
+                            icon = "🧭",
+                        )
+                    }
                 }
                 if (!expanded) return@Column
 
                 if (notice.isNotBlank())
-                    Text(notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    ReplyCallout(
+                        notice,
+                        palette.sun,
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        icon = "🪄",
+                    )
                 when {
-                    pending -> Text("Réponse interrompue. Demandez à l’agent de terminer ce bloc.")
+                    pending ->
+                        ReplyCallout(
+                            "Réponse interrompue. Demandez à l’agent de terminer ce bloc.",
+                            palette.sun,
+                            icon = "⏸",
+                        )
                     plain -> Unit
-                    unavailable -> Text("Aperçu indisponible. Le texte reste accessible.")
+                    unavailable ->
+                        ReplyCallout(
+                            "Aperçu indisponible. Le texte reste accessible.",
+                            palette.lilac,
+                            icon = "🕰",
+                        )
                     problem.isNotEmpty() ->
-                        Text(
+                        ReplyCallout(
                             if (
                                 problem.contains("unsupported version") ||
                                     problem.contains("component disabled")
                             )
                                 "Ce format est indisponible. Utilisez le résumé."
-                            else "Bloc invalide. Demandez à l’agent de le corriger."
+                            else "Bloc invalide. Demandez à l’agent de le corriger.",
+                            palette.peach,
+                            icon = "⛔",
                         )
                     result == null -> ReplyLoading()
                     else -> {
                         key(revision) { ReplyNodes(result.items("nodes"), state) }
                         if (errors.isNotEmpty()) {
-                            Text(
-                                "Corrigez ces valeurs pour préparer le brouillon",
-                                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            )
-                            for ((id, message) in errors) {
-                                TextButton({ state.target = id }) {
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .background(palette.sun.background, ReplyFieldShape)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    ReplyIcon("⚠️")
                                     Text(
-                                        replyError(
-                                            message.jsonPrimitive.content,
-                                            JsonPrimitive(id) in result.elements("authoredErrors"),
-                                        ),
-                                        color = MaterialTheme.colorScheme.error,
+                                        "Corrigez ces valeurs pour préparer le brouillon",
+                                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                        color = palette.sun.ink,
+                                        style =
+                                            MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
                                     )
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for ((id, message) in errors) {
+                                        ReplyButton(
+                                            replyError(
+                                                message.jsonPrimitive.content,
+                                                JsonPrimitive(id) in
+                                                    result.elements("authoredErrors"),
+                                            ),
+                                            { state.target = id },
+                                            style = ReplyButtonStyle.Chip,
+                                            tone = palette.peach,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -399,22 +547,50 @@ private fun ReplyBlock(
                             if (valid && !streaming) result.string("review") else "",
                         )
                         if (handoff != null) {
-                            Button(
+                            ReplyButton(
+                                "Ajouter au brouillon",
                                 {
                                     if (valid && rendered?.edits == edits)
                                         handoff(result.string("draft"))
                                 },
+                                style = ReplyButtonStyle.Primary,
+                                icon = "✍️",
                                 enabled = valid,
-                            ) {
-                                Text("Ajouter au brouillon")
-                            }
+                            )
+                        }
+                        if (workspace != null && decision != null && workspace.open) {
+                            HorizontalDivider(color = palette.line)
+                            ReplyWorkspacePanel(
+                                workspace,
+                                ReplyWorkspaceBlock(
+                                    id = blockId,
+                                    revision = blockRevision,
+                                    source = source,
+                                    values = edits,
+                                    scenarios =
+                                        JsonArray(
+                                            history.copies.map { (draft, values) ->
+                                                buildJsonObject {
+                                                    put("draft", draft)
+                                                    put("values", values)
+                                                }
+                                            }
+                                        ),
+                                    anchor = history.anchor,
+                                    draft = result.string("draft"),
+                                    valid = valid,
+                                ),
+                                rememberReplyWorkspaceHost(decision),
+                                { values, scenarios -> restoreWorkspace(values, scenarios) },
+                            )
                         }
                     }
                 }
 
-                FlowRow {
-                    if (!pending && !plain)
-                        TextButton({
+                if (!pending && !plain)
+                    ReplyButton(
+                        "Réinitialiser",
+                        {
                             notice = ""
                             history.push(edits)
                             editsSource = source
@@ -422,25 +598,83 @@ private fun ReplyBlock(
                             sections = emptyMap()
                             drafts[position] = ReplyDrafts.Draft(editsSource, edits, sections)
                             revision++
-                        }) {
-                            Text("Réinitialiser")
-                        }
-                    var show by remember { mutableStateOf(false) }
-                    TextButton({ show = !show }) {
-                        Text(if (show) "Masquer la source" else "Voir la source")
+                        },
+                        icon = "↺",
+                    )
+                var show by remember { mutableStateOf(false) }
+                ReplyDisclosure(
+                    if (show) "Masquer la source" else "Voir la source",
+                    show,
+                    { show = !show },
+                    icon = "🧾",
+                ) {
+                    SelectionContainer {
+                        Text(
+                            source.replyPrefix(16384) +
+                                if (source.length > 16384) "\n… (extrait)" else "",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
-                    if (show)
-                        SelectionContainer {
-                            Text(
-                                source.replyPrefix(16384) +
-                                    if (source.length > 16384) "\n… (extrait)" else "",
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
                 }
             }
         }
+    }
+}
+
+private val ReplyLayouts =
+    listOf("stack", "row", "wrap", "grid", "card", "details", "steps", "tabs")
+
+/** The first meaningful node, past layouts and decoration, as the web's `firstLeaf`. */
+private fun replyFirstLeaf(nodes: List<JsonObject>): JsonObject? {
+    for (node in nodes) {
+        if (node.string("kind") in ReplyLayouts && "children" in node) {
+            replyFirstLeaf(node.items("children"))?.let {
+                return it
+            }
+            continue
+        }
+        if (node.string("kind") !in listOf("divider", "spacer", "heading", "text")) return node
+    }
+    return nodes.firstOrNull()
+}
+
+/** The decorative badge of a block, from its first meaningful node, as the web's `replyIcon`. */
+internal fun replyBlockIcon(nodes: List<JsonObject>): String {
+    val node = replyFirstLeaf(nodes) ?: return "✨"
+    when (node.string("format")) {
+        "rank" -> return "✅"
+        "gallery" -> return "🖼"
+    }
+    return when (node.string("kind")) {
+        "input",
+        "textarea",
+        "select",
+        "radio",
+        "multi",
+        "segmented",
+        "checkbox",
+        "repeat" -> "📝"
+        "slider",
+        "number" -> "🎚"
+        "toggle" -> "🔀"
+        "bar",
+        "metric",
+        "progress" -> "📊"
+        "chart" -> "📈"
+        "table" -> if (node.string("plot").isNotEmpty()) "📈" else "🗂"
+        "map" -> "🗺"
+        "trace" -> "⏱"
+        "machine" -> "🔁"
+        "media",
+        "visual",
+        "upload" -> "🖼"
+        "sourceTree",
+        "diff",
+        "logs",
+        "json",
+        "code" -> "🔍"
+        else -> "✨"
     }
 }
 

@@ -25,6 +25,9 @@ vi.mock('../src/api', () => ({
     constructor(message: string, readonly status: number, readonly explained = true, readonly retryAfter: string | null = null) { super(message) }
   },
 }))
+vi.mock('../src/reply-workspace', () => ({
+  forgetChatWorkspaces: vi.fn(),
+}))
 vi.mock('../src/live-connection', () => ({
   liveConnection: vi.fn(() => ({ close: vi.fn(), reconnect: vi.fn() })),
 }))
@@ -70,6 +73,27 @@ it('forgets the saved copies of conversations that leave the server list', async
   expect(peekHistory(scope, '/chats/gone/stream')).toBeUndefined()
   expect(peekHistory(scope, '/chats/kept/stream')).toBeDefined()
   expect(peekHistory(scope, '/chats/fresh/stream')).toBeUndefined()
+})
+
+it('forgets the workspace snapshots of conversations that leave the server list', async () => {
+  const { publishChats } = await import('../src/chat-list')
+  const { state } = await import('../src/api')
+  const { forgetChatWorkspaces } = await import('../src/reply-workspace')
+  vi.mocked(forgetChatWorkspaces).mockClear()
+  state.installationId = 'installation'
+  try {
+    const kept = { id: 'kept', slug: '', createdAt: 1 } as ChatView
+    publishChats([{ id: 'left', slug: '', createdAt: 1 } as ChatView, kept])
+    publishChats([kept], { saved: true })
+    expect(forgetChatWorkspaces).not.toHaveBeenCalled()
+
+    publishChats([kept])
+    expect(forgetChatWorkspaces).toHaveBeenCalledTimes(1)
+    expect(forgetChatWorkspaces).toHaveBeenCalledWith('installation', 'left')
+  }
+  finally {
+    state.installationId = ''
+  }
 })
 
 it('forgets what left the list since it was saved when the server list arrives first', async () => {
@@ -245,4 +269,15 @@ it('drops drafts of deleted conversations at once, whether or not cleanup has cl
     vi.useRealTimers()
     vi.unstubAllGlobals()
   }
+})
+
+it('forgets workspace snapshots on standalone installations when a chat leaves the list', async () => {
+  const { publishChats } = await import('../src/chat-list')
+  const { state } = await import('../src/api')
+  const { forgetChatWorkspaces } = await import('../src/reply-workspace')
+  vi.mocked(forgetChatWorkspaces).mockClear()
+  state.installationId = ''
+  publishChats([{ id: 'gone', slug: '', createdAt: 1 } as ChatView])
+  publishChats([])
+  expect(forgetChatWorkspaces).toHaveBeenCalledWith('', 'gone')
 })

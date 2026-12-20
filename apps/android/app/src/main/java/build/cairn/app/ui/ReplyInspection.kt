@@ -2,14 +2,19 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
@@ -92,17 +97,24 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
         val latest = (state.edits()[id] ?: current).jsonObject
         state.edit(id, inspectionEdit(latest, field, value))
     }
-    Text(
-        node.string("label"),
-        Modifier.semantics { heading() },
-        style = MaterialTheme.typography.titleSmall,
-    )
+    val palette = replyPalette()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ReplyIcon(if (kind in listOf("visual", "upload", "media")) "🖼" else "🔍")
+        Text(node.string("label"), Modifier.semantics { heading() }, style = replyHeading(15))
+    }
     val files = view.items("tree")
     if (files.isNotEmpty()) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 180.dp), state = pane.files) {
             items(files, key = { it.string("path") }) { file ->
                 val name = file.string("path")
-                TextButton({ edit("file", JsonPrimitive(name)) }, enabled = enabled) {
+                TextButton(
+                    { edit("file", JsonPrimitive(name)) },
+                    enabled = enabled,
+                    shape = ReplyFieldShape,
+                ) {
                     Text("  ".repeat(name.count { it == '/' }) + "↳ " + name.replace("/", " › "))
                 }
             }
@@ -120,7 +132,12 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
             }
         }
     }
-    if ("breadcrumb" in view) Text(view.string("breadcrumb"))
+    if ("breadcrumb" in view)
+        Text(
+            view.string("breadcrumb"),
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.muted,
+        )
     InspectionSource(view, enabled)
     var jump by remember { mutableStateOf("") }
     LaunchedEffect(entries, jump) {
@@ -132,9 +149,10 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
             }
         }
     }
-    FlowRow {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         view.items("symbols").forEach { symbol ->
-            TextButton(
+            ReplyButton(
+                symbol.string("label"),
                 {
                     jump = symbol.string("id")
                     state.edit(
@@ -145,23 +163,28 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
                         ),
                     )
                 },
+                style = ReplyButtonStyle.Chip,
+                tone = palette.lilac,
                 enabled = enabled,
-            ) {
-                Text(symbol.string("label"))
-            }
+            )
         }
     }
     if (kind in listOf("visual", "upload", "media")) ReplyMedia(node, state, enabled)
-    if (entries.isEmpty() && kind !in listOf("visual", "upload", "media")) Text("Aucun résultat")
+    if (entries.isEmpty() && kind !in listOf("visual", "upload", "media"))
+        Text("Aucun résultat", color = palette.muted)
     if (entries.isNotEmpty()) {
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), state = list) {
+        LazyColumn(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .border(1.dp, palette.line, RoundedCornerShape(14.dp))
+                .heightIn(max = 360.dp),
+            state = list,
+        ) {
             items(entries, key = { it.string("id") }) { entry ->
                 val entryId = entry.string("id")
                 val selected = current.string("focus") == entryId
-                val color =
-                    if (selected || entry.flag("inRange"))
-                        MaterialTheme.colorScheme.secondaryContainer
-                    else MaterialTheme.colorScheme.surface
+                val highlighted = selected || entry.flag("inRange")
+                val color = if (highlighted) palette.sky.background else palette.surface
                 Surface(color = color) {
                     Column(
                         Modifier.fillMaxWidth()
@@ -200,17 +223,27 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
                                         entry.number("count")?.let { " ×${it.toInt()}" }.orEmpty()
                                 )
                             }
-                            if ("hint" in entry) Text(entry.string("hint"))
+                            if ("hint" in entry)
+                                Text(
+                                    entry.string("hint"),
+                                    Modifier.align(Alignment.CenterVertically),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (highlighted) palette.sky.ink else palette.muted,
+                                )
                         }
                         if ("previous" in entry)
                             Text(
                                 "− " + entry.string("previous"),
-                                color = MaterialTheme.colorScheme.error,
+                                Modifier.padding(horizontal = 8.dp)
+                                    .background(palette.peach.background, ReplyFieldShape)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                color = palette.peach.ink,
                             )
                         if ("text" in entry)
                             SelectionContainer {
                                 Text(
                                     entry.string("text"),
+                                    Modifier.padding(horizontal = 8.dp),
                                     fontFamily = FontFamily.Monospace,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
@@ -218,9 +251,13 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
                         InspectionSource(entry, enabled)
                         if ("evidence" in entry) {
                             var show by remember(entry) { mutableStateOf(false) }
-                            TextButton({ show = !show }, enabled = enabled) {
-                                Text("Preuve du test")
-                            }
+                            ReplyButton(
+                                "Preuve du test",
+                                { show = !show },
+                                style = ReplyButtonStyle.Quiet,
+                                icon = "🧪",
+                                enabled = enabled,
+                            )
                             if (show) SelectionContainer { Text(entry.string("evidence")) }
                         }
                         if (!entry.flag("folded")) {
@@ -231,44 +268,53 @@ internal fun ReplyInspection(node: JsonObject, state: ReplyState, enabled: Boole
                         }
                         if ("copy" in entry) {
                             val context = LocalContext.current
-                            TextButton(
+                            ReplyButton(
+                                "Copier la valeur",
                                 { context.copyReply(entry.string("copy")) },
+                                style = ReplyButtonStyle.Quiet,
+                                icon = "📋",
                                 enabled = enabled,
-                            ) {
-                                Text("Copier la valeur")
-                            }
+                            )
                         }
                         if (kind == "diff")
                             Hunk(entry, current, selected, enabled) { edit("reviews", it) }
-                        HorizontalDivider()
+                        HorizontalDivider(color = palette.line)
                     }
                 }
             }
         }
     }
     if (kind == "diff") {
-        TextButton({ edit("review", JsonPrimitive(!current.flag("review"))) }, enabled = enabled) {
-            Text(
-                if (current.flag("review")) "Retirer du brouillon"
-                else "Vérifier le correctif pour le brouillon"
-            )
-        }
-        Text("Décisions locales. Aucun correctif appliqué.")
+        ReplyButton(
+            if (current.flag("review")) "Retirer du brouillon"
+            else "Vérifier le correctif pour le brouillon",
+            { edit("review", JsonPrimitive(!current.flag("review"))) },
+            icon = if (current.flag("review")) "✖" else "🩹",
+            enabled = enabled,
+        )
+        Text(
+            "Décisions locales. Aucun correctif appliqué.",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.muted,
+        )
         if (current.flag("review"))
-            Text(
-                view.string("review").ifEmpty {
-                    "Sélectionnez un bloc et ajoutez une décision ou une note."
-                }
-            )
+            ReplyCard {
+                Text(
+                    view.string("review").ifEmpty {
+                        "Sélectionnez un bloc et ajoutez une décision ou une note."
+                    }
+                )
+            }
     }
     if (kind != "upload" && "selection" in view) {
-        Text(view.string("selection"), style = MaterialTheme.typography.bodySmall)
-        TextButton(
+        ReplyPill(view.string("selection"), palette.sky, icon = "📌")
+        ReplyButton(
+            "Interroger sur la sélection",
             { state.ask(node.string("label") + " · " + view.string("selection")) },
+            style = ReplyButtonStyle.Quiet,
+            icon = "❓",
             enabled = enabled,
-        ) {
-            Text("Interroger sur la sélection")
-        }
+        )
     }
 }
 
@@ -279,7 +325,13 @@ private fun InspectionSource(entry: JsonObject, enabled: Boolean) {
     val file =
         files.items.find { it.chatId == files.chatId && it.id == entry.string("source") } ?: return
     val open = LocalArtifactLinks.current
-    TextButton({ open("/api" + file.path()) }, enabled = enabled) { Text("Ouvrir la source") }
+    ReplyButton(
+        "Ouvrir la source",
+        { open("/api" + file.path()) },
+        style = ReplyButtonStyle.Quiet,
+        icon = "📂",
+        enabled = enabled,
+    )
 }
 
 @Composable
@@ -292,18 +344,30 @@ private fun Hunk(
 ) {
     val before = "− " + entry.string("before")
     val after = "+ " + entry.string("after")
+    val palette = replyPalette()
+    @Composable
+    fun line(text: String, tone: ReplyTone, modifier: Modifier = Modifier) =
+        Text(
+            text,
+            modifier
+                .background(tone.background, RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            color = tone.ink,
+            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall,
+        )
     SelectionContainer {
         when (entry.string("mode")) {
             "split" ->
-                Row {
-                    Text(before, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
-                    Text(after, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary)
+                Row(Modifier.padding(horizontal = 8.dp), Arrangement.spacedBy(4.dp)) {
+                    line(before, palette.peach, Modifier.weight(1f))
+                    line(after, palette.mint, Modifier.weight(1f))
                 }
-            "inline" -> Text("$before $after")
+            "inline" -> Text("$before $after", Modifier.padding(horizontal = 8.dp))
             else ->
-                Column {
-                    Text(before, color = MaterialTheme.colorScheme.error)
-                    Text(after, color = MaterialTheme.colorScheme.primary)
+                Column(Modifier.padding(horizontal = 8.dp), Arrangement.spacedBy(2.dp)) {
+                    line(before, palette.peach, Modifier.fillMaxWidth())
+                    line(after, palette.mint, Modifier.fillMaxWidth())
                 }
         }
     }
@@ -315,22 +379,28 @@ private fun Hunk(
         val next = if (value == null) review - field else review + (field to JsonPrimitive(value))
         edit(JsonObject(reviews + (id to JsonObject(next))))
     }
-    FlowRow {
+    FlowRow(Modifier.padding(horizontal = 8.dp), Arrangement.spacedBy(6.dp)) {
         for ((value, label) in listOf("accept" to "Accepter", "reject" to "Refuser")) {
             val checked = review["decision"]?.jsonPrimitive?.content == value
-            FilterChip(
+            ReplyChoice(
+                label,
                 checked,
                 { patch("decision", value.takeUnless { checked }) },
-                { Text(label) },
                 enabled = enabled,
+                toggle = true,
+                tone = if (value == "accept") palette.mint else palette.peach,
+                icon = if (value == "accept") "✅" else "⛔",
             )
         }
     }
     OutlinedTextField(
         review["note"]?.jsonPrimitive?.content.orEmpty(),
         { patch("note", it.replyPrefix(300)) },
+        Modifier.padding(horizontal = 8.dp),
         enabled = enabled,
         label = { Text("Annotation") },
+        shape = ReplyFieldShape,
+        colors = replyFieldColors(),
     )
 }
 
@@ -350,9 +420,12 @@ private fun InspectionControl(
             if (field == "mode") inspectionModes[item] ?: item else item.ifEmpty { "Tout" }
         var expanded by remember { mutableStateOf(false) }
         Box {
-            OutlinedButton({ expanded = true }, enabled = enabled) {
-                Text("$label · ${display(value)}")
-            }
+            ReplyButton(
+                "$label · ${display(value)}",
+                { expanded = true },
+                trailing = "▾",
+                enabled = enabled,
+            )
             DropdownMenu(expanded, { expanded = false }) {
                 options.forEach { option ->
                     DropdownMenuItem(
@@ -391,13 +464,15 @@ private fun InspectionControl(
                 } else null,
             label = { Text("$label ($min–$max)") },
             singleLine = true,
+            shape = ReplyFieldShape,
+            colors = replyFieldColors(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         )
         if (
             max > min &&
                 field in listOf("x", "y", "width", "height", "zoom", "panX", "panY", "split")
         ) {
-            Slider(
+            ReplySlider(
                 number.toFloat(),
                 { edit(JsonPrimitive(it.roundToInt())) },
                 Modifier.semantics { contentDescription = label },
@@ -412,5 +487,7 @@ private fun InspectionControl(
             enabled = enabled,
             label = { Text(label) },
             singleLine = true,
+            shape = ReplyFieldShape,
+            colors = replyFieldColors(),
         )
 }

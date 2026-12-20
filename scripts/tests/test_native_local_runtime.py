@@ -28,6 +28,35 @@ class NativeRuntimeEntrypointTests(unittest.TestCase):
                 self.assertEqual(strict.read_text(), '0')
                 self.assertEqual(ratio.read_text(), str(10000 * minor))
 
+    def test_queue_read_failures_do_not_prevent_fixture_cleanup(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(runtime, 'command') as command:
+            pool = Mock()
+            pool.stat.return_value.st_dev = os.makedev(7, 1)
+            fixture = runtime.FixturePool(pool, Path(root))
+            queue = Path(root) / '7:1/queue/scheduler'
+            queue.mkdir(parents=True)
+            with self.assertRaises(IsADirectoryError):
+                try:
+                    fixture.mount('image')
+                finally:
+                    fixture.unmount()
+            command.assert_called_with('umount', str(pool))
+            self.assertFalse(fixture.mounted)
+
+            queue.rmdir()
+            queue.write_text('none')
+            bound = Path(root) / '7:1/bdi/strict_limit'
+            bound.parent.mkdir()
+            bound.write_text('0')
+            fixture.mount('image')
+            bound.write_text('1')
+            queue.unlink()
+            with self.assertRaises(FileNotFoundError):
+                fixture.unmount()
+            command.assert_called_with('umount', str(pool))
+            self.assertEqual(bound.read_text(), '0')
+            self.assertFalse(fixture.mounted)
+
     def test_namespace_pid_is_resolved_only_within_the_owned_cgroup(self):
         with tempfile.TemporaryDirectory() as root:
             proc = Path(root)

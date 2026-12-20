@@ -4,13 +4,18 @@ package build.cairn.app.ui
 
 import android.graphics.Paint
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
@@ -42,6 +47,29 @@ private class PlotMark(values: JsonArray) {
     }
 }
 
+internal const val PlotDanger = -1
+internal const val PlotMuted = -2
+
+/** The tone of the chart program's guides, after the seven series tones 0 to 6. */
+internal const val PlotGuide = 7
+
+/**
+ * What draws a chart mark, as on the web: [PlotDanger], [PlotMuted] or a series index. Data series
+ * take tones 0 to 6, the seven chart colours of the reply series palette in order (navy, coral,
+ * mint, lilac, sun, teal, rose). The chart program also draws targets, negative waterfall steps and
+ * the critical path with tone 3: only those keep the danger colour, so no series shares it. Tone 7
+ * ([PlotGuide]) draws muted guides.
+ */
+internal fun plotPaint(plot: String, target: Boolean, tone: Int, kind: String, i: Int, count: Int) =
+    when {
+        tone == PlotGuide -> PlotMuted
+        // The target line comes last, after every series.
+        tone == 3 &&
+            (plot in setOf("waterfall", "calendar", "timeline", "gantt") ||
+                (target && kind == "l" && i == count - 1)) -> PlotDanger
+        else -> tone
+    }
+
 @Composable
 internal fun ReplyPlot(
     node: JsonObject,
@@ -60,18 +88,9 @@ internal fun ReplyPlot(
     val zoom = controls.number("zoom")?.toInt() ?: 1
     val selectable = enabled && !node.flag("locked")
     val focused = selected + node.elements("related")
-    val colors =
-        MaterialTheme.colorScheme.run {
-            listOf(
-                primary,
-                tertiary,
-                secondary,
-                error,
-                tertiary.copy(alpha = 0.7f),
-                primary.copy(alpha = 0.7f),
-                onSurface,
-            )
-        }
+    val palette = replyPalette()
+    val danger = MaterialTheme.colorScheme.error
+    val ink = palette.ink
     var anchor by remember { mutableStateOf<JsonElement?>(null) }
     val cursor = rows.indexOfFirst { it["id"] == selected.lastOrNull() }.coerceAtLeast(0)
     var scrub by remember(cursor, rows.size) { mutableFloatStateOf(cursor.toFloat()) }
@@ -83,33 +102,44 @@ internal fun ReplyPlot(
         anchor = null
     }
 
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        ReplyPill(
             listOf(node.string("plot"), node.string("zone"))
                 .filter(String::isNotEmpty)
                 .joinToString(" · "),
-            style = MaterialTheme.typography.labelLarge,
+            palette.lilac,
         )
         if (node.flag("toggleSeries")) {
             columns.drop(1).forEachIndexed { index, col ->
                 val key = col.getValue("id")
                 val active = key !in hidden
-                FilterChip(
-                    selected = active,
-                    onClick = {
-                        update("hidden", JsonArray(if (active) hidden + key else hidden - key))
-                    },
-                    label = { Text("● " + col.caption(), color = colors[index]) },
+                ReplyChoice(
+                    col.caption(),
+                    active,
+                    { update("hidden", JsonArray(if (active) hidden + key else hidden - key)) },
                     enabled = enabled && (!active || hidden.size < columns.size - 2),
+                    toggle = true,
+                    filter = true,
+                    leading = { ReplyDot(palette.chartColor(index)) },
                 )
             }
         } else if (node.string("zone").isEmpty()) {
-            columns.drop(1).forEach {
-                Text(it.caption(), style = MaterialTheme.typography.labelMedium)
+            columns.drop(1).forEachIndexed { index, column ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    ReplyDot(palette.chartColor(index))
+                    Text(column.caption(), style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
         node.number("targetLine")?.let {
-            Text("Cible · ${numbers.format(it)}", color = MaterialTheme.colorScheme.error)
+            ReplyPill("Cible · ${numbers.format(it)}", palette.peach, icon = "🎯")
         }
     }
     if ("scale" in scene)
@@ -117,13 +147,23 @@ internal fun ReplyPlot(
             scene.elements("scale").joinToString(" – ") { it.displayValue(numbers) } +
                 if (node.string("plot") == "composition") " %" else "",
             style = MaterialTheme.typography.labelSmall,
+            color = palette.muted,
         )
     val marks = remember(scene) { scene.elements("marks").map { PlotMark(it.jsonArray) } }
+    val target = "targetLine" in node
+    fun paint(mark: PlotMark, i: Int) =
+        when (
+            val role = plotPaint(node.string("plot"), target, mark.tone, mark.kind, i, marks.size)
+        ) {
+            PlotDanger -> danger
+            PlotMuted -> palette.muted
+            else -> palette.chartColor(role)
+        }
     val height = scene.number("height")!!.toFloat()
     val paint =
-        remember(colors.last()) {
+        remember(ink) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = colors.last().toArgb()
+                color = ink.toArgb()
                 textSize = 12f
                 textAlign = Paint.Align.CENTER
             }
@@ -133,7 +173,10 @@ internal fun ReplyPlot(
         val width = (maxWidth * zoom).coerceIn(48.dp, 2200.dp)
         val chartHeight = (width * (height / 480f)).coerceIn(30.dp, 4000.dp)
         Box(
-            Modifier.heightIn(max = 300.dp)
+            Modifier.clip(ReplyCardShape)
+                .background(palette.inset)
+                .border(1.dp, palette.line, ReplyCardShape)
+                .heightIn(max = 300.dp)
                 .verticalScroll(pane.chartVertical)
                 .horizontalScroll(pane.chartHorizontal)
         ) {
@@ -151,9 +194,12 @@ internal fun ReplyPlot(
                         }
                 }
             ) {
-                scale(size.width / 480f, size.height / height, Offset.Zero) {
-                    for (mark in marks) {
-                        val color = colors[mark.tone]
+                val sx = size.width / 480f
+                val sy = size.height / height
+                val corner = 3.dp.toPx()
+                scale(sx, sy, Offset.Zero) {
+                    marks.forEachIndexed { i, mark ->
+                        val color = paint(mark, i)
                         val p = mark.points
                         val origin = Offset(p[0], p[1])
                         val active = rows.getOrNull(mark.index)?.get("id") in focused
@@ -163,14 +209,20 @@ internal fun ReplyPlot(
                                 else 1f)
                         when (mark.kind) {
                             "d" -> {
-                                if (active) drawCircle(colors.last(), 7f, origin)
+                                if (active) drawCircle(ink, 7f, origin)
                                 drawCircle(color, 4f, origin, alpha)
                             }
                             "r" -> {
+                                // Rounded bar corners, kept round under the non-uniform scale.
                                 val bounds = Size(p[2], p[3])
-                                drawRect(color, origin, bounds, alpha)
+                                val radius =
+                                    CornerRadius(
+                                        minOf(corner / sx, kotlin.math.abs(p[2]) / 2),
+                                        minOf(corner / sy, kotlin.math.abs(p[3]) / 2),
+                                    )
+                                drawRoundRect(color, origin, bounds, radius, alpha = alpha)
                                 if (active)
-                                    drawRect(colors.last(), origin, bounds, style = Stroke(2f))
+                                    drawRoundRect(ink, origin, bounds, radius, style = Stroke(2f))
                             }
                             else -> {
                                 val line = Path()
@@ -200,51 +252,62 @@ internal fun ReplyPlot(
         Text(
             scene.elements("axis").joinToString(" – ") { it.displayValue(numbers) },
             style = MaterialTheme.typography.labelSmall,
+            color = palette.muted,
         )
     scene.elements("notes").forEach {
         Text(it.jsonPrimitive.content, style = MaterialTheme.typography.bodySmall)
     }
     if ("critical" in node)
-        Text(
+        ReplyCallout(
             "Chemin critique · " +
-                node.elements("critical").joinToString(" → ") { it.jsonPrimitive.content }
+                node.elements("critical").joinToString(" → ") { it.jsonPrimitive.content },
+            palette.sun,
+            icon = "🛤",
         )
-    node.items("annotations").forEach { annotation ->
-        val i = rows.indexOfFirst { it["id"] == annotation["row"] }
-        TextButton({ select(listOf(annotation.getValue("row"))) }, enabled = selectable && i >= 0) {
-            Text(annotation.string("row") + " · " + annotation.string("label"))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        node.items("annotations").forEach { annotation ->
+            val i = rows.indexOfFirst { it["id"] == annotation["row"] }
+            ReplyButton(
+                annotation.string("row") + " · " + annotation.string("label"),
+                { select(listOf(annotation.getValue("row"))) },
+                style = ReplyButtonStyle.Chip,
+                tone = palette.lilac,
+                icon = "📌",
+                enabled = selectable && i >= 0,
+            )
         }
     }
     FlowRow {
-        TextButton(
+        ReplyButton(
+            "Zoom · ${zoom}×",
             { update("zoom", JsonPrimitive(if (zoom == 4) 1 else zoom * 2)) },
+            style = ReplyButtonStyle.Quiet,
+            icon = "🔍",
             enabled = enabled,
-        ) {
-            Text("Zoom · ${zoom}×")
-        }
-        TextButton(
-            { anchor = if (anchor == null) rows[cursor]["id"] else null },
-            enabled = selectable,
-        ) {
-            Text(
-                if (anchor == null) "Début de plage"
-                else "Annuler · ${anchor?.jsonPrimitive?.content}"
-            )
-        }
+        )
+        ReplyButton(
+            if (anchor == null) "Début de plage" else "Annuler · ${anchor?.jsonPrimitive?.content}",
+            { anchor = if (anchor == null) rows.getOrNull(cursor)?.get("id") else null },
+            style = ReplyButtonStyle.Quiet,
+            icon = if (anchor == null) "⇤" else "✖",
+            enabled = selectable && rows.isNotEmpty(),
+        )
         if ("edges" in node) {
-            TextButton(
+            ReplyButton(
+                if (controls.flag("trace")) "Arrêter le suivi" else "Suivre les liens",
                 { update("trace", JsonPrimitive(!controls.flag("trace"))) },
+                style = ReplyButtonStyle.Quiet,
+                icon = "🔗",
                 enabled = enabled,
-            ) {
-                Text(if (controls.flag("trace")) "Arrêter le suivi" else "Suivre les liens")
-            }
+            )
             val collapsed = controls.elements("collapsed").isNotEmpty()
-            TextButton(
+            ReplyButton(
+                if (collapsed) "Tout déplier" else "Replier la sélection",
                 { update("collapsed", JsonArray(if (collapsed) emptyList() else selected)) },
+                style = ReplyButtonStyle.Quiet,
+                icon = if (collapsed) "⊞" else "⊟",
                 enabled = enabled && (collapsed || selected.isNotEmpty()),
-            ) {
-                Text(if (collapsed) "Tout déplier" else "Replier la sélection")
-            }
+            )
         }
     }
     if (rows.size > 1) {
@@ -254,8 +317,8 @@ internal fun ReplyPlot(
                 rows[scrub.roundToInt()].elements("cells").joinToString(" · ") {
                     it.displayValue(numbers)
                 }
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        Slider(
+        Text(label, style = MaterialTheme.typography.labelMedium, color = palette.muted)
+        ReplySlider(
             scrub,
             { scrub = it },
             Modifier.semantics { contentDescription = label },
@@ -267,16 +330,29 @@ internal fun ReplyPlot(
     }
     if ("edges" in node) {
         var open by remember { mutableStateOf(false) }
-        TextButton({ open = !open }) {
-            Text(if (open) "Masquer les liens" else "Afficher les liens")
-        }
-        if (open)
+        ReplyDisclosure(
+            if (open) "Masquer les liens" else "Afficher les liens",
+            open,
+            { open = !open },
+            icon = "🔗",
+        ) {
             node.elements("edges").forEach { edge ->
                 Text(
                     edge.jsonArray.joinToString(" → ") { it.jsonPrimitive.content },
                     color =
-                        if (edge.jsonArray.any { it in focused }) colors.first() else colors.last(),
+                        if (edge.jsonArray.any { it in focused }) palette.seriesColor(0) else ink,
                 )
             }
+        }
     }
+}
+
+/** A small colour dot: decorative, the series or layer name stays the label. */
+@Composable
+internal fun ReplyDot(color: androidx.compose.ui.graphics.Color) {
+    Box(
+        Modifier.size(9.dp)
+            .background(color, androidx.compose.foundation.shape.CircleShape)
+            .clearAndSetSemantics {}
+    )
 }

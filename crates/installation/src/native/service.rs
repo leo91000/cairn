@@ -2971,7 +2971,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     )?;
     let pool = super::quota::require(&state)?;
     // Keep the validated mount pinned through restoration, before releasing the lock.
-    let _writeback = systemd::bound_pool_writeback(&pool);
+    let writeback = systemd::bound_pool_writeback(&pool);
     super::quota::migration::require_settled(&state).await?;
     disk::recover_exports(&state).await?;
     atomic_write(
@@ -3058,6 +3058,13 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     let checked = load_budget(&budget_path).await?;
     let budget = serde_json::to_value(&checked)?;
     systemd::apply_budget(&checked).await?;
+    let slice =
+        Path::new("/sys/fs/cgroup").join(systemd::workload_cgroup()?.trim_start_matches('/'));
+    let _sharing = writeback.as_ref().and_then(|bound| {
+        super::io_sharing::start(&pool, slice, bound.ratio())
+            .inspect_err(|error| tracing::info!(%error, "Using conservative native IO caps"))
+            .ok()
+    });
     atomic_write(&budget_path, &serde_json::to_vec(&budget_record(&budget))?).await?;
     let mut mode = mode::load(&state).await?;
     if mode["status"] == "applied"

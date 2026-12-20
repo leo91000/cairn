@@ -9,6 +9,7 @@ import android.text.TextPaint
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -31,6 +32,17 @@ internal class ReplyHistory {
     private val redo = mutableStateListOf<JsonObject>()
     val copies = mutableStateListOf<Pair<String, JsonObject>>()
     var selection by mutableStateOf("")
+    private var reference by mutableStateOf("")
+
+    /** The selected row, point or range while its question is offered; the workspace anchor. */
+    val anchor
+        get() = if (selection.isEmpty()) "" else reference
+
+    fun select(text: String, reference: String) {
+        selection = text
+        this.reference = reference
+    }
+
     val canUndo
         get() = undo.isNotEmpty()
 
@@ -65,7 +77,13 @@ internal fun ReplyWorkspace(wide: Boolean, close: () -> Unit, content: @Composab
         ) {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.safeDrawingPadding().imePadding()) {
-                    TextButton(close) { Text("Retour à la conversation") }
+                    ReplyButton(
+                        "Retour à la conversation",
+                        close,
+                        Modifier.padding(horizontal = 8.dp),
+                        style = ReplyButtonStyle.Quiet,
+                        icon = "←",
+                    )
                     Column(Modifier.weight(1f).verticalScroll(scroll).padding(8.dp)) {
                         content()
                     }
@@ -87,82 +105,132 @@ internal fun ReplyWorkbench(
 ) {
     var inspect by remember { mutableStateOf(false) }
     var explain by remember { mutableStateOf(false) }
+    val palette = replyPalette()
     FlowRow {
-        TextButton({ restore(history.travel(true, values)) }, enabled = history.canUndo) {
-            Text("Annuler")
-        }
-        TextButton({ restore(history.travel(false, values)) }, enabled = history.canRedo) {
-            Text("Rétablir")
-        }
-        TextButton(
+        ReplyButton(
+            "Annuler",
+            { restore(history.travel(true, values)) },
+            style = ReplyButtonStyle.Quiet,
+            icon = "↶",
+            enabled = history.canUndo,
+        )
+        ReplyButton(
+            "Rétablir",
+            { restore(history.travel(false, values)) },
+            style = ReplyButtonStyle.Quiet,
+            icon = "↷",
+            enabled = history.canRedo,
+        )
+        ReplyButton(
+            "Garder un scénario",
             { history.copies.add(result.string("draft") to values) },
+            style = ReplyButtonStyle.Quiet,
+            icon = "💾",
             enabled = valid && history.copies.size < 3,
-        ) {
-            Text("Garder un scénario")
-        }
+        )
     }
     if (history.copies.isNotEmpty()) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             history.copies.toList().forEachIndexed { i, scenario ->
-                OutlinedCard(Modifier.widthIn(max = 300.dp)) {
-                    Column(Modifier.padding(8.dp)) {
-                        Text("Scénario ${i+1}", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            scenario.first,
-                            Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
-                        )
-                        FlowRow {
-                            TextButton({
+                ReplyCard(Modifier.widthIn(max = 300.dp), spacing = 4.dp) {
+                    Text("Scénario ${i+1}", style = replyHeading(14), color = palette.ink)
+                    Text(
+                        scenario.first,
+                        Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    FlowRow {
+                        ReplyButton(
+                            "Dupliquer",
+                            {
                                 history.push(values)
                                 restore(scenario.second)
-                            }) {
-                                Text("Dupliquer")
-                            }
-                            TextButton({ history.copies.removeAt(i) }) { Text("Supprimer") }
-                        }
+                            },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "⧉",
+                        )
+                        ReplyButton(
+                            "Supprimer",
+                            { history.copies.removeAt(i) },
+                            style = ReplyButtonStyle.Danger,
+                            icon = "🗑",
+                        )
                     }
                 }
             }
-            ElevatedCard(Modifier.widthIn(max = 300.dp)) {
-                Column(Modifier.padding(8.dp)) {
-                    Text("Actuel", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        result.string("draft"),
-                        Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
-                    )
-                }
+            ReplyCard(
+                Modifier.widthIn(max = 300.dp),
+                background = palette.sky.background,
+                border = palette.sky.ink.copy(alpha = 0.3f),
+                spacing = 4.dp,
+            ) {
+                Text("Actuel", style = replyHeading(14), color = palette.sky.ink)
+                Text(
+                    result.string("draft"),
+                    Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.ink,
+                )
             }
         }
     }
     if (result.string("explanation").isNotEmpty()) {
-        TextButton({ explain = !explain }) { Text("Détail du calcul") }
-        if (explain) SelectionContainer { Text(result.string("explanation")) }
-    }
-    if (history.selection.isNotEmpty()) {
-        Text(history.selection)
-        FlowRow {
-            if (append != null)
-                TextButton({
-                    append(history.selection)
-                    history.selection = ""
-                }) {
-                    Text("Préparer une question")
-                }
-            TextButton({ history.selection = "" }) { Text("Fermer") }
+        ReplyDisclosure("Détail du calcul", explain, { explain = !explain }, icon = "🧮") {
+            SelectionContainer {
+                Text(result.string("explanation"), style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
-    TextButton({ inspect = !inspect }) { Text("Vérifier et exporter") }
+    if (history.selection.isNotEmpty()) {
+        ReplyCard(background = palette.lilac.background, border = palette.lilac.background) {
+            Text(history.selection, color = palette.lilac.ink)
+            FlowRow {
+                if (append != null)
+                    ReplyButton(
+                        "Préparer une question",
+                        {
+                            append(history.selection)
+                            history.selection = ""
+                        },
+                        style = ReplyButtonStyle.Primary,
+                        icon = "❓",
+                    )
+                ReplyButton(
+                    "Fermer",
+                    { history.selection = "" },
+                    style = ReplyButtonStyle.Quiet,
+                    icon = "✖",
+                )
+            }
+        }
+    }
     val review = result.string("review").takeIf { valid }.orEmpty()
-    if (inspect) {
-        Text("Aperçu local · ${result.string("id")} · ${result.string("revision")}")
+    ReplyDisclosure("Vérifier et exporter", inspect, { inspect = !inspect }, icon = "📤") {
+        Text(
+            "Aperçu local · ${result.string("id")} · ${result.string("revision")}",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.muted,
+        )
         SelectionContainer {
             Text(
                 review.ifBlank { "Corrigez les valeurs ou raccourcissez la réponse." },
-                Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
+                Modifier.heightIn(max = 220.dp)
+                    .verticalScroll(rememberScrollState())
+                    .background(palette.surface, ReplyFieldShape)
+                    .padding(10.dp),
+                style = MaterialTheme.typography.bodySmall,
             )
         }
         if (append != null && review.isNotEmpty())
-            TextButton({ append(review) }) { Text("Ajouter la réponse structurée au brouillon") }
+            ReplyButton(
+                "Ajouter la réponse structurée au brouillon",
+                { append(review) },
+                style = ReplyButtonStyle.Primary,
+                icon = "✍️",
+            )
         ReplyExport(source, values, result.string("id"), valid)
     }
 }
@@ -224,9 +292,10 @@ private fun ReplyExport(source: String, values: JsonObject, id: String, enabled:
     var notice by remember { mutableStateOf("") }
     val launch = LocalReplyExport.current
     val chat = LocalDecisionChat.current?.chat?.id
-    FlowRow {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("markdown", "csv", "json", "pdf").forEach { format ->
-            TextButton(
+            ReplyButton(
+                if (format == "markdown") "Copier Markdown" else format.uppercase(),
                 {
                     scope.launch {
                         val text =
@@ -260,13 +329,20 @@ private fun ReplyExport(source: String, values: JsonObject, id: String, enabled:
                         }
                     }
                 },
+                style = ReplyButtonStyle.Chip,
+                icon = if (format == "markdown") "📋" else "⬇",
                 enabled = enabled && (format == "markdown" || (launch != null && chat != null)),
-            ) {
-                Text(if (format == "markdown") "Copier Markdown" else format.uppercase())
-            }
+            )
         }
     }
-    if (notice.isNotEmpty()) Text(notice)
+    if (notice.isNotEmpty()) {
+        val copied = notice == "Markdown copié"
+        ReplyPill(
+            notice,
+            if (copied) replyPalette().mint else replyPalette().sun,
+            icon = if (copied) "✓" else "⚠️",
+        )
+    }
 }
 
 private fun writeReplyPdf(text: String, stream: java.io.OutputStream) {

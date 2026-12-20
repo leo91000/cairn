@@ -153,16 +153,18 @@ fun rememberLive(
                                     // screen does not cancel the removal.
                                     val left =
                                         if (path == "/chats/stream")
-                                            leftChatPaths(value.state?.chats, it.state?.chats)
+                                            leftChats(value.state?.chats, it.state?.chats)
                                         else emptyList()
                                     value = pages.display(it)
+                                    // Its workspace snapshots hold other people's views.
+                                    for (id in left) vm.forgetChatWorkspaces(api, id)
                                     if (left.isNotEmpty())
                                         vm.viewModelScope.launch {
-                                            for (saved in left) vm.historyCache.forget(
+                                            for (id in left) vm.historyCache.forget(
                                                 vm.historyCache.key(
                                                     api.cacheScope,
                                                     api.csrf,
-                                                    saved,
+                                                    savedChatPath(id),
                                                 )
                                             )
                                         }

@@ -37,11 +37,11 @@ function apply() {
 
 <template>
   <div class="space-y-2 text-sm">
-    <details>
-      <summary class="min-h-11 cursor-pointer py-3 text-accent">
+    <details class="reply-details">
+      <summary>
         Group, pivot and total
       </summary>
-      <fieldset class="flex flex-wrap gap-2" :disabled="node.disabled">
+      <fieldset class="flex flex-wrap items-end gap-2" :disabled="node.disabled">
         <label>Group by
           <select v-model="by">
             <option value="">All rows</option>
@@ -74,30 +74,30 @@ function apply() {
         </label>
         <button
           type="button"
-          class="min-h-11 text-accent"
+          class="reply-btn reply-btn-primary"
           :disabled="!text && op === 'percentile' && (!Number.isFinite(p) || p < 0 || p > 100)"
           @click="apply"
         >
-          Calculate
+          <span aria-hidden="true">🧮</span> Calculate
         </button>
         <button
           v-if="node.value.aggregate"
           type="button"
-          class="min-h-11 text-accent"
+          class="reply-btn"
           @click="emit('apply', undefined)"
         >
-          Restore
+          <span aria-hidden="true">↺</span> Restore
         </button>
       </fieldset>
     </details>
     <div
       v-if="node.analysis"
-      class="max-h-60 overflow-auto rounded-lg bg-inset p-2"
+      class="max-h-60 overflow-auto rounded-2xl border border-line bg-lilac/60 px-3.5 py-2.5"
       tabindex="0"
       role="region"
       aria-label="Aggregation"
     >
-      <strong>{{ node.analysis.spec.column }} · {{ node.analysis.spec.op }} {{ node.analysis.spec.p }} · {{ displayValue(node.analysis.total) }}</strong>
+      <strong class="font-heading font-extrabold">{{ node.analysis.spec.column }} · {{ node.analysis.spec.op }} {{ node.analysis.spec.p }} · {{ displayValue(node.analysis.total) }}</strong>
       <table v-if="node.analysis.spec.pivot || node.analysis.spec.by">
         <thead>
           <tr>

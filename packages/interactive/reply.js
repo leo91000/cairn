@@ -14,6 +14,7 @@ export default (function interactive(input) {
     input: 'input textarea number slider checkbox toggle radio segmented select multi',
     inspection: 'sourceTree diff json logs visual media upload',
     data: 'chart table',
+    explorer: 'map trace machine',
     other: 'list jump',
   }
   // Release switch shared by the two clients and headless previews. A disabled
@@ -588,7 +589,7 @@ export default (function interactive(input) {
       check(Array.isArray(nodes), 'reset incompatible edits')
       for (const node of nodes) {
         const key = id(node.id, 'id')
-        if (has(types.inspection, node.kind) || has(types.data, node.kind))
+        if (has(types.inspection, node.kind) || has(types.data, node.kind) || has(types.explorer, node.kind))
           signatures[key] = signature(definition(node))
 
         if (node.kind === 'repeat' || has(types.input, node.kind)) {
@@ -2029,6 +2030,12 @@ export default (function interactive(input) {
     }
     const marks = scene.marks
 
+    // Each mark is [kind, row, tone, opacity, ...geometry]: kind r (rect x, y, w, h),
+    // d (dot x, y), l (line through x, y pairs) or p (filled polygon); row is the data row
+    // index, or -1 for decoration. Tones: 0–6 are data series (series j draws with tone
+    // j - 1); tone 3 also marks danger (the target line, negative waterfall steps and the
+    // critical path); tone 7 is a muted guide (axes, lifelines, unselected links) that
+    // never shares a colour with a series.
     function rect(row, color, x, y, w, h, opacity = 1) {
       marks.push(['r', row, color, opacity, x, y, w, h])
     }
@@ -2151,7 +2158,7 @@ export default (function interactive(input) {
           const x = spacing * (i + 0.5)
           rect(i, 0, i * spacing + 1, 0, Math.max(1, spacing - 2), 24, 0.2)
           label(x, 12, cells[0], Math.max(1, Math.floor(spacing / 8)))
-          line(6, [x, 24, x, scene.height], 0.5)
+          line(7, [x, 24, x, scene.height], 0.5)
         })
         links.forEach(([a, b], i) => {
           const y = 40 + i * 26
@@ -2187,7 +2194,7 @@ export default (function interactive(input) {
 
       if (ends.length) {
         for (const [a, b] of links)
-          arrow(ends[a], positions[b], selected.includes(rows[a].id) || selected.includes(rows[b].id) ? 0 : 6)
+          arrow(ends[a], positions[b], selected.includes(rows[a].id) || selected.includes(rows[b].id) ? 0 : 7)
       }
     }
     else if (plot === 'histogram') {
@@ -2313,7 +2320,7 @@ export default (function interactive(input) {
       scene.height = panels || heat ? h * series.length : h
       const y = value => (max - value) / (max - min) * h
       if (!heat && !panels)
-        line(6, [0, y(0), width, y(0)], 0.55)
+        line(7, [0, y(0), width, y(0)], 0.55)
       if (plot === 'band') {
         const points = k => values.map((row, i) => [x(i), y(row[k])])
         marks.push(['p', -1, 1, 0.2, ...points(0).flat(), ...points(2).reverse().flat()])
@@ -2322,7 +2329,7 @@ export default (function interactive(input) {
       series.forEach((j, k) => {
         const top = panels || heat ? k * h : 0
         if (panels)
-          line(6, [0, top + y(0), width, top + y(0)], 0.5)
+          line(7, [0, top + y(0), width, top + y(0)], 0.5)
         if (has('line area sparkline multiples band', plot)) {
           const points = values.flatMap((row, i) => [x(i), top + y(row[k])])
           if (plot === 'area')
@@ -2361,6 +2368,275 @@ export default (function interactive(input) {
     out.scene = scene
   }
 
+  // Geometry is a bounded, normalized scene. Every visible item has a text
+  // equivalent, even when several markers share a cluster or a span is tiny.
+  function explorer(node, out) {
+    const location = path
+    const map = node.kind === 'map'
+    const trace = node.kind === 'trace'
+    const field = map ? 'features' : trace ? 'spans' : 'states'
+    const items = node[field]
+    const keys = choices(items, 60, field)
+    const source = string(node.source, 300, false, 'source')
+    const interval = node.intervalMs === undefined ? 1500 : node.intervalMs
+    check(Number.isInteger(interval) && interval >= 500 && interval <= 10000, 'choose 500 to 10000 milliseconds', 'intervalMs')
+    known(node, `id kind label help visible disabled tone source intervalMs ${field}${trace ? ' resourceUnit' : ''}`)
+    for (const [i, item] of items.entries()) {
+      path = `${location}.${field}[${i}]`
+      string(item.label, 100, false, 'label')
+      if (item.detail !== undefined)
+        string(item.detail, 500, false, 'detail')
+    }
+
+    const edit = owns(edits, node.id) ? edits[node.id] : {}
+    const controls = `values.${node.id}`
+    path = controls
+    check(record(edit), 'provide view settings')
+    known(edit, map ? 'focus zoom hidden measure' : trace ? 'focus zoom mode' : 'focus')
+    const zoom = edit.zoom === undefined ? 1 : edit.zoom
+    check([1, 2, 4].includes(zoom), 'choose zoom 1, 2 or 4', 'zoom')
+    const view = {
+      source,
+      interval,
+      zoom,
+      entries: [],
+      marks: [],
+    }
+    if (edit.focus !== undefined)
+      check(owns(keys, id(edit.focus, 'focus')), 'choose an existing item', 'focus')
+    path = location
+
+    if (map) {
+      spatial(node, edit, view)
+    }
+    else if (trace) {
+      profile(node, edit, view)
+    }
+    else {
+      const reached = new Set([items[0].id])
+      const links = new Map()
+      for (const [i, item] of items.entries()) {
+        path = `${location}.states[${i}]`
+        known(item, 'id label detail next')
+        const next = item.next === undefined ? [] : item.next
+        check(Array.isArray(next) && next.length <= 8, 'provide up to eight transitions', 'next')
+        for (const [j, key] of next.entries()) {
+          path = `${location}.states[${i}].next[${j}]`
+          check(owns(keys, id(key)) && key !== item.id && next.indexOf(key) === j, 'link distinct other states')
+        }
+
+        links.set(item.id, next)
+        view.entries.push({ ...item, next })
+      }
+
+      // Cycles are allowed. Playback is user-started and bounded by the host.
+      for (const key of reached)
+        links.get(key).forEach(target => reached.add(target))
+      path = location
+      check(reached.size === items.length, 'connect every state to the first state', 'states')
+    }
+
+    path = controls
+    const currentItem = edit.focus === undefined ? view.entries[0] : view.entries.find(item => item.id === edit.focus)
+    check(currentItem, 'choose a visible item', 'focus')
+    view.focus = currentItem.id
+    view.selection = [currentItem.label, currentItem.caption, currentItem.source].filter(Boolean).join(' · ')
+    out.selected = [view.focus]
+    out.explorer = view
+    out.value = values[node.id] = edit
+    bindings[node.id] = 'record'
+    variables[node.id] = {
+      selected: out.selected,
+      total: items.length,
+      count: view.entries.length,
+      result: trace ? currentItem.duration : map ? currentItem.distance : null,
+    }
+    path = location
+  }
+
+  function spatial(node, edit, view) {
+    const location = path
+    const layers = new Set()
+    const vertices = []
+    const controls = `values.${node.id}`
+    for (const [i, item] of node.features.entries()) {
+      const here = `${location}.features[${i}]`
+      path = here
+      known(item, 'id label detail shape layer points')
+      check(has('point path region', item.shape), 'use point, path or region', 'shape')
+      layers.add(string(item.layer, 60, false, 'layer'))
+      check(Array.isArray(item.points) && (item.shape === 'point' ? item.points.length === 1 : item.points.length >= (item.shape === 'region' ? 3 : 2)), 'use one marker, at least two path vertices or three region vertices', 'points')
+      for (const [j, pair] of item.points.entries()) {
+        path = `${here}.points[${j}]`
+        check(Array.isArray(pair) && pair.length === 2, 'supply [longitude, latitude]')
+        path = `${here}.points[${j}][0]`
+        check(number(pair[0]) && Math.abs(pair[0]) <= 180, 'use a longitude in degrees')
+        path = `${here}.points[${j}][1]`
+        check(number(pair[1]) && Math.abs(pair[1]) <= 90, 'use a latitude in degrees')
+        vertices.push(pair)
+      }
+
+      path = here
+      check(vertices.length <= 240, 'use up to 240 vertices per map', 'points')
+    }
+
+    view.layers = [...layers]
+    path = controls
+    const hidden = edit.hidden === undefined ? [] : edit.hidden
+    check(Array.isArray(hidden) && hidden.length < layers.size && hidden.every((name, i) => layers.has(name) && hidden.indexOf(name) === i), 'keep at least one layer and hide each layer once', 'hidden')
+    const visible = node.features.filter(item => !hidden.includes(item.layer))
+    const origin = visible.find(item => item.id === edit.measure)
+    check(edit.measure === undefined || origin?.shape === 'point', 'measure from a visible marker', 'measure')
+    // Unwrap across the largest empty arc so Pacific routes cross the date
+    // line locally. Keep a stable extent as the reader toggles layers.
+    const radians = Math.PI / 180
+    const lons = vertices.map(p => p[0]).sort((a, b) => a - b)
+    const lats = vertices.map(p => p[1])
+    const north = Math.max(...lats)
+    const south = Math.min(...lats)
+    let cut = lons[0]
+    let gap = cut + 360 - lons.at(-1)
+    for (let i = 1; i < lons.length; i++) {
+      if (lons[i] - lons[i - 1] > gap) {
+        gap = lons[i] - lons[i - 1]
+        cut = lons[i]
+      }
+    }
+
+    const ratio = Math.cos((north + south) / 2 * radians)
+    const span = (360 - gap) * ratio
+    const scale = 0.86 / Math.max(span, (north - south) * 2, 1e-8)
+
+    function projectPoint([lon, lat]) {
+      const east = (lon < cut ? lon + 360 : lon) - cut
+      return [rounded(0.5 + (east * ratio - span / 2) * scale), rounded(0.5 + (north + south - lat * 2) * scale)]
+    }
+
+    function km([x, y], [a, b]) {
+      const h = Math.sin((b - y) * radians / 2) ** 2 + Math.cos(y * radians) * Math.cos(b * radians) * Math.sin((a - x) * radians / 2) ** 2
+      return 12742 * Math.asin(Math.sqrt(Math.min(1, h)))
+    }
+
+    const clusters = new Map()
+    for (const item of visible) {
+      let distance = 0
+      const points = item.points
+      for (let i = 1; i < points.length; i++)
+        distance += km(points[i - 1], points[i])
+      if (item.shape === 'region')
+        distance += km(points.at(-1), points[0])
+      if (item.shape === 'point' && origin)
+        distance = km(origin.points[0], points[0])
+
+      // Read like the hosts' measure pill. The program has no locale, so the decimal
+      // separator is a dot; distance keeps the measured value for expressions.
+      const shown = distance >= 100 ? Math.round(distance) : Math.round(distance * 10) / 10
+      const caption = item.shape === 'point'
+        ? `${item.layer} · ${points[0][0]}°, ${points[0][1]}°${origin ? ` · ${shown} km (${origin.label})` : ''}`
+        : `${item.layer} · ${shown} km`
+      const xy = points.flatMap(projectPoint)
+      const mark = {
+        id: item.id,
+        shape: item.shape,
+        xy,
+        color: view.layers.indexOf(item.layer),
+      }
+      if (item.shape === 'point') {
+        const cell = `${Math.floor(xy[0] * 16 * view.zoom)}:${Math.floor(xy[1] * 8 * view.zoom)}`
+        const shared = clusters.get(cell)
+        if (shared) {
+          shared.count++
+          if (item.id === edit.focus)
+            Object.assign(shared, mark)
+        }
+        else {
+          mark.count = 1
+          clusters.set(cell, mark)
+        }
+      }
+      else {
+        view.marks.push(mark)
+      }
+
+      view.entries.push({ ...item, caption, distance: rounded(distance) })
+    }
+
+    view.marks.push(...clusters.values())
+  }
+
+  function profile(node, edit, view) {
+    const location = path
+    const roots = []
+    const tree = new Map()
+    const unit = node.resourceUnit === undefined ? undefined : string(node.resourceUnit, 32, false, 'resourceUnit')
+    let end = 0
+    let peak = 0
+    for (const [i, item] of node.spans.entries()) {
+      path = `${location}.spans[${i}]`
+      known(item, 'id label detail start duration parent resource logs source snippet')
+      check(number(item.start) && item.start >= 0, 'use a nonnegative millisecond offset', 'start')
+      check(number(item.duration) && item.duration >= 0.001 && item.start + item.duration <= 1e12, 'provide 0.001 ms or more within the timeline', 'duration')
+      if (item.logs !== undefined) {
+        check(Array.isArray(item.logs) && item.logs.length <= 12, 'provide at most twelve related log lines', 'logs')
+        item.logs.forEach((v, j) => string(v, 300, false, `logs[${j}]`))
+      }
+
+      if (item.source !== undefined)
+        string(item.source, 180, false, 'source')
+      if (item.snippet !== undefined)
+        string(item.snippet, 1500, false, 'snippet')
+      if (unit || item.resource !== undefined) {
+        check(unit && number(item.resource) && item.resource >= 0, 'declare resourceUnit and nonnegative values for every span', 'resource')
+        peak = Math.max(peak, item.resource)
+      }
+
+      const parent = tree.get(item.parent)
+      const level = parent ? parent.level + 1 : 0
+      check(item.parent === undefined || (parent && level < 12), 'choose an earlier parent up to twelve levels deep', 'parent')
+      const caption = `${item.start} ms + ${item.duration} ms${unit ? ` · ${item.resource} ${unit}` : ''}`
+      const branch = { item: { ...item, level, caption }, level, children: [] }
+      tree.set(item.id, branch)
+      ;(parent ? parent.children : roots).push(branch)
+      end = Math.max(end, item.start + item.duration)
+    }
+
+    const mode = edit.mode === undefined ? 'waterfall' : edit.mode
+    path = `values.${node.id}`
+    check(mode === 'waterfall' || mode === 'flame' || (unit && mode === 'resources'), 'use waterfall, flame or available resources', 'mode')
+    view.mode = mode
+    view.resourceUnit = unit
+    const levels = Math.max(...[...tree.values()].map(item => item.level)) + 1
+    const n = tree.size
+
+    // Flame widths scale children by their parent's duration, leaving its own
+    // time as a gap. Concurrent children that exceed the parent divide its slot
+    // by duration instead, so they never draw on top of a sibling.
+    function bars(branches, left, width, parentDuration) {
+      const sum = branches.reduce((total, b) => total + b.item.duration, 0)
+      const scale = Math.max(sum, parentDuration)
+      for (const branch of branches) {
+        const item = branch.item
+        const share = item.duration / scale * width
+        const index = view.entries.length
+        const position = mode === 'flame' ? levels - 1 - item.level : index
+        const step = 1 / (mode === 'flame' ? levels : n)
+        const x = mode === 'flame' ? left : mode === 'resources' ? 0 : item.start / end
+        const w = mode === 'flame' ? share : mode === 'resources' ? peak ? item.resource / peak : 0 : item.duration / end
+        view.entries.push(item)
+        view.marks.push({
+          id: item.id,
+          shape: 'bar',
+          color: item.level,
+          xy: [x, (position + 0.08) * step, w, step * 0.84].map(rounded),
+        })
+        bars(branch.children, left, share, item.duration)
+        left += share
+      }
+    }
+
+    bars(roots, 0, 1, 0)
+  }
+
   const props = {
     layout: 'children columns',
     repeating: 'fields min max',
@@ -2370,6 +2646,7 @@ export default (function interactive(input) {
     input: 'value unit required min max step options validate message format suggestions',
     inspection: 'files hunks payload compare hints events artifact before pages cues',
     data: 'columns rows source plot from link linkedFilter transform aggregate edges annotations targetLine zone',
+    explorer: 'source features spans states intervalMs resourceUnit',
     other: 'target items',
   }
 
@@ -2426,6 +2703,9 @@ export default (function interactive(input) {
           issue(string(node.message, 160, false, 'message'))
         }
       }
+    }
+    else if (group === 'explorer') {
+      explorer(node, out)
     }
     else if (group === 'repeating') {
       repeatGroup(node, out)
@@ -2499,7 +2779,7 @@ export default (function interactive(input) {
       if (node.items !== undefined && kind !== 'list')
         check(false, 'items requires list', 'items')
       if (node.disabled !== undefined)
-        check(group === 'input' || group === 'data' || group === 'inspection' || kind === 'jump', 'disable individual controls', 'disabled')
+        check(group === 'input' || group === 'data' || group === 'inspection' || group === 'explorer' || kind === 'jump', 'disable individual controls', 'disabled')
       if (group === 'input') {
         const numeric = has('slider number', kind)
         check(numeric || node.step === undefined, 'step needs a numeric field', 'step')
@@ -2574,6 +2854,9 @@ export default (function interactive(input) {
           for (const [index, row] of out.value.entries())
             draft.push(`${title} ${index + 1} · ${out.fields.map(f => `${f.label} = ${row[f.id] ?? ''}`).join(', ')}`)
         }
+
+        if (group === 'explorer')
+          draft.push(`${title}: ${out.explorer.selection}`)
 
         if (group === 'inspection' && out.inspect.review)
           draft.push(`${title}: ${out.inspect.review}`)
@@ -2681,6 +2964,8 @@ export default (function interactive(input) {
           explanation.push(`${rendered.label} = ${JSON.stringify(node.value)} → ${rendered.value ?? '—'} ${rendered.unit ?? ''}\n${[...new Set(dependencies)].join(' · ')}`)
         }
 
+        if (rendered.explorer)
+          explanation.push(`${rendered.label} · ${rendered.explorer.entries.length} · ${rendered.explorer.source}`)
         if (rendered.source && rendered.columns)
           explanation.push(`${rendered.label} · ${rendered.rows.length}/${rendered.total} · ${rendered.source}`)
         if (node.children)
@@ -2739,6 +3024,11 @@ export default (function interactive(input) {
           }
 
           lines.push('')
+        }
+        else if (node.explorer) {
+          const view = node.explorer
+          rows.push([result.id, result.revision, node.id, node.label, view.selection, '', view.source])
+          lines.push(`${cell(node.label)} · ${cell(view.source)}`, '')
         }
         else if (node.inspect) {
           const view = node.inspect

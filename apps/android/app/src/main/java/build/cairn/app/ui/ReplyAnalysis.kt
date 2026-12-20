@@ -2,12 +2,16 @@
 
 package build.cairn.app.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.*
 
@@ -33,9 +37,12 @@ private fun StatisticChoice(
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton({ open = true }, enabled = enabled) {
-            Text(label + " · " + display(selected).ifEmpty { "—" })
-        }
+        ReplyButton(
+            label + " · " + display(selected).ifEmpty { "—" },
+            { open = true },
+            trailing = "▾",
+            enabled = enabled,
+        )
         DropdownMenu(open, { open = false }) {
             values.forEach { value ->
                 DropdownMenuItem(
@@ -61,8 +68,8 @@ internal fun ReplyAnalysis(
     val analysis = node["analysis"] as? JsonObject
     val numbers = replyNumbers()
     var edit by pane.analysisOpen
-    TextButton({ edit = !edit }) { Text("Regrouper, croiser et calculer") }
-    if (edit) {
+    val palette = replyPalette()
+    ReplyDisclosure("Regrouper, croiser et calculer", edit, { edit = !edit }, icon = "🧮") {
         val initial = analysis?.get("spec") as? JsonObject
         val ids = columns.map { it.string("id") }
         var by by pane.field("by", initial?.string("by").orEmpty())
@@ -93,8 +100,11 @@ internal fun ReplyAnalysis(
                     singleLine = true,
                     label = { Text("Centile") },
                     enabled = enabled,
+                    shape = ReplyFieldShape,
+                    colors = replyFieldColors(),
                 )
-            TextButton(
+            ReplyButton(
+                "Calculer",
                 {
                     apply(
                         buildJsonObject {
@@ -108,28 +118,29 @@ internal fun ReplyAnalysis(
                     pane.analysisFields.clear()
                     edit = false
                 },
+                style = ReplyButtonStyle.Primary,
+                icon = "🧮",
                 enabled =
                     enabled &&
                         (!percentile || p.toDoubleOrNull()?.let { it in 0.0..100.0 } == true),
-            ) {
-                Text("Calculer")
-            }
+            )
             if ("aggregate" in node.getValue("value").jsonObject)
-                TextButton(
+                ReplyButton(
+                    "Rétablir",
                     {
                         apply(null)
                         pane.analysisFields.clear()
                         edit = false
                     },
+                    style = ReplyButtonStyle.Quiet,
+                    icon = "↺",
                     enabled = enabled,
-                ) {
-                    Text("Rétablir")
-                }
+                )
         }
     }
     if (analysis != null) {
         val spec = analysis.getValue("spec").jsonObject
-        Text(
+        ReplyPill(
             listOf(
                     spec.string("column"),
                     operationLabel(spec.string("op")),
@@ -138,33 +149,51 @@ internal fun ReplyAnalysis(
                 )
                 .filter(String::isNotEmpty)
                 .joinToString(" · "),
-            style = MaterialTheme.typography.titleSmall,
+            palette.lilac,
+            icon = "🧮",
         )
         if ("pivot" in spec || "by" in spec) {
             Column(
-                Modifier.heightIn(max = 240.dp)
+                Modifier.clip(RoundedCornerShape(14.dp))
+                    .border(1.dp, palette.line, RoundedCornerShape(14.dp))
+                    .heightIn(max = 240.dp)
                     .verticalScroll(pane.analysisVertical)
                     .horizontalScroll(pane.analysisHorizontal)
             ) {
-                Row {
-                    Text(spec.string("by") + " " + spec.string("pivot"), Modifier.width(120.dp))
+                Row(Modifier.background(palette.lilac.background).padding(vertical = 6.dp)) {
+                    Text(
+                        spec.string("by") + " " + spec.string("pivot"),
+                        Modifier.width(120.dp).padding(horizontal = 8.dp),
+                        color = palette.lilac.ink,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
                     analysis.elements("headings").forEach {
                         Text(
                             if ("pivot" in spec) it.displayValue(numbers)
                             else operationLabel(spec.string("op")),
-                            Modifier.width(120.dp),
+                            Modifier.width(120.dp).padding(horizontal = 8.dp),
+                            color = palette.lilac.ink,
+                            style = MaterialTheme.typography.labelLarge,
                         )
                     }
                 }
-                analysis.items("groups").forEach { group ->
-                    Row {
+                analysis.items("groups").forEachIndexed { position, group ->
+                    Row(
+                        Modifier.background(
+                                if (position % 2 == 1) palette.inset else palette.surface
+                            )
+                            .padding(vertical = 6.dp)
+                    ) {
                         Text(
                             if ("by" in spec) group.getValue("key").displayValue(numbers)
                             else "Tout",
-                            Modifier.width(120.dp),
+                            Modifier.width(120.dp).padding(horizontal = 8.dp),
                         )
                         group.elements("cells").forEach {
-                            Text(it.displayValue(numbers), Modifier.width(120.dp))
+                            Text(
+                                it.displayValue(numbers),
+                                Modifier.width(120.dp).padding(horizontal = 8.dp),
+                            )
                         }
                     }
                 }
@@ -209,13 +238,15 @@ internal fun ReplyGridChanges(
     if (editable.isEmpty()) return
     val pending = controls.items("pending")
     var edit by pane.bulkOpen
-    TextButton({ edit = !edit }) { Text("Coller ou remplir les cellules") }
-    if (edit) {
+    val palette = replyPalette()
+    ReplyDisclosure("Coller ou remplir les cellules", edit, { edit = !edit }, icon = "📋") {
         var paste by pane.bulkText
         OutlinedTextField(
             paste,
             { paste = it.replyPrefix(8000) },
             maxLines = 5,
+            shape = ReplyFieldShape,
+            colors = replyFieldColors(),
             label = { Text("Tabulations · " + editable.joinToString(", ") { it.caption() }) },
             enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
@@ -227,6 +258,7 @@ internal fun ReplyGridChanges(
         Text(
             "Dans l’ordre des lignes visibles ou sélectionnées · ${targets.size}",
             style = MaterialTheme.typography.bodySmall,
+            color = palette.muted,
         )
         fun fill(down: Boolean) {
             val changes =
@@ -238,18 +270,24 @@ internal fun ReplyGridChanges(
             apply(JsonObject(controls + ("pending" to mergeCells(pending, changes))))
         }
         FlowRow {
-            TextButton({ fill(false) }, enabled = enabled && valid) { Text("Coller les lignes") }
-            TextButton({ fill(true) }, enabled = enabled && valid && lines.size == 1) {
-                Text("Recopier vers le bas")
-            }
+            ReplyButton(
+                "Coller les lignes",
+                { fill(false) },
+                icon = "📥",
+                enabled = enabled && valid,
+            )
+            ReplyButton(
+                "Recopier vers le bas",
+                { fill(true) },
+                style = ReplyButtonStyle.Quiet,
+                icon = "⬇",
+                enabled = enabled && valid && lines.size == 1,
+            )
         }
     }
     if (pending.isNotEmpty()) {
         val review = node.items("review")
-        Text(
-            "Vérifiez les modifications avant le calcul",
-            style = MaterialTheme.typography.titleSmall,
-        )
+        ReplyCallout("Vérifiez les modifications avant le calcul", palette.sun, icon = "📝")
         Column(Modifier.heightIn(max = 180.dp).verticalScroll(pane.changesScroll)) {
             review.forEach {
                 Text(
@@ -260,13 +298,16 @@ internal fun ReplyGridChanges(
                         it.getValue("before").displayValue(numbers) +
                         " → " +
                         it.string("value") +
-                        if (it.flag("valid")) "" else " · Invalide"
+                        if (it.flag("valid")) "" else " · Invalide",
+                    color = if (it.flag("valid")) palette.ink else palette.peach.ink,
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         }
         FlowRow {
             val current = reviewedGridCells(node, controls)
-            TextButton(
+            ReplyButton(
+                "Appliquer localement",
                 {
                     apply(
                         JsonObject(
@@ -275,13 +316,17 @@ internal fun ReplyGridChanges(
                         )
                     )
                 },
+                style = ReplyButtonStyle.Primary,
+                icon = "✓",
                 enabled = enabled && current && review.all { it.flag("valid") },
-            ) {
-                Text("Appliquer localement")
-            }
-            TextButton({ apply(JsonObject(controls - "pending")) }, enabled = enabled) {
-                Text("Annuler les modifications")
-            }
+            )
+            ReplyButton(
+                "Annuler les modifications",
+                { apply(JsonObject(controls - "pending")) },
+                style = ReplyButtonStyle.Danger,
+                icon = "✖",
+                enabled = enabled,
+            )
         }
     }
 }

@@ -66,22 +66,28 @@ require(releaseKeystore == null || beaconOrigin.startsWith("https://")) {
     "Signed distribution requires the fixed HTTPS CAIRN_BEACON_ORIGIN."
 }
 
-// Only the vetted evaluator ships in the application. Fixtures are instrumentation assets.
+// Only the vetted programs ship in the application: the evaluator and the block workspace
+// that calls it. Fixtures are instrumentation assets.
 abstract class PackageReply : DefaultTask() {
-    @get:InputFile
-    @get:PathSensitive(PathSensitivity.NONE)
-    abstract val program: RegularFileProperty
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val programs: ConfigurableFileCollection
     @get:OutputDirectory abstract val destination: DirectoryProperty
 
     @TaskAction
     fun packageProgram() {
-        program.get().asFile.copyTo(destination.file("reply.js").get().asFile, overwrite = true)
+        programs.forEach {
+            it.copyTo(destination.file(it.name).get().asFile, overwrite = true)
+        }
     }
 }
 
 val replyAssets by
     tasks.registering(PackageReply::class) {
-        program.set(rootProject.file("../../packages/interactive/reply.js"))
+        programs.from(
+            rootProject.file("../../packages/interactive/reply.js"),
+            rootProject.file("../../packages/interactive/workspace.js"),
+        )
         destination.set(layout.buildDirectory.dir("generated/interactive"))
     }
 

@@ -5,6 +5,7 @@ package build.cairn.app.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.*
@@ -33,14 +34,11 @@ internal fun ReplyRepeat(node: JsonObject, state: ReplyState) {
                 }
         )
     }
-    Text(
-        node.string("label") + " · " + rows.size + " / " + max,
-        style = MaterialTheme.typography.titleMedium,
-    )
+    Text(node.string("label") + " · " + rows.size + " / " + max, style = replyHeading(15))
     rows.forEachIndexed { index, row ->
         key(row.string("id")) {
-            OutlinedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(10.dp)) {
+            ReplyCard {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     fields.forEach { field ->
                         val name = field.string("id")
                         OutlinedTextField(
@@ -57,6 +55,8 @@ internal fun ReplyRepeat(node: JsonObject, state: ReplyState) {
                             },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
+                            shape = ReplyFieldShape,
+                            colors = replyFieldColors(),
                             label = {
                                 Text(
                                     field.string("label") +
@@ -68,18 +68,39 @@ internal fun ReplyRepeat(node: JsonObject, state: ReplyState) {
                         )
                     }
                     FlowRow {
-                        TextButton({ move(index, -1) }, enabled = index > 0) { Text("Monter") }
-                        TextButton({ move(index, 1) }, enabled = index + 1 < rows.size) {
-                            Text("Descendre")
-                        }
-                        TextButton({ add(row) }, enabled = rows.size < max) { Text("Dupliquer") }
-                        TextButton({ move(index, 0) }) { Text("Retirer") }
+                        ReplyButton(
+                            "Monter",
+                            { move(index, -1) },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "↑",
+                            enabled = index > 0,
+                        )
+                        ReplyButton(
+                            "Descendre",
+                            { move(index, 1) },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "↓",
+                            enabled = index + 1 < rows.size,
+                        )
+                        ReplyButton(
+                            "Dupliquer",
+                            { add(row) },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "⧉",
+                            enabled = rows.size < max,
+                        )
+                        ReplyButton(
+                            "Retirer",
+                            { move(index, 0) },
+                            style = ReplyButtonStyle.Danger,
+                            icon = "✖",
+                        )
                     }
                 }
             }
         }
     }
-    OutlinedButton({ add() }, enabled = rows.size < max) { Text("Ajouter une ligne") }
+    ReplyButton("Ajouter une ligne", { add() }, icon = "➕", enabled = rows.size < max)
 }
 
 internal class ReplyGalleryState(format: String) {
@@ -124,48 +145,61 @@ internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boole
         Modifier.fillMaxWidth(),
         singleLine = true,
         label = { Text("Rechercher") },
+        leadingIcon = { ReplyIcon("🔎") },
+        shape = ReplyFieldShape,
+        colors = replyFieldColors(),
     )
     if (format == "gallery")
-        FlowRow {
+        ReplySegmented {
             listOf("Liste", "Grille", "Carrousel", "Compact").forEach { style ->
-                FilterChip(
-                    selected = mode == style,
-                    onClick = {
+                ReplyChoice(
+                    style,
+                    mode == style,
+                    {
                         gallery.mode = style
                         gallery.page = 0
                     },
-                    label = { Text(style) },
+                    segmented = true,
                 )
             }
         }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         results.drop(page * size).take(size).forEach { item ->
             val option = item.getValue("id")
+            val chosen = option in selected
+            val palette = replyPalette()
             val title = item.string("label") + if (item.flag("recommended")) " (recommandé)" else ""
-            FilterChip(
-                selected = option in selected,
-                onClick = { toggle(option) },
+            ReplyChoice(
+                title,
+                chosen,
+                { toggle(option) },
+                if (mode == "Grille") Modifier.widthIn(max = 156.dp) else Modifier.fillMaxWidth(),
                 enabled = enabled,
-                modifier =
-                    if (mode == "Grille") Modifier.widthIn(max = 156.dp)
-                    else Modifier.fillMaxWidth(),
-                label = {
-                    Column {
-                        Text(title)
-                        if (mode != "Compact" && "caption" in item)
-                            Text(item.string("caption"), style = MaterialTheme.typography.bodySmall)
-                    }
-                },
-            )
+                toggle = true,
+                icon = if (chosen) "✓" else null,
+            ) {
+                if (mode != "Compact" && "caption" in item)
+                    Text(
+                        item.string("caption"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (chosen) palette.sky.ink else palette.muted,
+                    )
+            }
         }
     }
-    if (results.isEmpty()) Text("Aucun résultat")
+    if (results.isEmpty()) Text("Aucun résultat", color = replyPalette().muted)
     if (results.size > size)
-        FlowRow {
-            TextButton({ gallery.page-- }, enabled = page > 0) { Text("Précédent") }
-            TextButton({ gallery.page++ }, enabled = (page + 1) * size < results.size) {
-                Text("Suivant")
-            }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ReplyButton("Précédent", { gallery.page-- }, icon = "←", enabled = page > 0)
+            ReplyButton(
+                "Suivant",
+                { gallery.page++ },
+                trailing = "→",
+                enabled = (page + 1) * size < results.size,
+            )
         }
     selected.forEachIndexed { index, option ->
         choices
@@ -176,24 +210,39 @@ internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boole
                     (if (format == "rank") "${index+1}. " else "") +
                         label +
                         " " +
-                        choice.string("caption")
+                        choice.string("caption"),
+                    style = MaterialTheme.typography.titleSmall,
                 )
                 FlowRow {
                     if (format == "rank") {
-                        TextButton({ reorder(index, -1) }, enabled = enabled && index > 0) {
-                            Text("Monter")
-                        }
-                        TextButton(
+                        ReplyButton(
+                            "Monter",
+                            { reorder(index, -1) },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "↑",
+                            enabled = enabled && index > 0,
+                        )
+                        ReplyButton(
+                            "Descendre",
                             { reorder(index, 1) },
+                            style = ReplyButtonStyle.Quiet,
+                            icon = "↓",
                             enabled = enabled && index + 1 < selected.size,
-                        ) {
-                            Text("Descendre")
-                        }
+                        )
                     }
-                    TextButton({ toggle(option) }, enabled = enabled) { Text("Retirer") }
-                    TextButton({ state.ask(node.string("label") + " · " + label) }) {
-                        Text("Question")
-                    }
+                    ReplyButton(
+                        "Retirer",
+                        { toggle(option) },
+                        style = ReplyButtonStyle.Danger,
+                        icon = "✖",
+                        enabled = enabled,
+                    )
+                    ReplyButton(
+                        "Question",
+                        { state.ask(node.string("label") + " · " + label) },
+                        style = ReplyButtonStyle.Quiet,
+                        icon = "❓",
+                    )
                 }
             }
     }
@@ -213,13 +262,47 @@ internal fun ReplySteps(
         if (chosen == "#review") children.size
         else children.indexOfFirst { it.string("id") == chosen }.coerceAtLeast(0)
     fun show(at: Int) = state.open(id, children.getOrNull(at)?.string("id") ?: "#review")
-    FlowRow {
-        TextButton({ show(index - 1) }, enabled = active && index > 0) { Text("Précédent") }
-        TextButton({ show(index + 1) }, enabled = active && index < children.size) {
-            Text(if (index + 1 == children.size) "Vérifier" else "Suivant")
-        }
+    val palette = replyPalette()
+    val review = index + 1 == children.size
+    // Back and next share the first row; the dots and "Étape 1 / 3" go under them, so a 320 dp
+    // screen with many steps never squeezes them. As on the web, only the button leading to the
+    // review is primary.
+    FlowRow(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        ReplyButton("Précédent", { show(index - 1) }, icon = "←", enabled = active && index > 0)
+        ReplyButton(
+            if (review) "Vérifier" else "Suivant",
+            { show(index + 1) },
+            style = if (review) ReplyButtonStyle.Primary else ReplyButtonStyle.Secondary,
+            trailing = "→",
+            enabled = active && index < children.size,
+        )
     }
-    Text("Étape ${index+1} / ${children.size+1}")
+    FlowRow(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        ReplyIcon(
+            (0..children.size).joinToString("") { if (it == index) "●" else "○" },
+            style = MaterialTheme.typography.labelMedium.copy(color = palette.accent),
+        )
+        Text(
+            "Étape ${index+1} / ${children.size+1}",
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.muted,
+        )
+    }
     if (index < children.size) key(children[index].string("id")) { content(children[index]) }
-    else Text(state.summary().ifBlank { "Renseignez les champs obligatoires." })
+    else
+        ReplyCallout(
+            state.summary().ifBlank { "Renseignez les champs obligatoires." },
+            palette.sky,
+            icon = "🧾",
+        )
 }

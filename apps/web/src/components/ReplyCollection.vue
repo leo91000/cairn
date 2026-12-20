@@ -51,61 +51,62 @@ function move(i: number, direction: number) {
         :key="option.id"
         type="button"
         :aria-pressed="selected.includes(option.id)"
-        class="min-h-11 rounded-lg border border-line p-2 text-start aria-pressed:border-accent aria-pressed:bg-soft"
+        class="min-h-11 rounded-xl border border-line bg-inset px-3 py-2 text-start transition-colors hover:bg-hover motion-reduce:transition-none aria-pressed:border-accent aria-pressed:bg-sky"
         @click="choose(option.id)"
       >
-        {{ selected.includes(option.id) ? '✓ ' : '' }}{{ option.label }}{{ option.recommended ? ' (recommended)' : '' }}
+        <span v-if="selected.includes(option.id)" aria-hidden="true">✓ </span>{{ option.label }}{{ option.recommended ? ' (recommended)' : '' }}
         <small v-if="layout !== 'compact' && option.caption" class="block text-muted">{{ option.caption }}</small>
       </button>
     </div>
     <div v-if="choices.length > size" class="flex items-center justify-between gap-2">
       <button
-        class="min-h-11 text-accent"
+        class="reply-btn"
         type="button"
         :disabled="page === 0"
         @click="page--"
       >
-        Previous
+        <span aria-hidden="true">←</span> Previous
       </button>
-      {{ page + 1 }} / {{ Math.ceil(choices.length / size) }}
+      <span class="text-xs text-muted tabular-nums">{{ page + 1 }} / {{ Math.ceil(choices.length / size) }}</span>
       <button
-        class="min-h-11 text-accent"
+        class="reply-btn"
         type="button"
         :disabled="(page + 1) * size >= choices.length"
         @click="page++"
       >
-        Next
+        Next <span aria-hidden="true">→</span>
       </button>
     </div>
     <p v-if="!choices.length">
       No matching choices
     </p>
-    <ol v-if="details.length" class="border-t border-line">
-      <li v-for="(opt, i) of details" :key="opt.id" class="flex flex-wrap items-center gap-3">
-        <span>{{ node.format === 'rank' ? `${i + 1}. ` : '' }}{{ opt.label }} <small>{{ opt.caption }}</small></span>
+    <ol v-if="details.length" class="space-y-1.5">
+      <li v-for="(opt, i) of details" :key="opt.id" class="flex flex-wrap items-center gap-1 rounded-2xl border border-line bg-inset py-1 ps-3 pe-1">
+        <span v-if="node.format === 'rank'" class="reply-pill reply-tone-sun font-heading font-extrabold">{{ `${i + 1}. ` }}</span>
+        <span class="me-auto min-w-0 font-medium">{{ opt.label }} <small>{{ opt.caption }}</small></span>
         <template v-if="node.format === 'rank'">
           <button
             type="button"
-            class="min-h-11 text-accent"
+            class="reply-btn reply-btn-quiet"
             :disabled="!i"
             @click="move(i, -1)"
           >
-            Move up
+            <span aria-hidden="true">↑</span> Move up
           </button>
           <button
             type="button"
-            class="min-h-11 text-accent"
+            class="reply-btn reply-btn-quiet"
             :disabled="i + 1 === details.length"
             @click="move(i, 1)"
           >
-            Move down
+            <span aria-hidden="true">↓</span> Move down
           </button>
         </template>
-        <button type="button" class="min-h-11 text-accent" @click="choose(opt.id)">
-          Remove
+        <button type="button" class="reply-btn reply-btn-danger" @click="choose(opt.id)">
+          <span aria-hidden="true">✖</span> Remove
         </button>
-        <button type="button" class="min-h-11 text-accent" @click="actions.ask(`${node.label} · ${opt.label}`)">
-          Ask
+        <button type="button" class="reply-btn reply-btn-quiet" @click="actions.ask(`${node.label} · ${opt.label}`)">
+          <span aria-hidden="true">❓</span> Ask
         </button>
       </li>
     </ol>

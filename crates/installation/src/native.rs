@@ -14,6 +14,7 @@ pub mod docker;
 pub(crate) mod home;
 mod identity;
 pub(crate) mod ingress;
+mod io_sharing;
 pub(crate) mod limits;
 mod mode;
 pub mod policy;

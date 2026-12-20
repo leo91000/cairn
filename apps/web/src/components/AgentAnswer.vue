@@ -13,6 +13,7 @@ const props = defineProps<{
   streaming?: boolean
   canDraft?: boolean
   forkSource?: number
+  entryId?: string
 }>()
 const emit = defineEmits<{ draft: [summary: string] }>()
 const attach = inject(attachToDraft, undefined)
@@ -38,6 +39,7 @@ const parts = computed(() => replyParts(props.content))
       :block="part"
       :streaming="streaming"
       :can-draft="canDraft"
+      :message-id="entryId"
       @draft="emit('draft', $event)"
     />
   </template>

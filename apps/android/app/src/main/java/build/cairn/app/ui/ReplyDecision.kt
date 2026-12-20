@@ -70,21 +70,23 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
     val chat = context.chat
     val destination = chat.replyDestination()
     val style = MaterialTheme.typography.labelMedium
+    val palette = replyPalette()
     val composer = chat.replyDestination(context.composerProvider)
     Text(
         "Cairn · $composer · Message · ${chat.replyRoute(context.resumes, context.steers)}",
         style = style,
+        color = palette.muted,
     )
     if (context.canReview && context.source != null && payload.isNotBlank()) {
         val proposal =
             remember(chat.id, chat.agentId, context.source, payload) { ForkProposal(payload) }
         DisposableEffect(proposal) { onDispose { proposal.current = false } }
-        OutlinedButton(
-            onClick = { context.fork(context.source, proposal) },
+        ReplyButton(
+            "Brouillon dans un fork",
+            { context.fork(context.source, proposal) },
+            icon = "🌿",
             enabled = !context.state.busy,
-        ) {
-            Text("Brouillon dans un fork")
-        }
+        )
     }
     val id =
         result.string("questionId").ifEmpty {
@@ -108,14 +110,25 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
                 }
             else -> "Expirée ou indisponible"
         }
-    Text("Question · $status ${question?.messageId.orEmpty()}", style = style)
+    val tone =
+        when (question?.status) {
+            "answered" -> palette.mint
+            "pending",
+            "answering" -> palette.sun
+            else -> palette.peach
+        }
+    ReplyPill("Question · $status ${question?.messageId.orEmpty()}", tone, icon = "💬")
     if (question?.status != "pending" || receipt.isNotBlank()) return
     val target = result.string("questionField")
     val field =
         if (target.isBlank()) question.fields.singleOrNull()
         else question.fields.find { it.id == target }
     if (field == null || field.secret || payload.length > 10000) {
-        Text("Utilisez le formulaire de la conversation pour répondre.", style = style)
+        Text(
+            "Utilisez le formulaire de la conversation pour répondre.",
+            style = style,
+            color = palette.muted,
+        )
         return
     }
     if (!context.canReview || payload.isBlank()) return
@@ -124,14 +137,13 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
             mutableStateOf<QuestionReview?>(null)
         }
     Text(field.title)
-    OutlinedButton(
-        onClick = {
-            review = QuestionReview(field.id, payload, destination, chat.agentId) { receipt = it }
-        },
+    ReplyButton(
+        "Vérifier la réponse à la question",
+        { review = QuestionReview(field.id, payload, destination, chat.agentId) { receipt = it } },
+        style = ReplyButtonStyle.Primary,
+        icon = "✅",
         enabled = !context.state.busy,
-    ) {
-        Text("Vérifier la réponse à la question")
-    }
+    )
     review?.let { check ->
         DisposableEffect(check) { onDispose { check.current = false } }
         CompositionLocalProvider(LocalQuestionReview provides check) {
