@@ -50,6 +50,12 @@ const sentence = computed(() => props.active && props.suspended && shown.value.s
 const counts = computed(() => stepCounts(shown.value))
 // The collapsed summary crossfades in place when a step changes what it says.
 const summaryKey = computed(() => `${sentence.value}\n${counts.value.count}\n${counts.value.failures}`)
+
+// While the summaries crossfade, only the new one is read aloud.
+function hideLeaving(element: Element) {
+  element.setAttribute('aria-hidden', 'true')
+}
+
 // A folded run shows the kinds of the calls it stands for.
 const foldedKinds: Record<string, ActivityArtifact['kind']> = {
   command_execution: 'command',
@@ -188,7 +194,7 @@ function stepState(step: (typeof steps.value)[number]) {
         <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
       </span>
       <span class="grid min-w-0 flex-1">
-        <Transition name="step-summary">
+        <Transition name="step-summary" @before-leave="hideLeaving">
           <span :key="summaryKey" class="step-summary-text min-w-0" data-testid="agent-actions-summary">
             <span class="block" :class="expanded ? 'truncate text-xs text-muted' : 'line-clamp-2 text-base text-ink'">{{ sentence }}</span>
             <!-- A single step is the sentence itself: only several steps or a failure need a count. -->

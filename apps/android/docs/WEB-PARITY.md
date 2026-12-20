@@ -687,9 +687,8 @@ on the web also not while history catches up). The question banner and recovery 
 close their height with a fade and small rise, the question count crossfades and recovery
 attempts recolour; an outcome appearing live settles its warning once with a spring, its
 evidence opens and closes and its chevron turns; deliverables joining a rail arrive in a 60 ms
-cascade (fade, 8 px/dp rise, 0.97→1), while a new version keeps its card. On Android a strip
-that first appears with its message arrives with that row rather than cascading its cards, and
-the read-only question notice's count changes in place.
+cascade (fade, 8 px/dp rise, 0.97→1), while a new version keeps its card; a rail that first
+appears arrives with its row. On Android the read-only question notice's count changes in place.
 
 In all of these, states already finished when shown rest without replay. Reduced motion (web)
 turns the motion off; Android follows the system animator duration scale through Compose and

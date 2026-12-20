@@ -1,4 +1,5 @@
 <script lang="ts">
+// Shared by every card, so a card mounted again elsewhere in the feed does not mark it twice.
 </script>
 
 <script setup lang="ts">

@@ -128,13 +128,13 @@ test('deliverables joining a rail arrive one after another', async ({ page }) =>
   expect(await page.evaluate(() => document.getAnimations().length)).toBe(0)
 })
 
-test('deliverables starting a rail live arrive one after another', async ({ page }) => {
+test('a rail starting live arrives with its row instead of cascading its cards', async ({ page }) => {
   await open(page)
   await opened(page)
 
   await page.evaluate(() => window.moments.files([['report'], ['chart']]))
-  const delays = await page.locator('.artifact-rail > li').evaluateAll(cards => cards.map(card => card.getAnimations().map(animation => (animation.effect as KeyframeEffect).getTiming().delay)))
-  expect(delays).toEqual([[0], [60]])
+  const delays = await page.locator('.artifact-rail > li').evaluateAll(cards => cards.map(card => card.getAnimations().length))
+  expect(delays).toEqual([0, 0])
 })
 
 test('reduced motion shows and hides every moment at once', async ({ page }) => {

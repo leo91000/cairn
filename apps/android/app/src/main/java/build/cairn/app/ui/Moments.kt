@@ -153,7 +153,12 @@ internal class CascadeArrivals(private val clock: () -> Long) {
     }
 
     /** How long the card waits for its turn, if it is arriving. */
-    fun delayOf(identity: Any): Long? = arrivals.remove(identity)?.let { maxOf(0L, it - clock()) }
+    fun delayOf(identity: Any): Long? =
+        arrivals
+            .remove(identity)
+            // A card first composed after its turn has passed, scrolled to later, is in place.
+            ?.takeIf { clock() - it < ARRIVAL_MS }
+            ?.let { maxOf(0L, it - clock()) }
 }
 
 /**

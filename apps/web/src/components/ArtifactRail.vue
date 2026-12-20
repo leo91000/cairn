@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
-import { onMounted, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { fileSize } from '../../../../packages/contracts/artifacts'
 import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { ChevronRight } from '../icons'
@@ -17,14 +17,11 @@ import Icon from './Icon.vue'
 const props = defineProps<{ items: Deliverable[] }>()
 defineEmits<{ open: [item: Deliverable] }>()
 
-// Deliverables that join the conversation while it is open arrive one after another, whether they
-// start a rail or join one. What it opens with, and a new version replacing a card, is already in place.
+// Deliverables that join a rail while the conversation is open arrive one after another. A new rail
+// arrives with its row, as on Android, and a rail mounted again when the feed shifts stays in place,
+// as do what the conversation opens with and a new version replacing a card.
 const rail = ref<HTMLElement>()
 const live = useLiveMoments()
-onMounted(() => {
-  if (live())
-    cascade([...rail.value?.children ?? []])
-})
 watch(() => props.items.map(deliverableIdentity), (current, previous) => {
   const added = new Set(joined(previous, current))
   if (!added.size || !live())

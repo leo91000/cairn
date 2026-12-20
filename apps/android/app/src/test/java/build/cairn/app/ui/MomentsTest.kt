@@ -15,6 +15,7 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -340,5 +341,17 @@ class MomentsTest {
 
         change { files.value = listOf(file("report"), file("chart")) }
         assertEquals(listOf(0.dp, 0.dp), cardTops())
+    }
+
+    @Test
+    fun aCardReachedAfterItsTurnIsAlreadyInPlace() {
+        var now = 0L
+        val arrivals = CascadeArrivals { now }
+        arrivals.update(listOf("report"))
+        arrivals.update(listOf("report", "chart"))
+
+        // The card sits off screen until the reader scrolls the strip to it.
+        now += ARRIVAL_MS
+        assertNull(arrivals.delayOf("chart"))
     }
 }
