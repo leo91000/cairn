@@ -1,21 +1,25 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.*
 import org.junit.Rule
@@ -72,5 +76,74 @@ class FloatingComposerTest {
         assertEquals(start + 200, position())
         feed.performKeyInput { pressKey(Key.PageUp) }
         assertEquals(start, position())
+    }
+
+    @Test
+    fun blurredRowsCannotBeTappedBelowTheField() {
+        var tapped = -1
+        compose.setContent {
+            val list = rememberLazyListState()
+            val gesture = rememberHistoryFollowGesture(list, false) {}
+            CairnTheme {
+                Box(Modifier.width(360.dp).height(340.dp)) {
+                    ConversationHistory(
+                        Modifier.width(360.dp).height(200.dp),
+                        list,
+                        gesture,
+                        overlap = 120.dp,
+                        bottomSpacing = 4.dp,
+                    ) {
+                        items((0..30).toList(), key = { it }) { index ->
+                            Box(Modifier.width(250.dp).height(38.dp).clickable { tapped = index })
+                        }
+                    }
+                }
+            }
+        }
+        // Row 5 lies entirely in the backdrop, while row 2 is visible.
+        compose.onRoot().performTouchInput { click(Offset(120f, 280f)) }
+        compose.runOnIdle { assertEquals(-1, tapped) }
+        compose.onRoot().performTouchInput { click(Offset(120f, 130f)) }
+        compose.runOnIdle { assertEquals(2, tapped) }
+    }
+
+    @Test
+    fun pageDownInAnInlineEditorMovesTheCaretInsteadOfTheHistory() {
+        lateinit var list: LazyListState
+        var value by mutableStateOf(TextFieldValue("Line of text\n".repeat(30)))
+        compose.setContent {
+            list = rememberLazyListState()
+            val gesture = rememberHistoryFollowGesture(list, false) {}
+            CairnTheme {
+                ConversationHistory(
+                    Modifier.width(360.dp).height(200.dp),
+                    list,
+                    gesture,
+                    overlap = 120.dp,
+                    bottomSpacing = 4.dp,
+                ) {
+                    item("editor") {
+                        BasicTextField(
+                            value,
+                            { value = it },
+                            Modifier.width(250.dp).height(110.dp).testTag("editor"),
+                        )
+                    }
+                    item("more") { Box(Modifier.height(800.dp)) }
+                }
+            }
+        }
+        val editor = compose.onNodeWithTag("editor")
+        editor.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        editor.performKeyInput {
+            keyDown(Key.ShiftLeft)
+            pressKey(Key.PageDown)
+            keyUp(Key.ShiftLeft)
+        }
+        compose.runOnIdle {
+            assertFalse(value.selection.collapsed)
+            assertEquals(0, list.firstVisibleItemScrollOffset)
+            assertEquals(0, list.firstVisibleItemIndex)
+        }
     }
 }

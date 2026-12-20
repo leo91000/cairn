@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyItemScope
@@ -45,16 +46,23 @@ import androidx.compose.ui.unit.offset
 internal class HistoryRows(
     private val list: LazyListScope,
     private val original: BringIntoViewSpec,
+    private val paging: Modifier,
 ) {
     fun item(key: Any, content: @Composable LazyItemScope.() -> Unit) {
         list.item(key) {
-            CompositionLocalProvider(LocalBringIntoViewSpec provides original) { content() }
+            val scope = this
+            CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
+                Column(paging) { scope.content() }
+            }
         }
     }
 
     fun <T> items(items: List<T>, key: (T) -> Any, content: @Composable LazyItemScope.(T) -> Unit) {
         list.items(items, key = key) { row ->
-            CompositionLocalProvider(LocalBringIntoViewSpec provides original) { content(row) }
+            val scope = this
+            CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
+                Column(paging) { scope.content(row) }
+            }
         }
     }
 }
@@ -89,21 +97,20 @@ internal fun ConversationHistory(
                         )
                 }
         }
+    // Bubble from each row so an embedded editor or scrollable gets the key first.
+    val paging = Modifier.onKeyEvent { event ->
+        if (extra == 0 || event.type != KeyEventType.KeyDown || event.isCtrlPressed)
+            return@onKeyEvent false
+        val page = (state.layoutInfo.viewportSize.height - extra).coerceAtLeast(0).toFloat()
+        when (event.key) {
+            Key.PageDown -> gesture.semanticScrollBy(page)
+            Key.PageUp -> gesture.semanticScrollBy(-page)
+            else -> false
+        }
+    }
     CompositionLocalProvider(LocalBringIntoViewSpec provides relocation) {
         LazyColumn(
-            modifier
-                .onPreviewKeyEvent { event ->
-                    if (extra == 0 || event.type != KeyEventType.KeyDown || event.isCtrlPressed)
-                        return@onPreviewKeyEvent false
-                    val page =
-                        (state.layoutInfo.viewportSize.height - extra).coerceAtLeast(0).toFloat()
-                    when (event.key) {
-                        Key.PageDown -> gesture.semanticScrollBy(page)
-                        Key.PageUp -> gesture.semanticScrollBy(-page)
-                        else -> false
-                    }
-                }
-                .underComposer(overlap),
+            modifier.underComposer(overlap),
             state = state,
             overscrollEffect = rememberHistoryOverscroll(),
             contentPadding =
@@ -115,7 +122,7 @@ internal fun ConversationHistory(
                 ),
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
         ) {
-            HistoryRows(this, original).rows()
+            HistoryRows(this, original, paging).rows()
         }
     }
 }
@@ -148,24 +155,40 @@ private fun Modifier.underComposer(overlap: Dp): Modifier {
                 endY = fadeHeight,
             )
         }
-    return extended.drawWithContent {
-        val strip = overlap.roundToPx()
-        val top = size.height - strip
-        content.record { this@drawWithContent.drawContent() }
-        // Soften the transition in the gap above the field rather than cutting a text line.
-        clipRect(bottom = top + fadeHeight) { drawLayer(content) }
-        backdrop.renderEffect = blur
-        backdrop.alpha = 0.8f
-        backdrop.record(size = IntSize(size.width.toInt(), strip)) {
-            translate(top = -top) { drawLayer(content) }
-        }
-        clipRect(top = top) {
-            translate(top = top) {
-                drawRect(fade, size = Size(size.width, fadeHeight))
-                drawLayer(backdrop)
+    // The blurred strip is paint only. Do not send touches in gaps around the
+    // controls to links or actions in the extended list.
+    return extended
+        .pointerInput(overlap) {
+            awaitEachGesture {
+                val down =
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (down.position.y >= size.height - overlap.roundToPx()) {
+                    down.consume()
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                }
             }
         }
-    }
+        .drawWithContent {
+            val strip = overlap.roundToPx()
+            val top = size.height - strip
+            content.record { this@drawWithContent.drawContent() }
+            // Soften the transition in the gap above the field rather than cutting a text line.
+            clipRect(bottom = top + fadeHeight) { drawLayer(content) }
+            backdrop.renderEffect = blur
+            backdrop.alpha = 0.8f
+            backdrop.record(size = IntSize(size.width.toInt(), strip)) {
+                translate(top = -top) { drawLayer(content) }
+            }
+            clipRect(top = top) {
+                translate(top = top) {
+                    drawRect(fade, size = Size(size.width, fadeHeight))
+                    drawLayer(backdrop)
+                }
+            }
+        }
 }
 
 /** Keep the press target in place while the reader is touching a link or a file. */
