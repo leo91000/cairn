@@ -78,7 +78,14 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     return
   }
 
-  media.addEventListener('error', fallback, { once: true })
+  media.addEventListener('error', () => {
+    // Reconciliation can discard a duplicate video in the inert document.
+    // Its load error says nothing about the video kept in the reply.
+    if (media instanceof HTMLVideoElement && !media.isConnected)
+      return
+
+    fallback()
+  }, { once: true })
   media.src = src
 }
 
