@@ -602,7 +602,9 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     placeCards(event.id)
     // Providers may omit turn.started, but a completed/failed turn still separates item IDs.
     // Timeline cards replace rendering, not the boundary used to identify items.
-    if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type))
+    // As in live/wire.rs, attempts may reuse tool IDs without a turn.started.
+    const attempt = event.type === 'status' && event.payload?.attempt === true
+    if (attempt || ['turn.started', 'turn.completed', 'turn.failed'].includes(event.type))
       turn++
     // A compaction still running when its turn or run ends did not complete.
     const end = compactionEnd(event)
@@ -843,7 +845,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     }
 
     // Keep ended children stopped in the history when a later execution starts.
-    const ended = ['turn.completed', 'turn.failed'].includes(event.type) || (event.type === 'status' && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(event.text))
+    const ended = attempt || ['turn.completed', 'turn.failed', 'runner.failed'].includes(event.type) || (event.type === 'status' && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(event.text))
     // Only the owning turn can keep a call running. A later turn must not hide an
     // interrupted step from the page or sheet the reader has open.
     if (ended || event.type === 'turn.started') {

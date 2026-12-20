@@ -473,6 +473,42 @@ class TimelineTest {
     }
 
     @Test
+    fun `a retry without a turn start keeps interrupted and reused command IDs separate`() {
+        val start = event(1, "item.started", "cmd")
+        val attempt =
+            event(2, "status")
+                .copy(
+                    timeline = true,
+                    text = "Preparing workspace",
+                    payload = buildJsonObject { put("attempt", true) },
+                )
+        val failed = attempt.copy(type = "runner.failed", payload = null)
+        val cache = ActivityPresentationCache()
+        val failure = timelineEntries(listOf(start, failed), chat = true).single()
+        assertEquals("Arrêté", cache.present(failure).single().state)
+        val done =
+            event(3, "item.completed", "cmd", status = "completed")
+                .copy(
+                    createdAt = 11000,
+                    payload =
+                        buildJsonObject {
+                            putJsonObject("item") {
+                                put("id", "cmd")
+                                put("type", "command_execution")
+                                put("status", "completed")
+                                put("started_at", 10000)
+                            }
+                        },
+                )
+        val row = timelineEntries(listOf(start, attempt, done), chat = true).single()
+        val calls = cache.present(row)
+        assertEquals(listOf("Arrêté", "Terminé"), calls.map { it.state })
+        assertEquals(listOf(listOf(1L), listOf(3L)), calls.map { it.sourceIds })
+        assertEquals(1000L, calls.last().durationMs)
+        assertEquals("", workingStep(listOf(start, attempt), "Cairn", 500L).detail)
+    }
+
+    @Test
     fun `a live call keeps its start until a later completion snapshot`() {
         val started = event(1, "item.started", "cmd", status = "in_progress").copy(createdAt = 1000)
         val finished =

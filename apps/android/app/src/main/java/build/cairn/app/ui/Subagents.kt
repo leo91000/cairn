@@ -201,8 +201,6 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         )
 }
 
-private val endedStatuses = listOf("succeeded", "failed", "cancelled", "interrupted")
-
 /** When a call started: its first snapshot, which a summary may have replaced. */
 private fun ChatEvent.startedAt(item: JsonObject?) =
     (item?.get("started_at") as? JsonPrimitive)?.longOrNull ?: createdAt
@@ -231,10 +229,7 @@ internal fun subagentTimeline(events: List<ChatEvent>): SubagentTimeline {
         if (event.type == "artifact" || event.type == "chat.user") continue
 
         // Keep ended children stopped in the history when a later execution starts.
-        val ended =
-            event.type in listOf("turn.completed", "turn.failed") ||
-                (event.type == "status" && event.text in endedStatuses)
-        if (ended)
+        if (event.type != "turn.started" && event.endsPreviousCalls())
             for ((key, builder) in builders) if (key.startsWith("${event.chatId}:"))
                 builder.stop(event.createdAt)
 

@@ -681,11 +681,15 @@ private val WAIT_BOUNDARIES =
         "run.wakeup",
     )
 
+// Match live/wire.rs: a new execution attempt can reuse tool IDs without a turn.started.
+private fun ChatEvent.startsAttempt() =
+    type == "status" && payload?.get("attempt") == JsonPrimitive(true)
+
 private fun ChatEvent.isTurnBoundary() =
-    type == "turn.started" || type == "turn.completed" || type == "turn.failed"
+    type == "turn.started" || type == "turn.completed" || type == "turn.failed" || startsAttempt()
 
 internal fun ChatEvent.endsPreviousCalls() =
-    isTurnBoundary() || (type == "status" && text in TERMINAL_STATUSES)
+    isTurnBoundary() || type == "runner.failed" || (type == "status" && text in TERMINAL_STATUSES)
 
 internal val TERMINAL_STATUSES = setOf("succeeded", "failed", "cancelled", "interrupted")
 
