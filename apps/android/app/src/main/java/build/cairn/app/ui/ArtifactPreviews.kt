@@ -223,15 +223,52 @@ internal fun htmlSourceChunks(text: String): List<String> = buildList {
     }
 }
 
-/** Renders untrusted HTML without JavaScript, network, file or content access. */
+// Same policy as the web's user content loader, sent as a response header the page cannot
+// outrun: an opaque origin, HTTPS resources only, no framed URLs, form submissions or base URL
+// changes.
+internal const val INTERACTIVE_PAGE_POLICY =
+    "sandbox allow-scripts allow-forms; default-src 'none'; " +
+        "script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; " +
+        "style-src 'unsafe-inline' https: data:; font-src https: data:; " +
+        "img-src https: data: blob:; media-src https: data: blob:; " +
+        "connect-src https: data: blob:; worker-src blob:; frame-src 'none'; " +
+        "object-src 'none'; form-action 'none'; base-uri 'none'"
+
+// Never resolved: the WebView client answers it with the page itself.
+internal const val INTERACTIVE_PAGE_URL = "https://deliverable.invalid/"
+
+// The page's own address, whatever anchor it last followed.
+private fun isInteractivePage(url: android.net.Uri) =
+    url.buildUpon().fragment(null).build().toString() == INTERACTIVE_PAGE_URL
+
+/** The interactive page's own document, served with [INTERACTIVE_PAGE_POLICY]. */
+internal fun interactivePageResponse(html: String) =
+    WebResourceResponse(
+        "text/html",
+        "utf-8",
+        200,
+        "OK",
+        mapOf(
+            "Content-Security-Policy" to INTERACTIVE_PAGE_POLICY,
+            "Cache-Control" to "no-store",
+        ),
+        html.byteInputStream(),
+    )
+
+/**
+ * Renders untrusted HTML without network, file or content access. With [interactive], scripts run
+ * and HTTPS resources load under [INTERACTIVE_PAGE_POLICY], in an opaque origin without JavaScript
+ * bridge, storage or top-level navigation; a reload serves the same page again.
+ */
 @Composable
 internal fun InertWebPage(
     html: String,
     description: String,
     onInterrupted: () -> Unit = {},
+    interactive: Boolean = false,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
-    key(html) {
+    key(html, interactive) {
         val notifyInterruption by rememberUpdatedState(onInterrupted)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
@@ -256,8 +293,10 @@ internal fun InertWebPage(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                 )
                             contentDescription = description
-                            settings.javaScriptEnabled = false
-                            settings.blockNetworkLoads = true
+                            settings.javaScriptEnabled = interactive
+                            settings.blockNetworkLoads = !interactive
+                            settings.domStorageEnabled = false
+                            settings.setGeolocationEnabled(false)
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             webViewClient =
@@ -274,19 +313,36 @@ internal fun InertWebPage(
                                         return true
                                     }
 
+                                    // Only the interactive page's own reload may navigate.
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView,
                                         request: WebResourceRequest,
-                                    ) = true
+                                    ) = !interactive || !isInteractivePage(request.url)
 
                                     override fun shouldInterceptRequest(
                                         view: WebView,
                                         request: WebResourceRequest,
                                     ): WebResourceResponse? =
-                                        if (request.url.scheme == "data") null
+                                        // A POST form skips shouldOverrideUrlLoading: never let a
+                                        // page load anything else as the main frame.
+                                        if (
+                                            interactive &&
+                                                request.isForMainFrame &&
+                                                request.method == "GET" &&
+                                                isInteractivePage(request.url)
+                                        )
+                                            interactivePageResponse(html)
+                                        else if (
+                                            request.url.scheme == "data" ||
+                                                (interactive &&
+                                                    !request.isForMainFrame &&
+                                                    request.url.scheme == "https")
+                                        )
+                                            null
                                         else WebResourceResponse("text/plain", "utf-8", null)
                                 }
-                            loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                            if (interactive) loadUrl(INTERACTIVE_PAGE_URL)
+                            else loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                         }
                     },
                     onRelease = { it.destroy() },

@@ -40,7 +40,10 @@ class PerformanceDeviceTest {
                     Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState())
                 ) {
                     Button(onClick = { counter++ }) { Text("Dessiner $counter") }
-                    PerformanceSettings(telemetryEnabled) { telemetryEnabled = it }
+                    PerformanceSettings(
+                        telemetryEnabled = telemetryEnabled,
+                        setTelemetryEnabled = { telemetryEnabled = it },
+                    )
                 }
             }
         }

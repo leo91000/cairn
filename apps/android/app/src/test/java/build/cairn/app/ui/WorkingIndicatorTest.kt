@@ -15,7 +15,9 @@ import build.cairn.app.data.ChatEvent
 import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -136,6 +138,79 @@ class WorkingIndicatorTest {
         val step = workingStep(listOf(user(1, 1), tool(2, "cargo test", exit = 101)), "Cairn", null)
         assertEquals("Cairn travaille", step.title)
         assertEquals("", step.detail)
+    }
+
+    @Test
+    fun `streaming reply yields back to the working indicator when activity follows`() {
+        val runningReply =
+            TimelineEntry(
+                key = "message:1",
+                events = emptyList(),
+                message = true,
+                card =
+                    build.cairn.app.data.TimelineCard(
+                        id = "message:1",
+                        chatId = "chat",
+                        position = 1,
+                        revision = 1,
+                        source = 1,
+                        turn = 1,
+                        attempt = 0,
+                        createdAt = 1000,
+                        updatedAt = 1000,
+                        content =
+                            build.cairn.contracts.TimelineContent.B(
+                                itemId = "agy-1",
+                                text = "Lancement des tests.",
+                                state = "running",
+                            ),
+                    ),
+            )
+        val doneReply =
+            runningReply.copy(
+                card =
+                    runningReply.card!!.copy(
+                        content =
+                            build.cairn.contracts.TimelineContent.B(
+                                itemId = "agy-1",
+                                text = "Lancement des tests.",
+                                state = "done",
+                            )
+                    )
+            )
+        val activityGroup =
+            TimelineEntry(
+                key = "activity:2",
+                events = listOf(tool(2, "cargo test")),
+                message = false,
+            )
+        val artifacts =
+            TimelineEntry(
+                key = "files:message:1",
+                events = emptyList(),
+                message = false,
+                files =
+                    listOf(
+                        build.cairn.app.data.Deliverable(
+                            id = "artifact-1",
+                            chatId = "chat",
+                            key = "report.md",
+                            name = "report.md",
+                            version = 1,
+                            size = 12,
+                            mediaType = "text/markdown",
+                            kind = "file",
+                            createdAt = 1100,
+                        )
+                    ),
+            )
+
+        assertTrue(isStreamingReply(listOf(runningReply), active = true))
+        assertTrue(isStreamingReply(listOf(runningReply, artifacts), active = true))
+        assertFalse(isStreamingReply(listOf(runningReply, activityGroup), active = true))
+        assertFalse(isStreamingReply(listOf(runningReply), active = true, hasSending = true))
+        assertFalse(isStreamingReply(listOf(runningReply), active = false))
+        assertFalse(isStreamingReply(listOf(doneReply), active = true))
     }
 
     @Test

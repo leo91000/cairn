@@ -696,6 +696,8 @@ struct Turn<'a> {
     stop: &'a mut StopEvidence,
     acp_snapshot_at: Option<Instant>,
     acp_snapshot_bytes: usize,
+    acp_completed_bytes: usize,
+    acp_prompt_completed_len: usize,
     items: HashMap<i64, (String, String)>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
@@ -897,6 +899,7 @@ impl Turn<'_> {
                     .dispatch(acp_prompt.expect("prepared ACP prompt"))
                     .await?;
                 self.last_answer = None;
+                self.acp_prompt_completed_len = 0;
             }
         }
         self.submitted.insert(id.into());
@@ -965,7 +968,7 @@ impl Turn<'_> {
         let Some(prompt) = session.finish_interrupted_prompt().await else {
             return Ok(());
         };
-        if let Some((index, answer)) = prompt.answer {
+        for (index, answer) in prompt.answers {
             // Replace the interim preview with the complete partial answer.
             if let Some((_, text)) = self.items.get_mut(&index) {
                 text.clear();
@@ -1050,21 +1053,33 @@ impl Turn<'_> {
         let Some(item) = step_item(&id, step, content, native) else {
             return Ok(());
         };
+        let content_len = content.len();
+        if acp_preview && !self.started.contains(&index) && content.trim().is_empty() {
+            // Keep leading indentation buffered, but never open a blank reply card.
+            return Ok(());
+        }
         if acp_preview {
             // These are cumulative snapshots. Reserve the complete answer for
             // terminal publication without forwarding every intermediate copy.
             let bytes = serde_json::to_vec(&item)?.len() + 64;
             let previews = self.acp_snapshot_bytes + bytes;
-            let final_bound = bytes + 6 * (ANSWER_LIMIT - content.len());
+            let remaining =
+                ANSWER_LIMIT.saturating_sub(self.acp_prompt_completed_len + content_len);
+            let final_bound = self.acp_completed_bytes + bytes + 6 * remaining;
             if previews > ACP_SNAPSHOT_BUDGET || previews + final_bound > ACP_ANSWER_LOG_BUDGET {
                 return Ok(());
             }
             self.acp_snapshot_bytes = previews;
             self.acp_snapshot_at = Some(Instant::now());
         }
-        if step["step_type"] == "agent_response" && content.is_empty() && done {
+        if step["step_type"] == "agent_response"
+            && content_len == 0
+            && done
+            && !self.started.contains(&index)
+        {
             // A response step that only carried tool calls has nothing to show.
             self.finished.insert(index);
+            self.items.remove(&index);
             return Ok(());
         }
         let started = self.started.insert(index);
@@ -1077,12 +1092,18 @@ impl Turn<'_> {
         }
         if done {
             self.finished.insert(index);
+            self.items.remove(&index);
+            if acp_answer {
+                self.acp_completed_bytes += serde_json::to_vec(&item)?.len() + 64;
+                self.acp_prompt_completed_len += content_len;
+                self.acp_snapshot_at = None;
+            }
             emit(
                 &self.events,
                 json!({ "type": "item.completed", "item": item }),
             )
             .await?;
-            if step["step_type"] == "agent_response" {
+            if step["step_type"] == "agent_response" && content_len > 0 {
                 self.last_answer = Some(id);
             }
         } else if !started {
@@ -1789,6 +1810,8 @@ async fn execute(
             stop,
             acp_snapshot_at: None,
             acp_snapshot_bytes: 0,
+            acp_completed_bytes: 0,
+            acp_prompt_completed_len: 0,
             receipt: std::mem::take(&mut receipt),
             receipt_path: receipt_path.clone(),
             unconfirmed: VecDeque::new(),

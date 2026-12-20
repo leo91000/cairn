@@ -380,25 +380,13 @@ impl Service {
 /// Recover accepted switches after restart. The per-run preparation lock excludes both
 /// competing switch tasks and ordinary admission while the old execution is fenced.
 pub(crate) async fn tick(s: &Arc<Service>, active: &HashSet<String>) -> Result<()> {
-    for chat in s.store.conversations_boundary().await? {
-        let id = text(&chat, "id");
-        if !super::is_active(&chat) {
+    let switches = s.store.read(|db| db.due_engine_switches(now())).await?;
+    for pending in switches {
+        let id = &pending.chat_id;
+        if active.contains(id) {
             continue;
         }
-        let Some(pending) = s
-            .store
-            .read({
-                let id = id.to_owned();
-                move |db| db.engine_switch(&id)
-            })
-            .await?
-            .filter(|v| v.pending)
-        else {
-            continue;
-        };
-        if active.contains(id) || pending.retry_at.is_some_and(|at| at > now()) {
-            continue;
-        }
+
         let lock = s.worker.run_preparation_lock(id).await;
         let Ok(guard) = lock.try_lock_owned() else {
             continue;
@@ -576,6 +564,12 @@ async fn pending_run(
             else {
                 return Ok(None);
             };
+            // A previous recovery may have scheduled a retry between the
+            // candidate read and acquisition of the preparation lock.
+            if current.retry_at.is_some_and(|at| at > now()) {
+                return Ok(None);
+            }
+
             let chat = chat(db, &id)?;
             super::require_active(&chat)?;
             if chat["cancelledByDeletion"] == true {
@@ -598,4 +592,100 @@ fn same_pending_request(
         && current.request_id == expected.request_id
         && current.turn_id == expected.turn_id
         && current.provider == expected.provider
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chats::engine_switch::EngineSwitch;
+
+    fn pending(chat: &str) -> EngineSwitch {
+        EngineSwitch {
+            chat_id: chat.into(),
+            request_id: "request".into(),
+            turn_id: "turn".into(),
+            provider: "codex".into(),
+            model: "model".into(),
+            pending: true,
+            error: None,
+            retry_at: None,
+            receipt_expires_at: now() + RECEIPT_TTL_MS,
+            current_expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_selects_only_due_current_switches_in_conversation_order() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let at = now() + 60_000;
+                for id in [
+                    "a", "b", "z", "later", "expired", "done", "deleted", "purging", "none",
+                ] {
+                    let lifecycle = match id {
+                        "deleted" | "purging" => id,
+                        _ => "active",
+                    };
+                    db.save_conversation_boundary(&json!({
+                        "id": id,
+                        "lifecycle": lifecycle,
+                        "paused": id == "b",
+                    }))?;
+
+                    let mut switch = pending(id);
+                    match id {
+                        "none" => continue,
+                        "a" => switch.retry_at = Some(at),
+                        "b" => switch.current_expires_at = Some(at + 1),
+                        "z" => switch.receipt_expires_at = at - 1,
+                        "later" => switch.retry_at = Some(at + 1),
+                        "expired" => switch.current_expires_at = Some(at),
+                        "done" => {
+                            db.save_engine_switch(&switch)?;
+                            switch.request_id = "replacement".into();
+                            switch.pending = false;
+                        }
+                        _ => {}
+                    }
+                    db.save_engine_switch(&switch)?;
+                }
+                db.0.execute(
+                    "UPDATE conversations SET persisted_at = CASE WHEN id='z' THEN 2 ELSE 1 END",
+                    [],
+                )?;
+
+                let switches = db.due_engine_switches(at)?;
+                let ids: Vec<_> = switches.iter().map(|s| s.chat_id.as_str()).collect();
+                assert_eq!(ids, ["z", "a", "b"]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_respects_backoff_scheduled_after_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::config::Config::for_test(root.path()))
+            .await
+            .unwrap();
+        let selected = s
+            .store
+            .transaction(|db| {
+                db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+                let mut switch = pending("chat");
+                db.save_engine_switch(&switch)?;
+                let selected = db.due_engine_switches(now())?.pop().unwrap();
+
+                switch.retry_at = Some(now() + 60_000);
+                db.save_engine_switch(&switch)?;
+                Ok(selected)
+            })
+            .await
+            .unwrap();
+
+        assert!(pending_run(&s, "chat", &selected).await.unwrap().is_none());
+    }
 }

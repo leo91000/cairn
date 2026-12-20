@@ -753,6 +753,7 @@ private fun FilePreviewPage(
                         active,
                         zoomChanged,
                         ImageActions(immersive, { immersive = !immersive }, close),
+                        runPages = artifact != null,
                     )
                 }
                     ?: if (error == null)
@@ -789,6 +790,8 @@ internal fun FileContent(
     active: Boolean,
     zoomChanged: (Boolean) -> Unit,
     actions: ImageActions? = null,
+    // Only published deliverables run their HTML scripts; attachments stay inert.
+    runPages: Boolean = false,
 ) {
     val extension = name.substringAfterLast('.', "").lowercase()
     when {
@@ -894,7 +897,7 @@ internal fun FileContent(
                             "Page trop volumineuse. Consultez la source ou enregistrez le fichier.",
                             Modifier.padding(20.dp),
                         )
-                    else InertWebPage(text, name)
+                    else InertWebPage(text, name, interactive = runPages)
                 } else if (page) {
                     val chunks = remember(text) { htmlSourceChunks(text) }
                     if (current.length() > 1024 * 1024)

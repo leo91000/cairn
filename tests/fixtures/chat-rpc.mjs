@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -53,9 +53,22 @@ export function chatFixture() {
     reasoningOutputTokens: 0,
     totalTokens: input + output,
   })
+  let revision
   const save = () => {
+    revision = undefined
     mkdirSync(process.env.CODEX_HOME, { recursive: true })
     writeFileSync(file, JSON.stringify(thread))
+  }
+
+  const itemsRevision = () => {
+    if (thread.fixtureMissingRevision)
+      return null
+    // Round trips through serde_json can reorder object keys without changing any item.
+    const ordered = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value
+    revision ??= createHash('sha256').update(JSON.stringify(thread.turns.map(turn => turn.items), ordered)).digest('hex')
+    return revision
   }
 
   const finish = () => {
@@ -230,14 +243,20 @@ export function chatFixture() {
       resumed = true
       if (!existsSync(file))
         throw new Error('No conversation')
+      revision = undefined
       thread = JSON.parse(readFileSync(file, 'utf8'))
       thread.fixtureConfig = params.config
       thread.fixtureInstructions = params.developerInstructions || ''
       counter = thread.turns.length
-      emit({ id: request.id, result: { ...threadModelResult(params), thread: { ...thread, turns: [] } } })
+      emit({ id: request.id, result: { ...threadModelResult(params), thread: { ...thread, turns: [] }, itemsRevision: itemsRevision() } })
     }
 
     if (method === 'thread/turns/list' || method === 'thread/items/list') {
+      if (method === 'thread/turns/list' && params.limit === 1 && existsSync(path.join(process.env.CODEX_HOME, 'fixture-receipt-timeout'))) {
+        writeFileSync(path.join(process.env.CODEX_HOME, 'fixture-receipt-timeout'), 'requested')
+        return true
+      }
+
       if (method === 'thread/items/list')
         appendFileSync(path.join(process.env.CODEX_HOME, 'fixture-item-pages.jsonl'), `${JSON.stringify(params)}\n`)
       let data = method === 'thread/turns/list'
@@ -247,7 +266,7 @@ export function chatFixture() {
         data = data.toReversed()
       const start = Number(params.cursor || 0)
       const end = start + (params.limit || 50)
-      emit({ id: request.id, result: { data: data.slice(start, end), nextCursor: end < data.length ? `${end}` : null } })
+      emit({ id: request.id, result: { data: data.slice(start, end), nextCursor: end < data.length ? `${end}` : null, itemsRevision: thread.fixtureHeaderRevision || itemsRevision() } })
     }
 
     if (method === 'turn/start' || method === 'turn/steer') {

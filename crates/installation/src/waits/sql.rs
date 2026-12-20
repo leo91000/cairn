@@ -151,6 +151,54 @@ fn attach_conditions(
 }
 
 impl Db<'_> {
+    pub(super) fn group_wait_owners(&self) -> Result<Vec<super::Owner>> {
+        self.wait_owners("w.group_mode IS NOT NULL", [])
+    }
+
+    pub(crate) fn plugin_wait_owners(
+        &self,
+        plugin: Option<&str>,
+        time: i64,
+    ) -> Result<Vec<super::Owner>> {
+        // Singles use the header's progress. Groups additionally require a
+        // pending member. Leave next_check_at to the per-owner poll clock and
+        // to webhook hints, which can move a future check forward.
+        self.wait_owners(
+            "w.wake_at > ?1 AND EXISTS (
+                SELECT 1 FROM wait_conditions m
+                WHERE m.wakeup_key=w.key AND m.kind='plugin'
+                  AND (?2 IS NULL OR m.plugin_id=?2)
+                  AND (w.group_mode IS NULL OR m.observation IS NULL)
+            )",
+            params![time, plugin],
+        )
+    }
+
+    /// Keep the conversation list's order and snapshot, including lineage and
+    /// every member of each selected wakeup. Run and authorization checks stay live.
+    fn wait_owners(
+        &self,
+        filter: &'static str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<super::Owner>> {
+        self.read_consistent(|db| {
+            let query = format!(
+                "SELECT id FROM conversations
+                 WHERE id IN (SELECT w.chat_id FROM durable_wakeups w
+                              WHERE w.observation IS NULL AND {filter})
+                 ORDER BY persisted_at DESC,id"
+            );
+            let mut statement = db.0.prepare_cached(&query)?;
+            let mut owners = Vec::new();
+            for id in statement.query_map(params, |row| row.get::<_, String>(0))? {
+                if let Some(record) = db.conversation(&id?)? {
+                    owners.push(super::Owner::conversation(record));
+                }
+            }
+            Ok(owners)
+        })
+    }
+
     pub fn wakeup(&self, id: &str) -> Result<Option<ChatWakeup>> {
         // One statement gives point readers an atomic header/member snapshot.
         // Integer child keys avoid repeating external UUIDs in every condition.
@@ -402,5 +450,68 @@ impl Db<'_> {
                 .execute("DELETE FROM conversation_lineage WHERE chat_id=?", [id])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{store::Store, waits::Owner};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn wait_candidates_keep_order_lineage_and_complete_groups() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.transaction(|db| {
+            let github = json!({
+                "type": "plugin", "pluginId": "github", "conditionType": "github_workflow", "input": {}
+            });
+            let other = json!({
+                "type": "plugin", "pluginId": "other", "conditionType": "other_ready", "input": {}
+            });
+            let group = json!({
+                "type": "group", "mode": "all",
+                "conditions": [other, github, { "type": "delay", "seconds": 1 }]
+            });
+            let done = json!({ "observation": { "state": "completed" } });
+
+            db.save_conversation_boundary(&json!({ "id": "idle" }))?;
+            for (id, condition, members) in [
+                ("single", github, None),
+                ("other", other, None),
+                ("mixed", group.clone(), Some(json!([{}, {}, {}]))),
+                ("partial", group.clone(), Some(json!([{}, done, {}]))),
+                ("elapsed", group.clone(), Some(json!([{}, {}, {}]))),
+                ("observed", group, Some(json!([{}, {}, {}]))),
+                ("timer", json!({ "type": "delay", "seconds": 1 }), None),
+            ] {
+                let mut wakeup = json!({
+                    "id": id, "reason": "test", "seconds": 1, "createdAt": 0,
+                    "wakeAt": 1000, "condition": condition, "members": members
+                });
+                match id {
+                    "single" => wakeup["nextCheckAt"] = json!(900),
+                    "elapsed" => wakeup["wakeAt"] = json!(500),
+                    "observed" => wakeup["observation"] = done["observation"].clone(),
+                    _ => {}
+                }
+                db.save_conversation_boundary(&json!({
+                    "id": id, "wakeup": wakeup, "requestedBy": { "chatId": "parent", "requestId": id }
+                }))?;
+            }
+            db.0.execute("UPDATE conversations SET persisted_at=(id='single')", [])?;
+
+            let ids = |owners: Vec<Owner>| {
+                owners.into_iter().map(|o| o.conversation.id).collect::<Vec<_>>()
+            };
+            let hints = db.plugin_wait_owners(Some("github"), 500)?;
+            let mixed = &hints[1];
+            assert_eq!(mixed.conversation.requested_by.as_ref().unwrap().chat_id, "parent");
+            assert_eq!(mixed.wakeup, db.wakeup("mixed")?);
+            assert_eq!(ids(hints), ["single", "mixed"]);
+            assert_eq!(ids(db.plugin_wait_owners(None, 500)?), ["single", "mixed", "other", "partial"]);
+            assert_eq!(ids(db.group_wait_owners()?), ["elapsed", "mixed", "partial"]);
+            Ok(())
+        }).await.unwrap();
     }
 }

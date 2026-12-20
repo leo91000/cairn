@@ -75,6 +75,7 @@ variables through the operator's secret management:
 | `CAIRN_BEACON_WEBHOOK_KEY` | Stable, randomly generated 32-byte key encoded as 64 hex characters. Enables webhook ingress and encrypts source configurations and pending deliveries in Postgres. Store it separately from the database. |
 | `CAIRN_BEACON_TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; empty by default |
 | `CAIRN_BEACON_WEB_DIR` | Frontend output directory, default `dist` |
+| `CAIRN_BEACON_USERCONTENT_ORIGIN` | Optional bare origin on a registrable domain separate from Beacon (production `https://cairnusercontent.com`), same scheme as Beacon; runs HTML deliverables with scripts. See [HTML pages](DELIVERABLES.md#html-pages) |
 | `CAIRN_INSTALLATION_IMAGE` | Tested immutable `ghcr.io/leo91000/cairn@sha256:<64 lowercase hex>` approved for new and automatic installation updates; unset returns 503 from `/install/release` |
 | `CAIRN_BEACON_EMAIL_FROM` | Required sender address on a verified email domain |
 | `CAIRN_BEACON_EMAIL_KEY` | Required email provider bearer key; never logged |

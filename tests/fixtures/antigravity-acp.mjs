@@ -195,6 +195,85 @@ async function main() {
             writeFileSync('acp-terminal-reply-sent', '')
           }
         }
+        else if (text.includes('fixture:acp-interleaved-tools')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Running the tests.' } })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'cmd-1',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'cargo test' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'cmd-1',
+            status: 'completed',
+            rawOutput: { output: 'ok' },
+          })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n\n' } })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All checks passed.' } })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'cmd-1',
+            title: 'Updated label',
+          })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' Ready to merge.' } })
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:acp-text-before-final-tool')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting for the background job.' } })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'cmd-1',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: { CommandLine: 'echo done' },
+            rawOutput: { output: 'done' },
+          })
+          if (text.includes('fixture:acp-trailing-whitespace')) {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '  \n' } })
+          }
+
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:acp-oversized-tool-after-text')) {
+          const payload = 'x'.repeat(12 * 1024 * 1024)
+          for (const toolCallId of ['big-1', 'big-2']) {
+            update({
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              name: 'run_command',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: payload },
+            })
+          }
+
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial before' } })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' oversized tool.' } })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'big-3',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: payload },
+          })
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:acp-interleaved-cancel')) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First part' } })
+          interruptedPrompt = {
+            id: request.id,
+            stopReason: 'cancelled',
+            interleavedCancel: true,
+          }
+          writeFileSync('acp-interleaved-cancel-ready', '')
+        }
         else if (text.includes('fixture:acp-long-disk-error')) {
           update({
             sessionUpdate: 'tool_call',
@@ -871,6 +950,38 @@ async function main() {
             params: {
               sessionId,
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late partial output' } },
+            },
+          })
+        }
+
+        if (interruptedPrompt.interleavedCancel) {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' continued' } },
+            },
+          })
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'late-cmd',
+                name: 'run_command',
+                kind: 'execute',
+                status: 'completed',
+                rawInput: { CommandLine: 'printf late' },
+                rawOutput: { output: 'late' },
+              },
+            },
+          })
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n\nSecond part' } },
             },
           })
         }

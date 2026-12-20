@@ -252,6 +252,16 @@ impl Execution<'_> {
         } else if let Some(fields) = plan.as_object_mut() {
             fields.remove("waitInputAuthorization");
         }
+
+        if let Some(receipts) = self
+            .s
+            .worker
+            .take_codex_receipts(&self.s.store, &self.id, &plan["chat"], &plan)
+            .await
+        {
+            plan["chat"]["codexReceipts"] = receipts;
+        }
+
         atomic_write(&plan_path, &serde_json::to_vec(&plan)?).await?;
         if let Some(fields) = plan.as_object_mut() {
             fields.remove("waitInputAuthorization");
@@ -778,6 +788,7 @@ impl Execution<'_> {
         {
             chat["codexRequireSavedInput"] = true.into();
         }
+
         if self.provider == Provider::Antigravity {
             self.checkpoint
                 .read(|saved| saved.authorize_antigravity_input(&mut chat, resume.is_some()))
@@ -802,6 +813,16 @@ impl Execution<'_> {
             .await?;
         launch.binary = current_exe()?;
         launch.args = vec!["chat".into(), adapter.binary(&s.config).to_owned()];
+        // Isolated launches attach the hint only to the final chat field,
+        // keeping the legacy copy in the runner prompt unchanged.
+        if !workspace.isolated()
+            && let Some(receipts) = s
+                .worker
+                .take_codex_receipts(&s.store, &self.id, &chat, &chat)
+                .await
+        {
+            chat["codexReceipts"] = receipts;
+        }
         launch.prompt = chat.to_string();
         Ok(chat)
     }
@@ -1077,7 +1098,7 @@ impl Execution<'_> {
                 .read(|saved| saved.native_resume_quota_required)
                 .await;
         }
-        let plan = RunnerPlan {
+        let mut plan = RunnerPlan {
             id: runner,
             run_id: &self.id,
             resume_workspace,
@@ -1113,6 +1134,14 @@ impl Execution<'_> {
             native_recovery_boot_id,
             native_resume_quota_required,
         };
+        if let Some(receipts) = s
+            .worker
+            .take_codex_receipts(&s.store, &self.id, &plan.chat, &plan)
+            .await
+        {
+            plan.chat["codexReceipts"] = receipts;
+        }
+
         workspace.authorization.recheck().await?;
         atomic_write(
             &plans.join(format!("{runner}.json")),

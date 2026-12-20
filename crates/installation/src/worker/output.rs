@@ -819,6 +819,18 @@ async fn handle_chat_control(
     match text(event, "type") {
         // Only the authenticated workspace tool can create a questionnaire.
         "chat.question" | "chat.question.closed" => {}
+        "chat.codex.receipts" => {
+            if let Ok(receipts) =
+                serde_json::from_value::<crate::chat_process::Receipts>(event["receipts"].clone())
+                && receipts.bounded()
+            {
+                let mut cache = s.worker.codex_receipts.lock().await;
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(id.to_owned(), receipts);
+            }
+        }
         "chat.delivered" => {
             if let Some(message) = event["messageId"].as_str() {
                 s.chat_acknowledge(id, message).await?;

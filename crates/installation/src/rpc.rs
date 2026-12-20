@@ -700,6 +700,47 @@ impl Rpc {
             event = "started",
             timeout_ms = timeout.as_millis() as u64,
         );
+        let (result, queue_ms) = self.exchange(id, method, params, timeout, started).await;
+        if let Some(request) = diagnostic_request {
+            request.finish(result.is_ok());
+        }
+        tracing::info!(
+            target: "cairn_performance",
+            operation,
+            method,
+            request_id = id,
+            event = "completed",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            queue_ms,
+            timeout_ms = timeout.as_millis() as u64,
+            succeeded = result.is_ok(),
+        );
+        result
+    }
+
+    /// Optional receipt probes are outside startup. They must not replace
+    /// the session's last startup RPC or count as history hydration.
+    pub(crate) async fn receipt_header(&self, params: Value) -> Option<Value> {
+        self.exchange(
+            self.next_id(),
+            "thread/turns/list",
+            params,
+            Duration::from_millis(250),
+            Instant::now(),
+        )
+        .await
+        .0
+        .ok()
+    }
+
+    async fn exchange(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        started: Instant,
+    ) -> (Result<Value>, Option<u64>) {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
         let mut queue_ms = None;
@@ -725,21 +766,7 @@ impl Rpc {
                 )))
             });
         self.pending.lock().await.remove(&id);
-        if let Some(request) = diagnostic_request {
-            request.finish(result.is_ok());
-        }
-        tracing::info!(
-            target: "cairn_performance",
-            operation,
-            method,
-            request_id = id,
-            event = "completed",
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            queue_ms,
-            timeout_ms = timeout.as_millis() as u64,
-            succeeded = result.is_ok(),
-        );
-        result
+        (result, queue_ms)
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
