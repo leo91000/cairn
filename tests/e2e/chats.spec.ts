@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { fillSessionStorage } from './account-draft-journey'
 import { enableChatPlan } from './chat-plan-setup'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -120,15 +121,34 @@ async function createFailedCodexQuotaChat(
 
 test('expired environments retain the conversation and explain fresh resumption and cleanup retries', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  const expiredChat = { ...chat, environmentExpired: true, environmentExpiredAt: Date.now() }
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the layout.')
+  const expiredChat = { ...workspace.service.store.get('chats', chat.id)!, environmentExpired: true, environmentExpiredAt: Date.now() }
   workspace.service.store.put('chats', expiredChat)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  const notice = page.getByRole('status').filter({ hasText: 'Working environment expired' })
+  const notice = page.getByRole('status').filter({ hasText: 'Environment expired.' })
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  await expect(notice).toContainText('Your next message starts a fresh environment')
-  await expect(notice).toContainText('published files and shared links are retained')
-  await expect(composer).toBeVisible()
+  await expect(notice).toContainText('Send a message to restart with history.')
+  await expect(notice).toContainText('Unpushed changes are lost.')
+  const form = page.locator('.chat-composer')
+  const cardRadius = await form.evaluate(el => getComputedStyle(el).borderRadius)
+  await expect(notice).toHaveCSS('border-radius', cardRadius)
+
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect(page.getByRole('button', { name: 'Expand composer' })).toBeVisible()
+    const compact = await form.boundingBox()
+    expect(await notice.boundingBox()).toMatchObject({ x: compact!.x, width: compact!.width })
+    if (width === 1440)
+      expect((await notice.boundingBox())!.height).toBe(compact!.height)
+    await composer.focus()
+    await expect(page.getByRole('button', { name: 'Collapse composer' })).toBeVisible()
+    const expanded = await form.boundingBox()
+    expect(expanded!.width).toBeGreaterThan(compact!.width)
+    expect(await notice.boundingBox()).toMatchObject({ x: expanded!.x, width: expanded!.width })
+    await composer.press('Escape')
+  }
 
   workspace.service.store.put('chats', {
     ...expiredChat,
@@ -137,7 +157,7 @@ test('expired environments retain the conversation and explain fresh resumption 
   })
   await page.reload()
   await expect(notice).toContainText('Cleanup will retry: Node unavailable')
-  await expect(notice).toContainText('Your next message starts a fresh environment')
+  await expect(notice).toContainText('Send a message to restart with history.')
   await expect(composer).toBeEditable()
 })
 

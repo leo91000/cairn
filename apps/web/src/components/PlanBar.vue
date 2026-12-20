@@ -61,7 +61,7 @@ onBeforeUnmount(() => {
     <section
       v-if="open"
       :id="listId"
-      class="absolute inset-x-0 bottom-full z-20 mb-2 max-h-[min(60vh,420px)] overflow-auto rounded-[18px] border border-line bg-surface px-4 pt-3.5 pb-2 shadow-(--shadow-pop)"
+      class="absolute inset-x-0 bottom-full z-20 mb-2 max-h-[min(60vh,420px)] overflow-auto rounded-card border border-line bg-surface px-4 pt-3.5 pb-2 shadow-(--shadow-pop)"
       aria-label="Plan"
       data-testid="plan-popover"
     >
@@ -72,14 +72,14 @@ onBeforeUnmount(() => {
         </h3>
         <span class="text-xs text-muted">{{ progress.done }} of {{ progress.total }} done</span>
       </header>
-      <p v-if="plan.explanation" class="my-1.5! rounded-[10px] bg-inset px-2.5 py-2 text-xs text-muted">
+      <p v-if="plan.explanation" class="my-1.5! rounded-lg bg-inset px-2.5 py-2 text-xs text-muted">
         {{ plan.explanation }}
       </p>
       <PlanSteps :steps="plan.steps" />
     </section>
     <button
       ref="button"
-      class="flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-2xl border border-line bg-surface px-2.5 py-1.5 text-left hover:bg-hover/60"
+      class="flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-card border border-line bg-surface px-2.5 py-1.5 text-left hover:bg-hover/60"
       :aria-expanded="open"
       :aria-controls="listId"
       :aria-label="`Plan, ${progress.done} of ${progress.total} done${label ? `. ${label}` : ''}. ${open ? 'Hide' : 'Show'} the plan`"

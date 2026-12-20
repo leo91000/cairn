@@ -145,7 +145,7 @@ const tones: Record<State, string> = {
         :class="open ? 'rotate-180' : ''"
       />
     </button>
-    <ol v-if="open" :id="listId" class="m-0! mt-2 list-none divide-y divide-line overflow-hidden rounded-xl border border-line bg-inset p-0">
+    <ol v-if="open" :id="listId" class="m-0! mt-2 list-none divide-y divide-line overflow-hidden rounded-lg border border-line bg-inset p-0">
       <li
         v-for="(member, index) in visible"
         :key="start + index"

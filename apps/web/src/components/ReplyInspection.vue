@@ -66,12 +66,12 @@ async function copy(value: string) {
 </script>
 
 <template>
-  <fieldset class="inspection min-w-0 space-y-2 rounded-[16px] border border-line bg-inset p-3.5 shadow-soft" :disabled="node.disabled">
+  <fieldset class="inspection min-w-0 space-y-2 rounded-card border border-line bg-inset p-3.5 shadow-soft" :disabled="node.disabled">
     <legend class="rounded-full bg-surface px-2 font-heading font-extrabold text-ink">
       <span aria-hidden="true">🔍 </span>
       {{ node.label }}
     </legend>
-    <div v-if="view.tree" class="max-h-48 overflow-auto rounded-xl bg-surface p-1">
+    <div v-if="view.tree" class="max-h-48 overflow-auto rounded-card bg-surface p-1">
       <template v-for="(file, i) of view.tree" :key="file.path">
         <template v-for="(part, j) of file.parts" :key="j">
           <button
@@ -146,7 +146,7 @@ async function copy(value: string) {
       :node="node"
       :actions="actions"
     />
-    <div ref="panel" class="max-h-96 overflow-auto rounded-xl border border-line bg-surface font-mono text-sm">
+    <div ref="panel" class="max-h-96 overflow-auto rounded-card border border-line bg-surface font-mono text-sm">
       <div
         v-for="item of view.entries"
         :key="item.id"

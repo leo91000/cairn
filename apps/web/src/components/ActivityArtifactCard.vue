@@ -145,9 +145,9 @@ const outputSize = computed(() => {
       :aria-controls="id"
       @click="$emit('toggle')"
     >
-      <span class="operation-icon grid place-items-center w-10 h-10 border border-line rounded-xl bg-surface text-muted phone:w-8 phone:h-8 phone:rounded-[10px]"><Icon v-if="artifact.kind === 'search' && !artifact.command" :name="Globe" :size="19" /><Icon v-else :name="icons[artifact.kind]" :size="19" /></span>
+      <span class="operation-icon grid place-items-center w-10 h-10 border border-line rounded-xl bg-surface text-muted phone:w-8 phone:h-8 phone:rounded-lg"><Icon v-if="artifact.kind === 'search' && !artifact.command" :name="Globe" :size="19" /><Icon v-else :name="icons[artifact.kind]" :size="19" /></span>
       <span class="artifact-heading flex-1 min-w-0"><span class="operation-label">{{ labels[artifact.kind] }}</span><strong>{{ artifact.title }}</strong><span v-if="artifact.subtitle" class="operation-description" :class="{ 'artifact-command': artifact.command || artifact.kind === 'read' }">{{ artifact.subtitle }}</span></span>
-      <span class="operation-state inline-flex items-center gap-[5px] mt-0.5 rounded-[5px] text-micro whitespace-nowrap text-muted bg-surface phone:[grid-column:2] phone:[grid-row:2] phone:[justify-self:start] px-[7px] py-1 phone:m-0" :data-state="status"><Icon
+      <span class="operation-state inline-flex items-center gap-[5px] mt-0.5 rounded-sm text-micro whitespace-nowrap text-muted bg-surface phone:[grid-column:2] phone:[grid-row:2] phone:[justify-self:start] px-[7px] py-1 phone:m-0" :data-state="status"><Icon
         v-if="running && !suspended"
         :name="LoaderCircle"
         class="activity-spinning [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
@@ -234,7 +234,7 @@ const outputSize = computed(() => {
             </button>
           </p>
           <template v-for="(block, index) in blocks" :key="index">
-            <div v-if="artifact.kind === 'read' && block.language === 'markdown'" class="read-preview border border-line rounded-[9px] mt-3 overflow-hidden">
+            <div v-if="artifact.kind === 'read' && block.language === 'markdown'" class="read-preview border border-line rounded-lg mt-3 overflow-hidden">
               <div class="read-preview-tabs flex gap-[5px] bg-surface [border-bottom:1px_solid_light-dark(#dad9e7,_var(--dark-border))] px-2 py-1.5">
                 <button :aria-pressed="preview" @click="preview = true">
                   Preview file

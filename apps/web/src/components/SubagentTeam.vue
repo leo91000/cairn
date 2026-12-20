@@ -85,7 +85,7 @@ function toggle(id: string) {
 </script>
 
 <template>
-  <section class="subagent-team my-3 overflow-hidden rounded-[18px] border border-line bg-surface" data-testid="subagent-team" aria-label="Subagents">
+  <section class="subagent-team my-3 overflow-hidden rounded-card border border-line bg-surface" data-testid="subagent-team" aria-label="Subagents">
     <button
       class="flex min-h-12 w-full items-center gap-2.5 px-3 py-2.5 text-left"
       :aria-expanded="open"

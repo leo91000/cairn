@@ -27,7 +27,7 @@ const summary = computed(() => {
 </script>
 
 <template>
-  <section class="agent-plan my-3 overflow-hidden rounded-[18px] border border-line bg-surface" aria-label="Plan" data-testid="agent-plan">
+  <section class="agent-plan my-3 overflow-hidden rounded-card border border-line bg-surface" aria-label="Plan" data-testid="agent-plan">
     <button
       class="flex min-h-12 w-full items-center gap-2.5 px-3 py-2.5 text-left"
       :aria-expanded="open"
@@ -36,7 +36,7 @@ const summary = computed(() => {
     >
       <!-- A plan completed while shown fades its list out as its check pops in. -->
       <span
-        class="grid size-7.5 shrink-0 place-items-center rounded-[10px] transition-colors duration-(--duration-base) motion-reduce:transition-none"
+        class="grid size-7.5 shrink-0 place-items-center rounded-lg transition-colors duration-(--duration-base) motion-reduce:transition-none"
         :class="finished ? 'bg-variant text-success' : 'bg-soft text-accent'"
         aria-hidden="true"
         data-testid="plan-mark"
@@ -68,7 +68,7 @@ const summary = computed(() => {
       />
     </button>
     <div v-if="open" :id="listId" class="px-3.5 pb-2">
-      <p v-if="plan.explanation" class="mb-1! rounded-[10px] bg-inset px-2.5 py-2 text-xs text-muted">
+      <p v-if="plan.explanation" class="mb-1! rounded-lg bg-inset px-2.5 py-2 text-xs text-muted">
         {{ plan.explanation }}
       </p>
       <PlanSteps :steps="plan.steps" />

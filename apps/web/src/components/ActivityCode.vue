@@ -33,7 +33,7 @@ onBeforeUnmount(() => clearTimeout(timer))
 </script>
 
 <template>
-  <div class="activity-code border border-line rounded-[9px] overflow-hidden bg-inset min-w-0 mx-0 my-2.5">
+  <div class="activity-code border border-line rounded-card overflow-hidden bg-inset min-w-0 mx-0 my-2.5">
     <header>
       <span>{{ label }}</span><button class="code-copy flex items-center gap-1.5 border-0 bg-transparent text-muted text-3xs cursor-pointer min-h-8 shrink-0 phone:min-h-9.5" :aria-label="`Copy ${label}`" @click="copy">
         <Icon v-if="copied" :name="Check" :size="14" /><Icon v-else :name="Copy" :size="14" />{{ copied ? 'Copied' : 'Copy' }}

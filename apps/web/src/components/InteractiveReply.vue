@@ -366,7 +366,7 @@ async function copy() {
       ref="region"
       data-interactive-reply
       aria-label="Interactive reply"
-      class="my-4 min-w-0 overflow-clip rounded-[20px] border border-line bg-surface text-base leading-normal text-ink shadow-soft"
+      class="my-4 min-w-0 overflow-clip rounded-card border border-line bg-surface text-base leading-normal text-ink shadow-soft"
       :class="{ 'ring-2 ring-accent': highlighted }"
       :data-reply-block="ready?.id"
     >
@@ -430,7 +430,7 @@ async function copy() {
               :actions="actions"
               :errors="ready.errors"
             />
-            <div v-if="!ready.valid" class="space-y-1 rounded-xl bg-sun p-3 text-sm text-sun-ink" role="status">
+            <div v-if="!ready.valid" class="space-y-1 rounded-card bg-sun p-3 text-sm text-sun-ink" role="status">
               <p class="flex gap-2 font-semibold">
                 <span aria-hidden="true">⚠️</span><span>Check these values before adding the results.</span>
               </p>
@@ -522,7 +522,7 @@ async function copy() {
                   </button>
                 </div>
               </div>
-              <div class="rounded-2xl bg-sky p-3.5 text-sm text-ink">
+              <div class="rounded-card bg-sky p-3.5 text-sm text-ink">
                 <strong class="font-heading font-extrabold"><span aria-hidden="true">📍 </span>Current</strong>
                 <p class="max-h-48 overflow-auto whitespace-pre-wrap">
                   {{ ready.draft || 'Complete the fields to compare.' }}

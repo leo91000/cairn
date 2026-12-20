@@ -85,7 +85,7 @@ function select(i: number) {
       </template>
       <span v-if="node.targetLine !== undefined" class="reply-pill reply-tone-danger">Target · {{ displayValue(node.targetLine) }}</span>
     </figcaption>
-    <div class="max-h-96 overflow-auto rounded-2xl border border-line bg-inset p-3" dir="ltr">
+    <div class="max-h-96 overflow-auto rounded-card border border-line bg-inset p-3" dir="ltr">
       <div :style="{ width: `${(state.zoom ?? 1) * 100}%` }">
         <div v-if="scene.scale" class="text-muted">
           {{ displayValue(scene.scale[0]) }} – {{ displayValue(scene.scale[1]) }}{{ node.plot === 'composition' ? '%' : '' }}

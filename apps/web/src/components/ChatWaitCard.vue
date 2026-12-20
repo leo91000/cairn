@@ -316,7 +316,7 @@ const tones: Record<string, string> = {
 </script>
 
 <template>
-  <article class="chat-wait my-3 overflow-hidden rounded-xl border border-line bg-surface" :aria-label="view.title">
+  <article class="chat-wait my-3 overflow-hidden rounded-card border border-line bg-surface" :aria-label="view.title">
     <div v-if="compact" class="flex items-center gap-2 px-3 py-2">
       <button
         type="button"
