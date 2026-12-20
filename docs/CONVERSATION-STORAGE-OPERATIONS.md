@@ -30,8 +30,8 @@ while retained image bytes continue to count. Retained live VMMs keep their prom
 
 CPU, memory, process count and IO throughput use cgroup controls; cgroups do not
 limit occupied storage bytes. Systemd sets native read and write limits of
-64 MiB/s per attempt and 256 MiB/s in aggregate. On a direct loop backed by a
-non-rotating disk, [automatic sharing](adr/0100-native-io-sharing.md) can temporarily
+64 MiB/s per attempt and 256 MiB/s in aggregate. On a dedicated non-rotating disk
+or a direct loop backed by one, [automatic sharing](adr/0100-native-io-sharing.md) can temporarily
 raise either or both limits for a single busy attempt. Another active attempt, disk
 pressure or missing observations return the pool to conservative limits. Project
 quotas enforce native allocated bytes and inodes for ordinary protected workloads.

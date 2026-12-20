@@ -395,8 +395,8 @@ ce pool. Les cgroups bornent CPU/RAM/processus et les débits IO, pas les octets
 occupés. Le contrôleur vérifie aussi que les quotas sont effectivement actifs.
 
 Systemd limite chaque sens à 64 MiB/s par exécution et 256 MiB/s pour l’ensemble.
-Sur un loop en accès direct avec une borne stricte de pages sales et un disque
-de support non rotatif identifié (entier ou partition, sans empilement), le
+Sur un disque entier dédié ou un loop en accès direct, avec une borne stricte
+de pages sales et un disque de support non rotatif identifié sans empilement, le
 contrôleur peut relever automatiquement les plafonds des sens sollicités
 d’une exécution seule. Il essaie d’abord 256 MiB/s et double selon l’usage,
 jusqu’à 8 GiB/s. Les limites restent finies dans `io.max`. Il échantillonne
@@ -601,7 +601,7 @@ Exécuter le test Rust ignoré
 uniquement dans une VM jetable démarrée avec `cairnlab=1`. Utiliser le lanceur
 de tests backend pour construire le binaire de test de la bibliothèque.
 Préparer dans la VM Bash, GNU dd, un noyau avec `cgroup.kill`, le contrôleur
-IO activé à la racine de cgroup v2 et un pool XFS sur loop direct monté en
+IO activé à la racine de cgroup v2 et un pool XFS sur disque entier ou loop direct monté en
 `/pool` avec une borne stricte de pages sales de 256 MiB. Le disque non rotatif
 doit pouvoir dépasser 256 MiB/s. Le test exige une hausse effective des deux
 plafonds de lecture, puis leur retour aux valeurs de protection après une

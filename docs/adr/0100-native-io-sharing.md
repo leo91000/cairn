@@ -8,8 +8,8 @@ le contrôleur rétablit les plafonds de protection de systemd.
 
 ## Choix
 
-Le contrôleur observe les services des exécutions et la charge du loop direct et
-de son disque de support. Il relève progressivement les limites de débit sollicitées
+Le contrôleur observe les services des exécutions et la charge du disque
+ainsi que celle du loop en accès direct le cas échéant. Il relève progressivement les limites de débit sollicitées
 dans les cgroups du service et de sa slice. Une limite par service couvre tous
 ses descendants, même si une exécution lance plusieurs dizaines de lecteurs.
 Nous acceptons de laisser du débit libre pendant la concurrence pour protéger

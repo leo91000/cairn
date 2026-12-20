@@ -1,4 +1,4 @@
-//! Real cgroup v2 qualification for a disposable VM with a fast direct loop.
+//! Real cgroup v2 qualification for a disposable VM with a fast dedicated disk or direct loop.
 use super::*;
 use std::process::Command;
 
@@ -39,7 +39,7 @@ impl Drop for Fixture<'_> {
 }
 
 #[test]
-#[ignore = "requires a disposable cairnlab VM with a direct loop mounted at /pool"]
+#[ignore = "requires a disposable cairnlab VM with a dedicated disk or direct loop mounted at /pool"]
 fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     assert!(
         fs::read_to_string("/proc/cmdline")
@@ -49,7 +49,6 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     );
     let mount = fs::File::open("/pool").unwrap();
     let dev = mount.metadata().unwrap().dev();
-    assert_eq!(libc::major(dev), 7);
     let id = device(dev);
     let share = format!("/sys/dev/block/{id}/bdi/max_ratio_fine");
     let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();

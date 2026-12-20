@@ -38,18 +38,30 @@ impl Pool {
 
     fn open_in(id: String, sys: &Path, ratio: u64) -> Result<Self> {
         let block = sys.join(&id);
-        let backing = fs::read_to_string(block.join("loop/backing_file"))?;
-        let image = Path::new(backing.trim_end_matches('\n'));
-        if !image.is_absolute() {
-            return Err(Error::other("unknown native backing file"));
-        }
-        let file = fs::symlink_metadata(image)?;
-        let mut disk = sys.join(device(file.dev())).canonicalize()?;
-        if disk.join("partition").try_exists()? {
-            disk.pop();
-        }
-        if !file.is_file()
-            || disk.join("loop").try_exists()?
+        let disk = if block.join("loop").try_exists()? {
+            let backing = fs::read_to_string(block.join("loop/backing_file"))?;
+            let image = Path::new(backing.trim_end_matches('\n'));
+            if !image.is_absolute() {
+                return Err(Error::other("unknown native backing file"));
+            }
+            let file = fs::symlink_metadata(image)?;
+            if !file.is_file() {
+                return Err(Error::other("unsupported native backing file"));
+            }
+            let mut disk = sys.join(device(file.dev())).canonicalize()?;
+            if disk.join("partition").try_exists()? {
+                disk.pop();
+            }
+            disk
+        } else {
+            // Require a whole hardware-backed device. Partitions share the
+            // writeback state, and virtual stacks may hide other queues.
+            if block.join("partition").try_exists()? || !block.join("device").try_exists()? {
+                return Err(Error::other("unknown native pool disk"));
+            }
+            block.clone()
+        };
+        if disk.join("loop").try_exists()?
             || disk.join("slaves").read_dir()?.next().is_some()
             || fs::read_to_string(disk.join("queue/rotational"))?.trim() != "0"
         {
@@ -68,14 +80,21 @@ impl Pool {
     fn stats(&self) -> Result<[Stats; 2]> {
         let ratio = fs::read_to_string(self.block.join("bdi/max_ratio_fine"))?;
         if ratio.trim().parse::<u64>().ok() != Some(self.ratio)
-            || fs::read_to_string(self.block.join("loop/dio"))?.trim() != "1"
+            || (self.disk != self.block
+                && fs::read_to_string(self.block.join("loop/dio"))?.trim() != "1")
             || fs::read_to_string(self.block.join("bdi/strict_limit"))?.trim() != "1"
         {
             return Err(Error::other(
                 "native direct IO or writeback bound unavailable",
             ));
         }
-        Ok([Stats::read(&self.block)?, Stats::read(&self.disk)?])
+        let pool = Stats::read(&self.block)?;
+        let disk = if self.block == self.disk {
+            pool
+        } else {
+            Stats::read(&self.disk)?
+        };
+        Ok([pool, disk])
     }
 }
 
@@ -474,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn only_direct_loops_on_a_known_nonrotating_disk_are_eligible() {
+    fn require_a_whole_disk_or_direct_loop_with_known_nonrotating_backing() {
         let sys = tempfile::tempdir().unwrap();
         let image = sys.path().join("image");
         fs::write(&image, []).unwrap();
@@ -508,10 +527,21 @@ mod tests {
         fs::write(&share, "20").unwrap();
         assert!(pool.stats().is_err());
         fs::write(&share, "10").unwrap();
+        for name in ["device", "bdi"] {
+            fs::create_dir(disk.join(name)).unwrap();
+        }
+        fs::write(disk.join("bdi/strict_limit"), "1").unwrap();
+        fs::write(disk.join("bdi/max_ratio_fine"), "10").unwrap();
+        let whole = || Pool::open_in("disk".into(), sys.path(), 10);
+        let direct = whole().unwrap();
+        assert_eq!(direct.stats().unwrap()[0].bytes, 1024);
+        assert!(Pool::open_in("disk/part".into(), sys.path(), 10).is_err());
         fs::write(disk.join("queue/rotational"), "1").unwrap();
+        assert!(whole().is_err());
         assert!(open().is_err());
         fs::write(disk.join("queue/rotational"), "0").unwrap();
         fs::write(disk.join("slaves/other"), []).unwrap();
+        assert!(whole().is_err());
         assert!(open().is_err());
     }
 
