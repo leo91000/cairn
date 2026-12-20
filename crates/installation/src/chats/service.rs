@@ -115,9 +115,15 @@ impl Service {
 
     pub async fn chat_tick(&self, active: &HashSet<String>) -> Result<()> {
         self.expire_attachment_uploads().await?;
-        let side_open = self.side_question_chats().await?;
         let expiring = crate::environment_expiration::pending_runs(self).await?;
-        let chats = self.store.conversations().await?;
+        let (chats, side_open) = self
+            .store
+            .read_snapshot(|db| {
+                let side_open = side_questions::open_chats(db)?;
+                Ok((db.chat_tick_candidates(&side_open)?, side_open))
+            })
+            .await?;
+
         continuation::prune_wait_checks(&self.wait_checks, &chats);
         for chat in chats {
             // Before anything holds the conversation (deletion, cleaning, a pending agent
@@ -303,11 +309,6 @@ impl Service {
             }
         }
         Ok(())
-    }
-
-    /// Conversations with a side question their reply may still receive.
-    pub(super) async fn side_question_chats(&self) -> Result<HashSet<String>> {
-        self.store.read(|db| side_questions::open_chats(db)).await
     }
 
     /// Writes steering messages where the running agent turn reads them.
