@@ -31,7 +31,11 @@ const LINE_LIMIT: usize = 16_000_000;
 pub(super) const ANSWER_LIMIT: usize = 8_000_000;
 // Every answer byte can expand to six JSON bytes. Allow room for the turn's metadata.
 const RECEIPT_LIMIT: usize = 6 * ANSWER_LIMIT + 8_000_000;
-const ACP_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+// Keep short stream-json replies live. Longer replies share a JSON budget
+// for periodic updates. Starts, ordering boundaries and final text take priority.
+const HEADLESS_IMMEDIATE_BYTES: usize = 128;
+const HEADLESS_PREVIEW_BUDGET: usize = 8_000_000;
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 const ACP_SNAPSHOT_BUDGET: usize = 16_000_000;
 // Native controller logs cap the base64-encoded stream at 64 MiB. Keep
 // headroom for its framing and other output after accounting for the answer.
@@ -677,6 +681,12 @@ pub(super) async fn read_line_bytes(
     Ok(Some(line))
 }
 
+#[derive(Default)]
+struct StepText {
+    content: String,
+    visible: bool,
+}
+
 struct Turn<'a> {
     plan: &'a Value,
     cancel: &'a CancellationToken,
@@ -694,11 +704,13 @@ struct Turn<'a> {
     paid_retry: bool,
     submission_started: bool,
     stop: &'a mut StopEvidence,
+    pending_headless_preview: Option<i64>,
+    headless_preview_bytes: usize,
     acp_snapshot_at: Option<Instant>,
     acp_snapshot_bytes: usize,
     acp_completed_bytes: usize,
     acp_prompt_completed_len: usize,
-    items: HashMap<i64, (String, String)>,
+    items: HashMap<i64, StepText>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
     nonce: String,
@@ -970,8 +982,8 @@ impl Turn<'_> {
         };
         for (index, answer) in prompt.answers {
             // Replace the interim preview with the complete partial answer.
-            if let Some((_, text)) = self.items.get_mut(&index) {
-                text.clear();
+            if let Some(text) = self.items.get_mut(&index) {
+                text.content.clear();
             }
             self.on_step(&json!({
                 "step_type": "agent_response",
@@ -990,8 +1002,45 @@ impl Turn<'_> {
         Ok(())
     }
 
+    async fn publish_headless_preview(&mut self, force: bool) -> Result<()> {
+        let Some(index) = self.pending_headless_preview else {
+            return Ok(());
+        };
+        if !force && self.headless_preview_bytes >= HEADLESS_PREVIEW_BUDGET {
+            return Ok(());
+        }
+        let content = &self.items[&index].content;
+        let event = json!({
+            "type": "item.updated",
+            "item": { "id": self.item_id(index), "type": "agent_message", "text": content },
+        });
+        if !force {
+            // Short previews need no second encoding. Allow six JSON bytes per
+            // input byte plus the fixed envelope, nonce and signed step index.
+            let bytes = if content.len() <= HEADLESS_IMMEDIATE_BYTES {
+                6 * content.len() + 128
+            } else {
+                serde_json::to_vec(&event)?.len() + 1
+            };
+            self.headless_preview_bytes += bytes;
+            if self.headless_preview_bytes > HEADLESS_PREVIEW_BUDGET {
+                // Keep the tail available for a tool transition or interruption.
+                return Ok(());
+            }
+        }
+
+        self.pending_headless_preview = None;
+        emit(&self.events, event).await
+    }
+
     async fn on_step(&mut self, step: &Value) -> Result<()> {
         let index = step["step_index"].as_i64().unwrap_or(-1);
+        // Only consecutive fragments of the same answer may be coalesced.
+        if let Some(pending) = self.pending_headless_preview
+            && (pending != index || step["step_type"] != "agent_response")
+        {
+            self.publish_headless_preview(true).await?;
+        }
         match text(step, "step_type") {
             "user_input" => {
                 if step["state"] == "DONE"
@@ -1019,21 +1068,38 @@ impl Turn<'_> {
             }
             return Ok(());
         }
-        let id = self.item_id(index);
-        let entry = self
-            .items
-            .entry(index)
-            .or_insert_with(|| (id.clone(), String::new()));
-        entry.1.push_str(text(step, "text_delta"));
-        if entry.1.len() > ANSWER_LIMIT {
+        let entry = self.items.entry(index).or_default();
+        let delta = text(step, "text_delta");
+        if entry.content.len() + delta.len() > ANSWER_LIMIT {
             return Err(Error::bad_gateway(
                 "Antigravity response exceeded the supported limit.",
             ));
         }
+        entry.content.push_str(delta);
         let done = matches!(
             text(step, "state"),
             "DONE" | "ERROR" | "CANCELED" | "CANCELLED"
         );
+        if matches!(self.transport, Transport::Headless(_)) && step["step_type"] == "agent_response"
+        {
+            if done {
+                // The terminal item includes the pending tail and any final delta.
+                self.pending_headless_preview = None;
+            } else if !entry.visible && !delta.trim().is_empty() {
+                // A step can start with an empty delta or just indentation.
+                entry.visible = true;
+                self.pending_headless_preview = None;
+            } else if self.started.contains(&index) {
+                if delta.is_empty() {
+                    return Ok(());
+                }
+                self.pending_headless_preview = Some(index);
+                if entry.content.len() <= HEADLESS_IMMEDIATE_BYTES {
+                    self.publish_headless_preview(false).await?;
+                }
+                return Ok(());
+            }
+        }
         let acp_answer =
             matches!(self.transport, Transport::Acp(_)) && step["step_type"] == "agent_response";
         let acp_preview = acp_answer && !done;
@@ -1041,14 +1107,16 @@ impl Turn<'_> {
             && self.started.contains(&index)
             && self
                 .acp_snapshot_at
-                .is_some_and(|last| last.elapsed() < ACP_SNAPSHOT_INTERVAL)
+                .is_some_and(|last| last.elapsed() < SNAPSHOT_INTERVAL)
         {
             return Ok(());
         }
+        let id = self.item_id(index);
+        let content = &self.items[&index].content;
         let content = if acp_answer && done {
-            entry.1.trim_end()
+            content.trim_end()
         } else {
-            &entry.1
+            content
         };
         let Some(item) = step_item(&id, step, content, native) else {
             return Ok(());
@@ -1808,6 +1876,8 @@ async fn execute(
             paid_retry: retry_authorized,
             submission_started: false,
             stop,
+            pending_headless_preview: None,
+            headless_preview_bytes: 0,
             acp_snapshot_at: None,
             acp_snapshot_bytes: 0,
             acp_completed_bytes: 0,
@@ -1872,6 +1942,7 @@ async fn execute(
         if outcome.is_err() {
             // Invalid frames and output errors can interrupt a pending prompt.
             // Keep the original error if forwarding the final activity also fails.
+            let _ = turn.publish_headless_preview(true).await;
             let _ = turn.finish_interrupted_acp_prompt(false).await;
         }
         let outcome = if cancel.is_cancelled() {
@@ -2362,6 +2433,8 @@ async fn drive(
     disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
+    let mut previews = tokio::time::interval(SNAPSHOT_INTERVAL);
+    previews.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stdout_complete = true;
     let mut remaining = lines.max_capacity();
     loop {
@@ -2384,6 +2457,10 @@ async fn drive(
         }
         tokio::select! {
             () = cancel.cancelled(), if !stopping => continue,
+            _ = previews.tick(), if !stopping && turn.pending_headless_preview.is_some()
+                && turn.headless_preview_bytes < HEADLESS_PREVIEW_BUDGET => {
+                turn.publish_headless_preview(false).await?;
+            }
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
@@ -2391,6 +2468,7 @@ async fn drive(
             }
             line = lines.recv() => {
                 let Some(line) = line.transpose()? else {
+                    turn.publish_headless_preview(true).await?;
                     let since = crate::run_output::disk_error_window(Instant::now());
                     let mut first_error = None;
                     let status = loop {
@@ -2427,6 +2505,9 @@ async fn drive(
                     stdout_complete &= line.trim().is_empty();
                     continue;
                 };
+                if event["event"] != "step_update" {
+                    turn.publish_headless_preview(true).await?;
+                }
                 match text(&event, "event") {
                     "init" => turn.initialize(&event).await?,
                     "step_update" => turn.on_step(&event["step_update"]).await?,
