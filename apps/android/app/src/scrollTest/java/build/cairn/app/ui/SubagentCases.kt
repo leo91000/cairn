@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
-import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -28,7 +28,8 @@ abstract class SubagentCases {
         compose
             .onNode(hasText("2 en cours") and hasAnyAncestor(hasTestTag("subagent-team")))
             .assertExists()
-        // The bar names the subagents the agent waits for, instead of the working indicator.
+        compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         compose.onNodeWithTag("subagent-bar").assertIsDisplayed()
         compose.onAllNodesWithTag("agent-working").assertCountEquals(0)
         // Their steps and messages stay out of the agent's own timeline.
@@ -66,8 +67,8 @@ abstract class SubagentCases {
         compose.waitUntil(10000) {
             compose.onAllNodesWithTag("queued-message").fetchSemanticsNodes().isNotEmpty()
         }
-        // The queued message moved the button before the release.
-        assertNotEquals(pressedTop, activityButton.getBoundsInRoot().top)
+        // The queue changes behind the panel without displacing its button.
+        assertEquals(pressedTop, activityButton.getBoundsInRoot().top)
         // The finger jitters where the button was, then lifts.
         activityButton.performTouchInput {
             moveBy(androidx.compose.ui.geometry.Offset(0f, 2f))
@@ -81,13 +82,48 @@ abstract class SubagentCases {
             compose.onAllNodesWithTag("subagent-sheet").fetchSemanticsNodes().isEmpty()
         }
 
+        compose.onNodeWithContentDescription("Fermer le panneau").performClick()
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithTag("subagent-bar").fetchSemanticsNodes().isEmpty()
+        }
         compose.onNodeWithContentDescription("Options de la conversation").performClick()
         compose.onNodeWithText("Plein écran").performClick()
         compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
         compose.onNodeWithTag("agent-working").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Quitter le plein écran").performClick()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         compose.onNodeWithTag("subagent-bar").assertIsDisplayed()
         compose.onNodeWithTag("agent-working").assertDoesNotExist()
+    }
+
+    @Test
+    fun openingADelegatedConversationDismissesItsParentPanel() {
+        val opened = AtomicReference<String>()
+        val child =
+            Chat(id = "bd8d3a56-d149-50fb-add8-e245382bdd5b", title = "Audit", status = "running")
+        conversation(delegated = listOf(child), openChat = opened::set) {
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose
+                .onNodeWithContentDescription("1 sous-agent au travail. Ouvrir leur activité")
+                .performClick()
+            compose.waitUntil(5000) { opened.get() == child.id }
+            compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun opensTheSecondDelegatedConversationFromThePanel() {
+        val opened = AtomicReference<String>()
+        val first =
+            Chat(id = "bd8d3a56-d149-50fb-add8-e245382bdd5b", title = "Audit", status = "running")
+        val second = first.copy(id = "b53bca88-7792-4c1b-b0bd-43e733259135", title = "Tests")
+        conversation(delegated = listOf(first, second), openChat = opened::set) {
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            val chips = compose.onAllNodesWithTag("subagent-chip")
+            chips.assertCountEquals(2)
+            chips[1].performScrollTo().performClick()
+            compose.waitUntil(5000) { opened.get() == second.id }
+            compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
+        }
     }
 
     @Test
@@ -106,6 +142,8 @@ abstract class SubagentCases {
 
     private fun conversation(
         withSubagents: Boolean = true,
+        delegated: List<Chat> = emptyList(),
+        openChat: (String) -> Unit = {},
         check: (AtomicReference<Chat>) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -175,7 +213,24 @@ abstract class SubagentCases {
                         put("parent_id", "Webhooks")
                     },
                 )
-            val events = if (withSubagents) subagentEvents else emptyList()
+            val events =
+                when {
+                    delegated.isNotEmpty() ->
+                        listOf(subagentEvents.first()) +
+                            delegated.map { child ->
+                                event(
+                                    "chat.delegated",
+                                    72000,
+                                    buildJsonObject {
+                                        put("chatId", child.id)
+                                        put("title", child.title)
+                                        put("task", "Vérifier la facture")
+                                    },
+                                )
+                            }
+                    withSubagents -> subagentEvents
+                    else -> emptyList()
+                }
             // A subagent's steps, read when the person opens it.
             fun steps(input: build.cairn.contracts.ReadChatActivityInput): List<ChatEvent> =
                 events.filter { event ->
@@ -301,7 +356,15 @@ abstract class SubagentCases {
                     vm.connect(server.url("/").toString())
                 }
                 CairnTheme {
-                    if (state.session.authenticated)
+                    if (state.session.authenticated && delegated.isNotEmpty())
+                        ChatPage(
+                            vm,
+                            state,
+                            chat.id,
+                            LiveSnapshot(state = LiveState(chats = listOf(chat) + delegated)),
+                            openChat = openChat,
+                        )
+                    else if (state.session.authenticated)
                         ChatScreen(
                             vm,
                             state,
@@ -312,7 +375,7 @@ abstract class SubagentCases {
                 }
             }
             compose.waitUntil(20000) {
-                val tag = if (withSubagents) "subagent-bar" else "agent-working"
+                val tag = if (withSubagents) "subagent-team" else "agent-working"
                 compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
             }
             try {

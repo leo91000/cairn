@@ -3,18 +3,12 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -47,6 +41,7 @@ abstract class SideQuestionCases {
             id = "a1b2c3d4-0000-4000-8000-000000000001",
             chatId = CHAT_ID,
             text = "Pourquoi cet ordre ?",
+            quote = "Préparer les tests",
             itemId = "reply-1",
             provider = "claude",
             status = "answered",
@@ -128,6 +123,35 @@ abstract class SideQuestionCases {
         )
 
     @Test
+    fun shortWindowKeepsAQuotedDraftAndSendVisible() {
+        val vm = viewModel()
+        val models = ViewModelStore().apply { put("fixture", vm) }
+        val side =
+            SideQuestionState().apply {
+                ask("reply-1", "Un long passage à éclaircir. ".repeat(10), 11)
+                text = "Une question\nsur plusieurs lignes"
+            }
+        try {
+            compose.setContent {
+                val state by vm.state.collectAsState()
+                CairnTheme {
+                    Box(Modifier.height(96.dp)) {
+                        SideQuestionPanel(vm, state, chat(canAsk = true), side) { _, _ -> }
+                    }
+                }
+            }
+            compose.onNode(hasSetTextAction()).assertIsDisplayed()
+            compose.onNodeWithContentDescription("Demander").assertIsDisplayed()
+            compose
+                .onNodeWithContentDescription("Retirer le passage cité")
+                .performScrollTo()
+                .assertIsDisplayed()
+        } finally {
+            models.clear()
+        }
+    }
+
+    @Test
     fun completingAnEarlierAskKeepsANewerDraftAndItsTarget() {
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         val release = CountDownLatch(1)
@@ -144,7 +168,7 @@ abstract class SideQuestionCases {
                     }
                     CairnTheme {
                         if (state.installation != null)
-                            Column(Modifier.verticalScroll(rememberScrollState())) {
+                            Column() {
                                 SideQuestionPanel(vm, state, chat(canAsk = true), side) { _, _ -> }
                             }
                     }
@@ -154,9 +178,8 @@ abstract class SideQuestionCases {
                 }
                 compose
                     .onNode(hasSetTextAction() and hasText("Votre question sur ce passage"))
-                    .performScrollTo()
                     .performTextInput("Ancienne question")
-                compose.onNodeWithText("Demander").performScrollTo().performClick()
+                compose.onNodeWithContentDescription("Demander").performClick()
                 compose.waitUntil(10000) { writes.size == 1 }
                 compose.runOnIdle {
                     side.open = false
@@ -205,7 +228,7 @@ abstract class SideQuestionCases {
                 }
                 CairnTheme {
                     if (state.installation != null && side.open)
-                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Column() {
                             SideQuestionPanel(vm, state, chat(canAsk = true), side) { item, _ ->
                                 revealed += item
                             }
@@ -220,25 +243,18 @@ abstract class SideQuestionCases {
                         .isNotEmpty() && !vm.state.value.busy
                 }
                 compose.onNodeWithText("la migration d’abord").assertExists()
-                compose
-                    .onNodeWithText("Poser une question générale")
-                    .performScrollTo()
-                    .performClick()
+                compose.onNodeWithText("Poser une question générale").performClick()
                 compose.onNodeWithText("Votre question").assertExists()
                 compose.onNodeWithText("la migration d’abord").assertDoesNotExist()
                 compose.runOnIdle { side.ask("reply-1", "la migration d’abord") }
                 // The answer renders as Markdown, like replies.
                 compose.onAllNodesWithTag("side-question-answer").assertCountEquals(1)
+                compose.onNodeWithText("Claude Code · Répondue").assertExists()
                 compose.onNodeWithText("Réponse en cours…").assertExists()
                 compose
                     .onNode(hasSetTextAction() and hasText("Votre question sur ce passage"))
-                    .performScrollTo()
                     .performTextInput("Pourquoi ?")
-                compose
-                    .onNodeWithText("Demander")
-                    .performScrollTo()
-                    .assertIsEnabled()
-                    .performClick()
+                compose.onNodeWithContentDescription("Demander").assertIsEnabled().performClick()
                 // Reading the UI drains the main looper, where the request completes.
                 compose.waitUntil(10000) { cleared() && writes.size == 1 && !vm.state.value.busy }
                 assertEquals(
@@ -259,7 +275,12 @@ abstract class SideQuestionCases {
                     "/api/installations/fixture/api/chats/$CHAT_ID/side-questions/${pending.id}/cancel",
                     writes[1].first,
                 )
-                compose.onAllNodesWithText("Voir la réponse")[1].performScrollTo().performClick()
+                compose.onNodeWithText("Voir la réponse").assertDoesNotExist()
+                compose
+                    .onNodeWithText("Préparer les tests")
+                    .assertHasClickAction()
+                    .performScrollTo()
+                    .performClick()
                 compose.waitUntil(5000) { cleared() && revealed.isNotEmpty() }
                 assertEquals(listOf("reply-1"), revealed)
             } finally {
@@ -286,7 +307,7 @@ abstract class SideQuestionCases {
                 }
                 CairnTheme {
                     if (state.installation != null)
-                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Column() {
                             SideQuestionPanel(
                                 vm,
                                 state,
@@ -306,11 +327,14 @@ abstract class SideQuestionCases {
                         .isNotEmpty() && !vm.state.value.busy
                 }
                 compose
+                    .onNodeWithContentDescription("Fonctionnement des questions à côté")
+                    .performClick()
+                compose
                     .onNodeWithText(
                         "Codex répond en un seul message. S’il tente d’exécuter un outil, comme une commande, l’outil ne s’exécute pas et la question échoue. Une recherche web activée pour l’agent peut quand même s’exécuter sur les serveurs d’OpenAI pendant ce message ; elle est en lecture seule."
                     )
                     .assertExists()
-                compose.onNodeWithText("Demander").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Demander").assertDoesNotExist()
                 // Focused on one reply, only its question shows until the user asks for all.
                 compose.onNodeWithText("Et les tests ?").assertExists()
                 compose.onNodeWithText("Pourquoi cet ordre ?").assertDoesNotExist()
@@ -345,7 +369,7 @@ abstract class SideQuestionCases {
                         "Les questions à côté ne sont pas disponibles pour cette réponse."
                     )
                     .assertExists()
-                compose.onNodeWithText("Demander").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Demander").assertDoesNotExist()
                 assertTrue(writes.isEmpty())
             } finally {
                 models.clear()
@@ -449,29 +473,13 @@ abstract class SideQuestionCases {
     }
 
     @Test
-    fun theButtonOffersAGeneralQuestionOnTheWorkingRowBeforeAnyReply() {
+    fun panelOffersAGeneralQuestionBeforeAnyReply() {
         val side = SideQuestionState()
-        var showAction by mutableStateOf(false)
-        val action: @Composable () -> Unit = {
-            SideQuestionButton(
-                chat(canAsk = true).copy(sideQuestions = emptyList()),
-                side,
-            )
-        }
         compose.setContent {
             CairnTheme {
-                WorkingIndicator(
-                    WorkingStep("Omni travaille", "", 1000L),
-                    modifier = Modifier.testTag("working-row"),
-                    action = if (showAction) action else null,
-                )
+                SideQuestionButton(chat(canAsk = true).copy(sideQuestions = emptyList()), side)
             }
         }
-        val workingRow = compose.onNodeWithTag("working-row")
-        val before = workingRow.getBoundsInRoot()
-        showAction = true
-        val after = workingRow.getBoundsInRoot()
-        assertEquals(before.bottom - before.top, after.bottom - after.top)
         compose.onNodeWithContentDescription("Poser une question à côté").performTouchInput {
             click()
         }
@@ -480,61 +488,23 @@ abstract class SideQuestionCases {
     }
 
     @Test
-    fun keyboardFocusFollowsTheSideQuestionButtonBetweenPlacements() {
-        val side = SideQuestionState()
-        val working = WorkingStep("Omni travaille", "", null)
-        var placement by mutableStateOf(SideQuestionPlacement.Working)
-        var workingRowVisible by mutableStateOf(true)
-        val fallback = FocusRequester()
+    fun panelRowKeepsKeyboardFocusAsAnAnswerArrives() {
+        val side = SideQuestionState().apply { observe(emptyList()) }
+        var questions by mutableStateOf(listOf(pending))
         lateinit var inputMode: InputModeManager
         compose.setContent {
             CairnTheme {
                 inputMode = LocalInputModeManager.current
-                val focus = rememberSideQuestionButtonFocus(placement, fallback)
-                val currentChat = chat(canAsk = true)
-                Column {
-                    Box(Modifier.focusRequester(fallback)) {
-                        ActionIcon("Options de la conversation", CairnIcons.More) {}
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    if (placement == SideQuestionPlacement.Header) {
-                        SideQuestionButton(currentChat, side, focus, size = 40.dp)
-                    } else if (workingRowVisible) {
-                        val step =
-                            if (placement == SideQuestionPlacement.Waiting)
-                                working.copy(waiting = listOf("Compilation"))
-                            else working
-                        WorkingIndicator(
-                            step,
-                            action = {
-                                SideQuestionButton(currentChat, side, focus)
-                            },
-                        )
-                    }
-                }
+                SideQuestionButton(chat(canAsk = true).copy(sideQuestions = questions), side)
             }
         }
         val button = compose.onNodeWithTag("side-question-button")
         compose.runOnIdle { assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
         button.performSemanticsAction(SemanticsActions.RequestFocus)
         button.assertIsFocused()
-        placement = SideQuestionPlacement.Header
+        questions = listOf(answered)
+        button.assertContentDescriptionEquals("Question à côté · Réponse prête (1)")
         button.assertIsFocused()
-        placement = SideQuestionPlacement.Working
-        button.assertIsFocused()
-        placement = SideQuestionPlacement.Waiting
-        button.assertIsFocused()
-        placement = SideQuestionPlacement.Working
-        button.assertIsFocused()
-
-        placement = SideQuestionPlacement.Header
-        button.assertIsFocused()
-        compose.runOnIdle {
-            workingRowVisible = false
-            placement = SideQuestionPlacement.Working
-        }
-        button.assertDoesNotExist()
-        compose.onNodeWithContentDescription("Options de la conversation").assertIsFocused()
     }
 
     @Test
@@ -546,7 +516,6 @@ abstract class SideQuestionCases {
                 SideQuestionButton(
                     chat(canAsk = false).copy(sideQuestions = listOf(general)),
                     side,
-                    size = 40.dp,
                 )
             }
         }

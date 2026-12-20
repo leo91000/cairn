@@ -58,12 +58,18 @@ abstract class ChatSwipeCases {
                     .config[SemanticsProperties.VerticalScrollAxisRange]
                     .value()
             compose.runOnIdle { Assert.assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
+            compose.onNodeWithTag("side-question-button").assertDoesNotExist()
+            // The activity owns the panel opener. Its Material sheet has a separate focus root.
             compose
-                .onNodeWithTag("side-question-button")
+                .onNodeWithContentDescription("Panneau de la conversation")
                 .performSemanticsAction(SemanticsActions.RequestFocus)
                 .assertIsFocused()
                 .performClick()
-            compose.onNodeWithText("Voir la réponse").performScrollTo().performClick()
+            compose.onNodeWithTag("side-question-button").performClick()
+            compose
+                .onNodeWithContentDescription("Revenir au message d’origine")
+                .performScrollTo()
+                .performClick()
             compose.waitUntil(10000) {
                 history
                     .fetchSemanticsNode()
@@ -82,14 +88,37 @@ abstract class ChatSwipeCases {
         }
 
     @Test
+    fun sideQuestionsFillTheWindowAndKeepTheComposerVisible() =
+        withChats(single = true, sideAnswer = true, canAskSideQuestion = true) {
+            open("Chat récent")
+            val window = compose.onRoot().fetchSemanticsNode().boundsInRoot
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose.onNodeWithTag("side-question-button").performClick()
+            val screen = compose.onNodeWithTag("side-question-screen")
+            val bounds = screen.fetchSemanticsNode().boundsInRoot
+            Assert.assertEquals(window.width, bounds.width, 1f)
+            Assert.assertTrue(bounds.height >= window.height)
+            val field = compose.onNode(hasSetTextAction() and hasText("Votre question"))
+            field.performClick().performTextInput("Et pour la suite ?")
+            field.assertIsDisplayed()
+            compose.onNodeWithContentDescription("Demander").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Fermer les questions à côté").assertIsDisplayed()
+            screenshot("side-question-screen", screen)
+        }
+
+    @Test
     fun savedSideAnswersStayAccessibleInFullscreen() =
         withChats(single = true, sideAnswer = true) {
             open("Chat récent")
             compose.onNodeWithContentDescription("Options de la conversation").performClick()
             compose.onNodeWithText("Plein écran").performClick()
             compose.onNodeWithContentDescription("Quitter le plein écran").assertExists()
+            compose.onNodeWithTag("side-question-button").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
             compose.onNodeWithTag("side-question-button").performClick()
-            compose.onNodeWithText("Voir la réponse").assertExists()
+            compose.onNodeWithContentDescription("Revenir au message d’origine").assertExists()
+            compose.onNodeWithContentDescription("Retour au panneau").performClick()
+            compose.onNodeWithTag("side-question-button").assertIsDisplayed()
         }
 
     @Test
@@ -257,12 +286,11 @@ abstract class ChatSwipeCases {
         }
     }
 
-    private fun screenshot(name: String) {
+    private fun screenshot(name: String, target: SemanticsNodeInteraction = compose.onRoot()) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         File(dir).mkdirs()
         File(dir, "$name.png").outputStream().use {
-            compose
-                .onRoot()
+            target
                 .captureToImage()
                 .asAndroidBitmap()
                 .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
@@ -405,6 +433,7 @@ abstract class ChatSwipeCases {
     private fun withChats(
         single: Boolean = false,
         sideAnswer: Boolean = false,
+        canAskSideQuestion: Boolean = false,
         paginated: Boolean = false,
         slowNeighbor: Boolean = false,
         running: Boolean = false,
@@ -529,6 +558,7 @@ abstract class ChatSwipeCases {
                                     )
                                 else if (sideAnswer && chat != null)
                                     chat.copy(
+                                        canAskSideQuestion = canAskSideQuestion,
                                         sideQuestions =
                                             listOf(
                                                 ChatSideQuestion(
@@ -542,7 +572,7 @@ abstract class ChatSwipeCases {
                                                     createdAt = 1,
                                                     settledAt = 2,
                                                 )
-                                            )
+                                            ),
                                     )
                                 else chat
                             val state =

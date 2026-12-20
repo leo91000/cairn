@@ -379,12 +379,14 @@ private fun SubagentRow(agent: Subagent, active: Boolean, now: Long, open: () ->
     }
 }
 
-/**
- * The subagents of the current request, above the composer so they stay in sight while the
- * conversation scrolls. Each one opens its full activity; on phones they fold into one button.
- */
+/** Entry points to the current request's subagents in the conversation panel. */
 @Composable
-internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String) -> Unit) {
+internal fun SubagentBar(
+    agents: List<Subagent>,
+    active: Boolean,
+    groupable: Boolean = true,
+    open: (String) -> Unit,
+) {
     val running = agents.filter { it.state(active) == SubagentState.RUNNING }
     val first = running.firstOrNull() ?: agents.firstOrNull() ?: return
     val now = rememberNow(running.size)
@@ -395,23 +397,26 @@ internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String)
             .padding(top = 4.dp)
             .testTag("subagent-bar")
     ) {
-        val wide = maxWidth >= 600.dp
+        // Measure the space inside the sheet, after its width cap and insets.
+        val wide = maxWidth >= 480.dp
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-            if (wide)
+            if (wide || !groupable)
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        "Sous-agents",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.width(8.dp))
+                    if (wide) {
+                        Text(
+                            "Sous-agents",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
                     Row(
                         Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -462,15 +467,16 @@ internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String)
                             }
                         }
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "${running.size} en cours",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (wide) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${running.size} en cours",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             else {
-                // A queued message grows the composer below and moves this button mid-press.
                 val interactions = remember { MutableInteractionSource() }
                 Surface(
                     onClick = { open(first.id) },
@@ -482,7 +488,6 @@ internal fun SubagentBar(agents: List<Subagent>, active: Boolean, open: (String)
                         },
                 ) {
                     Row(
-                        // The bar can sit in the swipeable conversation pager.
                         Modifier.pressSurvivingMoves(interactions, inScrollContainer = true) {
                                 open(first.id)
                             }

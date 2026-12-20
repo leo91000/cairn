@@ -13,12 +13,17 @@ export interface SideQuestionIndicator {
   badgeTone: SideQuestionBadgeTone | null
 }
 
+/** A saved answer can predate a change of coding agent in this conversation. */
+export function sideQuestionAuthor(question: ChatSideQuestion) {
+  return question.provider ? providers[question.provider].label : 'Agent'
+}
+
 function formatBadgeCount(count: number): string {
   return count > 99 ? '99+' : String(count)
 }
 
 /**
- * Summarizes the icon-only side-question trigger state, accessible label and badge from the
+ * Summarizes the conversation panel's side-question state, accessible label and badge from the
  * conversation's retained side questions and unread settled answers.
  */
 export function sideQuestionIndicator(input: {

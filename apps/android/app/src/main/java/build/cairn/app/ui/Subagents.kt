@@ -528,6 +528,17 @@ internal fun currentSubagents(timeline: List<TimelineEntry>): List<Subagent> {
     }
 }
 
+/** One button works only when the activity tabs can reach every member. */
+internal fun canGroupSubagents(agents: List<Subagent>, teams: List<List<Subagent>>): Boolean {
+    if (agents.size <= 1) return true
+    if (agents.any { it.delegation != null }) return false
+
+    val team =
+        teams.firstOrNull { members -> members.any { it.id == agents.first().id } } ?: return false
+    val ids = team.map { it.id }.toSet()
+    return agents.all { it.id in ids }
+}
+
 /** The bar replaces the explicit background wait only if it represents every awaited task. */
 internal fun waitingForSubagents(taskIds: List<String>, agents: List<Subagent>): Boolean =
     taskIds.isNotEmpty() && taskIds.all { id -> id.isNotEmpty() && agents.any { it.taskId == id } }

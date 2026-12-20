@@ -3,6 +3,7 @@ import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { workingStep } from '../src/signal'
 import {
+  canGroupSubagents,
   currentSubagents,
   indexDelegatedChats,
   subagentState,
@@ -330,6 +331,7 @@ describe('subagents', () => {
       subagent('item.started', 'New'),
     ], true)
     expect(currentSubagents(entries).map(agent => agent.title)).toEqual(['Earlier', 'New'])
+    expect(canGroupSubagents(currentSubagents(entries), subagentTeams(entries))).toBe(false)
     expect(subagentTeams(entries).map(team => team.map(agent => agent.title))).toEqual([
       ['Earlier', 'Done'],
       ['New'],
@@ -395,6 +397,7 @@ describe('delegated tasks', () => {
 
   it('shows tasks delegated together as one team instead of their tool calls', () => {
     const entries = fixtureEntries([user('Review it'), toolCall, delegated('a'), delegated('b'), delegated('a')], true)
+    expect(canGroupSubagents(currentSubagents(entries), subagentTeams(entries))).toBe(false)
     const team = entries.find(entry => entry.kind === 'team')
     expect(team?.kind === 'team' && team.agents.map(agent => agent.subagent?.delegation)).toEqual([
       { chatId: 'a', agentName: 'Reviewer', provider: 'codex' },
