@@ -74,18 +74,23 @@ test('the loader serves installation subdomains and refuses other parents', asyn
   test.setTimeout(60_000)
   const port = test.info().project.name.includes('webkit') ? 4496 : 4495
   const usercontent = `http://127.0.0.1:${port}`
-  const fixture = await beaconRelayFixture(port, '127.0.0.1', undefined, 'cairn.localhost')
+
+  // Probe readiness on localhost. Node may not resolve the browser's subdomains,
+  // and the numeric loopback host serves only user content.
+  const fixture = await beaconRelayFixture(port)
   const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
   const schema = `usercontent_${crypto.randomUUID().replaceAll('-', '')}`
   executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
   const isolated = new URL(database)
   isolated.searchParams.set('options', `-c search_path=${schema}`)
   const beacon = fixture.beacon(isolated.toString(), {
+    CAIRN_BEACON_ORIGIN: `http://cairn.localhost:${port}`,
     CAIRN_BEACON_INSTALLATION_SUBDOMAINS: 'true',
     CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent,
   })
   try {
-    await fixture.waitForBeacon(beacon)
+    await fixture.waitForBeacon(beacon, 7000)
+
     // Stand-in parent documents; the loader and its policy come from Beacon, fetched
     // outside the browser because Chromium's local network checks block it from them.
     await page.route(url => url.origin === usercontent && url.pathname === '/', async route => route.fulfill({ response: await route.fetch() }))
