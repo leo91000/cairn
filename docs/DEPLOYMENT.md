@@ -266,9 +266,9 @@ public installation manager. The [release runbook](PRODUCTION-CAIRN.md) covers
 release checks and failure recovery. The [configuration reference](PRODUCTION-CAIRN-SETUP.md)
 covers environment setup, DNS, Resend, OAuth and co-location.
 
-Nightly, manual and version-tag qualification builds both installation and Beacon
-images. PRs and main pushes run the short checks described in
-[PR validation](agents/pr-validation.md). All quality, browser, network and installation/VM smoke checks remain
+Version tags and full publishing dispatches build both installation and Beacon
+images. [PR validation](agents/pr-validation.md) runs locally. All quality,
+browser, network and installation/VM smoke checks remain
 publication prerequisites, alongside the exact beacon-image smoke with
 Postgres, bundled SPA, sign-in, persistence and readiness checks. Both images
 carry SBOM/provenance and share schema-3 evidence for one validated Git tree.
@@ -278,10 +278,7 @@ but cannot supply reusable release provenance.
 A `v*` tag promotes both immutable digests without rebuilding if a trusted run
 validated that exact tree and current installation CLI versions, and production
 still serves the engine releases its rollback checks used. Otherwise the full
-pipeline runs. A tag waits for concurrent nightly validation for up to 40
-minutes; if validation is still pending, retry after it completes. No second
-build starts at that deadline. Production deployment jobs remain serialized.
-Main, PR and manual workflows never deploy.
+pipeline runs. Production deployment jobs remain serialized and require a tag push.
 
 The GitHub `production` environment uses `CAIRN_RELEASE_COOLIFY_TOKEN`, a
 restricted release SSH identity and pinned host key, and the Coolify/Beacon
@@ -435,8 +432,8 @@ node scripts/android/nested-android-validation.mjs record /path/to/intel.json ht
 
 The recorded commit status documents the result; CI does not wait for it.
 
-Image promotion requires the ordinary CI checks. Tag releases reuse a successful nightly
-qualification's exact image, or run the complete qualification themselves.
+Tag releases run complete qualification unless exact, compatible historical
+evidence supports image promotion.
 
 ### Task-author security and coordinated upgrades (#59)
 

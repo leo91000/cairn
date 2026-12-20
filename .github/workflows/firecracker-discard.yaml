@@ -1,18 +1,5 @@
 name: Firecracker discard
 on:
-  pull_request:
-    paths:
-      - Dockerfile
-      - deploy/microvm/firecracker-*.patch
-      - scripts/ci/test-firecracker-discard.sh
-      - .github/workflows/firecracker-discard.yaml
-  push:
-    branches: [main]
-    paths:
-      - Dockerfile
-      - deploy/microvm/firecracker-*.patch
-      - scripts/ci/test-firecracker-discard.sh
-      - .github/workflows/firecracker-discard.yaml
   workflow_dispatch:
 permissions:
   contents: read

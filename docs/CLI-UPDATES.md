@@ -128,8 +128,7 @@ production, the CLIs may still contact their vendors' public endpoints:
   conversation, the reply or the saved session (nor, for Codex, the next turn). Adapters offer side questions from a minimum
   release onwards, so this check, not a version pin, keeps a release that breaks them
   from being served ([ADR-0093](adr/0093-engine-side-questions.md)).
-- The short PR validation runs none of these checks, nor does a `backend-only`
-  dispatch, which resolves no engine release.
+- A `backend-only` dispatch skips these checks because it resolves no engine release.
 
 The `resolve` job reads the served versions from the configuration of the
 installation image production reports at `CAIRN_BEACON_ORIGIN/install/release`

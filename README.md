@@ -153,10 +153,9 @@ and is absent from the production image.
 [Security](SECURITY.md) · [Architecture decisions](docs/adr/README.md) ·
 [Agent diagnostics](docs/AGENT-PERFORMANCE.md)
 
-CI runs quality checks and isolated browser suites alongside a container build and
-non-root smoke test. Image tags are published only after all checks pass. Main and
-release tags reuse the exact image already validated for the same source tree, on
-main or on a pull request from this repository, then verify the deployed commit.
+[PR validation](docs/agents/pr-validation.md) runs locally. Version tags start
+container and Android qualification. Publication requires passing checks or
+compatible historical evidence for the release.
 See the [production release runbook](docs/PRODUCTION-CAIRN.md).
 
 ## Chats
