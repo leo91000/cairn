@@ -82,7 +82,20 @@ pub(super) fn schedule_in(
     let confirmed_unsent = cause.startup
         && current.confirmed_provider_failure() == Some(&cause)
         && current.launched_turn_before != current.launched_turn;
-    if current.native_replay_refused() || (claimed_wait && !confirmed_unsent) {
+    // A confirmed startup failure only proves the replacement did not
+    // submit. Its bounded retry must keep the original history obligation.
+    let retry_history = current.native_history.is_some()
+        && cause.startup
+        && current.confirmed_provider_failure() == Some(&cause)
+        && current.native_recovery_turn.is_some()
+        && current.native_steering_ready != Some(true)
+        && current.launched_turn.is_some()
+        && current.launched_turn_before == current.launched_turn
+        && matches!(
+            current.native_resume,
+            Some(super::checkpoint::NativeResume::Dispatched { .. })
+        );
+    if !retry_history && (current.native_replay_refused() || (claimed_wait && !confirmed_unsent)) {
         return Ok(false);
     }
     let native_preparation = match current.native_resume {
@@ -124,7 +137,7 @@ pub(super) fn schedule_in(
         status: Some(RunStatus::Queued),
         retry: Some(Some(retry.clone())),
         recovery_pending: Some(true),
-        resume_available: Some(!unsent_native),
+        resume_available: Some(!unsent_native && !retry_history),
         finished_at: Some(None),
         error: Some(None),
         account_wait_reason: Some(Some(reason.clone())),
