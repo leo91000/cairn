@@ -805,6 +805,7 @@ internal fun EngineSection(
         speed = agent.speed,
         changeSpeed = { speed -> update { it.copy(speed = speed) } },
         catalogs = state.modelCatalogs,
+        searchCatalog = { vm.refreshModels(it) },
         savedProvider = saved?.provider,
         requireConnection = agent.provider != saved?.provider,
         refreshCatalog = { vm.refreshModels(it, availabilityOnly = true) },
