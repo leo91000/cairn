@@ -1289,7 +1289,9 @@ for (const toggleBack of [false, true]) {
     try {
       await restored.goto(ordinary)
       await expect(restored).toHaveURL(workspaceUrl)
-      await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(toggleBack ? '' : text)
+      const restoredComposer = restored.getByRole('textbox', { name: 'Message', exact: true })
+      await expect(restoredComposer).toHaveValue(toggleBack ? '' : text)
+      await restoredComposer.focus()
       await expect(restored.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'false')
     }
     finally {
