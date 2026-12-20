@@ -1,5 +1,26 @@
 # Android 0.6.0 / web parity
 
+## Sélecteur de modèle compact
+
+Dans le chat et les réglages de l’agent, les onglets des assistants précèdent
+une liste défilante. La recherche filtre les modèles par nom, identifiant et
+assistant connecté. Elle charge les autres catalogues après vérification des
+connexions. Chaque résultat précise son assistant. Les réglages du modèle actif
+restent sous la liste pendant le filtrage. Le web utilise des boutons segmentés
+et Android conserve le curseur natif de raisonnement et les boutons de vitesse
+dans la feuille du bas. Les deux reprennent les vitesses du catalogue Codex,
+y compris Ultra Fast si disponible, et signalent les limites liées aux comptes.
+Les deux outils disposent déjà des catalogues et des mêmes choix via
+`list_models`. La recherche est locale. L’événement `model_picker_opened`
+indique uniquement l’assistant et le contexte d’ouverture.
+
+## Identité visuelle Ember
+
+Les deux applications affichent les trois pierres sculptées de Cairn. Android
+utilise une icône adaptative et conserve le texte natif à côté du symbole.
+Le web utilise le lettrage vectoriel. Les petites icônes de notification et
+le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
+
 ## Réponses en direct
 
 Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
@@ -200,6 +221,13 @@ Voir [Cairn Live](../../../docs/LIVE.md).
 Les deux applications résolvent `![description](artifact:<id>)` parmi les
 versions de la conversation sur l’installation active. Un clic ouvre le
 fichier. Une version supprimée ou inconnue reste signalée comme indisponible.
+Les aperçus réservent leur place dès le premier affichage selon les dimensions
+connues, ou en 16:9 par défaut. Un indicateur animé laisse place au média en
+fondu ou à un message d’erreur avec accès au fichier. Le web ajoute un reflet
+et un léger zoom, désactivés si la réduction des animations est demandée.
+L’action vidéo se trouve dans le cadre, en haut à droite ou sous le message
+d’erreur. Elle disparaît pendant la lecture sur le web. Sur Android, toute
+la vignette reste tactile.
 Le web lit aussi les vidéos sur place et remplace les images externes en
 échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
 lecteur natif au toucher. Pour limiter les téléchargements, Android affiche

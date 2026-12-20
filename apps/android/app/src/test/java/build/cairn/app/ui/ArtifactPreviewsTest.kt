@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
@@ -9,10 +10,14 @@ import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -20,6 +25,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -42,6 +48,55 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ArtifactPreviewsTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun inlinePreviewKeepsTheNextLineStillThroughLoadingRevealAndFailure() {
+        var bitmap by mutableStateOf<Bitmap?>(null)
+        var failed by mutableStateOf(false)
+        compose.setContent {
+            Column(Modifier.width(256.dp)) {
+                InlinePreview(16f / 9f, bitmap, failed, "Démo")
+                Text("Suite")
+            }
+        }
+
+        fun nextLine() = compose.onNodeWithText("Suite").fetchSemanticsNode().boundsInRoot.top
+        compose.onNodeWithContentDescription("Chargement de Démo").assertIsDisplayed()
+        val initial = nextLine()
+        compose.runOnIdle { bitmap = Bitmap.createBitmap(32, 96, Bitmap.Config.ARGB_8888) }
+        compose.onNodeWithContentDescription("Démo").assertIsDisplayed()
+        assertEquals(initial, nextLine())
+
+        compose.runOnIdle {
+            bitmap = null
+            failed = true
+        }
+        compose.onNodeWithText("Aperçu indisponible").assertIsDisplayed()
+        compose.onNodeWithText("Ouvrir Démo").assertIsDisplayed()
+        assertEquals(initial, nextLine())
+    }
+
+    @Test
+    fun videoActionStaysInsideThePreviewAndIsReplacedOnFailure() {
+        var failed by mutableStateOf(false)
+        compose.setContent {
+            Column(Modifier.width(256.dp)) {
+                InlinePreview(16f / 9f, null, failed, "Démo", video = true)
+                Text("Suite")
+            }
+        }
+
+        val nextLine = compose.onNodeWithText("Suite").fetchSemanticsNode().boundsInRoot.top
+        val action = compose.onNodeWithText("Démo").assertIsDisplayed()
+        assertTrue(action.fetchSemanticsNode().boundsInRoot.bottom <= nextLine)
+        compose.runOnIdle { failed = true }
+        compose.onNodeWithText("Ouvrir Démo").assertIsDisplayed()
+        compose.onNodeWithText("Démo").assertDoesNotExist()
+        assertEquals(
+            nextLine,
+            compose.onNodeWithText("Suite").fetchSemanticsNode().boundsInRoot.top,
+        )
+    }
 
     @Test
     fun delimitedFilesKeepQuotedCellsMultilineValuesAndRaggedRows() {
