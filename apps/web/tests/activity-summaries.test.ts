@@ -10,7 +10,9 @@ import {
 import {
   actionSentence,
   agentSteps,
+  foldedStarts,
   pageMembers,
+  pendingCalls,
   stepIndex,
 } from '../src/agent-steps'
 import { LiveTimeline, unfoldEvents } from '../src/live-timeline'
@@ -416,12 +418,14 @@ it('resolves the first visible call across a prepend before and after unfolding'
 })
 
 it('uses folded endpoints as anchors without splitting consecutive reads', () => {
-  const members = pageMembers(agentSteps(artifacts([folded(6, 2, { command_execution: 3 })])))
+  const page = agentSteps(artifacts([folded(6, 2, { command_execution: 3 })]))
+  const members = pageMembers(page)
   const calls = [2, 4, 6].map(id => event(id, {
     id: `r${id}`,
     type: 'command_execution',
     command: `cat file${id}`,
     exit_code: 0,
   }))
+  expect(pendingCalls(artifacts(calls), members, foldedStarts(page), false)).toEqual([])
   expect(agentSteps(artifacts(calls), members).map(step => step.items.length)).toEqual([3])
 })

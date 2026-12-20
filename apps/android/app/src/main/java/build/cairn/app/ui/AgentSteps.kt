@@ -147,6 +147,35 @@ internal fun sheetStep(
     return selected.copy(items = selected.items.map { latest[it.eventId] ?: it })
 }
 
+/**
+ * A prepend can insert a completed parallel call without ever showing its start. Keep explicitly
+ * unfolded calls between their original endpoints.
+ */
+internal fun pendingCalls(
+    items: List<ActivityPresentation>,
+    members: Map<Long, Int?>,
+    folds: LongArray,
+    hideRunning: Boolean,
+): List<Long> {
+    if (members.isEmpty()) return emptyList()
+    fun belongs(item: ActivityPresentation) =
+        item.eventId in members || item.sourceIds.any(members::containsKey)
+    val last = items.indexOfLast(::belongs)
+    var inside = false
+    var unfolding = false
+    return buildList {
+        for (index in 0 until last) {
+            val item = items[index]
+            if (belongs(item)) {
+                inside = true
+                unfolding = item.folded == null && item.eventId in folds
+            } else if ((inside && !unfolding) || (hideRunning && item.isRunning())) {
+                add(item.sourceIds.firstOrNull() ?: item.eventId)
+            }
+        }
+    }
+}
+
 internal data class StepRange(val start: Int, val end: Int)
 
 /** Use the full surviving span, even if the last visible call moved to the front. */
@@ -231,18 +260,23 @@ internal fun AgentActions(
 
     // A parallel call may finish in the middle of the page, before its last step.
     var pending by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
+    var folds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
+    var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
+    val deferred =
+        remember(presentations, members, folds, hideRunning) {
+            pendingCalls(presentations, members, folds, hideRunning)
+        }
+    val hidden = remember(pending, deferred) { pending.toMutableSet().also { it.addAll(deferred) } }
+    if (hidden.size > pending.size) SideEffect { pending = hidden.toLongArray() }
     val listed =
-        remember(shown, pending) {
-            if (pending.isEmpty()) shown
-            else {
-                val hidden = pending.toSet()
+        remember(shown, hidden) {
+            if (hidden.isEmpty()) shown
+            else
                 shown.filterNot { item ->
-                    item.eventId in hidden || item.sourceIds.any { it in hidden }
+                    item.eventId in hidden || item.sourceIds.any(hidden::contains)
                 }
-            }
         }
     val updates = shown.size - listed.size
-    var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
     val steps = remember(listed, members) { agentSteps(listed, members) }
 
     fun collapse() {
@@ -260,33 +294,14 @@ internal fun AgentActions(
         }
         val page = source.subList((end - STEP_PAGE_SIZE).coerceAtLeast(0), end)
         val last = page.last().items.last()
+        folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
         members = pageMembers(page)
         pageAnchor = last.eventId
-    }
-
-    // History loads can reveal parallel starts after the reader selects the page.
-    if (expanded && hideRunning) {
-        val starts =
-            remember(presentations, members) {
-                val last = presentations.indexOfLast { item ->
-                    item.eventId in members || item.sourceIds.any(members::containsKey)
-                }
-                presentations
-                    .take(last.coerceAtLeast(0))
-                    .filter { it.isRunning() }
-                    .map { it.sourceIds.firstOrNull() ?: it.eventId }
-            }
-        if (starts.isNotEmpty())
-            SideEffect {
-                val hidden = pending.toMutableSet()
-                if (hidden.addAll(starts)) pending = hidden.toLongArray()
-            }
     }
 
     fun showUpdates() {
         // Keep the earliest deferred call on screen even if it finished on an earlier page.
         val refreshed = agentSteps(shown, members)
-        val hidden = pending.toSet()
         val first = refreshed.indexOfFirst { step ->
             step.items.any { it.eventId in hidden || it.sourceIds.any(hidden::contains) }
         }
@@ -468,6 +483,7 @@ internal fun AgentActions(
                         ) {
                             if (folded != null) reader?.expand(folded)
                             else {
+                                folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
                                 members = pageMembers(page)
                                 opened = step.lead.eventId
                             }

@@ -74,17 +74,40 @@ export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, numbe
   return { start: Math.max(first, end - STEP_PAGE_SIZE), end }
 }
 
-/** Older history can reveal a parallel start before any of the visible calls. */
-export function pendingStarts(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>) {
-  const starts: string[] = []
+/**
+ * Defer parallel calls inserted inside the page, including a completion
+ * whose start was never shown. Deliberately unfolded calls belong in place.
+ */
+export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>, folds: ReadonlySet<string>, hideRunning: boolean) {
+  const pending: string[] = []
   if (!members.size)
-    return starts
+    return pending
 
-  const last = items.findLastIndex(item => (item.sourceIds ?? [item.id]).some(id => members.has(id)))
+  const belongs = (item: ActivityArtifact) => (item.sourceIds ?? [item.id]).some(id => members.has(id))
+  const last = items.findLastIndex(belongs)
+  let inside = false
+  let unfolding = false
   for (let index = 0; index < last; index++) {
     const item = items[index]!
-    if (item.status === 'running')
-      starts.push(item.sourceIds?.[0] ?? item.id)
+    const id = eventAnchor(item)
+    if (belongs(item)) {
+      inside = true
+      unfolding = folds.has(id) && !item.folded
+    }
+    else if ((inside && !unfolding) || (hideRunning && item.status === 'running')) {
+      pending.push(item.sourceIds?.[0] ?? item.id)
+    }
+  }
+
+  return pending
+}
+
+export function foldedStarts(page: AgentStep[]) {
+  const starts = new Set<string>()
+  for (const step of page) {
+    const item = step.items[0]!
+    if (item.folded)
+      starts.add(`${item.folded.chatId}:${item.folded.first}`)
   }
 
   return starts

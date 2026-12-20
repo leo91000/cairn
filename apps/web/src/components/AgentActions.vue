@@ -14,9 +14,10 @@ import {
   actionSentence,
   agentSteps,
   eventAnchor,
+  foldedStarts,
   pageMembers,
   pageRange,
-  pendingStarts,
+  pendingCalls,
   sheetStep,
   STEP_PAGE_SIZE,
   stepCounts,
@@ -65,6 +66,7 @@ const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
+const folds = shallowRef(new Set<string>())
 const members = ref(new Map<string, number | null>())
 const steps = computed(() => agentSteps(listed.value, members.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
@@ -116,14 +118,13 @@ function showThrough(limit: number, source = steps.value) {
 
   const page = source.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
   const last = page.at(-1)!.items.at(-1)!
+  folds.value = foldedStarts(page)
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
 }
 
 watch([() => props.artifacts, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
-  if (!active || suspended)
-    return
-  for (const id of pendingStarts(items, page))
+  for (const id of pendingCalls(items, page, folds.value, active && !suspended))
     pending.value.add(id)
 }, { flush: 'sync' })
 
@@ -153,6 +154,7 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
+    folds.value = foldedStarts(visible.value)
     members.value = pageMembers(visible.value)
     opened.value = step
     return

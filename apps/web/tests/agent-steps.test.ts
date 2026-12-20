@@ -6,7 +6,7 @@ import {
   eventAnchor,
   pageMembers,
   pageRange,
-  pendingStarts,
+  pendingCalls,
   sheetStep,
   stepCounts,
   updatePageEnd,
@@ -194,8 +194,15 @@ it('recognizes parallel starts delivered after the page opened', () => {
   const page = pageMembers(agentSteps(calls))
   const hidden = artifacts([command('echo pending', null, 'item.started')])[0]!
   const extended = [calls[0]!, hidden, ...calls.slice(1)]
-  const pending = new Set(pendingStarts(extended, page))
+  const pending = new Set(pendingCalls(extended, page, new Set(), true))
   expect(pending).toEqual(new Set([eventAnchor(hidden)]))
   const completed = { ...hidden, status: 'error' as const }
   expect(updatePageEnd(agentSteps([calls[0]!, completed, ...calls.slice(1)]), page, pending)).toBe(31)
+})
+
+it('defers a finished call inserted between page members without a running frame', () => {
+  const calls = artifacts(Array.from({ length: 30 }, (_, i) => command(`echo ${i}`, 0)))
+  const page = pageMembers(agentSteps(calls))
+  const failed = artifacts([command('echo failed', 1)])[0]!
+  expect(pendingCalls([calls[0]!, failed, ...calls.slice(1)], page, new Set(), false)).toEqual([eventAnchor(failed)])
 })

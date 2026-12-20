@@ -219,6 +219,7 @@ class AgentStepsTest {
         assertEquals(30, agentSteps(earlier + calls + failure).indexOfEvent(run.first))
         val members = pageMembers(agentSteps(listOf(placeholder)))
         val reads = (101L..103L).map { presentActivity(command(it, "cat file$it")) }
+        assertTrue(pendingCalls(reads, members, longArrayOf(run.first), false).isEmpty())
         assertEquals(reads, agentSteps(reads, members).single().items)
     }
 
@@ -267,6 +268,18 @@ class AgentStepsTest {
         val extended = steps(listOf(earlier) + calls + command(32, "echo next"))
         assertEquals(31L, extended.first().lead.eventId)
         assertEquals(StepRange(0, 30), pageRange(extended, members))
+    }
+
+    @Test
+    fun `an already failed parallel call inserted by a prepend waits for refresh`() {
+        val calls = (3L..32L).map { command(it, "echo task-$it") }
+        val cache = ActivityPresentationCache()
+        fun show(events: List<ChatEvent>) =
+            cache.present(timelineEntries(events, chat = true).single())
+        val page = pageMembers(agentSteps(show(calls)))
+        val earlier = calls.first().copy(id = 1, type = "item.started")
+        val extended = show(listOf(earlier, command(2, "false", 1)) + calls)
+        assertEquals(listOf(2L), pendingCalls(extended, page, longArrayOf(), false))
     }
 
     @Test
