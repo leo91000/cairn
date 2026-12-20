@@ -1248,7 +1248,9 @@ internal constructor(
             if (availabilityOnly) return fresh
             val catalog = fresh.withCachedInventory(state.value.modelCatalog(provider))
             mutable.update { it.copy(modelCatalogs = it.modelCatalogs + (provider to catalog)) }
-            catalog
+            // The picker can display cached rows. Search needs to know which rows
+            // the installation actually returned, including partial inventories.
+            fresh
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (connection !== target || !state.value.session.authenticated) return null

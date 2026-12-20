@@ -81,6 +81,7 @@ export type AnalyticsEventName
     | 'conversation_wait_resumed'
     | 'artifact_opened'
     | 'artifact_visibility_changed'
+    | 'model_picker_opened'
     | 'agent_created'
     | 'agent_updated'
     | 'agent_deleted'

@@ -1,5 +1,19 @@
 # Android 0.6.0 / web parity
 
+## Sélecteur de modèle compact
+
+Dans le chat et les réglages de l’agent, les onglets des assistants précèdent
+une liste défilante. La recherche filtre les modèles par nom, identifiant et
+assistant connecté. Elle charge les autres catalogues après vérification des
+connexions. Chaque résultat précise son assistant. Les réglages du modèle actif
+restent sous la liste pendant le filtrage. Le web utilise des boutons segmentés
+et Android conserve le curseur natif de raisonnement et les boutons de vitesse
+dans la feuille du bas. Les deux reprennent les vitesses du catalogue Codex,
+y compris Ultra Fast si disponible, et signalent les limites liées aux comptes.
+Les deux outils disposent déjà des catalogues et des mêmes choix via
+`list_models`. La recherche est locale. L’événement `model_picker_opened`
+indique uniquement l’assistant et le contexte d’ouverture.
+
 ## Réponses en direct
 
 Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
