@@ -72,7 +72,11 @@ internal data class StepChanges(
     val finished: List<String> = emptyList(),
 )
 
-internal fun stepChanges(previous: List<StepSnapshot>, next: List<StepSnapshot>): StepChanges {
+internal fun stepChanges(
+    previous: List<StepSnapshot>,
+    next: List<StepSnapshot>,
+    hiddenRunning: Set<String> = emptySet(),
+): StepChanges {
     val before = previous.associate { it.id to it.phase }
 
     // Only the end of the timeline grows: steps that take the place of others, such as the calls of
@@ -83,15 +87,21 @@ internal fun stepChanges(previous: List<StepSnapshot>, next: List<StepSnapshot>)
     val joined =
         if (previous.isEmpty() || replaced) emptyList() else next.drop(lastKnown + 1).map { it.id }
 
+    // The working indicator owns running calls. They join the visible list on completion.
     val failed =
         next
             .filter {
-                it.phase == StepPhase.FAILED && it.id in before && before[it.id] != StepPhase.FAILED
+                it.phase == StepPhase.FAILED &&
+                    (it.id in before || it.id in hiddenRunning) &&
+                    before[it.id] != StepPhase.FAILED
             }
             .map { it.id }
     val finished =
         next
-            .filter { it.phase == StepPhase.DONE && before[it.id] == StepPhase.RUNNING }
+            .filter {
+                it.phase == StepPhase.DONE &&
+                    (before[it.id] == StepPhase.RUNNING || it.id in hiddenRunning)
+            }
             .map { it.id }
 
     return StepChanges(joined, failed, finished)
@@ -111,14 +121,20 @@ internal data class StepMarks(
  */
 internal class StepMotion(steps: List<AgentStep>) {
     private var seen = steps.map { StepSnapshot(it.id, it.phase) }
+    private var hidden = emptySet<String>()
     private var wasOpen = false
     private var observation = 0
     private val marks = HashMap<String, StepMarks>()
 
     /** Records the steps shown, and returns the motion each one plays. */
-    fun observe(steps: List<AgentStep>, open: Boolean): Map<String, StepMarks> {
+    fun observe(
+        steps: List<AgentStep>,
+        open: Boolean,
+        hiddenRunning: Set<String> = emptySet(),
+    ): Map<String, StepMarks> {
         val next = steps.map { StepSnapshot(it.id, it.phase) }
-        val changes = stepChanges(seen, next)
+        val changes = stepChanges(seen, next, hidden)
+        hidden = hiddenRunning
         seen = next
 
         // Opening or folding the timeline leaves every step at rest.

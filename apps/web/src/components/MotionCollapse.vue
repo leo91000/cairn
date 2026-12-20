@@ -13,6 +13,8 @@ import {
 const props = defineProps<{ toggled?: boolean }>()
 const live = useLiveMoments()
 
+// Vue cancels entry immediately before leave. Keep the animation until collapseOut
+// samples its current height, then let that hook cancel it.
 function moving() {
   return props.toggled ? !reducedMotion() : live()
 }
@@ -21,9 +23,10 @@ function moving() {
 <template>
   <Transition
     :css="false"
+    @before-enter="element => (element as HTMLElement).inert = false"
     @enter="(element, done) => expandIn(element as HTMLElement, done, moving())"
     @leave="(element, done) => collapseOut(element as HTMLElement, done, moving())"
-    @enter-cancelled="stopCollapse"
+    @before-leave="element => (element as HTMLElement).inert = true"
     @leave-cancelled="stopCollapse"
   >
     <slot />

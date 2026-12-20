@@ -23,7 +23,12 @@ import {
 } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
-import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
+import {
+  activityEntries,
+  ActivityGroups,
+  FOLDED_ACTIVITY,
+  proposedPlanApproval,
+} from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
 import {
@@ -34,6 +39,7 @@ import {
 } from '../first-send'
 import {
   ArrowDown,
+  CheckCheck,
   Hammer,
   ListFilter,
   Maximize2,
@@ -42,11 +48,17 @@ import {
   NotebookPen,
   X,
 } from '../icons'
+import { deliverableIdentity, useLiveMoments, useRestoringMotion } from '../live-moments'
 import { messageTimeContext } from '../message-times'
 import { ARRIVAL } from '../motion'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
-import { backgroundWait, waitingStep, workingStep } from '../signal'
+import {
+  backgroundWait,
+  initial,
+  waitingStep,
+  workingStep,
+} from '../signal'
 import { mentionSegments } from '../skill-mentions'
 import { currentSubagents, subagentTeams, waitingForSubagents } from '../subagents'
 import { iconButton } from '../ui'
@@ -178,6 +190,25 @@ const entries = computed(() => {
 
   return deliveryEntries(entries, props.deliverables ?? [])
 })
+// Rails are placed beside their answer. A different anchor after publishing or
+// paging is a move, so compare file identities across the entire conversation.
+const publications = computed<{ known: Set<string>, added: Set<string> }>((previous) => {
+  const known = new Set<string>()
+  for (const entry of entries.value) {
+    if (entry.kind === 'deliverables') {
+      for (const file of entry.files)
+        known.add(deliverableIdentity(file))
+    }
+  }
+
+  const added = new Set([...known].filter(key => !previous?.known.has(key)))
+  return { known, added }
+})
+
+function newRail(files: Deliverable[]) {
+  return files.every(file => publications.value.added.has(deliverableIdentity(file)))
+}
+
 const teams = computed(() => subagentTeams(entries.value))
 const subagents = computed(() => currentSubagents(entries.value))
 const activity = computed(() => entries.value.filter((entry): entry is ActivityEntry => entry.kind !== 'deliverables'))
@@ -517,6 +548,8 @@ watch([scroller, conversation], ([element, content]) => {
 
 // What the feed opens with appears at once; what arrives at its end afterwards rises into place. Older
 // pages and replaced rows never move, and reduced motion keeps every row still.
+const liveMoments = useLiveMoments()
+const restoringMotion = useRestoringMotion()
 let arrivalsFrom = 0
 watch(() => props.cacheKey, () => arrivalsFrom = Date.now() + 700, { immediate: true })
 
@@ -538,13 +571,32 @@ function flies(row: HTMLElement) {
   return true
 }
 
+// Unfolding can replace the group itself when its first call changes. The
+// observer runs before nextTick, even if the group is the last visible row.
+let unfoldingHistory = false
+watch(() => props.events, (current, previous) => {
+  if (current.length <= previous.length || !previous.some(event => event.type === FOLDED_ACTIVITY))
+    return
+
+  const remaining = new Set(current.filter(event => event.type === FOLDED_ACTIVITY).map(event => event.id))
+  if (!previous.some(event => event.type === FOLDED_ACTIVITY && !remaining.has(event.id)))
+    return
+
+  unfoldingHistory = true
+  void nextTick(() => {
+    unfoldingHistory = false
+  })
+})
+
 function observeArrivals(content: HTMLElement) {
   arrivals = new MutationObserver((records) => {
-    if (Date.now() < arrivalsFrom || props.loading || prependPending || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    if (Date.now() < arrivalsFrom || props.loading || prependPending || !liveMoments())
       return
     for (const record of records) {
       for (const node of record.addedNodes) {
-        if (!(node instanceof HTMLElement) || node.classList.contains('working-slot'))
+        if (!(node instanceof HTMLElement) || node.classList.contains('working-slot') || node.hasAttribute('data-settled-row'))
+          continue
+        if (unfoldingHistory && node.classList.contains('agent-actions'))
           continue
         // Only the end of the conversation grows live.
         let next = node.nextElementSibling
@@ -1234,7 +1286,7 @@ defineExpose({
         aria-label="Fullscreen activity"
         @cancel.prevent="exitFullscreen()"
       >
-        <div ref="fullscreenHost" class="activity-fullscreen-host h-full rounded-[0]" />
+        <div ref="fullscreenHost" :class="{ 'restoring-motion': restoringMotion }" class="activity-fullscreen-host h-full rounded-[0]" />
       </dialog>
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
@@ -1302,8 +1354,8 @@ defineExpose({
               </p>
               <ActivityRows v-slot="{ messageTimes }" :time-context="timeContext">
                 <template v-for="entry in entries" :key="entryKey(entry)">
-                  <div v-if="entry.kind === 'deliverables'" class="my-3">
-                    <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
+                  <div v-if="entry.kind === 'deliverables'" class="my-3" :data-settled-row="newRail(entry.files) ? undefined : ''">
+                    <ArtifactRail :items="entry.files" :published="publications.added" @open="artifactViewer = $event.id" />
                   </div>
                   <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
                   <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
@@ -1332,6 +1384,13 @@ defineExpose({
                         <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
                         <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                        <Icon
+                          v-if="chat && entry.delivery == null"
+                          :name="CheckCheck"
+                          data-testid="message-delivered"
+                          :size="15"
+                          class="text-accent"
+                        />
                       </p>
                     </div>
                     <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
@@ -1357,10 +1416,16 @@ defineExpose({
                     :data-reply-events="entry.replyEventIds?.join(' ')"
                   >
                     <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
-                    <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
-                      <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
+                    <div class="reply-byline mb-1.5! flex items-center gap-2 text-xs text-muted">
+                      <span
+                        v-if="chat"
+                        aria-hidden="true"
+                        class="reply-initial"
+                        :data-initial="initial(agent)"
+                      />
+                      <span class="truncate font-semibold text-ink">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
                       <!-- On phones, the count's 44 px touch target stays clear of the time. -->
-                      <span class="flex shrink-0 items-center gap-1 phone:gap-6">
+                      <span class="flex shrink-0 items-center gap-3 phone:gap-6">
                         <button
                           v-if="chat && entry.itemId && replyCount(entry)"
                           type="button"
@@ -1372,7 +1437,15 @@ defineExpose({
                         </button>
                         <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                       </span>
-                    </p>
+                      <span class="flex-1" />
+                      <MessageActions
+                        v-if="chat && !entry.delivery"
+                        agent-reply
+                        :text="entry.text"
+                        :source="forkSources?.get(entry.id)"
+                        @fork="emit('fork', $event)"
+                      />
+                    </div>
                     <AgentAnswer
                       :key="chatId"
                       :content="entry.text"
@@ -1381,13 +1454,6 @@ defineExpose({
                       :can-draft="canDraftResults"
                       :fork-source="forkSources?.get(entry.id)"
                       @draft="draftResults"
-                    />
-                    <MessageActions
-                      v-if="chat && !entry.delivery"
-                      agent-reply
-                      :text="entry.text"
-                      :source="forkSources?.get(entry.id)"
-                      @fork="emit('fork', $event)"
                     />
                   </article>
                   <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
@@ -1530,7 +1596,7 @@ defineExpose({
           >
             <button
               v-if="showLatest"
-              class="absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
+              class="chat-latest absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full border border-line bg-raised text-ink shadow-sm transition-opacity hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:size-11"
               :class="scrolling && !latestFocused ? 'pointer-events-none opacity-0 duration-120' : 'duration-180 delay-120'"
               :aria-label="chat ? 'Latest messages' : 'Latest activity'"
               :aria-describedby="chat && unseen ? unseenId : undefined"

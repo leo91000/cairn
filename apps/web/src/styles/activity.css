@@ -199,8 +199,12 @@
    ends. Keep the start ready for a jump to earlier messages. Paused readers need real
    heights so loading history and reopening a saved feed preserve the same text. */
 .activity-conversation.defer-layout > :nth-child(n + 9):not(:nth-last-child(-n + 8)) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
+  /* Browsers defer CSS state transitions on skipped descendants until reveal.
+     Keep live plan, team and wait indicators current even far above the reader. */
+  &:not(.agent-plan, .subagent-team, .chat-wait) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
+  }
 
   /* Match the min-h-12 summary button. Using the message estimate here
      moves the end by 72px per one-line summary as WebKit reveals rows.
@@ -628,22 +632,205 @@
   background: color-mix(in oklab, var(--color-accent) 10%, transparent);
 }
 
-.chat-composer {
-  background: color-mix(in srgb, var(--color-surface) 86%, transparent);
-  backdrop-filter: blur(16px) saturate(1.2);
-  box-shadow: 0 5px 24px -8px rgb(0 0 0 / 18%), 0 1px 3px rgb(0 0 0 / 5%);
+/* History updates during opening and catch-up are already settled. */
+.restoring-motion :is(.plan-ring, .wait-ring, .agent-plan *, .plan-bar *, .subagent-team *, .step-summary-text),
+.restoring-motion :is(.subagent-bar, .subagent-panel, [data-testid="recovery-notice"]) .transition-colors,
+.subagent-panel.restoring-motion .transition-colors,
+.restoring-motion .diff-bar-added {
+  transition: none !important;
 }
-/* The conversation continues beneath the composer and fades out behind it. */
+
+.chat-page {
+  padding-bottom: 0;
+  gap: 0;
+}
+
+/* The feed reaches the bottom edge. Only the composer blurs the text behind it. */
 .chat-dock {
   position: relative;
   z-index: 10;
   margin-top: calc(-1 * var(--dock-overlap, 0px));
   pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--color-canvas) 62%);
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
 }
+
 .chat-dock > * {
   pointer-events: auto;
 }
+
+.chat-composer {
+  --glass-edge: light-dark(#14365a38, #b4ceef45);
+  --glass-shadow: light-dark(#222b5026, #0006);
+  margin-inline: auto;
+  width: 100%;
+  max-width: 780px;
+  border-color: var(--glass-edge);
+  border-radius: 24px;
+  background: var(--color-surface);
+  box-shadow: 0 10px 32px -6px var(--glass-shadow), inset 0 1px #ffffff18;
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  .chat-composer {
+    background: linear-gradient(125deg, #ffffff0b, transparent 55%, #8db8e81a), light-dark(#ffffffbb, #1f2332bc);
+    backdrop-filter: blur(18px) saturate(155%);
+  }
+}
+
+.chat-composer:focus-within {
+  border-color: var(--color-focus-ring);
+}
+.chat-page :not(.chat-dock) > .chat-composer {
+  margin-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+.chat-composer .composer-body {
+  padding: 10px 6px 2px;
+}
+
+.composer-entry {
+  margin: 0 8px;
+}
+
+.chat-dock .composer-entry :is(textarea, .skill-mirror) {
+  font-size: 16px !important;
+  line-height: 24px;
+}
+
+.chat-dock .composer-entry textarea {
+  min-height: 30px;
+  field-sizing: content;
+}
+
+.composer-tools {
+  min-height: 44px;
+  padding-top: 0;
+}
+
+.chat-composer.is-compact {
+  width: calc(100% - 24px);
+  max-width: 620px;
+  border-radius: 30px;
+}
+
+.is-compact .composer-body {
+  padding: 0 2px;
+}
+
+.is-compact .composer-entry {
+  margin-inline: 46px;
+  padding-block: 10px;
+}
+
+.chat-dock .is-compact .composer-entry textarea {
+  height: 24px;
+  min-height: 24px;
+  overflow: hidden;
+  text-align: center;
+}
+
+.is-compact .composer-tools {
+  margin-top: -44px;
+  pointer-events: none;
+}
+
+.is-compact .composer-tools button {
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-dock .chat-composer {
+    transition: max-width var(--duration-base) var(--ease-settle), width var(--duration-base) var(--ease-settle), border-color var(--duration-quick);
+  }
+  .composer-tools {
+    transition: margin-top var(--duration-base) var(--ease-settle);
+  }
+}
+
+.chat-page .activity-conversation {
+  max-width: 804px;
+  padding-inline: 34px;
+  padding-top: 14px;
+}
+
+.chat-page .activity-scroll {
+  mask-image: linear-gradient(to bottom, black calc(100% - 78px), #000b calc(100% - 36px), transparent);
+}
+
+.chat-page .chat-message {
+  position: relative;
+  margin-block: 20px;
+  padding-block: 0;
+}
+
+.chat-page .user-bubble {
+  background: var(--color-soft);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 14%, transparent);
+  border-radius: 20px 20px 5px 20px;
+  padding: 12px 17px 9px;
+}
+
+.reply-initial {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  background: var(--color-soft);
+  color: var(--color-accent);
+  border-radius: 8px;
+  font-weight: 700;
+}
+.reply-initial::before { content: attr(data-initial); }
+.reply-byline time { font-size: 11px; }
+.reply-byline .side-question-count { margin-inline: 10px; }
+.chat-page .reply-byline { margin-bottom: 3px !important; }
+.chat-page .reply-byline > .truncate { font-size: 14px; }
+
+.chat-page .agent-actions {
+  border: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-surface) 72%, transparent);
+  border-radius: 17px;
+  margin-block: 16px;
+}
+
+.chat-page .agent-actions > button {
+  padding-inline: 15px;
+}
+
+.chat-page .agent-actions .step-summary-text > span:first-child {
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.chat-page .reply-byline > .message-actions { flex-shrink: 0; }
+.chat-page .reply-byline { min-height: 28px; }
+.chat-page .activity-mount { container-type: inline-size; }
+@container (min-width: 980px) {
+  .chat-page .chat-latest {
+    left: calc(50% + 414px);
+    bottom: 60px;
+  }
+}
+.chat-page .reply-grid .markdown-table {
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+}
+.chat-page .reply-grid thead th { background: var(--color-variant); }
+.chat-page .activity-message .markdown .reply-grid :is(th, td):first-child { padding-left: 0.8em; }
+.chat-page .activity-message .markdown .reply-grid :is(th, td):last-child { padding-right: 0.8em; }
+
+@media (max-width: 640px) {
+  .chat-page .activity-conversation {
+    padding-inline: 7px;
+    padding-top: 0;
+  }
+  .chat-page .chat-message { margin-block: 18px; }
+  .chat-page .user-bubble { padding: 11px 13px 8px; }
+  .chat-composer .composer-tools { gap: 2px; }
+  .chat-composer [data-testid="plan-toggle"] { padding-inline: 6px; }
+}
+
 .chat-message .message-actions {
   width: fit-content;
   padding: 1px 3px;

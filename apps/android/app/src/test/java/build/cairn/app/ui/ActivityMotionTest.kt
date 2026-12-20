@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -88,6 +89,43 @@ class ActivityMotionTest {
     private fun SemanticsNodeInteraction.height(): Dp = getBoundsInRoot().let { it.bottom - it.top }
 
     private fun SemanticsNodeInteraction.width(): Dp = getBoundsInRoot().let { it.right - it.left }
+
+    @Test
+    fun onlyTheCompletedCallExposesItsSummary() {
+        fun group(started: Boolean) =
+            TimelineEntry(
+                "tool",
+                listOf(
+                    ChatEvent(
+                        id = 1,
+                        createdAt = 1,
+                        type = if (started) "item.started" else "item.completed",
+                        chatId = "test",
+                        text = "",
+                        payload =
+                            wireJson.parseToJsonElement(
+                                """{"item":{"id":"a","type":"command_execution","command":"pwd"}}"""
+                            ) as JsonObject,
+                    )
+                ),
+                false,
+            )
+        val pending = group(true)
+        val completed = group(false)
+        assertTrue(pending.hiddenByWorkingIndicator())
+        assertTrue(!completed.hiddenByWorkingIndicator())
+        var now = 0L
+        val arrivals = RowArrivals(clock = { now })
+        fun keys(entry: TimelineEntry) =
+            listOf("message") +
+                listOf(entry).filterNot { it.hiddenByWorkingIndicator() }.map(::messageKey)
+        now += OPENING_GRACE_MS
+        arrivals.update(keys(pending), false)
+        assertEquals(now, arrivals.startedAt("message", ARRIVAL_MS.toLong()))
+        now += ARRIVAL_MS
+        arrivals.update(keys(completed), false)
+        assertEquals(now, arrivals.startedAt("tool", ARRIVAL_MS.toLong()))
+    }
 
     @Test
     fun onlyStepsJoiningTheEndArriveAndAFirstTimelineStaysAtRest() {
@@ -190,6 +228,23 @@ class ActivityMotionTest {
     }
 
     @Test
+    fun activeCallsSettleWhenTheyLeaveTheWorkingIndicator() {
+        steps = listOf(command(1), command(2, "En cours"), command(3, "En cours"))
+        compose.setContent { Fixture { AgentActions("group", steps, hideRunning = true) } }
+        open()
+        val rest = node("agent-step-mark", 0).right()
+        compose.mainClock.autoAdvance = false
+        change { steps = listOf(command(1), command(2, "Échec", failed = true), command(3)) }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(40)
+        assertTrue(rest - node("agent-step-mark", 1).right() > 1.dp)
+        assertTrue(node("agent-step-mark", 2).width() < 24.dp)
+        compose.mainClock.advanceTimeBy(ARRIVAL_MS + 100L)
+        assertEquals(rest, node("agent-step-mark", 1).right())
+        assertEquals(26.dp, node("agent-step-mark", 2).width())
+    }
+
+    @Test
     fun theFoldedSummaryCrossfadesInPlace() {
         showSteps(command(1), command(2))
         compose.waitForIdle()
@@ -264,6 +319,21 @@ class ActivityMotionTest {
         assertTrue("the share moves: $moving", moving > 16.5.dp && moving < 23.5.dp)
 
         compose.mainClock.advanceTimeBy(ARRIVAL_MS + 100L)
+        assertEquals(16.dp, compose.onNodeWithTag("diff-bar-added").width())
+    }
+
+    @Test
+    fun aRestoredDiffShareAppearsAtItsConfirmedWidth() {
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CompositionLocalProvider(LocalLiveMoments provides { false }) {
+                Fixture { Row { DiffBar(added, removed) } }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        change { added = 1 }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
         assertEquals(16.dp, compose.onNodeWithTag("diff-bar-added").width())
     }
 

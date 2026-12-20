@@ -216,6 +216,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
   const status = ref<LiveStatus>('connecting')
   const slow = ref(false)
   const sync = useLiveSync(options.current)
+  const replayRevision = ref(0)
   const {
     catchingUp,
     restored,
@@ -384,6 +385,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         oldest = page.oldest
         older = page.hasOlder
         hasOlder.value = older
+        replayRevision.value++
         show()
         scheduleSave()
       }
@@ -410,6 +412,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       const candidate = changes()
       candidate.expand(folded.eventId, calls)
       accumulator = candidate
+      replayRevision.value++
       // A copy shown while the stream completes it opens as well; the stream shows the rest.
       if (sync.complete)
         show()
@@ -419,6 +422,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     }
 
     let checking = false
+    let confirmingConnection = false
     // The stream reads the same opening: a read ahead of it has nothing left to do.
     if (ahead?.path === value)
       cancelReadAhead()
@@ -476,7 +480,14 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
           older = batch.hasOlder ?? false
         }
 
+        // An already-synced conversation keeps showing its last complete copy
+        // during replay. Mark the final render even if batches arrive in one tick.
+        const completingReplay = confirmingConnection || !sync.complete
         if (sync.accept(batch)) {
+          confirmingConnection = false
+          if (completingReplay)
+            replayRevision.value++
+
           hasOlder.value = older
           snapshot.value = detail
           if (changed || accumulator?.events !== events.value)
@@ -496,6 +507,8 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
 
       apply([])
     }, (connectionStatus, opening = false) => {
+      if (opening)
+        confirmingConnection = true
       if (options.list && opening)
         carriesList.value = true
       setStatus(connectionStatus)
@@ -583,6 +596,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     timeline,
     catchingUp,
     synced,
+    replayRevision,
     error,
     get position() { return position },
     savePosition,

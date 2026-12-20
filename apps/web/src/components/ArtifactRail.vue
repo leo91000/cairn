@@ -14,7 +14,7 @@ import Icon from './Icon.vue'
 
 // The transcript is a reader, not a file gallery: one compact rail of rows, as on Android.
 // Full previews, groups and versions remain in Files.
-const props = defineProps<{ items: Deliverable[] }>()
+const props = defineProps<{ items: Deliverable[], published?: ReadonlySet<string> }>()
 defineEmits<{ open: [item: Deliverable] }>()
 
 // Deliverables that join a rail while the conversation is open arrive one after another. A new rail
@@ -23,7 +23,7 @@ defineEmits<{ open: [item: Deliverable] }>()
 const rail = ref<HTMLElement>()
 const live = useLiveMoments()
 watch(() => props.items.map(deliverableIdentity), (current, previous) => {
-  const added = new Set(joined(previous, current))
+  const added = new Set(joined(previous, current).filter(key => !props.published || props.published.has(key)))
   if (!added.size || !live())
     return
 

@@ -175,14 +175,24 @@ private fun StepMark(state: PlanStepState) {
     }
 }
 
+/** A step can move when an earlier step is omitted. Distinguish repeated labels by occurrence. */
+private fun keyedPlanSteps(steps: List<PlanStep>): List<Pair<String, PlanStep>> {
+    val occurrences = mutableMapOf<String, Int>()
+    return steps.map { step ->
+        val occurrence = occurrences[step.text] ?: 0
+        occurrences[step.text] = occurrence + 1
+        "$occurrence:${step.text}" to step
+    }
+}
+
 /** The steps of the agent's plan, with the one in progress and what the agent does during it. */
 @Composable
 internal fun PlanSteps(steps: List<PlanStep>) {
     Column {
-        steps.forEachIndexed { index, step ->
-            // A step keeps its mark while it stays at its place, as on the web.
-            key(index, step.text) { PlanStepRow(step) }
-        }
+        remember(steps) { keyedPlanSteps(steps) }
+            .forEach { (identity, step) ->
+                key(identity) { PlanStepRow(step) }
+            }
     }
 }
 
@@ -231,44 +241,45 @@ private fun PlanStepRow(step: PlanStep) {
 internal fun PlanSegments(steps: List<PlanStep>, modifier: Modifier = Modifier) {
     val alpha = if (steps.any { it.state == PlanStepState.ACTIVE }) pulse() else 1f
     Row(modifier.clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        steps.forEachIndexed { index, step ->
-            key(index) {
-                // A step finished while shown fills its segment from the left; the other
-                // changes of colour fade. Segments shown at rest stay still.
-                val fill by
-                    animateFloatAsState(
-                        if (step.state == PlanStepState.DONE) 1f else 0f,
-                        stateSpec(settleSpec()),
-                        label = "segment fill",
-                    )
-                val track by
-                    animateColorAsState(
-                        when (step.state) {
-                            PlanStepState.DONE,
-                            PlanStepState.PENDING -> MaterialTheme.colorScheme.surfaceVariant
-                            PlanStepState.ACTIVE -> MaterialTheme.colorScheme.primary
-                            PlanStepState.CANCELLED ->
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                        },
-                        stateSpec(stateChangeSpec()),
-                        label = "segment",
-                    )
-                val done = signal.success
-                Box(
-                    Modifier.weight(1f).height(5.dp).clip(CircleShape).drawBehind {
-                        drawRect(
-                            track,
-                            alpha = if (step.state == PlanStepState.ACTIVE) alpha else 1f,
+        remember(steps) { keyedPlanSteps(steps) }
+            .forEach { (identity, step) ->
+                key(identity) {
+                    // A step finished while shown fills its segment from the left; the other
+                    // changes of colour fade. Segments shown at rest stay still.
+                    val fill by
+                        animateFloatAsState(
+                            if (step.state == PlanStepState.DONE) 1f else 0f,
+                            stateSpec(settleSpec()),
+                            label = "segment fill",
                         )
-                        drawRoundRect(
-                            done,
-                            size = Size(size.width * fill, size.height),
-                            cornerRadius = CornerRadius(size.height / 2),
+                    val track by
+                        animateColorAsState(
+                            when (step.state) {
+                                PlanStepState.DONE,
+                                PlanStepState.PENDING -> MaterialTheme.colorScheme.surfaceVariant
+                                PlanStepState.ACTIVE -> MaterialTheme.colorScheme.primary
+                                PlanStepState.CANCELLED ->
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            },
+                            stateSpec(stateChangeSpec()),
+                            label = "segment",
                         )
-                    }
-                )
+                    val done = signal.success
+                    Box(
+                        Modifier.weight(1f).height(5.dp).clip(CircleShape).drawBehind {
+                            drawRect(
+                                track,
+                                alpha = if (step.state == PlanStepState.ACTIVE) alpha else 1f,
+                            )
+                            drawRoundRect(
+                                done,
+                                size = Size(size.width * fill, size.height),
+                                cornerRadius = CornerRadius(size.height / 2),
+                            )
+                        }
+                    )
+                }
             }
-        }
     }
 }
 

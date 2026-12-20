@@ -238,6 +238,7 @@ function openFromClick(id: string, event: MouseEvent) {
           aria-hidden="true"
           data-testid="subagent-dot"
           @animationend="settling.settle(agent.id)"
+          @animationcancel="$event.animationName === 'subagent-settle' && settling.settle(agent.id)"
         />
         <span v-if="state(agent) === 'running'" class="tabular-nums text-muted" aria-hidden="true">{{ subagentElapsed(agent, active, now) }}</span>
       </button>

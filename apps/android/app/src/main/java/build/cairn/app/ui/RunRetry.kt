@@ -59,7 +59,9 @@ internal fun ChatRunWaitingNotice(
     val recovering = execution != null && retryNotice(execution, now) != null
     // A leaving notice keeps showing its last attempt while it closes.
     val shown = rememberLast(execution?.takeIf { recovering })
-    Moment(recovering, live) { shown?.let { RecoveryNotice(it, now, busy, cancelRetry) } }
+    Moment(recovering, live) {
+        shown?.let { RecoveryNotice(it, now, busy || !recovering, cancelRetry) }
+    }
     if (recovering) return
 
     chatWaitNotice(execution, now)?.let { ChatWaitingNotice(it, openConnections, canManage) }
@@ -184,7 +186,7 @@ internal fun RecoveryNotice(
                                         index + 1 < retry.attempt -> accent.copy(alpha = 0.4f)
                                         else -> MaterialTheme.colorScheme.surfaceContainerHighest
                                     },
-                                    momentSpec(),
+                                    stateSpec(momentSpec()),
                                     label = "recovery attempt",
                                 )
                             Surface(

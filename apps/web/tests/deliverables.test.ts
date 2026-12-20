@@ -59,9 +59,29 @@ describe('published deliverables', () => {
     }]
     const files = [image('old', 1, 3), image('new', 2, 8, 'turn2')]
     const result = deliveryEntries(entries, files)
-    expect(result.map(entry => entry.id)).toEqual(['a', 'b', 'deliverables:1', 'c', 'd', 'deliverables:3'])
+    expect(result.map(entry => entry.id)).toEqual(['a', 'b', 'deliverables:after:b', 'c', 'd', 'deliverables:after:d'])
     expect(latestArtifacts(files).map(item => item.id)).toEqual(['new'])
   })
+  it('keeps rails attached to the same answers when earlier history arrives', () => {
+    const message = (time: number, role?: 'user'): ActivityEntry => ({
+      kind: 'message',
+      id: String(time),
+      text: 'Message',
+      time,
+      role,
+    })
+    const recent = [message(100, 'user'), message(110)]
+    const files = [image('a', 1, 95), image('b', 1, 105, 'turn2')]
+    const rails = (entries: ActivityEntry[]) => deliveryEntries(entries, files)
+      .filter(entry => entry.kind === 'deliverables')
+      .map(entry => entry.id)
+    const before = rails(recent)
+    const after = rails([message(90, 'user'), message(99), ...recent])
+
+    expect(after[1]).toBe(before[1])
+    expect(after[0]).not.toBe(before[1])
+  })
+
   it('shows published files before an unfinished answer and never crosses a later user message', () => {
     const entries: ActivityEntry[] = [{
       kind: 'message',

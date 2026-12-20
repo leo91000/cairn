@@ -175,6 +175,26 @@ class MomentsTest {
     }
 
     @Test
+    fun closingRecoveryCannotStopTheResumedRun() {
+        val execution = mutableStateOf(recovering())
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CairnTheme {
+                ChatRunWaitingNotice(
+                    execution.value,
+                    {},
+                    cancelRetry = { error("Already resumed") },
+                    live = true,
+                )
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Annuler la reprise").assertIsEnabled()
+        change { execution.value = ConversationExecution(chatId = "chat", status = "running") }
+        compose.onNodeWithText("Annuler la reprise").assertIsNotEnabled()
+    }
+
+    @Test
     fun aRecoveryTheConversationOpensWithIsAlreadyThere() {
         val execution = mutableStateOf<ConversationExecution?>(null)
         recovery(execution, live = false)
@@ -295,12 +315,14 @@ class MomentsTest {
             size = 120,
         )
 
-    private fun strip(files: State<List<Deliverable>>) {
+    private fun strip(files: State<List<Deliverable>>, live: () -> Boolean = { true }) {
         val vm = CairnViewModel(context, MemoryVault(), beaconOrigin = "")
         compose.mainClock.autoAdvance = false
         compose.setContent {
             CompositionLocalProvider(LocalArrivalClock provides { compose.mainClock.currentTime }) {
-                CairnTheme { ArtifactStrip(vm, files.value) }
+                CompositionLocalProvider(LocalLiveMoments provides live) {
+                    CairnTheme { ArtifactStrip(vm, files.value) }
+                }
             }
         }
         compose.mainClock.advanceTimeByFrame()
@@ -310,6 +332,68 @@ class MomentsTest {
         compose.onAllNodesWithTag("conversation-file").fetchSemanticsNodes().map {
             with(compose.density) { it.boundsInRoot.top.toDp() }
         }
+
+    @Test
+    fun firstConfirmationAfterASlowPreviewAndResumeStaysStill() {
+        var now = 0L
+        val clock = { now }
+        val synced = mutableStateOf(false)
+        val replay = mutableStateOf(0L)
+        val visible = mutableStateOf(true)
+        val value = mutableStateOf(0)
+        val observed = mutableListOf<Boolean>()
+        compose.setContent {
+            CompositionLocalProvider(LocalArrivalClock provides clock) {
+                val live = rememberLiveMoments("chat", visible.value, synced.value, replay.value)
+                val moving = remember(value.value) { live() }
+                SideEffect { observed.add(moving) }
+            }
+        }
+        compose.runOnIdle {
+            now = 2000L
+            synced.value = true
+            value.value++
+        }
+        compose.runOnIdle {
+            assertFalse(observed.last())
+            value.value++
+        }
+        compose.runOnIdle {
+            assertTrue(observed.last())
+            replay.value++
+            value.value++
+        }
+        compose.runOnIdle {
+            assertFalse(observed.last())
+            visible.value = false
+        }
+        compose.runOnIdle {
+            visible.value = true
+            value.value++
+        }
+        compose.runOnIdle { assertFalse(observed.last()) }
+    }
+
+    @Test
+    fun filesAddedDuringCatchUpStayInPlace() {
+        val files = mutableStateOf(listOf(file("report")))
+        var live = false
+        strip(files) { live }
+        change { files.value = files.value + file("chart") }
+        assertEquals(listOf(0.dp, 0.dp), cardTops())
+        live = true
+        change { files.value = files.value + file("notes") }
+        assertTrue(cardTops().last() > 0.dp)
+    }
+
+    @Test
+    fun aRevisionMovingToAPopulatedRailDoesNotCascadeAgain() {
+        val arrivals = CascadeArrivals { 0L }
+        arrivals.update(listOf("b"))
+        arrivals.update(listOf("a", "b", "c"), previousPublications = setOf("a", "b"))
+        assertNull(arrivals.delayOf("a"))
+        assertEquals(0L, arrivals.delayOf("c"))
+    }
 
     @Test
     fun deliverablesJoiningAStripArriveOneAfterAnother() {

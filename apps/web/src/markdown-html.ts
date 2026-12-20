@@ -186,8 +186,11 @@ export const markdownHtml: ObjectDirective<HTMLElement, HTMLElement> = {
     if (value !== oldValue) {
       const reader = tables.get(element)
       reader?.reset()
-      updateHtml(element, value, element.hasAttribute('data-streaming') && !matchMedia('(prefers-reduced-motion: reduce)').matches)
-      reader?.refresh(element)
+      const animate = element.hasAttribute('data-streaming')
+        && !element.closest('.restoring-motion')
+        && !matchMedia('(prefers-reduced-motion: reduce)').matches
+      updateHtml(element, value, animate)
+      reader?.refresh(element, animate)
     }
   },
 }

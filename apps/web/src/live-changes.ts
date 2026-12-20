@@ -1,4 +1,5 @@
 import { shallowReactive, watch } from 'vue'
+import { useLiveMoments } from './live-moments'
 
 /**
  * The keys whose state changed while shown, so their mark announces that change once. States
@@ -11,19 +12,27 @@ export function useLiveChanges<Key, State>(
   announces: (before: State, after: State) => boolean,
   shown: () => boolean = () => true,
 ) {
+  const live = useLiveMoments()
   const changed = shallowReactive(new Set<Key>())
   let previous = new Map(states())
 
   watch(() => [...states()], (next) => {
-    const visible = shown() && !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    for (const [key, state] of next) {
+    const visible = shown() && live()
+    const current = new Map(next)
+    // A removed mark cannot fire animationend. Never transfer its animation to a new row.
+    for (const key of changed) {
+      if (!visible || !current.has(key) || current.get(key) !== previous.get(key))
+        changed.delete(key)
+    }
+
+    for (const [key, state] of current) {
       const known = previous.has(key)
       const before = previous.get(key) as State
       if (visible && known && before !== state && announces(before, state))
         changed.add(key)
     }
 
-    previous = new Map(next)
+    previous = current
   })
 
   // Marks hidden before they settle would play later, for a change no longer live.

@@ -64,7 +64,7 @@ internal data class AgentStep(
 
     /** The step's lead call, or for a notice without one, what it says. */
     val id
-        get() = lead.callId.takeIf { it > 0 }?.let { "call:$it" } ?: "notice:${lead.title}"
+        get() = lead.stepId
 
     val failed
         get() = items.any { it.failed }
@@ -72,6 +72,9 @@ internal data class AgentStep(
     val running
         get() = items.any { it.isRunning() }
 }
+
+private val ActivityPresentation.stepId
+    get() = callId.takeIf { it > 0 }?.let { "call:$it" } ?: "notice:$title"
 
 internal fun ActivityPresentation.isRunning() = state == "En cours" && !failed
 
@@ -193,16 +196,21 @@ internal fun AgentActions(
     // or one that changed while folded, stays at rest.
     val moving = motionAllowed()
     val motion = remember(key) { StepMotion(steps) }
-    val marks = remember(steps, expanded) { motion.observe(steps, open = expanded && moving) }
+    val live = LocalLiveMoments.current
+    val marks =
+        remember(steps, presentations, expanded, hideRunning, live, moving) {
+            val hidden =
+                if (hideRunning)
+                    presentations.filter { it.isRunning() }.mapTo(mutableSetOf()) { it.stepId }
+                else emptySet()
+            motion.observe(steps, open = expanded && moving && live(), hiddenRunning = hidden)
+        }
     val turn by animateFloatAsState(if (expanded) 180f else 0f, settle(moving), label = "chevron")
     val shape = RoundedCornerShape(18.dp)
     Surface(
         shape = shape,
-        color =
-            if (expanded) MaterialTheme.colorScheme.surface
-            else MaterialTheme.colorScheme.surfaceVariant,
-        border =
-            if (expanded) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
@@ -254,11 +262,20 @@ internal fun AgentActions(
                         }
                         Spacer(Modifier.width(10.dp))
                     }
+                    if (expanded && failures == 0 && steps.none { it.running }) {
+                        Icon(
+                            CairnIcons.Check,
+                            null,
+                            Modifier.size(17.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                    }
                     // The summary crossfades in place when a step changes what it says.
                     Crossfade(
                         StepSummary(sentence, steps.size, failures),
                         Modifier.weight(1f),
-                        animationSpec = if (moving) tween(QUICK_MS) else snap(),
+                        animationSpec = if (moving && live()) tween(QUICK_MS) else snap(),
                         label = "summary",
                     ) { (sentence, count, failures) ->
                         Column(Modifier.testTag("agent-actions-summary")) {
@@ -418,7 +435,7 @@ internal fun StepRow(
                             when {
                                 step.failed -> signal.attentionSoft
                                 step.running -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.surfaceVariant
+                                else -> MaterialTheme.colorScheme.primaryContainer
                             }
                         ),
                     contentAlignment = Alignment.Center,
@@ -427,7 +444,9 @@ internal fun StepRow(
                         p.kind.glyph(),
                         null,
                         Modifier.size(13.dp),
-                        tint = if (step.running) MaterialTheme.colorScheme.onPrimary else tint,
+                        tint =
+                            if (step.running) MaterialTheme.colorScheme.onPrimary
+                            else if (step.failed) tint else MaterialTheme.colorScheme.primary,
                     )
                 }
                 if (!last)
@@ -453,6 +472,18 @@ internal fun StepRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    step.items
+                        .singleOrNull()
+                        ?.durationMs
+                        ?.takeIf { it > 0 }
+                        ?.let {
+                            Text(
+                                if (it < 1000) "<1 s" else liveElapsed(1, it + 1),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                     if (status.isNotBlank())
                         Text(
                             status,
@@ -462,10 +493,10 @@ internal fun StepRow(
                         )
                     else
                         Icon(
-                            CairnIcons.Right,
+                            if (p.folded != null) CairnIcons.Down else CairnIcons.Check,
                             null,
-                            Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                            Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.primary,
                         )
                 }
                 if (detail.isNotBlank())

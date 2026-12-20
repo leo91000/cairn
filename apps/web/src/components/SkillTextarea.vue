@@ -18,7 +18,7 @@ import {
 import Icon from './Icon.vue'
 
 defineOptions({ inheritAttrs: false })
-const props = defineProps<{ skills: SkillOption[] }>()
+const props = defineProps<{ skills: SkillOption[], compact?: boolean }>()
 const emit = defineEmits<{ keydown: [KeyboardEvent], skillsOpen: [] }>()
 const model = defineModel<string>({ required: true })
 const textarea = ref<HTMLTextAreaElement>()
@@ -32,7 +32,7 @@ const segments = computed(() => mentionSegments(model.value, names.value))
 const highlighted = computed(() => segments.value.some(segment => segment.skill))
 const mention = computed<Mention | null>(() => mentionAt(model.value, caret.value))
 const matches = computed(() => mention.value ? matchSkills(props.skills, mention.value.query) : [])
-const open = computed(() => !!mention.value && dismissed.value !== mention.value.start && (matches.value.length > 0 || !/^\d/.test(mention.value.query)))
+const open = computed(() => !props.compact && !!mention.value && dismissed.value !== mention.value.start && (matches.value.length > 0 || !/^\d/.test(mention.value.query)))
 watch(open, (value) => {
   if (value)
     emit('skillsOpen')

@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import type { PlanStep, PlanStepState } from '../agent-plan'
+import { computed } from 'vue'
+import { keyedPlanSteps } from '../agent-plan'
 import { X } from '../icons'
 import { useLiveChanges } from '../live-changes'
 import Icon from './Icon.vue'
 
 // The steps of the agent's plan, with the one in progress and what the agent does during it.
 const props = defineProps<{ steps: PlanStep[] }>()
+const rows = computed(() => keyedPlanSteps(props.steps))
 const labels: Record<PlanStepState, string> = {
   pending: 'To do',
   active: 'In progress',
@@ -14,9 +17,8 @@ const labels: Record<PlanStepState, string> = {
 }
 
 // A step finished while shown pops its mark and draws its check; finished steps rest drawn.
-const key = (step: PlanStep, index: number) => `${index}:${step.text}`
 const finishing = useLiveChanges(
-  () => props.steps.map((step, index) => [key(step, index), step.state] as const),
+  () => rows.value.map(({ key, step }) => [key, step.state] as const),
   (_, state) => state === 'done',
 )
 </script>
@@ -24,8 +26,8 @@ const finishing = useLiveChanges(
 <template>
   <ol class="m-0! list-none p-0">
     <li
-      v-for="(step, index) in steps"
-      :key="key(step, index)"
+      v-for="{ key, step } in rows"
+      :key="key"
       class="flex items-start gap-2.5 py-1.5"
       :data-state="step.state"
       data-testid="plan-step"
@@ -33,7 +35,7 @@ const finishing = useLiveChanges(
       <span
         v-if="step.state === 'done'"
         class="mt-0.5 grid size-4.5 shrink-0 place-items-center rounded-full bg-success text-surface"
-        :class="{ 'plan-step-finishing': finishing.has(key(step, index)) }"
+        :class="{ 'plan-step-finishing': finishing.has(key) }"
         aria-hidden="true"
         data-testid="plan-step-check"
       >
@@ -46,7 +48,12 @@ const finishing = useLiveChanges(
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
-        ><path d="m4 12 5 5L20 6" pathLength="1" @animationend="finishing.settle(key(step, index))" /></svg>
+        ><path
+          d="m4 12 5 5L20 6"
+          pathLength="1"
+          @animationend="finishing.settle(key)"
+          @animationcancel="finishing.settle(key)"
+        /></svg>
       </span>
       <span v-else-if="step.state === 'active'" class="mt-0.5 grid size-4.5 shrink-0 place-items-center rounded-full border-2 border-accent" aria-hidden="true"><span class="subagent-pulse size-2 rounded-full bg-accent" /></span>
       <span v-else-if="step.state === 'cancelled'" class="mt-0.5 grid size-4.5 shrink-0 place-items-center rounded-full bg-variant text-subtle" aria-hidden="true"><Icon :name="X" :size="10" /></span>

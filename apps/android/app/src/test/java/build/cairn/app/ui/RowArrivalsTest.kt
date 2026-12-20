@@ -61,6 +61,24 @@ class RowArrivalsTest {
     }
 
     @Test
+    fun aFileMovingFromAToolToItsReplyDoesNotArriveTwice() {
+        val arrivals = opened()
+        fun show(anchor: String) {
+            val key = "files:$anchor"
+            arrivals.update(
+                listOf(anchor, key),
+                still = false,
+                rails = mapOf(key to listOf("report")),
+            )
+        }
+        show("tool")
+        assertEquals(now, arrivals.startedAt("files:tool", duration))
+        now += duration
+        show("answer")
+        assertNull(arrivals.startedAt("files:answer", duration))
+    }
+
+    @Test
     fun aRowAheadOfAnotherStaysStill() {
         val arrivals = opened()
         arrivals.update(listOf("message:a", "outcome:a:1"), still = false)

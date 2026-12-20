@@ -18,6 +18,7 @@ import {
   subagentLabels,
   subagentPills,
   subagentState,
+  useSubagentSettling,
 } from '../subagents'
 import { iconButton } from '../ui'
 import ActivityArtifactCard from './ActivityArtifactCard.vue'
@@ -45,6 +46,8 @@ const selectedAgent = computed(() => props.team.find(item => item.id === props.s
 const agent = useArtifactDetail(() => selectedAgent.value, () => true).artifact
 const subagent = computed(() => agent.value.subagent!)
 const state = computed(() => subagentState(agent.value, props.active))
+const settlingTabs = useSubagentSettling(() => props.team, item => subagentState(item, props.active), () => props.team.length > 1)
+const settlingPill = useSubagentSettling(() => [agent.value], () => state.value)
 const reader = useSubagentSteps(() => [selectedAgent.value], item => subagentState(item, props.active) === 'running')
 const loaded = computed(() => reader.of(selectedAgent.value))
 const steps = computed(() => loaded.value?.steps ?? [])
@@ -109,7 +112,13 @@ function tabKey(event: KeyboardEvent, index: number) {
         >
           <SubagentAvatar :agent="item" :size="16" />
           <span class="max-w-32 truncate">{{ item.title }}</span>
-          <span class="size-1.5 shrink-0 rounded-full" :class="dots[subagentState(item, active)]" aria-hidden="true" />
+          <span
+            class="size-1.5 shrink-0 rounded-full transition-colors duration-(--duration-base) motion-reduce:transition-none"
+            :class="[dots[subagentState(item, active)], { 'subagent-settle': settlingTabs.has(item.id) }]"
+            aria-hidden="true"
+            @animationend.self="settlingTabs.settle(item.id)"
+            @animationcancel.self="$event.animationName === 'subagent-settle' && settlingTabs.settle(item.id)"
+          />
         </button>
       </div>
       <p v-else class="m-0! min-w-0 flex-1 truncate px-1 pb-2.5 text-xs font-semibold text-muted">
@@ -142,7 +151,13 @@ function tabKey(event: KeyboardEvent, index: number) {
             {{ [subagent.type, subagent.background ? 'background' : '', subagent.resumed ? 'resumed' : 'started by the agent'].filter(Boolean).join(' · ') }}
           </p>
         </div>
-        <span class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-2xs font-semibold" :class="subagentPills[state]">
+        <span
+          :key="agent.id"
+          class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-2xs font-semibold transition-colors duration-(--duration-base) motion-reduce:transition-none"
+          :class="[subagentPills[state], { 'subagent-settle': settlingPill.has(agent.id) }]"
+          @animationend.self="settlingPill.settle(agent.id)"
+          @animationcancel.self="settlingPill.settle(agent.id)"
+        >
           <span v-if="state === 'running'" class="subagent-pulse size-1.5 rounded-full bg-current" aria-hidden="true" />{{ subagentLabels[state] }}
         </span>
       </header>

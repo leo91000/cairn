@@ -17,7 +17,9 @@ import {
 import * as Vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
+import { keyedPlanSteps } from '../src/agent-plan'
 import { useLiveChanges } from '../src/live-changes'
+import { provideLiveMoments } from '../src/live-moments'
 import { useSubagentSettling } from '../src/subagents'
 
 // Server rendering shows what a conversation opened at rest looks like.
@@ -91,11 +93,13 @@ function run(code: string, require: (dependency: string) => unknown) {
   return module.exports
 }
 
-const liveChanges = run(transpile(readFileSync(new URL('../src/live-changes.ts', import.meta.url), 'utf8')), () => Vue)
+const liveChanges = { useLiveChanges }
 const planStepsSource = readFileSync(new URL('../src/components/PlanSteps.vue', import.meta.url), 'utf8')
 const clientPlanSteps = run(transpile(compileScript(parse(planStepsSource).descriptor, { id: 'plan-steps', inlineTemplate: true }).content), (dependency) => {
   if (dependency === 'vue')
     return Vue
+  if (dependency === '../agent-plan')
+    return { keyedPlanSteps }
   if (dependency === '../live-changes')
     return liveChanges
   if (dependency === '../icons')
@@ -150,6 +154,24 @@ describe('live changes', () => {
     scope.stop()
   })
 
+  it('forgets a mark removed before animationend, including when switching subagents', async () => {
+    const item = (id: string) => ({ id }) as ActivityArtifact
+    const selected = Vue.ref(item('a'))
+    const status = Vue.ref<SubagentState>('running')
+    const scope = Vue.effectScope()
+    const marks = scope.run(() => useSubagentSettling(() => [selected.value], () => status.value))!
+    status.value = 'done'
+    await Vue.nextTick()
+    expect(marks.has('a')).toBe(true)
+    selected.value = item('b')
+    await Vue.nextTick()
+    expect(marks.has('b')).toBe(false)
+    selected.value = item('a')
+    await Vue.nextTick()
+    expect(marks.has('a')).toBe(false)
+    scope.stop()
+  })
+
   it('pops a subagent only when it reports back while shown', async () => {
     const states = Vue.ref<Record<string, SubagentState>>({ one: 'running', two: 'done', three: 'loading' })
     const agents = Object.keys(states.value).map(id => ({ id }) as ActivityArtifact)
@@ -196,6 +218,39 @@ describe('plan steps', () => {
     path.props.onAnimationend()
     await Vue.nextTick()
     expect(classes(checks()[1]!)).not.toContain('plan-step-finishing')
+    app.unmount()
+  })
+
+  it('keeps a live check with its step when an earlier step disappears', async () => {
+    const steps = Vue.shallowRef([step('Drop', 'pending'), step('Build', 'active'), step('Build', 'pending')])
+    const root = node('root')
+    const app = renderer.createApp({ render: () => Vue.h(clientPlanSteps, { steps: steps.value }) })
+    app.mount(root)
+    steps.value = [step('Build', 'done'), step('Build', 'active')]
+    await Vue.nextTick()
+    const checks = find(root, element => element.props['data-testid'] === 'plan-step-check')
+    expect(checks).toHaveLength(1)
+    expect(classes(checks[0]!)).toContain('plan-step-finishing')
+    find(checks[0]!, element => element.tag === 'path')[0]!.props.onAnimationcancel()
+    await Vue.nextTick()
+    expect(classes(checks[0]!)).not.toContain('plan-step-finishing')
+    app.unmount()
+  })
+
+  it('keeps completions from opening history at rest', async () => {
+    const steps = Vue.shallowRef([step('Write', 'active')])
+    const root = node('root')
+    const app = renderer.createApp({
+      setup() {
+        provideLiveMoments(() => 'conversation')
+        return () => Vue.h(clientPlanSteps, { steps: steps.value })
+      },
+    })
+    app.mount(root)
+    steps.value = [step('Write', 'done')]
+    await Vue.nextTick()
+    const [check] = find(root, element => element.props['data-testid'] === 'plan-step-check')
+    expect(classes(check!)).not.toContain('plan-step-finishing')
     app.unmount()
   })
 

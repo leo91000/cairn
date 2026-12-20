@@ -1,3 +1,4 @@
+import type { ActivityArtifact } from '../../apps/web/src/activity'
 import type { RetryState } from '../../apps/web/src/run-retry'
 import type { Deliverable } from '../../packages/contracts/artifacts'
 import type { ChatQuestion } from '../../packages/contracts/chats'
@@ -9,15 +10,23 @@ import {
   h,
   shallowRef,
 } from 'vue'
+import ActivityArtifactCard from '../../apps/web/src/components/ActivityArtifactCard.vue'
+import AgentActions from '../../apps/web/src/components/AgentActions.vue'
 import ArtifactRail from '../../apps/web/src/components/ArtifactRail.vue'
 import ChatOutcome from '../../apps/web/src/components/ChatOutcome.vue'
 import ChatQuestions from '../../apps/web/src/components/ChatQuestions.vue'
+import Markdown from '../../apps/web/src/components/Markdown.vue'
 import MotionCollapse from '../../apps/web/src/components/MotionCollapse.vue'
+import PlanBar from '../../apps/web/src/components/PlanBar.vue'
 import RecoveryNotice from '../../apps/web/src/components/RecoveryNotice.vue'
+import SubagentBar from '../../apps/web/src/components/SubagentBar.vue'
+import SubagentTeam from '../../apps/web/src/components/SubagentTeam.vue'
 import { provideLiveMoments } from '../../apps/web/src/live-moments'
 import '../../apps/web/src/styles/index.css'
 
 // The key moments of one conversation, as Chats.vue and the activity feed mount them.
+const loading = shallowRef(false)
+const preview = shallowRef<boolean>()
 const opening = shallowRef('chat')
 const questions = shallowRef<ChatQuestion[]>([])
 const recovery = shallowRef<RetryState | null>(null)
@@ -61,6 +70,12 @@ function deliverable(key: string, version = 1): Deliverable {
 }
 
 window.moments = {
+  preview(confirmed: boolean) {
+    preview.value = confirmed
+  },
+  loading(pending: boolean) {
+    loading.value = pending
+  },
   open(id = `chat:${Math.random()}`) {
     opening.value = id
   },
@@ -95,9 +110,88 @@ window.moments = {
   },
 }
 
+function tester(): ActivityArtifact {
+  return {
+    kind: 'subagent',
+    id: 'tester',
+    time: 0,
+    title: 'Tester',
+    subtitle: '',
+    status: preview.value ? 'done' : 'running',
+    blocks: [],
+    files: [],
+    tasks: [],
+    raw: '{}',
+    subagent: {
+      type: 'tester',
+      prompt: '',
+      result: '',
+      message: '',
+      activity: '',
+      model: '',
+      background: false,
+      state: preview.value ? 'done' : 'running',
+    },
+  }
+}
+
 const Moments = defineComponent(() => {
-  provideLiveMoments(() => opening.value)
-  return () => h('main', { class: 'mx-auto max-w-2xl p-6' }, [
+  const restoring = provideLiveMoments(() => opening.value, () => loading.value)
+  return () => h('main', { class: ['mx-auto max-w-2xl p-6', { 'restoring-motion': restoring.value }] }, [
+    preview.value !== undefined && h(AgentActions, {
+      artifacts: Array.from({ length: preview.value ? 2 : 1 }, (_, index) => ({
+        kind: 'command' as const,
+        id: String(index),
+        time: 0,
+        title: 'Build',
+        subtitle: '',
+        status: 'done' as const,
+        blocks: [],
+        files: [],
+        tasks: [],
+        raw: '{}',
+      })),
+      active: false,
+    }),
+    preview.value !== undefined && h(ActivityArtifactCard, {
+      artifact: {
+        kind: 'files',
+        id: 'preview',
+        time: 0,
+        title: 'Preview',
+        subtitle: '',
+        status: 'done',
+        blocks: [],
+        files: [{
+          path: 'example.ts',
+          kind: 'update',
+          added: preview.value ? 2 : 0,
+          removed: 0,
+        }],
+        tasks: [],
+        raw: '{}',
+      },
+      active: false,
+      expanded: false,
+    }),
+    preview.value !== undefined && h(SubagentBar, { active: true, agents: [tester()] }),
+    preview.value !== undefined && h(SubagentTeam, {
+      active: true,
+      agents: [tester()],
+    }),
+    preview.value !== undefined && h(PlanBar, {
+      plan: {
+        steps: [{ text: 'Read', activeText: '', state: preview.value ? 'done' : 'active' }],
+        explanation: '',
+        time: 0,
+        updatedAt: 1,
+      },
+    }),
+    preview.value !== undefined && h(Markdown, {
+      content: `| Train | Duration |\n| --- | --- |\n| TGV | 2 h |\n${preview.value ? '| TER | 3 h |\n' : ''}`,
+      streaming: true,
+      reply: true,
+    }),
     h(ChatQuestions, { questions: questions.value, active: true }),
     h(MotionCollapse, () => recovery.value ? h(RecoveryNotice, { recovery: recovery.value }) : createCommentVNode()),
     outcome.value && h(ChatOutcome, {
@@ -116,6 +210,8 @@ createApp(Moments).mount('#app')
 declare global {
   interface Window {
     moments: {
+      preview: (confirmed: boolean) => void
+      loading: (pending: boolean) => void
       open: (id?: string) => void
       questions: (ids: string[]) => void
       recovery: (attempt: number | null) => void

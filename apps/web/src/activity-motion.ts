@@ -25,7 +25,7 @@ export function stepPhase(step: { failed: boolean, running: boolean }): StepPhas
   return step.running ? 'running' : 'done'
 }
 
-export function stepChanges(previous: readonly StepSnapshot[], next: readonly StepSnapshot[]): StepChanges {
+export function stepChanges(previous: readonly StepSnapshot[], next: readonly StepSnapshot[], hiddenRunning: ReadonlySet<string> = new Set()): StepChanges {
   const before = new Map(previous.map(step => [step.id, step.phase]))
 
   // Only the end of the timeline grows: steps that take the place of others, such as the calls of
@@ -35,11 +35,13 @@ export function stepChanges(previous: readonly StepSnapshot[], next: readonly St
   const lastKnown = next.findLastIndex(step => before.has(step.id))
   const joined = previous.length && !replaced ? next.slice(lastKnown + 1).map(step => step.id) : []
 
+  // Running calls in the working indicator have a known phase but no visible row yet.
+  const phase = (id: string) => hiddenRunning.has(id) ? 'running' : before.get(id)
   const failed = next
-    .filter(step => step.phase === 'failed' && before.has(step.id) && before.get(step.id) !== 'failed')
+    .filter(step => step.phase === 'failed' && phase(step.id) !== undefined && phase(step.id) !== 'failed')
     .map(step => step.id)
   const finished = next
-    .filter(step => step.phase === 'done' && before.get(step.id) === 'running')
+    .filter(step => step.phase === 'done' && phase(step.id) === 'running')
     .map(step => step.id)
 
   return { joined, failed, finished }

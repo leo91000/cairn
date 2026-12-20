@@ -659,6 +659,18 @@ message instead of the loading outline and its "Connexion…" status. Step summa
 duration scale stretches or shortens their motion, and turning animations off keeps them
 still. Public MCP and `cairn_installation` are unchanged: these are presentation-only changes.
 
+In an idle conversation the composer rests on one line. Focusing the message or using
+the chevron reveals the model and Plan controls. Returning to the transcript folds the
+field without discarding text. New conversations, pending work, recovery and attachments
+retain their visible controls. The web blurs the feed behind the field with backdrop-filter.
+Android 12 and later blur the overlapping strip of history with RenderEffect. Older
+devices leave the background opaque. Both clients use the blue message surface, the
+agent’s initial, and show known step times. The web keeps copy and fork beside the
+reply heading and Android retains the native action row. The disclosure changes only
+presentation. Sending, steering, waiting, planning and selecting a model use the existing
+UI and tool contracts. Both clients track `conversation_composer_expanded` without
+message or agent data.
+
 Sending a message in an open conversation flies the new bubble from the composer's top to its
 place (rising and scaling 0.96→1, 420 ms, settle easing) instead of the generic arrival; a new
 conversation's first message keeps its rise. While a reply streams, a steady caret follows its
@@ -671,7 +683,9 @@ Agent steps and activity cards animate only what changes live. Opening or closin
 timeline or a card's details animates its height and fade (260 ms) with a rotating chevron. In
 an open timeline, a step joining the end fades in, rises and draws its connector from the top
 (420 ms); a step that fails shakes its mark twice (260 ms), and one that finishes pops its mark
-from 0.6 to 1 on the spring curve. The folded summary crossfades in place. Diff counts carry a
+from 0.6 to 1 on the spring curve. Both clients track running calls even while the working
+indicator hides them, so they can show the result when the row appears in an open timeline.
+The folded summary crossfades in place. Diff counts carry a
 small green/coral bar of the added share that animates only when the counts change while shown.
 On the web the bar sits beside the card's header counts and grows in when counts first appear;
 on Android it sits beside DiffView's counts in the details and appears at its final width.
@@ -682,8 +696,9 @@ that completes crossfades its header list into a popping check. The plan bar's r
 waiting group's k/n ring sweep to their new share (420 ms, settle easing); a subagent that
 reports back fades its colour and pops its pill or dot once (0.9→1).
 
-Key moments move only when they change while the conversation is open (700 ms after it opens;
-on the web also not while history catches up). The question banner and recovery notice open and
+Both clients suppress animations of restored state during the first 700 ms and while catching up with
+history. A closing recovery notice immediately stops accepting cancellation. A web notice
+interrupted while opening closes from its current height. The question banner and recovery notice open and
 close their height with a fade and small rise, the question count crossfades and recovery
 attempts recolour; an outcome appearing live settles its warning once with a spring, its
 evidence opens and closes and its chevron turns; deliverables joining a rail arrive in a 60 ms

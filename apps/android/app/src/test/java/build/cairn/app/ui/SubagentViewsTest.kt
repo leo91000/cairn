@@ -705,6 +705,22 @@ class SubagentViewsTest {
         marks().forEach { (mark, later) -> assertTrue(mark, first.getValue(mark).sameAs(later)) }
     }
 
+    @Test
+    @Config(qualifiers = "w720dp-h900dp-xhdpi")
+    fun `switching to an already finished subagent keeps its pill at rest`() {
+        var selected by mutableStateOf(team.first().id)
+        compose.setContent {
+            CairnTheme("light") { SubagentSheet(listOf(team), selected, true, {}, {}) }
+        }
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        selected = team.last().id
+        frames()
+        val pill = marks().getValue("subagent-pill")
+        compose.mainClock.advanceTimeBy(1000)
+        assertTrue(pill.sameAs(marks().getValue("subagent-pill")))
+    }
+
     private fun capture(name: String) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         File(dir).mkdirs()

@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
@@ -11,8 +12,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -216,6 +220,7 @@ fun rememberLive(
             else -> value.copy(stale = true)
         }
     return visible.copy(
+        replayRevision = visible.replayRevision + pages.historyRevision,
         loadingOlder = loadingOlder,
         olderError = olderError,
         loadOlder = {
@@ -346,8 +351,9 @@ internal fun TimelineRow(
     implement: (() -> Unit)? = null,
     canImplement: Boolean = false,
     appendResults: ((String) -> Unit)? = null,
+    previousPublications: Set<String> = emptySet(),
 ) {
-    if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files)
+    if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files, previousPublications)
     else if (entry.agents.isNotEmpty()) SubagentTeam(entry.agents, active, identity = entry.key)
     else if (entry.message && entry.card != null)
         CompositionLocalProvider(LocalMarkdownRendering provides rendering) {
@@ -441,14 +447,14 @@ fun MessageRow(
                 if (!user || content.isNotBlank() || attachments.isEmpty())
                     Surface(
                         color =
-                            if (user) MaterialTheme.colorScheme.surfaceContainerHigh
+                            if (user) MaterialTheme.colorScheme.primaryContainer
                             else androidx.compose.ui.graphics.Color.Transparent,
                         shape =
                             RoundedCornerShape(
-                                topStart = 16.dp,
-                                topEnd = 16.dp,
-                                bottomStart = 16.dp,
-                                bottomEnd = 4.dp,
+                                topStart = 20.dp,
+                                topEnd = 20.dp,
+                                bottomStart = 20.dp,
+                                bottomEnd = 5.dp,
                             ),
                         modifier = if (user) Modifier else Modifier.fillMaxWidth(),
                     ) {
@@ -463,14 +469,33 @@ fun MessageRow(
                             if (!user)
                                 Row(
                                     Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Box(
+                                        Modifier.size(24.dp)
+                                            .background(
+                                                MaterialTheme.colorScheme.primaryContainer,
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .clearAndSetSemantics {},
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            initial(agent),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
                                     Text(
                                         agent,
-                                        Modifier.weight(1f),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        Modifier.weight(1f, fill = false),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     val prefix = "event:$itemId:"
                                     val asked =
@@ -556,14 +581,27 @@ fun MessageRow(
                                     else Markdown(content, streaming, reply = true)
                                 }
                             if (user)
-                                Text(
-                                    caption,
+                                Row(
                                     Modifier.align(Alignment.End),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color =
-                                        if (planRequest) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        caption,
+                                        Modifier.weight(1f, fill = false),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color =
+                                            if (planRequest) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (replyKey != null)
+                                        Icon(
+                                            CairnIcons.Check,
+                                            "Message remis",
+                                            Modifier.size(15.dp),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                }
                         }
                     }
                 else

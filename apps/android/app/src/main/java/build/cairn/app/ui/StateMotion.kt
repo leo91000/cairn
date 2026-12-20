@@ -29,7 +29,7 @@ internal fun animationsOff(): Boolean {
 /** [spec], or an instant change when animations are off. */
 @Composable
 internal fun <T> stateSpec(spec: AnimationSpec<T>): AnimationSpec<T> =
-    if (animationsOff()) snap() else spec
+    if (animationsOff() || !LocalLiveMoments.current()) snap() else spec
 
 /** Content settling into its new state: the web's `--duration-slow` and `--ease-settle`. */
 internal fun <T> settleSpec(delayMillis: Int = 0): AnimationSpec<T> =
@@ -57,5 +57,8 @@ private class LastState<T>(var value: T)
 @Composable
 internal fun <T : Any> liveChangeFrom(state: T): T? {
     val last = remember { LastState(state) }
-    return remember(state) { last.value.takeIf { it != state }.also { last.value = state } }
+    val live = LocalLiveMoments.current
+    return remember(state) {
+        last.value.takeIf { it != state && live() }.also { last.value = state }
+    }
 }

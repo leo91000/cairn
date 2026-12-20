@@ -16,6 +16,9 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,13 +54,26 @@ internal class MomentsOpening(private val clock: () -> Long) {
 }
 
 /**
- * The opening of the conversation identified by [conversation]; it starts again when it changes.
+ * A saved preview can remain visible longer than the opening grace period. Its first confirmed
+ * render still belongs to history, even when confirmation also adds rows.
  */
 @Composable
-internal fun rememberMomentsOpening(conversation: Any?): MomentsOpening {
+internal fun rememberLiveMoments(
+    conversation: Any?,
+    shown: Boolean,
+    synced: Boolean,
+    replayRevision: Long = 0,
+): () -> Boolean {
     val clock = LocalArrivalClock.current
-    return remember(conversation, clock) { MomentsOpening(clock) }
+    val opening = remember(conversation, shown, clock) { MomentsOpening(clock) }
+    val confirmed = remember(opening, replayRevision) { mutableStateOf(false) }
+    val ready = shown && synced && confirmed.value
+    SideEffect { confirmed.value = shown && synced }
+    return remember(opening, ready) { { ready && opening.live() } }
 }
+
+/** Read at the time of a change, including in rows composed lazily after opening. */
+internal val LocalLiveMoments = compositionLocalOf<() -> Boolean> { { true } }
 
 /** The last [value] that was not null, so a leaving moment keeps showing what it said. */
 @Composable
@@ -138,15 +154,23 @@ internal class CascadeArrivals(private val clock: () -> Long) {
     private var known: Set<Any>? = null
     private val arrivals = HashMap<Any, Long>()
 
-    fun update(identities: List<Any>) {
+    fun update(
+        identities: List<Any>,
+        live: Boolean = true,
+        previousPublications: Set<Any> = emptySet(),
+    ) {
         val previous = known
         known = identities.toSet()
         val now = clock()
         arrivals.values.removeAll { now - it >= ARRIVAL_MS }
+        if (!live) {
+            arrivals.clear()
+            return
+        }
         if (previous == null) return
 
         identities
-            .filterNot { it in previous }
+            .filterNot { it in previous || it in previousPublications }
             .forEachIndexed { index, identity ->
                 arrivals[identity] = now + index * CASCADE_STAGGER_MS
             }

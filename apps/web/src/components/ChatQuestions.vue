@@ -225,7 +225,7 @@ async function withdraw() {
 <template>
   <!-- The banner opens when a question arrives and closes once none is left; its count crossfades. -->
   <MotionCollapse>
-    <div v-if="question && !review" class="mb-3 flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/8 px-3 py-3" role="status">
+    <div v-if="question && !review" class="mb-3 flex items-center gap-3 rounded-xl border border-accent/30 bg-soft px-3 py-3" role="status">
       <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-on-brand"><Icon :name="MessageCircleQuestion" :size="16" /></span>
       <div v-if="readOnly" class="min-w-0 flex-1">
         <span class="mb-0.5 block text-[10px] font-semibold text-accent"><Transition name="question-count" mode="out-in" :css="live()"><span :key="pending.length" class="inline-block">{{ pending.length > 1 ? `${pending.length} questions` : 'Question' }}</span></Transition> · Waiting for someone with access to this agent</span>

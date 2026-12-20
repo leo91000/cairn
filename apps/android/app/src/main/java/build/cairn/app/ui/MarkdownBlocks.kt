@@ -57,6 +57,12 @@ import org.commonmark.renderer.html.HtmlRenderer
 /** A rendered group is immutable and shared with the UI until its parsed content changes. */
 private val lineBreak = Regex("""(?i)<br\s*/?>""")
 
+/** Nested fences, streamed diagrams and indented code can share a block with prose. */
+internal fun MarkdownBlock.endsInProse(): Boolean {
+    val last = text.indexOfLast { !it.isWhitespace() }
+    return last >= 0 && text.getSpans(last, last + 1, CodeBlockSpan::class.java).isEmpty()
+}
+
 internal class MarkdownBlock(
     val signature: String,
     val text: Spanned,
@@ -404,6 +410,24 @@ private class Arrival : CharacterStyle() {
     }
 }
 
+/** The trailing edge of an RTL paragraph is on the left of its final glyph. */
+internal fun caretLeft(
+    lines: android.text.Layout,
+    end: Int,
+    density: Float,
+    padding: Int,
+    width: Int,
+): Float {
+    val rtl = lines.getParagraphDirection(lines.getLineForOffset(end)) < 0
+    val caretWidth = 2 * density
+    val gap = 3 * density
+    val offset = if (rtl) -gap - caretWidth else gap
+    return (padding + lines.getPrimaryHorizontal(end) + offset).coerceIn(
+        0f,
+        (width - caretWidth).coerceAtLeast(0f),
+    )
+}
+
 /** Binding an unchanged group must not call TextView.setText or request a new text layout. */
 internal class MarkdownTextView(context: Context, copyText: (() -> String)? = null) :
     TextView(context) {
@@ -538,10 +562,7 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
         val line = lines.getLineForOffset(end)
         val density = resources.displayMetrics.density
         val width = 2 * density
-        val x =
-            (totalPaddingLeft + lines.getPrimaryHorizontal(end) + 3 * density).coerceAtMost(
-                this.width - width
-            )
+        val x = caretLeft(lines, end, density, totalPaddingLeft, this.width)
         val baseline = totalPaddingTop + lines.getLineBaseline(line).toFloat()
         val height = textSize * 1.1f
         caretPaint.color = currentTextColor

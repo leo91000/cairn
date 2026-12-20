@@ -2,6 +2,10 @@ package build.cairn.app.data
 
 /** Older pages belong to one displayed history/epoch, independently of stream collection. */
 internal class OlderPages {
+    /** A page or disclosure may split a group or change its summary without new work. */
+    var historyRevision = 0L
+        private set
+
     private var events = emptyList<ChatEvent>()
     private var cards = emptyList<TimelineCard>()
     private var history: String? = null
@@ -44,6 +48,7 @@ internal class OlderPages {
         if (snapshot.events.none { it.id == folded && it.type == FOLDED_ACTIVITY }) return null
         revalidate(snapshot)
         expanded = expanded + (folded to calls)
+        historyRevision++
         return display(snapshot)
     }
 
@@ -69,6 +74,7 @@ internal class OlderPages {
         cards = mergeCards(page.entries, cards)
         oldest = page.oldest
         hasOlder = page.hasOlder
+        historyRevision++
         return display(snapshot)
     }
 }

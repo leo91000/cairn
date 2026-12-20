@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import type { ActivityArtifact } from '../activity'
-import { computed, ref, useId } from 'vue'
+import {
+  computed,
+  ref,
+  useId,
+  watch,
+} from 'vue'
 import { useArtifactDetail } from '../activity-details'
 import { diffShare } from '../activity-motion'
 import {
@@ -22,6 +27,7 @@ import {
   Terminal,
   Wrench,
 } from '../icons'
+import { useLiveMoments } from '../live-moments'
 import ActivityCode from './ActivityCode.vue'
 import ActivityContent from './ActivityContent.vue'
 import Icon from './Icon.vue'
@@ -108,7 +114,11 @@ const diff = computed(() => {
 // The added share of the change, drawn beside its counts. Counts already there when the card
 // renders show at rest; counts that appear while it is shown grow in once.
 const share = computed(() => diffShare(diff.value.added, diff.value.removed))
-const diffAtRender = share.value !== null
+const live = useLiveMoments()
+const grow = ref(false)
+watch(() => share.value !== null, (visible) => {
+  grow.value = visible && live()
+})
 const elapsed = computed(() => {
   const ms = artifact.value.durationMs
   if (ms === undefined)
@@ -156,9 +166,11 @@ const outputSize = computed(() => {
       <span v-if="artifact.files.length">{{ artifact.files.length }} {{ artifact.files.length === 1 ? 'file' : 'files' }}</span>
       <span v-if="share !== null" class="operation-diff"><b>+{{ diff.added }}</b><b>−{{ diff.removed }}</b><span
         class="diff-bar"
-        :class="{ 'diff-bar-grow': !diffAtRender }"
+        :class="{ 'diff-bar-grow': grow }"
         aria-hidden="true"
         data-testid="diff-bar"
+        @animationend.self="grow = false"
+        @animationcancel.self="grow = false"
       ><span class="diff-bar-added" :style="{ width: `${share * 100}%` }" /></span></span>
       <span v-if="outputLines">{{ outputLines.toLocaleString() }} {{ outputLines === 1 ? 'line' : 'lines' }}</span>
       <span v-else-if="outputSize">{{ outputSize }}</span>
@@ -169,7 +181,7 @@ const outputSize = computed(() => {
       {{ artifact.outputTail }}
     </p>
     <!-- The details open and close their height in place. -->
-    <Transition name="artifact-reveal">
+    <Transition name="artifact-reveal" @before-leave="element => (element as HTMLElement).inert = true">
       <div v-if="expanded" class="artifact-reveal">
         <div
           :id="id"

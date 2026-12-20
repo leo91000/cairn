@@ -16,6 +16,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleCheck,
   Clock,
   FileText,
   Folder,
@@ -28,8 +29,10 @@ import {
   Sparkles,
   Terminal,
 } from '../icons'
+import { useLiveMoments, useRestoringMotion } from '../live-moments'
 import { DURATION } from '../motion'
 import { exclusiveSuspensionLabel } from '../run-status'
+import { liveElapsed } from '../signal'
 import { iconBase } from '../ui'
 import ActivityArtifactCard from './ActivityArtifactCard.vue'
 import Icon from './Icon.vue'
@@ -95,6 +98,10 @@ const shaking = ref(new Set<string>())
 const popping = ref(new Set<string>())
 const timers = new Set<ReturnType<typeof setTimeout>>()
 const snapshot = (): StepSnapshot[] => steps.value.map(step => ({ id: step.id, phase: stepPhase(step) }))
+const live = useLiveMoments()
+const restoringMotion = useRestoringMotion()
+const hiddenRunning = () => new Set(props.artifacts.filter(running).map(item => item.id))
+let hidden = hiddenRunning()
 let seen = snapshot()
 
 function flash(marks: typeof arriving, ids: string[], duration: number) {
@@ -112,9 +119,10 @@ function flash(marks: typeof arriving, ids: string[], duration: number) {
 
 watch(steps, () => {
   const next = snapshot()
-  const changes = stepChanges(seen, next)
+  const changes = stepChanges(seen, next, hidden)
   seen = next
-  if (!expanded.value)
+  hidden = hiddenRunning()
+  if (!expanded.value || !live())
     return
 
   flash(arriving, changes.joined, DURATION.slow)
@@ -152,6 +160,13 @@ async function openStep(index: number) {
   catch (e) {
     unfolding.value = new Map(unfolding.value).set(step.id, e instanceof Error ? e.message : 'Unable to load these actions')
   }
+}
+
+function duration(step: (typeof steps.value)[number]) {
+  const item = step.items[0]
+  if (step.items.length !== 1 || !item?.durationMs || step.running)
+    return ''
+  return item.durationMs < 1000 ? '<1s' : liveElapsed(1, item.durationMs + 1)
 }
 
 function status(step: (typeof steps.value)[number]) {
@@ -193,8 +208,14 @@ function stepState(step: (typeof steps.value)[number]) {
       <span v-if="!expanded" class="flex shrink-0 -space-x-2" aria-hidden="true">
         <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
       </span>
+      <Icon
+        v-if="expanded && !counts.failures && steps.every(step => !step.running)"
+        :name="CircleCheck"
+        :size="17"
+        class="text-accent"
+      />
       <span class="grid min-w-0 flex-1">
-        <Transition name="step-summary" @before-leave="hideLeaving">
+        <Transition name="step-summary" :css="live()" @before-leave="hideLeaving">
           <span :key="summaryKey" class="step-summary-text min-w-0" data-testid="agent-actions-summary">
             <span class="block" :class="expanded ? 'truncate text-xs text-muted' : 'line-clamp-2 text-base text-ink'">{{ sentence }}</span>
             <!-- A single step is the sentence itself: only several steps or a failure need a count. -->
@@ -214,7 +235,7 @@ function stepState(step: (typeof steps.value)[number]) {
       />
     </button>
     <!-- The timeline opens and closes its height in place. -->
-    <Transition name="steps-reveal">
+    <Transition name="steps-reveal" @before-leave="element => (element as HTMLElement).inert = true">
       <div v-if="expanded" class="steps-reveal">
         <ol :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
           <li v-for="(step, index) in steps" :key="step.id" :class="{ 'step-arrive': arriving.has(step.id) }">
@@ -229,7 +250,7 @@ function stepState(step: (typeof steps.value)[number]) {
               <span class="flex shrink-0 flex-col items-center self-stretch">
                 <span
                   class="grid size-6.5 shrink-0 place-items-center rounded-full"
-                  :class="[step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-variant text-muted', { 'step-shake': shaking.has(step.id), 'step-pop': popping.has(step.id) }]"
+                  :class="[step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-soft text-accent', { 'step-shake': shaking.has(step.id), 'step-pop': popping.has(step.id) }]"
                   data-testid="agent-step-mark"
                 ><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
                 <span v-if="index < steps.length - 1" class="w-0.5 flex-1 bg-line" :class="{ 'step-connector-draw': arriving.has(steps[index + 1]!.id) }" />
@@ -237,6 +258,7 @@ function stepState(step: (typeof steps.value)[number]) {
               <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < steps.length - 1 ? 'pb-3' : 'pb-0.5'">
                 <span class="flex items-center gap-2">
                   <span class="min-w-0 flex-1 truncate text-base font-semibold text-ink">{{ step.title }}</span>
+                  <span v-if="duration(step)" class="text-xs tabular-nums text-muted">{{ duration(step) }}</span>
                   <Icon
                     v-if="unfolding.get(step.id) === ''"
                     :name="LoaderCircle"
@@ -252,9 +274,9 @@ function stepState(step: (typeof steps.value)[number]) {
                   />
                   <Icon
                     v-else
-                    :name="ChevronRight"
-                    :size="14"
-                    class="shrink-0 text-muted/60"
+                    :name="step.items.every(item => item.status === 'done') ? Check : ChevronRight"
+                    :size="15"
+                    class="shrink-0 text-accent"
                   />
                 </span>
                 <span v-if="step.detail" class="block truncate text-2xs text-muted" :class="['thinking', 'notice', 'folded'].includes(step.items[0]!.kind) ? '' : 'font-mono'">{{ step.detail }}</span>
@@ -273,7 +295,7 @@ function stepState(step: (typeof steps.value)[number]) {
     wide
     @close="opened = null"
   >
-    <div class="grid gap-3 px-5 pt-4 pb-6 phone:px-4" data-testid="agent-step-sheet">
+    <div class="grid gap-3 px-5 pt-4 pb-6 phone:px-4" :class="{ 'restoring-motion': restoringMotion }" data-testid="agent-step-sheet">
       <div class="flex items-center gap-3">
         <span class="grid size-10 shrink-0 place-items-center rounded-xl" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
         <p class="m-0! text-xs" :class="openedStep.failed ? 'text-coral' : openedStep.running ? 'text-accent' : 'text-muted'">

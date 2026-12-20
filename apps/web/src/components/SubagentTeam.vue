@@ -147,6 +147,7 @@ function toggle(id: string) {
             aria-hidden="true"
             data-testid="subagent-pill"
             @animationend.self="settling.settle(agent.id)"
+            @animationcancel.self="settling.settle(agent.id)"
           >
             <span v-if="state(agent) === 'running'" class="subagent-pulse size-1.5 rounded-full bg-current" />{{ labels[state(agent)] }}
           </span>

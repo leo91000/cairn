@@ -294,6 +294,8 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
         arrivals: motions.filter(motion => motion.getKeyframes().some(frame => frame.filter)).length,
       }
     })
+    await expect(page.locator('[data-message-id="later"]').getByTestId('message-delivered')).toHaveCount(0)
+    await expect(page.getByTestId('message-delivered')).toHaveCount(1)
     expect(result).toEqual(reducedMotion === 'reduce'
       ? {
           motions: 0,
@@ -344,6 +346,65 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
     })
   })
 }
+
+test('unfolding the last group does not animate it as a new row', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.foldedTail())
+  const group = page.getByTestId('agent-actions')
+  await expect(group).toContainText('3 commands')
+  expect(await group.evaluate(element => element.getAnimations().length)).toBe(0)
+})
+
+test('unfolding calls in a retained group leaves its updated summary still', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.foldedTail(true))
+  const group = page.getByTestId('agent-actions')
+  await expect(group).toContainText('4 commands')
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  expect(await group.evaluate(element => element.getAnimations({ subtree: true }).length)).toBe(0)
+})
+
+test('an outcome stays settled through fullscreen and a late publication', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Report', true))
+  await page.waitForTimeout(800)
+  await page.evaluate(() => window.chatRendering.streamReply('Report ready.', true))
+  const outcome = page.locator('.chat-outcome')
+  const animations = () => outcome.evaluate(element => element.getAnimations({ subtree: true }).length)
+  await expect(outcome.locator('.outcome-mark')).toHaveCount(1)
+  await expect.poll(animations).toBe(0)
+  await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
+  expect(await animations()).toBe(0)
+  await page.evaluate(() => window.chatRendering.publishReport())
+  await expect(page.locator('.artifact-rail')).toBeVisible()
+  expect(await animations()).toBe(0)
+})
+
+test('a report arrives once even when the answer later moves its rail', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Report'))
+  await page.waitForTimeout(800)
+  const rail = page.locator('.artifact-rail')
+  const animations = () => rail.evaluate(element => element.parentElement!.getAnimations({ subtree: true }).length)
+  await page.evaluate(() => window.chatRendering.publishReport())
+  expect(await animations()).toBe(1)
+  await expect.poll(animations).toBe(0)
+  await page.evaluate(() => window.chatRendering.streamReply('Here is the report.', true))
+  expect(await animations()).toBe(0)
+})
+
+test('one caret follows the final words at any list depth', async ({ page }) => {
+  const marks = await page.evaluate(async () => {
+    const { startConversation, streamReply } = window.chatRendering
+    startConversation('Lists')
+    const result = []
+    for (const text of ['- # Heading', '- one\n  - two\n    - three', '> - outer\n>   - inner', 'Example\n\n    code']) {
+      await streamReply(text)
+      result.push([...document.querySelectorAll('.markdown :is(p, li, h1)')]
+        .filter(element => getComputedStyle(element, '::after').content === '""')
+        .map(element => element.textContent?.trim()))
+    }
+
+    return result
+  })
+  expect(marks).toEqual([['Heading'], ['three'], ['inner'], []])
+})
 
 test('a row added to a streaming table fades in as it rises into place', async ({ page }) => {
   const result = await page.evaluate(async () => {
@@ -2445,6 +2506,25 @@ async function runningMotion() {
 }
 
 for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+  test(`active calls settle as they leave the working indicator with motion set to ${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion })
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'running' },
+      { id: 'c', status: 'running' },
+    ], true))
+    await page.getByTestId('agent-actions').getByRole('button').first().click()
+    await expect(page.getByTestId('agent-step')).toHaveCount(1)
+    await page.waitForTimeout(600)
+    await page.evaluate(() => window.chatRendering.showSteps([
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'error' },
+      { id: 'c', status: 'done' },
+    ], true))
+    const marks = (await page.evaluate(runningMotion)).filter(name => /^step-(?:shake|pop)/.test(name))
+    expect(marks).toEqual(reducedMotion === 'reduce' ? [] : ['step-pop@Run c', 'step-shake@Run b'])
+  })
+
   test(`agent steps move only for changes observed live with motion set to ${reducedMotion}`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion })
     const moving = reducedMotion === 'no-preference'
@@ -2478,6 +2558,7 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
 
     // Folded, the summary crossfades in place when it changes.
     await page.getByTestId('agent-actions').getByRole('button').first().click()
+    await expect(page.getByTestId('agent-actions').getByRole('button')).toHaveCount(1)
     await settle()
     const before = await page.getByTestId('agent-actions').boundingBox()
     await page.evaluate(() => window.chatRendering.showSteps([

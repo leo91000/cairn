@@ -604,7 +604,7 @@ internal fun SubagentSheet(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Spacer(Modifier.width(6.dp))
-                                        StateDot(item.state(active))
+                                        key(item.id) { StateDot(item.state(active)) }
                                     }
                                 },
                             )
@@ -653,7 +653,7 @@ internal fun SubagentSheet(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    StatePill(state)
+                    key(agent.id) { StatePill(state) }
                 }
                 Text(
                     listOf(

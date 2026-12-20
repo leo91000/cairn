@@ -237,7 +237,11 @@ internal fun deliverableIdentity(artifact: Deliverable) =
     "${artifact.messageId.orEmpty()}:${artifact.key}"
 
 @Composable
-internal fun ArtifactStrip(vm: CairnViewModel, artifacts: List<Deliverable>) {
+internal fun ArtifactStrip(
+    vm: CairnViewModel,
+    artifacts: List<Deliverable>,
+    previousPublications: Set<String> = emptySet(),
+) {
     val openArtifact = LocalArtifactLinks.current
     var opening by remember { mutableStateOf<Deliverable?>(null) }
     // Files that join the strip while it is shown arrive one after another; those it first shows,
@@ -246,7 +250,8 @@ internal fun ArtifactStrip(vm: CairnViewModel, artifacts: List<Deliverable>) {
     val arrivals = remember(clock) { CascadeArrivals(clock) }
     val identities = remember(artifacts) { artifacts.map(::deliverableIdentity) }
     // Recorded before the strip composes its cards for this frame.
-    SideEffect { arrivals.update(identities) }
+    val live = LocalLiveMoments.current
+    SideEffect { arrivals.update(identities, live(), previousPublications) }
     // The transcript is a reader, not a file gallery. Keep every file accessible
     // in one compact rail; full previews, groups and versions remain in Files.
     BoxWithConstraints(Modifier.fillMaxWidth()) {

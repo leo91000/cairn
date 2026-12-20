@@ -26,6 +26,25 @@ import androidx.compose.ui.unit.dp
 internal const val ARRIVAL_MS = 420
 internal val ArrivalEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 
+/**
+ * While a group contains only running calls its content lives in the working indicator. Its summary
+ * first enters the list when there is a settled call.
+ */
+internal fun TimelineEntry.hiddenByWorkingIndicator(): Boolean =
+    !message &&
+        card == null &&
+        !proposal &&
+        plan == null &&
+        planUpdate == null &&
+        wait == null &&
+        compaction == null &&
+        agents.isEmpty() &&
+        events.isNotEmpty() &&
+        events.all {
+            (it.type == "item.started" || it.item().string("status") == "in_progress") &&
+                presentActivity(it).isRunning()
+        }
+
 /** The time arrivals are measured with; tests replace it to hold an arrival still. */
 internal val LocalArrivalClock = staticCompositionLocalOf<() -> Long> { SystemClock::uptimeMillis }
 
@@ -45,6 +64,11 @@ internal class RowArrivals(
 ) {
     private val openedAt = clock()
     private val known = HashSet<Any>()
+    private val published = HashSet<String>()
+
+    /** An immutable snapshot for lazy strips, before this render records new publications. */
+    fun knownPublications(): Set<String> = published.toSet()
+
     private val arrivals = HashMap<Any, Long>()
     private var recorded: List<Any>? = null
 
@@ -56,12 +80,23 @@ internal class RowArrivals(
      * [notice] at the end, such as the exclusivity suspension, can arrive itself, but the row just
      * ahead of it still counts as the end, as on the web.
      */
-    fun update(keys: List<Any>, still: Boolean, notice: Any? = null) {
+    fun update(
+        keys: List<Any>,
+        still: Boolean,
+        notice: Any? = null,
+        rails: Map<String, List<String>> = emptyMap(),
+    ) {
         if (keys === recorded) return
         recorded = keys
 
         val now = clock()
         arrivals.values.removeAll { now - it >= ARRIVAL_MS * MAX_ANIMATION_SCALE }
+
+        // A publication can move from a tool to its reply without being new.
+        for ((key, files) in rails) {
+            if (files.any { it in published }) known.add(key)
+            published.addAll(files)
+        }
 
         if (!still && now - openedAt >= OPENING_GRACE_MS)
             listOfNotNull(keys.lastOrNull(), keys.lastOrNull { it != notice })

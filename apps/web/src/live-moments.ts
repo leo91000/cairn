@@ -1,5 +1,13 @@
-import type { InjectionKey } from 'vue'
-import { inject, provide, watch } from 'vue'
+import type { ComputedRef, InjectionKey } from 'vue'
+import {
+  computed,
+  hasInjectionContext,
+  inject,
+  nextTick,
+  provide,
+  ref,
+  watch,
+} from 'vue'
 import { DURATION, EASE_SETTLE } from './motion'
 
 /**
@@ -14,6 +22,12 @@ export const OPENING_GRACE = 700
 export const EASE_SPRING = 'cubic-bezier(0.34, 1.4, 0.64, 1)'
 
 const liveMomentsKey: InjectionKey<() => boolean> = Symbol('live moments')
+const restoringMotionKey: InjectionKey<ComputedRef<boolean>> = Symbol('restoring motion')
+
+/** Teleported conversation surfaces leave the page's CSS scope but keep its Vue context. */
+export function useRestoringMotion() {
+  return inject(restoringMotionKey, null)
+}
 
 export function reducedMotion() {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -33,15 +47,54 @@ export function liveMoments(now: () => number = Date.now) {
 }
 
 /** Lets the moments of the conversation opened under [opening] know when they are observed live. */
-export function provideLiveMoments(opening: () => unknown, loading: () => boolean = () => false) {
+export function provideLiveMoments(
+  opening: () => unknown,
+  loading: () => boolean = () => false,
+  replayRevision: () => number = () => 0,
+) {
   const moments = liveMoments()
-  watch(opening, () => moments.opened(), { immediate: true })
-  provide(liveMomentsKey, () => moments.live(loading()))
+  const restoring = ref(true)
+  watch(opening, (_, __, cleanup) => {
+    moments.opened()
+    restoring.value = true
+    const timeout = setTimeout(() => {
+      restoring.value = false
+    }, OPENING_GRACE)
+    cleanup(() => clearTimeout(timeout))
+  }, { immediate: true })
+  // A cached preview may already be visible. The first server confirmation publishes
+  // its new rows in the same tick as the sync flag. Let the DOM observer read them first.
+  const confirming = ref(loading())
+  watch([loading, replayRevision], ([pending], _, cleanup) => {
+    confirming.value = true
+    if (pending)
+      return
+
+    let cancelled = false
+    cleanup(() => {
+      cancelled = true
+    })
+    void nextTick(() => {
+      if (cancelled)
+        return
+      // Resolve the confirmed styles while transitions are still disabled. Vue can
+      // otherwise remove the class before the browser ever paints that state.
+      if (typeof document !== 'undefined' && !restoring.value)
+        void document.documentElement.offsetWidth
+      confirming.value = false
+    })
+  })
+
+  provide(liveMomentsKey, () => moments.live(confirming.value))
+  const restoringMotion = computed(() => restoring.value || confirming.value)
+  provide(restoringMotionKey, restoringMotion)
+  return restoringMotion
 }
 
 /** Outside a conversation, only reduced motion keeps a moment still. */
 export function useLiveMoments() {
-  return inject(liveMomentsKey, () => !reducedMotion())
+  const standalone = () => !reducedMotion()
+  return hasInjectionContext() ? inject(liveMomentsKey, standalone) : standalone
 }
 
 const closed: Keyframe = {
@@ -68,7 +121,7 @@ function standing(element: HTMLElement): Keyframe {
     borderTopWidth: style.borderTopWidth,
     borderBottomWidth: style.borderBottomWidth,
     opacity: Number(style.opacity || 1),
-    transform: 'none',
+    transform: style.transform || 'none',
   }
 }
 

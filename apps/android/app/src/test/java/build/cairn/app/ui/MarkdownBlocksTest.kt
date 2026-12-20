@@ -26,6 +26,16 @@ class MarkdownBlocksTest {
             .build()
 
     @Test
+    fun `the stream caret follows prose but skips code embedded in its block`() {
+        val renderer = MarkdownBlocks(markwon, reply = true)
+        val fences = listOf("    let x = 1", "> ~~~js\n> let x = 1\n> ~~~", "~~~mermaid\ngraph LR")
+        for (code in fences) {
+            assertFalse(code, renderer.render("Intro\n\n$code", live = true).last().endsInProse())
+        }
+        assertTrue(renderer.render("    code\n\nMore prose", live = true).last().endsInProse())
+    }
+
+    @Test
     fun `a streamed table appears with its header, delimiter and first row`() {
         val table = "Intro\n\n| Trajet | Durée |\n| --- | --- |\n| A | 1 h |\n"
         for (end in 7 until table.length) assertEquals("Intro\n\n", streamingText(table.take(end)))

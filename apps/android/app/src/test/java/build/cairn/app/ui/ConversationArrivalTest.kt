@@ -87,18 +87,19 @@ class ConversationArrivalTest {
                                         MockResponse()
                                             .setHeader("Content-Type", "text/event-stream")
                                             .setBody(frame(20, (1..20).map(::message)))
-                                    // The reconnected stream brings one new message when the
-                                    // test asks for it, then stays open.
+                                    // A reconnect confirms the missed message, then delivers
+                                    // a new live message on the same connection.
                                     2 -> {
                                         release.await(30, TimeUnit.SECONDS)
                                         val body = frame(21, listOf(message(21)))
+                                        val next = frame(22, listOf(message(22)))
                                         MockResponse()
                                             .setHeader("Content-Type", "text/event-stream")
-                                            .setBody(body + ": waiting\n\n".repeat(1000))
+                                            .setBody(body + next + ": waiting\n\n".repeat(1000))
                                             .throttleBody(
                                                 body.toByteArray().size.toLong(),
                                                 1,
-                                                TimeUnit.DAYS,
+                                                TimeUnit.SECONDS,
                                             )
                                     }
                                     else -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
@@ -168,12 +169,18 @@ class ConversationArrivalTest {
                         shown("Message 021")
                     }
                     repeat(3) { compose.mainClock.advanceTimeByFrame() }
-                    val arriving = gap("Message 020", "Message 021")
+                    assertEquals(openingGap.value, gap("Message 020", "Message 021").value, 0.5f)
+                    compose.waitUntil(20000) {
+                        compose.mainClock.advanceTimeByFrame()
+                        shown("Message 022")
+                    }
+                    repeat(3) { compose.mainClock.advanceTimeByFrame() }
+                    val arriving = gap("Message 021", "Message 022")
                     assertEquals(openingGap.value, gap("Message 019", "Message 020").value, 0.5f)
 
                     now.addAndGet(ARRIVAL_MS.toLong())
                     repeat(3) { compose.mainClock.advanceTimeByFrame() }
-                    val rested = gap("Message 020", "Message 021")
+                    val rested = gap("Message 021", "Message 022")
                     assertTrue(
                         "the new row rises about 10 dp into place: $arriving → $rested",
                         arriving - rested > 8.dp,

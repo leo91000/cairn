@@ -229,6 +229,21 @@ class PlanViewsTest {
     }
 
     @Test
+    fun `removing an earlier step preserves the completion of a moved step`() {
+        var plan by mutableStateOf(finishing)
+        compose.setContent { Marks(plan) }
+        compose.mainClock.autoAdvance = false
+
+        plan = stepFinished.copy(steps = stepFinished.steps.drop(1))
+        frames()
+        val moving = image("plan-step-check")
+        val filling = image("segments")
+        settle()
+        assertFalse(moving.sameAs(image("plan-step-check")))
+        assertFalse(filling.sameAs(image("segments")))
+    }
+
+    @Test
     fun `a plan completed while shown turns its mark into a check`() {
         var plan by mutableStateOf(stepFinished)
         compose.setContent { Fixture { PlanCard(plan, live = true) } }

@@ -32,14 +32,20 @@ const evidenceId = useId()
 // A card that appears while the conversation is open marks its warning once; one it opens with is
 // already there, and a card moving next to the message that reported it does not mark it again.
 const outcomeKey = `${props.outcome.messageId}:${props.outcome.reportedAt}`
-const appearing = firstMark(outcomeKey) && useLiveMoments()()
+const firstAppearance = firstMark(outcomeKey) && useLiveMoments()()
+const appearing = ref(firstAppearance)
 </script>
 
 <template>
-  <section class="chat-outcome mt-4 min-w-0 rounded-xl border border-warning/30 bg-warning-surface p-4 text-xs" aria-label="Task outcome">
+  <section class="chat-outcome mt-4 min-w-0 rounded-xl border border-warning/30 bg-warning-surface p-4 text-xs" aria-label="Task outcome" :data-settled-row="firstAppearance ? undefined : ''">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span class="inline-flex items-center gap-1.5 font-medium text-warning">
-        <span class="inline-flex" :class="{ 'outcome-mark': appearing }"><Icon :name="CircleAlert" :size="14" /></span>{{ outcome.status === 'blocked' ? 'Blocked' : 'Needs your input' }}
+        <span
+          class="inline-flex"
+          :class="{ 'outcome-mark': appearing }"
+          @animationend.self="appearing = false"
+          @animationcancel.self="appearing = false"
+        ><Icon :name="CircleAlert" :size="14" /></span>{{ outcome.status === 'blocked' ? 'Blocked' : 'Needs your input' }}
       </span>
       <span class="text-subtle" aria-hidden="true">·</span>
       <button

@@ -5,6 +5,7 @@ import android.text.SpannedString
 import android.view.View
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -76,6 +77,44 @@ class StreamingCaretTest {
     }
 
     @Test
+    fun `a right to left caret sits outside the last glyph and stays in bounds`() {
+        val text = "שלום"
+        val layout =
+            android.text.StaticLayout.Builder.obtain(
+                    text,
+                    0,
+                    text.length,
+                    android.text.TextPaint(),
+                    300,
+                )
+                .build()
+        val end = layout.getPrimaryHorizontal(text.length)
+        assertEquals(end - 5f, caretLeft(layout, text.length, 1f, 0, 300), 0.01f)
+        assertEquals(0f, caretLeft(layout, text.length, 1f, 0, 1), 0.01f)
+    }
+
+    @Test
+    fun `a live completion fades the caret of a reply restored while streaming`() {
+        var live = false
+        var streaming by mutableStateOf(true)
+        compose.setContent {
+            CompositionLocalProvider(LocalLiveMoments provides { live }) {
+                CairnTheme("dark") { Markdown("Restored", streaming = streaming, reply = true) }
+            }
+        }
+        compose.waitUntil(20000) { views().size == 1 }
+        val view = views().single()
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread {
+            live = true
+            streaming = false
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeByFrame()
+        assertTrue(view.caretFading)
+    }
+
+    @Test
     fun `a reply already complete has no caret`() {
         val view = reply { false }
         compose.runOnIdle { assertEquals(0f, view.caretAlpha) }
@@ -95,6 +134,38 @@ class StreamingCaretTest {
         } finally {
             animatorScale(1f)
         }
+    }
+
+    @Test
+    fun `a live token cannot animate restored rows before their first render`() {
+        val preview = MarkdownVersion("Header", true)
+        val restored = preview.next("Header and rows", true, live = false)
+        val newer = restored.next("Header and rows plus one", true, live = true)
+        assertEquals(false, restored.animatesFrom(preview))
+        assertEquals(false, newer.animatesFrom(preview))
+        assertTrue(newer.animatesFrom(restored))
+        assertTrue(newer.next("Next row", true, live = true).animatesFrom(newer))
+    }
+
+    @Test
+    fun `table rows from restored history stay in place`() {
+        fun row(value: String): List<Spanned> = listOf(SpannedString(value))
+        var rows by mutableStateOf(listOf(row("Train"), row("TGV")))
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CompositionLocalProvider(LocalLiveMoments provides { false }) {
+                CairnTheme("dark") { ReplyTable(rows, streaming = true) {} }
+            }
+        }
+        compose.mainClock.advanceTimeBy(100)
+        compose.runOnUiThread {
+            rows = rows + listOf(row("TER"))
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeByFrame()
+        val first = compose.onNodeWithText("TER").getBoundsInRoot().top
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(first, compose.onNodeWithText("TER").getBoundsInRoot().top)
     }
 
     @Test

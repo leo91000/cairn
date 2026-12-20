@@ -109,6 +109,7 @@ internal fun tableWidths(weights: List<Int>, viewport: Float, minColumn: Float):
 internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink: (String) -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableIntStateOf(-1) }
+    val animate = streaming && LocalLiveMoments.current() && !animationsOff()
     val csv = remember(rows) { tableCsv(rows) }
     val html = remember(rows) { tableHtml(rows) }
     val askAbout = LocalSideQuestionAsk.current
@@ -210,7 +211,7 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                                         .onSizeChanged { headerHeight = it.height }
                                         .graphicsLayer { translationY = shift }
                                 else
-                                    Modifier.rowArrival(streaming && index >= previousCount[0])
+                                    Modifier.rowArrival(animate && index >= previousCount[0])
                                         .clickable {
                                             selected = if (selected == index) -1 else index
                                         }
@@ -243,7 +244,7 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                                             if (cell != null)
                                                 GridText(
                                                     cell,
-                                                    streaming,
+                                                    animate,
                                                     index >= previousCount[0],
                                                     header || i == 0,
                                                     openLink,

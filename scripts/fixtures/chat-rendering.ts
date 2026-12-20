@@ -1,5 +1,7 @@
 import type { ActivityArtifact } from '../../apps/web/src/activity'
 import type { SendingMessage } from '../../apps/web/src/chat-delivery'
+import type { Deliverable } from '../../packages/contracts/artifacts'
+import type { ChatEvent } from '../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import {
   createApp,
@@ -14,7 +16,8 @@ import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import AgentActions from '../../apps/web/src/components/AgentActions.vue'
 import Markdown from '../../apps/web/src/components/Markdown.vue'
 import { launchMessage } from '../../apps/web/src/first-send'
-import { LiveTimeline } from '../../apps/web/src/live-timeline'
+import { provideLiveMoments } from '../../apps/web/src/live-moments'
+import { LiveTimeline, unfoldEvents } from '../../apps/web/src/live-timeline'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import '../../apps/web/src/styles/index.css'
@@ -287,9 +290,31 @@ async function freshMarkdownHtml(content: string, compact = false) {
 }
 
 const reply = shallowRef<TimelineEntry>()
+const published = shallowRef<Deliverable[]>([])
+
+async function publishReport() {
+  published.value = [{
+    id: 'report',
+    messageId: null,
+    chatId: 'measurement',
+    key: 'report',
+    version: 1,
+    title: 'Report',
+    name: 'report.md',
+    group: '',
+    kind: 'markdown',
+    mediaType: 'text/markdown',
+    size: 120,
+    createdAt: Date.now(),
+    url: '/files/report',
+    previewStatus: 'none',
+  }]
+  await nextTick()
+}
+
 const sending = shallowRef<SendingMessage[]>([])
 
-function startConversation(question: string) {
+function startConversation(question: string, reportOutcome = false) {
   const root = document.getElementById('app')!
   root.style.cssText = 'height:100dvh;display:flex;flex-direction:column'
   const prompt = event(1, question, true)
@@ -307,8 +332,18 @@ function startConversation(question: string) {
       loading: false,
       trimmed: 0,
       chat: true,
-      compactToolbar: true,
+      compactToolbar: !reportOutcome,
+      outcome: reportOutcome
+        ? {
+            messageId: 'reply',
+            reportedAt: 1,
+            status: 'blocked',
+            reason: 'One test failed.',
+            evidence: [],
+          }
+        : null,
       sending: sending.value,
+      deliverables: published.value,
     }),
   }).mount(root)
 }
@@ -388,13 +423,13 @@ const shownCard = shallowRef<ActivityArtifact>()
 const cardExpanded = ref(false)
 
 /** The agent's steps between two messages; later calls change the steps shown. */
-async function showSteps(steps: StepFixture[]) {
+async function showSteps(steps: StepFixture[], active = false) {
   const first = !shownSteps.value
   shownSteps.value = steps.map(artifact)
   if (first) {
     const root = document.querySelector<HTMLElement>('#app')!
     root.replaceChildren()
-    createApp({ render: () => h(AgentActions, { artifacts: shownSteps.value!, active: false }) }).mount(root)
+    createApp({ render: () => h(AgentActions, { artifacts: shownSteps.value!, active }) }).mount(root)
   }
 
   await nextTick()
@@ -420,10 +455,74 @@ async function showCard(step: StepFixture) {
   await nextTick()
 }
 
+async function foldedTail(mixed = false) {
+  function command(id: number, failed = false): ChatEvent {
+    return {
+      id,
+      type: 'item.completed',
+      chatId: 'measurement',
+      createdAt: id,
+      text: '',
+      payload: {
+        item: {
+          id: String(id),
+          type: 'command_execution',
+          command: 'pnpm test',
+          exit_code: failed ? 1 : 0,
+          status: failed ? 'failed' : 'completed',
+        },
+      },
+    }
+  }
+
+  const folded: ChatEvent = {
+    id: 4,
+    type: 'activity.folded',
+    text: '',
+    createdAt: 4,
+    chatId: 'measurement',
+    payload: {
+      from: 2,
+      first: 2,
+      to: 4,
+      count: 3,
+      startedAt: 2,
+      kinds: { command_execution: 3 },
+    },
+  }
+  const calls = shallowRef(mixed ? [command(1, true), folded] : [folded])
+  const replay = ref(0)
+  const root = document.getElementById('app')!
+  createApp({
+    setup() {
+      if (mixed)
+        provideLiveMoments(() => 'measurement', () => false, () => replay.value)
+      return () => h(ActivityFeed, {
+        events: calls.value,
+        timeline: [],
+        active: false,
+        agent: 'Cairn',
+        task: 'Report',
+        more: false,
+        loading: false,
+        trimmed: 0,
+        chat: true,
+        compactToolbar: true,
+      })
+    },
+  }).mount(root)
+  await new Promise(resolve => setTimeout(resolve, 800))
+  replay.value++
+  calls.value = unfoldEvents(calls.value, 4, [2, 3, 4].map(id => command(id)))
+  await nextTick()
+}
+
 const harness = {
+  foldedTail,
   showSteps,
   showCard,
   startConversation,
+  publishReport,
   streamReply,
   sendMessage,
   measure,

@@ -247,6 +247,7 @@ test('OpenCode Auto runs a model on the first connection, then the next one at i
   await page.goto(workspacePath(`/chats/${chat.id}`))
   // The reply names the connection that wrote it.
   await expect(page.getByRole('article').filter({ hasText: 'compact status panel' }).getByText('via OpenCode Zen')).toBeVisible()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await picker.click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
@@ -296,6 +297,7 @@ test('OpenCode keeps an explicitly selected model and reasoning after opening an
   await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await expect(picker).toHaveAccessibleName(/OpenCode · Cat Jam Free · High reasoning$/)
   await page.reload()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   await expect(picker).toHaveAccessibleName(/OpenCode · Cat Jam Free · High reasoning$/)
   await picker.click()
   const inherited = menu.getByRole('radio', { name: 'Cat Jam Free', exact: true })

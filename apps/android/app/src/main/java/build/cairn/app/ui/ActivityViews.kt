@@ -525,7 +525,7 @@ internal fun DiffBar(added: Int, removed: Int) {
     val share by
         animateFloatAsState(
             added.toFloat() / total,
-            settle(motionAllowed(), ARRIVAL_MS),
+            stateSpec(settleSpec()),
             label = "diff share",
         )
     // Without semantics of its own, the bar is never announced: the counts say it.

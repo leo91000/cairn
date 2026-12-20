@@ -393,7 +393,7 @@ internal fun QuestionBanner(
                             if (moving)
                                 fadeIn(tween(MOMENT_QUICK_MS, easing = ArrivalEasing)) togetherWith
                                     fadeOut(tween(MOMENT_QUICK_MS, easing = ArrivalEasing))
-                            else EnterTransition.None togetherWith ExitTransition.None
+                            else (EnterTransition.None togetherWith ExitTransition.None).using(null)
                         },
                         label = "question count",
                     ) { shown ->
