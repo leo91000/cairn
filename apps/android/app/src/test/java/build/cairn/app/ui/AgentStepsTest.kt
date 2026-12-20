@@ -165,6 +165,31 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `a hidden wait failure arrives after the open read step`() {
+        fun wait(id: Long, started: Boolean) =
+            item(id, "mcp_tool_call", started) {
+                put("id", "wait")
+                put("server", "cairn_workspace")
+                put("tool", "wait_for")
+                put("status", if (started) "in_progress" else "failed")
+            }
+        val events = listOf(command(1, "cat a"), wait(2, true), command(3, "cat b"))
+        var failed by mutableStateOf(false)
+        val cache = ActivityPresentationCache()
+        compose.setContent {
+            val current = if (failed) events + wait(4, false) else events
+            val row = timelineEntries(current, chat = true).single()
+            CairnTheme { AgentActions(row.key, cache.present(row), hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onNodeWithText("Lire 2 fichiers").assertExists()
+        compose.runOnIdle { failed = true }
+        compose.onNodeWithText("Lire 2 fichiers").assertExists()
+        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithText("Échec").assertExists()
+    }
+
+    @Test
     fun `a thousand reads split into steps of at most thirty calls`() {
         val items = (1L..1001L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(items)

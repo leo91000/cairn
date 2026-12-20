@@ -8,7 +8,7 @@ import {
   shallowReactive,
   watch,
 } from 'vue'
-import { stepArtifacts } from './activity'
+import { hiddenWorkspaceCall, stepArtifacts } from './activity'
 import { activityPathKey } from './activity-details'
 import { api } from './api'
 import { readLargeEvents } from './large-timeline'
@@ -71,6 +71,10 @@ function record(value: unknown): Record<string, unknown> {
 function merge(reader: Reader, events: ChatEvent[]) {
   for (const event of events) {
     const item = record(record(event.payload).item)
+    // A hidden start must not reserve a place in an already visible read step.
+    if (hiddenWorkspaceCall(event, item))
+      continue
+
     const id = typeof item.id === 'string' && item.id ? `${String(item.parent_id ?? '')}\n${item.id}` : `event:${event.id}`
     const previous = reader.events.get(id)
     // A step read over several polls started at the earliest snapshot read of it.

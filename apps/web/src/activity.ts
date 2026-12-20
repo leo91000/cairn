@@ -207,6 +207,12 @@ function pretty(value: unknown) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? ''
 }
 
+/** A wait or delegation has its own card. Only its failure is a tool step. */
+export function hiddenWorkspaceCall(event: ChatEvent, item: Record<string, unknown>, status?: ActivityArtifact['status']) {
+  return item.type === 'mcp_tool_call' && (isDelegateTool(item) || isWaitTool(item))
+    && (status ?? describeItem(event).status) !== 'error'
+}
+
 function activityPayload(event: ChatEvent) {
   return event.payload ?? {}
 }
@@ -1002,13 +1008,8 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         artifact.detail = previous.detail
     }
 
-    if (type === 'mcp_tool_call' && isDelegateTool(item) && artifact.status !== 'error')
+    if (hiddenWorkspaceCall(event, item, artifact.status))
       continue
-
-    // A scheduled wait shows as its own card; only a call that failed stays among the tools.
-    if (type === 'mcp_tool_call' && isWaitTool(item) && artifact.status !== 'error') {
-      continue
-    }
 
     // A subagent's steps load when it is opened: the conversation shows its latest one only.
     const previous = artifacts.get(id)
