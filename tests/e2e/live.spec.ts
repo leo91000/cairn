@@ -282,6 +282,62 @@ test('an older page preserves expanded newer tools and their open detail sheet',
   }
 })
 
+test('one refresh reveals a failure interleaved by reordered history', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const { chat } = await timelineChat(workspace, 'Parallel history')
+  const call = (index: number, started: boolean) => ({
+    type: started ? 'item.started' : 'item.completed',
+    text: '',
+    payload: {
+      item: {
+        id: `task-${index}`,
+        type: 'command_execution',
+        command: `echo task-${index}`,
+        status: started ? 'in_progress' : index < 0 ? 'failed' : 'completed',
+        ...(!started && { exit_code: index < 0 ? 1 : 0 }),
+      },
+    },
+  })
+  // The opening window contains only completions. The earlier page moves
+  // the last command forward and inserts a failure inside the visible page.
+  workspace.service.store.seedEvents(chat.id, [
+    ...Array.from({ length: 269 }, (_, i) => call(i, true)),
+    call(299, true),
+    call(270, true),
+    call(-1, false),
+    ...Array.from({ length: 300 }, (_, i) => call(i, false)),
+  ])
+
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/history?**', async (route) => {
+    await gate
+    await route.continue()
+  })
+  try {
+    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const group = page.getByTestId('agent-actions')
+    await group.locator(':scope > button').click()
+    const steps = group.getByTestId('agent-step')
+    await expect(steps.first()).toContainText('task-270')
+    release()
+    const refresh = group.getByText('Show updates (1)')
+    await expect(refresh).toBeVisible()
+    await expect(steps.first()).toContainText('task-270')
+    await refresh.click()
+    await expect(refresh).toHaveCount(0)
+    await expect(steps).toHaveCount(30)
+    await expect(steps.first()).toContainText('Exit 1')
+  }
+  finally {
+    release()
+    await page.unrouteAll({ behavior: 'wait' })
+  }
+})
+
 test('automatic history pauses on errors and resumes only after retry', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const { chat } = await timelineChat(workspace, 'Retrying history')

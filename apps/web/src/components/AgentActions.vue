@@ -137,10 +137,11 @@ function showThrough(limit: number, source = steps.value) {
   pageAnchor.value = eventAnchor(last)
 }
 
+// Observe order and membership together after a page change, before rendering.
 watch([ordered, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
   for (const id of pendingCalls(items, page, folds.value, active && !suspended, seenThrough.value))
     pending.value.add(id)
-}, { flush: 'sync' })
+})
 
 function showUpdates() {
   const refreshed = agentSteps(shown.value, members.value)

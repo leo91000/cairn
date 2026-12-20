@@ -280,7 +280,13 @@ internal fun AgentActions(
     hideRunning: Boolean,
     timelineKeys: TimelineKeys? = null,
 ) {
-    var order by remember(key) { mutableStateOf<Map<Long, Int>>(emptyMap()) }
+    // Lazy rows may leave composition while expanded. Save just the event IDs
+    // and rebuild the lookup with the rest of the saved page.
+    var orderedIds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
+    val order =
+        remember(orderedIds) {
+            buildMap { orderedIds.forEachIndexed { index, id -> put(id, index) } }
+        }
     val ordered = remember(presentations, order) { readingOrder(presentations, order) }
     val shown = if (hideRunning) ordered.filter { !it.isRunning() } else ordered
     if (shown.isEmpty()) return
@@ -315,7 +321,7 @@ internal fun AgentActions(
         pageAnchor = null
         pending = longArrayOf()
         members = emptyMap()
-        order = emptyMap()
+        orderedIds = longArrayOf()
     }
 
     fun showThrough(limit: Int, source: List<AgentStep> = steps) {
@@ -329,7 +335,7 @@ internal fun AgentActions(
         val last = page.last().items.last()
         if (!expanded) seenThrough = presentations.maxOf { it.eventId }
         seenThrough = maxOf(seenThrough, page.maxOf { step -> step.items.maxOf { it.eventId } })
-        order = buildMap { ordered.forEachIndexed { index, item -> put(item.eventId, index) } }
+        orderedIds = LongArray(ordered.size) { ordered[it].eventId }
         folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
         members = pageMembers(page)
         pageAnchor = last.eventId

@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.ChatEvent
@@ -312,6 +313,25 @@ class AgentStepsTest {
         assertEquals(initial.map { it.eventId }, restored.map { it.eventId })
         assertTrue(pendingCalls(restored, members, longArrayOf(), false).isEmpty())
         assertEquals(StepRange(70, 100), pageRange(agentSteps(restored, members), members))
+    }
+
+    @Test
+    fun `restoring an expanded page preserves order after an older start`() {
+        val calls = (2L..101L).map { command(it, "echo task-$it") }
+        val earlier = calls.last().copy(id = 1, type = "item.started")
+        val cache = ActivityPresentationCache()
+        var window by mutableStateOf(calls)
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            val row = timelineEntries(window, chat = true).single()
+            CairnTheme { AgentActions("saved", cache.present(row), hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { window = listOf(earlier) + calls }
+        compose.onNodeWithText("71–100 sur 100").assertExists()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("71–100 sur 100").assertExists()
+        compose.onNodeWithText("echo task-72").assertIsDisplayed()
     }
 
     @Test
