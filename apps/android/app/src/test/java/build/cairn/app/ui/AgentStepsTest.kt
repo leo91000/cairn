@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.ChatEvent
@@ -101,6 +102,253 @@ class AgentStepsTest {
         )
 
     private val presentations = events.map(::presentActivity)
+
+    @Test
+    fun `a parallel completion does not push a visible call off the open page`() {
+        val calls = (1L..33L).map { presentActivity(command(it, "echo task-$it")) }
+        var phase by mutableStateOf(0)
+        compose.setContent {
+            val items =
+                if (phase == 0) calls.take(30)
+                else
+                    calls.map {
+                        if ((it.eventId == 31L && phase < 2) || (it.eventId == 32L && phase < 3))
+                            it.copy(state = "En cours")
+                        else it
+                    }
+            CairnTheme { AgentActions("parallel", items, hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        fun top() = compose.onNodeWithText("echo task-5").fetchSemanticsNode().boundsInRoot.top
+        val initial = top()
+        compose.runOnIdle { phase = 1 }
+        assertEquals(initial, top(), 1f)
+        compose.onNodeWithText("Suivantes (1)").performClick()
+        val advanced = top()
+        compose.runOnIdle { phase = 2 }
+        assertEquals(advanced, top(), 1f)
+        compose.onNodeWithText("echo task-2").assertExists()
+        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithText("echo task-2").assertDoesNotExist()
+        compose.runOnIdle { phase = 3 }
+        compose.onNodeWithText("echo task-3").assertExists()
+        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithText("echo task-3").assertDoesNotExist()
+        compose.onNodeWithText("echo task-32").assertExists()
+    }
+
+    @Test
+    fun `refresh shows a newly failed call before the visible page`() {
+        val calls = (1L..32L).map { presentActivity(command(it, "echo task-$it")) }
+        var failed by mutableStateOf(false)
+        compose.setContent {
+            val first =
+                calls.first().copy(state = if (failed) "Échec" else "En cours", failed = failed)
+            CairnTheme {
+                AgentActions("earlier", listOf(first) + calls.drop(1), hideRunning = true)
+            }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { failed = true }
+        compose.onNodeWithText("echo task-1").assertDoesNotExist()
+        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithText("echo task-1").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a running call discovered by a prepend signals its later failure`() {
+        val calls = (3L..32L).map { command(it, "echo task-$it") }
+        val earlier = calls.first().copy(id = 1, type = "item.started")
+        val parallel = command(33, "echo late", exit = 1)
+        val start =
+            item(2, "command_execution", started = true) {
+                put("id", "i33")
+                put("command", "echo late")
+            }
+        var phase by mutableStateOf(0)
+        val cache = ActivityPresentationCache()
+        compose.setContent {
+            val events =
+                when (phase) {
+                    0 -> calls
+                    1 -> listOf(earlier, start) + calls
+                    else -> listOf(earlier, start) + calls + parallel
+                }
+            val row = timelineEntries(events, chat = true).single()
+            CairnTheme { AgentActions("prepended", cache.present(row), hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { phase = 1 }
+        compose.waitForIdle()
+        compose.runOnIdle { phase = 2 }
+        compose.onNodeWithText("echo task-3").assertIsDisplayed()
+        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithText("echo late").assertIsDisplayed()
+    }
+
+    @Test
+    fun `an older read cannot displace any card of the open step`() {
+        val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val groups = pageMembers(agentSteps(reads.drop(1)))
+        assertEquals(reads.drop(1), agentSteps(reads, groups).last().items)
+    }
+
+    @Test
+    fun `parallel reads stay together when the older start reverses their order`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val groups = pageMembers(agentSteps(reads))
+        assertEquals(reads.reversed(), agentSteps(reads.reversed(), groups).single().items)
+    }
+
+    @Test
+    fun `a read arriving after the open page is a newer step`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val steps = agentSteps(reads, pageMembers(agentSteps(reads.take(1))))
+        assertEquals(listOf(reads.first()), steps.first().items)
+        assertEquals(listOf(reads.last()), steps.last().items)
+    }
+
+    @Test
+    fun `a folded first step stays anchored before and after unfolding`() {
+        val earlier = (1L..30L).map { presentActivity(command(it, "echo $it")) }
+        val run = FoldedRun(100, 103, 3, null, mapOf("command_execution" to 3L), first = 101)
+        val placeholder =
+            ActivityPresentation(ActivityKind.FOLDED, "3 actions", eventId = 103, folded = run)
+        val failure = presentActivity(command(104, "false", 1))
+        val calls = (101L..103L).map { presentActivity(command(it, "echo $it")) }
+        assertEquals(30, agentSteps(earlier + placeholder + failure).indexOfEvent(run.first))
+        assertEquals(30, agentSteps(earlier + calls + failure).indexOfEvent(run.first))
+        val members = pageMembers(agentSteps(listOf(placeholder)))
+        val reads = (101L..103L).map { presentActivity(command(it, "cat file$it")) }
+        assertTrue(pendingCalls(reads, members, false).isEmpty())
+        assertEquals(reads, agentSteps(reads, members).single().items)
+        val extended =
+            listOf(presentActivity(command(99, "cat before"))) +
+                reads +
+                presentActivity(command(105, "cat after"))
+        val steps = agentSteps(extended, members)
+        assertEquals(listOf(1, 3, 1), steps.map { it.items.size })
+        assertEquals(StepRange(1, 2), pageRange(steps, members))
+
+        val restored =
+            readingOrder(
+                listOf(failure) + reads,
+                mapOf(103L to 0, 104L to 1),
+                mapOf(run.first to run.to),
+            )
+        assertEquals(reads + failure, restored)
+        assertEquals(listOf(3, 1), agentSteps(restored, members).map { it.items.size })
+    }
+
+    @Test
+    fun `the open sheet keeps its ordered cards when earlier starts split the step`() {
+        val reads = (1L..2L).map { presentActivity(command(it, "cat file$it.kt")) }
+        val selected = agentSteps(reads).single()
+        val reordered =
+            listOf(reads.last(), presentActivity(command(3, "echo done")), reads.first())
+        assertEquals(reads, sheetStep(selected, agentSteps(reordered).last(), reordered).items)
+    }
+
+    @Test
+    fun `a hidden wait failure arrives after the open read step`() {
+        fun wait(id: Long, started: Boolean) =
+            item(id, "mcp_tool_call", started) {
+                put("id", "wait")
+                put("server", "cairn_workspace")
+                put("tool", "wait_for")
+                put("status", if (started) "in_progress" else "failed")
+            }
+        val events = listOf(command(1, "cat a"), wait(2, true), command(3, "cat b"))
+        var failed by mutableStateOf(false)
+        val cache = ActivityPresentationCache()
+        compose.setContent {
+            val current = if (failed) events + wait(4, false) else events
+            val row = timelineEntries(current, chat = true).single()
+            CairnTheme { AgentActions(row.key, cache.present(row), hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onNodeWithText("Lire 2 fichiers").assertExists()
+        compose.runOnIdle { failed = true }
+        compose.onNodeWithText("Lire 2 fichiers").assertExists()
+        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithText("Échec").assertExists()
+    }
+
+    @Test
+    fun `a late start moving the last call to the front preserves the whole page`() {
+        val calls = (2L..31L).map { command(it, "echo $it") }
+        val cache = ActivityPresentationCache()
+        fun steps(events: List<ChatEvent>) =
+            agentSteps(cache.present(timelineEntries(events, chat = true).single()))
+        val members = pageMembers(steps(calls))
+        val earlier = calls.last().copy(id = 1, type = "item.started")
+        val extended = steps(listOf(earlier) + calls + command(32, "echo next"))
+        assertEquals(31L, extended.first().lead.eventId)
+        assertEquals(StepRange(0, 30), pageRange(extended, members))
+    }
+
+    @Test
+    fun `an already failed parallel call inserted by a prepend waits for refresh`() {
+        val calls = (3L..32L).map { command(it, "echo task-$it") }
+        val cache = ActivityPresentationCache()
+        fun show(events: List<ChatEvent>) =
+            cache.present(timelineEntries(events, chat = true).single())
+        val page = pageMembers(agentSteps(show(calls)))
+        val earlier = calls.first().copy(id = 1, type = "item.started")
+        val extended = show(listOf(earlier, command(2, "false", 1)) + calls)
+        assertEquals(listOf(2L), pendingCalls(extended, page, false))
+    }
+
+    @Test
+    fun `a late failure stays pending when its older start moves before the page`() {
+        val calls = (2L..61L).map { command(it, "echo task-$it") }
+        val cache = ActivityPresentationCache()
+        fun show(events: List<ChatEvent>) =
+            cache.present(timelineEntries(events, chat = true).single())
+        val page = pageMembers(agentSteps(show(calls)).takeLast(30))
+        val failed = command(62, "echo failed", 1)
+        val earlier = failed.copy(id = 1, type = "item.started")
+        val extended = show(listOf(earlier) + calls + failed)
+        assertEquals(
+            listOf(1L),
+            pendingCalls(extended, page, false, seenThrough = 61L),
+        )
+    }
+
+    @Test
+    fun `an older start keeps earlier pages out of the update count`() {
+        val calls = (2L..101L).map { command(it, "echo task-$it") }
+        val cache = ActivityPresentationCache()
+        fun show(events: List<ChatEvent>) =
+            cache.present(timelineEntries(events, chat = true).single())
+        val initial = show(calls)
+        val members = pageMembers(agentSteps(initial.takeLast(30)))
+        val order = initial.mapIndexed { index, item -> item.eventId to index }.toMap()
+        val earlier = calls.last().copy(id = 1, type = "item.started")
+        val restored = readingOrder(show(listOf(earlier) + calls), order)
+        assertEquals(initial.map { it.eventId }, restored.map { it.eventId })
+        assertTrue(pendingCalls(restored, members, false).isEmpty())
+        assertEquals(StepRange(70, 100), pageRange(agentSteps(restored, members), members))
+    }
+
+    @Test
+    fun `restoring an expanded page preserves order after an older start`() {
+        val calls = (2L..101L).map { command(it, "echo task-$it") }
+        val earlier = calls.last().copy(id = 1, type = "item.started")
+        val cache = ActivityPresentationCache()
+        var window by mutableStateOf(calls)
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            val row = timelineEntries(window, chat = true).single()
+            CairnTheme { AgentActions("saved", cache.present(row), hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { window = listOf(earlier) + calls }
+        compose.onNodeWithText("71–100 sur 100").assertExists()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("71–100 sur 100").assertExists()
+        compose.onNodeWithText("echo task-72").assertIsDisplayed()
+    }
 
     @Test
     fun `a thousand reads split into steps of at most thirty calls`() {

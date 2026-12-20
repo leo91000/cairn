@@ -352,6 +352,7 @@ internal fun TimelineRow(
     canImplement: Boolean = false,
     appendResults: ((String) -> Unit)? = null,
     previousPublications: Set<String> = emptySet(),
+    timelineKeys: TimelineKeys? = null,
 ) {
     if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files, previousPublications)
     else if (entry.agents.isNotEmpty()) SubagentTeam(entry.agents, active, identity = entry.key)
@@ -384,23 +385,46 @@ internal fun TimelineRow(
     else if (entry.notice)
         (entry.card?.content as? TimelineContent.C)?.let { ChatNotice(it.notice) }
     else {
-        // The run log presents a lifecycle event through its card, never its payload.
+        val cache = remember(entry.key) { ActivityPresentationCache() }
         val presentations =
-            remember(entry.events, entry.notices, entry.card) {
-                val events =
-                    entry.events.map { event ->
-                        entry.notices[event.id]?.let { presentNotice(it, event) }
-                            ?: presentActivity(event).let { p ->
-                                // A call keeps its first event's place; its details are its
-                                // latest event's.
-                                val latest = entry.sourceIds[event.id]?.lastOrNull()
-                                if (latest == null) p else p.copy(eventId = latest)
-                            }
-                    }
-                val notice = (entry.card?.content as? TimelineContent.C)?.notice
-                if (notice == null) events else events + presentNotice(notice)
+            remember(entry.events, entry.sourceIds, entry.notices, entry.card) {
+                cache.present(entry)
             }
-        AgentActions(entry.key, presentations, hideRunning)
+        AgentActions(entry.key, presentations, hideRunning, timelineKeys)
+    }
+}
+
+/** Reuse unchanged command classifications within this row, dropping superseded snapshots. */
+internal class ActivityPresentationCache {
+    private var previous = mapOf<Long, Pair<ChatEvent, ActivityPresentation>>()
+
+    fun present(entry: TimelineEntry): List<ActivityPresentation> {
+        val next = mutableMapOf<Long, Pair<ChatEvent, ActivityPresentation>>()
+        val events =
+            entry.events.map { event ->
+                entry.notices[event.id]?.let {
+                    return@map presentNotice(it, event).copy(eventId = event.id)
+                }
+                val sources = entry.sourceIds[event.id].orEmpty()
+                val cached =
+                    previous[event.id]?.takeIf {
+                        it.first == event && it.second.sourceIds == sources
+                    }
+                val current =
+                    cached
+                        ?: (event to
+                            presentActivity(event)
+                                .copy(
+                                    eventId = sources.lastOrNull() ?: event.id,
+                                    sourceIds = sources,
+                                ))
+                next[event.id] = current
+                current.second
+            }
+        previous = next
+
+        val notice = (entry.card?.content as? TimelineContent.C)?.notice
+        return if (notice == null) events else events + presentNotice(notice)
     }
 }
 

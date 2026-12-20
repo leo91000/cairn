@@ -125,7 +125,9 @@ async function action(t, {
   const uploader = path.join(root, 'uploader.mjs')
   writeFileSync(uploader, `
     import fs from 'node:fs';
-    if(${uploaderStartupDelayMs})await new Promise(resolve=>setTimeout(resolve,${uploaderStartupDelayMs}));
+    // In the sampling control only delay startup before the first sample.
+    if(${uploaderStartupDelayMs}&&!fs.existsSync(${JSON.stringify(path.join(root, 'sample-started'))}))
+      await new Promise(resolve=>setTimeout(resolve,${uploaderStartupDelayMs}));
     fs.writeSync(3,'ready\\n');fs.closeSync(3);
     const admitted=await new Promise(resolve=>{let text='';process.stdin.on('data',bytes=>text+=bytes);process.stdin.on('end',()=>resolve(JSON.parse(text)))});
     Object.assign(process.env,admitted);
@@ -163,7 +165,7 @@ async function action(t, {
     import {syncBuiltinESMExports} from 'node:module';
     import {artifactPublisher,runBackendAction} from ${JSON.stringify(durable)};
     import {foregroundAction} from ${JSON.stringify(foreground)};
-    import {admittedUploader} from ${JSON.stringify(admission)};
+    import {withAdmittedUploader} from ${JSON.stringify(admission)};
     if(${helperExitDelayMs}){
       const spawn=childProcess.spawn;
       childProcess.spawn=(command,args,options)=>{
@@ -201,20 +203,15 @@ async function action(t, {
           setTimeout(()=>fs.writeFileSync(${JSON.stringify(path.join(root, 'close-go'))},'go'),50);
         },10);
       }
-      const startedAt=Date.now()-28*60000+${timeout ? 600 : 60000};
-      const env={PATH:process.env.PATH,HOME:${JSON.stringify(root)},GITHUB_RUN_ATTEMPT:'1',CI_JOB_STARTED_AT:startedAt/1000,ACTIONS_RUNTIME_TOKEN:'synthetic-private-token'};
+      const env={PATH:process.env.PATH,HOME:${JSON.stringify(root)},GITHUB_RUN_ATTEMPT:'1',ACTIONS_RUNTIME_TOKEN:'synthetic-private-token'};
       // Only expiry controls shorten the production upload clock. The outer
       // autonomous-exit assertion still bounds every successful fixture.
       const publishArtifact=artifactPublisher({uploader:${JSON.stringify(uploader)},directory:${JSON.stringify(path.join(root, 'publication'))},env,uploadMs:${uploadMs ?? (['linger', 'periodic-expiry'].includes(sdk) || receiptMode === 'interrupted' ? 300 : 'undefined')},closeMs:50});
       let admissions=0;
-      const admittedPublish=admittedUploader(publishArtifact,{uploader:${JSON.stringify(uploader)},env,admissionMs:${uploaderAdmissionMs},onSpawn:child=>{
+      const withUploader=withAdmittedUploader(publishArtifact,{uploader:${JSON.stringify(uploader)},env,admissionMs:${uploaderAdmissionMs},onSpawn:child=>{
         const fields=fs.readFileSync('/proc/'+child.pid+'/stat','utf8').split(') ')[1].split(' ');
         fs.writeFileSync(${JSON.stringify(path.join(root, 'publication'))}+'/admission-'+(++admissions)+'.pid',JSON.stringify({pid:child.pid,start:fields[19]}));
       }});
-      const publish=async(...args)=>{
-        if(${publicationDelayMs})await new Promise(resolve=>setTimeout(resolve,${publicationDelayMs}));
-        return admittedPublish(...args);
-      };
       const checkpointDelivery={armed:false,delivered:false,cancelled:false};
       if(${checkpointDuringCleanup}){
         // Deliver the pending checkpoint only after the real guard persists
@@ -239,17 +236,29 @@ async function action(t, {
           else cancel(timer);
         };
       }
-      fs.writeFileSync(${JSON.stringify(path.join(root, 'action-started'))},'ready');
-      const result=await runBackendAction({log:${JSON.stringify(log)},output:${JSON.stringify(path.join(root, 'proof'))},command:'python3',args:['-c',${JSON.stringify(workload)}],env,
-        receipt:{clock:{jobId:123,startedAt},qualificationClaim:false},publish,firstCheckpointMs:${sampleWorkMs ? 30000 : 30},checkpointMs:40,
-        // Keep both real local-I/O waits inside the outer exit bound,
-        // alongside the fixture's shortened guard and publisher waits.
-        localCloseMs:${blockedTraceClose ? 100 : 'undefined'},
-        // Retain the real one-second close allowance: command completion and
-        // delivery of the helper's OS exit are separate scheduling boundaries.
-        // Only the sampling controls request a faster-than-production cadence;
-        // the public-pipe matrix qualifies exit without continuous host scans.
-        observeOptions:{sampleMs:${sampleWorkMs ? 20 : 'undefined'},graceMs:30,inventoryLimit:${incomplete ? 1 : 4096}}});
+      const run=initialPublish=>{
+        const startedAt=Date.now()-28*60000+${timeout ? 600 : 60000};
+        env.CI_JOB_STARTED_AT=startedAt/1000;
+        const publish=async(payload,options)=>{
+          if(${publicationDelayMs})await new Promise(resolve=>setTimeout(resolve,${publicationDelayMs}));
+          if(initialPublish&&payload.acquisition==='admitted-before-command')return initialPublish(payload,options);
+          return withUploader(send=>send(payload,options));
+        };
+        fs.writeFileSync(${JSON.stringify(path.join(root, 'action-started'))},'ready');
+        return runBackendAction({log:${JSON.stringify(log)},output:${JSON.stringify(path.join(root, 'proof'))},command:'python3',args:['-c',${JSON.stringify(workload)}],env,
+          receipt:{clock:{jobId:123,startedAt},qualificationClaim:false},publish,firstCheckpointMs:${sampleWorkMs ? 30000 : 30},checkpointMs:40,
+          // Keep both real local-I/O waits inside the outer exit bound,
+          // alongside the fixture's shortened guard and publisher waits.
+          localCloseMs:${blockedTraceClose ? 100 : 'undefined'},
+          // Retain the real one-second close allowance: command completion and
+          // delivery of the helper's OS exit are separate scheduling boundaries.
+          // Only the sampling controls request a faster-than-production cadence;
+          // the public-pipe matrix qualifies exit without continuous host scans.
+          observeOptions:{sampleMs:${sampleWorkMs ? 20 : 'undefined'},graceMs:30,inventoryLimit:${incomplete ? 1 : 4096}}});
+      };
+      // Admit the startup uploader before spending the sampled guard's 600 ms.
+      // Publication itself and helper startup still use the real job clock.
+      const result=await (${timeout && !!sampleWorkMs}?withUploader(run):run());
       fs.writeFileSync(${JSON.stringify(path.join(root, 'returned.json'))},JSON.stringify(result));
       fs.writeFileSync(${JSON.stringify(path.join(root, 'checkpoint-delivery.json'))},JSON.stringify(checkpointDelivery));
       return ${numericRetirementControl ? '125' : 'result'};
@@ -440,12 +449,20 @@ it('drains private output between synchronous inventory samples slower than the 
 })
 
 it('keeps the real guard deadline non-green while synchronous samples exceed their cadence', async (t) => {
-  const result = await action(t, { timeout: true, sampleWorkMs: 40 })
+  // The uploader can take longer to start than the entire guard budget.
+  const result = await action(t, {
+    timeout: true,
+    sampleWorkMs: 40,
+    uploaderStartupDelayMs: 700,
+  })
   assert.equal(result.code, 124, JSON.stringify(result.returned))
   assert.equal(result.returned.guardReturn.code, 124)
   assert.equal(result.returned.trace.complete, true)
   assert.equal(result.returned.ownedClosureVerified, true)
   assert.equal(result.returned.publisherClosureVerified, true)
+  const final = result.receipts.find(item => item.acquisition === 'finished')
+  assert.equal(final.proof.timedOut, true)
+  assert.ok(final.proof.samples.some(sample => sample.reason === 'deadline'))
 })
 
 it('admits a slow-starting synthetic uploader before its unchanged publication clock', async (t) => {

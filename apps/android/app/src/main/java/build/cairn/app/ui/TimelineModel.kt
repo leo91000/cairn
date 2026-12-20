@@ -159,6 +159,17 @@ internal fun timelineEntries(
             val item = event.item()
             val id = item.string("id")
             val itemType = item.string("type")
+            // Waits and delegations have their own cards. Only a failure belongs
+            // in the activity, at the point it became visible. Reserving a slot
+            // for a hidden start could split a read step that is already open.
+            if (
+                event.timeline != true &&
+                    itemType == "mcp_tool_call" &&
+                    (isWaitTool(item) || isDelegateTool(item)) &&
+                    !presentActivity(event).failed
+            )
+                continue
+
             // Each plan update keeps its place: it shows what changed at that moment.
             val planUpdate = itemType == "todo_list"
             if (event.timeline != true && id.isNotBlank() && !planUpdate) {
@@ -458,19 +469,9 @@ internal fun timelineEntries(
             if (event.timeline == true) {
                 placeCards(event.id + 1)
                 if (event.id in runLog) {
-                    if (activity.size == MAX_ACTIVITY_GROUP_SIZE) flushActivity()
                     team = null
                     activity.add(event)
                 }
-                continue
-            }
-            val waitTool =
-                event.item().let { it.string("type") == "mcp_tool_call" && isWaitTool(it) }
-            val delegateTool =
-                event.item().let { it.string("type") == "mcp_tool_call" && isDelegateTool(it) }
-            if (delegateTool && !presentActivity(event).failed) continue
-            // The wait shows as its own card; only a call that failed stays among the tools.
-            if (waitTool && !presentActivity(event).failed) {
                 continue
             }
             val compactionItem =
@@ -600,12 +601,14 @@ internal fun timelineEntries(
                 )
                 continue
             }
-            // An engine marker Cairn does not know yet stays in the run log.
-            if (chat && presentActivity(event).let { it.kind == ActivityKind.NOTICE && !it.failed })
+            // An item always presents as activity. Only engine markers need the notice
+            // check here, so appending a call does not parse every earlier command again.
+            if (
+                chat &&
+                    event.item() == null &&
+                    presentActivity(event).let { it.kind == ActivityKind.NOTICE && !it.failed }
+            )
                 continue
-            if (activity.size == MAX_ACTIVITY_GROUP_SIZE) {
-                flushActivity()
-            }
             team = null
             activity.add(event)
         }

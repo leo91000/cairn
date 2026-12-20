@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn first_capacity_negotiation_preempts_background_storage_and_wakes_telemetry() {
+    let (_root, controller) = fixture().await;
+    tokio::fs::write(
+        controller.state.join("native-active-allowances-only"),
+        format!("{}-previous", crate::nodes::component_runtime()),
+    )
+    .await
+    .unwrap();
+
+    let owner = disk::try_storage_lock(
+        &controller.state,
+        "native_storage_archive_prefetch",
+        "",
+        "busy",
+    )
+    .unwrap();
+    let ready = controller.capacity.lock().await.telemetry_wakeup();
+    let background = async {
+        crate::project_archives::foreground_waiter(&controller.state).await;
+        assert!(!disk::active_allowances_only(&controller.state));
+        assert!(controller.heartbeat_health().await["diskGrowth"].is_null());
+        drop(owner);
+    };
+    let reply = json!({ "grants": [] });
+    let negotiate = async {
+        controller.apply_growth(&reply).await.unwrap();
+        assert!(disk::active_allowances_only(&controller.state));
+        ready.notified().await;
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(background, negotiate);
+    })
+    .await
+    .expect("first capacity must not wait for background prefetch or another heartbeat");
+}
+
+#[tokio::test]
+async fn same_runtime_restart_wakes_telemetry_only_on_the_first_reply() {
+    use futures_util::FutureExt;
+
+    let (_root, controller) = fixture().await;
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let ready = controller.capacity.lock().await.telemetry_wakeup();
+    let reply = json!({ "grants": [] });
+
+    let _storage = disk::lock(&controller.state).await.unwrap();
+    for first in [true, false] {
+        tokio::time::timeout(Duration::from_secs(1), controller.apply_growth(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.notified().now_or_never().is_some(), first);
+    }
+}
+
+#[tokio::test]
 async fn an_empty_negotiation_reply_replaces_a_previous_runtime_marker() {
     let (_root, controller) = fixture().await;
     let marker = controller.state.join("native-active-allowances-only");

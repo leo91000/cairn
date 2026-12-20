@@ -2506,7 +2506,7 @@ async function runningMotion() {
 }
 
 for (const reducedMotion of ['reduce', 'no-preference'] as const) {
-  test(`active calls settle as they leave the working indicator with motion set to ${reducedMotion}`, async ({ page }) => {
+  test(`a pinned page does not replay hidden completions on reveal with motion set to ${reducedMotion}`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion })
     await page.evaluate(() => window.chatRendering.showSteps([
       { id: 'a', status: 'done' },
@@ -2521,8 +2521,11 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
       { id: 'b', status: 'error' },
       { id: 'c', status: 'done' },
     ], true))
+    await expect(page.getByTestId('agent-step')).toHaveCount(1)
+    await page.getByText('Newer steps (2)').click()
+    await expect(page.getByTestId('agent-step')).toHaveCount(3)
     const marks = (await page.evaluate(runningMotion)).filter(name => /^step-(?:shake|pop)/.test(name))
-    expect(marks).toEqual(reducedMotion === 'reduce' ? [] : ['step-pop@Run c', 'step-shake@Run b'])
+    expect(marks).toEqual([])
   })
 
   test(`agent steps move only for changes observed live with motion set to ${reducedMotion}`, async ({ page }) => {
@@ -2544,8 +2547,12 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
       { id: 'b', status: 'error' },
       { id: 'c', status: 'running' },
     ]))
-    // The new step arrives drawing its connector, the failure shakes, and the summary crossfades.
-    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity', 'step-arrive@Run c', 'step-connector-draw@Run b', 'step-shake@Run b'] : [])
+    // The failure is visible immediately. New calls wait behind the paging control.
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity', 'step-shake@Run b'] : [])
+    await expect(page.getByTestId('agent-step')).toHaveCount(2)
+    await settle()
+    await page.getByText('Newer steps (1)').click()
+    expect(await page.evaluate(runningMotion)).toEqual(moving ? ['step-arrive@Run c', 'step-connector-draw@Run b'] : [])
     await settle()
 
     await page.evaluate(() => window.chatRendering.showSteps([

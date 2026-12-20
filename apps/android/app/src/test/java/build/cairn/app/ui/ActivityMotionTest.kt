@@ -17,6 +17,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -46,6 +47,7 @@ class ActivityMotionTest {
             failed = failed,
             command = "pnpm $id",
             callId = id,
+            eventId = id,
         )
 
     private fun step(id: Long, phase: StepPhase) = StepSnapshot("call:$id", phase)
@@ -184,6 +186,15 @@ class ActivityMotionTest {
 
         compose.mainClock.autoAdvance = false
         change { steps = steps + command(3) }
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(
+            2,
+            compose
+                .onAllNodesWithTag("agent-step", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .size,
+        )
+        compose.onNodeWithText("Suivantes (1)").performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(32)
         assertEquals("the steps already there stay still", rest, node("agent-step", 1).top())
@@ -228,7 +239,7 @@ class ActivityMotionTest {
     }
 
     @Test
-    fun activeCallsSettleWhenTheyLeaveTheWorkingIndicator() {
+    fun aPinnedPageDoesNotReplayHiddenCompletionsWhenRevealed() {
         steps = listOf(command(1), command(2, "En cours"), command(3, "En cours"))
         compose.setContent { Fixture { AgentActions("group", steps, hideRunning = true) } }
         open()
@@ -237,8 +248,17 @@ class ActivityMotionTest {
         change { steps = listOf(command(1), command(2, "Échec", failed = true), command(3)) }
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(40)
-        assertTrue(rest - node("agent-step-mark", 1).right() > 1.dp)
-        assertTrue(node("agent-step-mark", 2).width() < 24.dp)
+        assertEquals(
+            1,
+            compose
+                .onAllNodesWithTag("agent-step", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .size,
+        )
+        compose.onNodeWithText("Suivantes (2)").performClick()
+        compose.mainClock.advanceTimeBy(48)
+        assertEquals(rest, node("agent-step-mark", 1).right())
+        assertEquals(26.dp, node("agent-step-mark", 2).width())
         compose.mainClock.advanceTimeBy(ARRIVAL_MS + 100L)
         assertEquals(rest, node("agent-step-mark", 1).right())
         assertEquals(26.dp, node("agent-step-mark", 2).width())
@@ -290,6 +310,8 @@ class ActivityMotionTest {
         compose.mainClock.advanceTimeBy(40)
         assertEquals(rest, node("agent-step-mark", 1).right())
         assertEquals(drawn, node("agent-step-connector", 0).height())
+        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.mainClock.advanceTimeBy(32)
         assertTrue(node("agent-step-connector", 1).height() > 4.dp)
         assertTrue(compose.onNodeWithTag("agent-timeline", useUnmergedTree = true).height() > open)
         assertEquals(

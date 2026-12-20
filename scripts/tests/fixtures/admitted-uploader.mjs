@@ -6,13 +6,13 @@ import process from 'node:process'
 // The exit fixtures qualify publication and foreground closure, not Node's
 // runtime startup. Admit the synthetic uploader before its short upload clock;
 // the real publisher still owns its output, expiry, cancellation and OS exit.
-export function admittedUploader(publish, {
+export function withAdmittedUploader(publish, {
   uploader,
   env,
   admissionMs,
   onSpawn,
 }) {
-  return async (...args) => {
+  return async (use) => {
     const admissionDeadline = Date.now() + admissionMs
     const spawn = childProcess.spawn
     const child = spawn(process.execPath, [uploader], {
@@ -58,28 +58,28 @@ export function admittedUploader(publish, {
         child.stdio[3].on('data', ready)
       })
 
-      // artifactPublisher calls spawn synchronously before its first await.
-      // Keep this substitution scoped to exactly its admitted uploader; other
-      // commands and every subsequent publication still get distinct children.
-      childProcess.spawn = (command, commandArgs, options) => {
-        assert.equal(command, process.execPath)
-        assert.deepEqual(commandArgs, [uploader])
-        child.stdin.end(`${JSON.stringify(options.env)}\n`)
-        handedOff = true
-        return child
-      }
+      return await use((...args) => {
+        assert.equal(handedOff, false)
+        // artifactPublisher calls spawn synchronously before its first await.
+        // Keep this substitution scoped to exactly its admitted uploader; other
+        // commands and every subsequent publication still get distinct children.
+        childProcess.spawn = (command, commandArgs, options) => {
+          assert.equal(command, process.execPath)
+          assert.deepEqual(commandArgs, [uploader])
+          child.stdin.end(`${JSON.stringify(options.env)}\n`)
+          handedOff = true
+          return child
+        }
 
-      syncBuiltinESMExports()
-      let result
-      try {
-        result = publish(...args)
-      }
-      finally {
-        childProcess.spawn = spawn
         syncBuiltinESMExports()
-      }
-
-      return await result
+        try {
+          return publish(...args)
+        }
+        finally {
+          childProcess.spawn = spawn
+          syncBuiltinESMExports()
+        }
+      })
     }
     finally {
       child.stdio[3].destroy()

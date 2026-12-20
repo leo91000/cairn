@@ -487,14 +487,33 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
+
+        // A new runtime cannot stamp any sample until the manager's first
+        // reply has been reconciled. Advertise foreground intent so speculative
+        // archive and base warming yield, without holding the capacity mutex.
+        if !disk::active_allowances_only(&self.state) {
+            let storage = tokio::select! {
+                () = self.stop.cancelled() => return Ok(()),
+                result = disk::observed_lock(&self.state, "native_storage_disk_growth", "") => result?,
+            };
+            disk::use_active_allowances(&self.state).await?;
+            let result = self.apply_growth_locked(reply).await;
+            drop(storage);
+            self.capacity.lock().await.telemetry_wakeup().notify_one();
+            return result;
+        }
+
         {
             let mut current = self.capacity.lock().await;
             let mut proposed = current.clone();
             proposed.apply(reply, limit);
-            let active_only = disk::active_allowances_only(&self.state);
-            let reconcile = !active_only || proposed.promised_bytes() > current.promised_bytes();
-            if !reconcile {
+            if proposed.promised_bytes() <= current.promised_bytes() {
+                let first_reply = !current.configured;
                 current.apply(reply, limit);
+                if first_reply {
+                    // Same-runtime restart: resample with the applied policy.
+                    current.telemetry_wakeup().notify_one();
+                }
                 return Ok(());
             }
         }
@@ -514,8 +533,10 @@ impl Controller {
             }
             Err(error) => return Err(error),
         };
-        // Persist the runtime's reconciliation under the same gate as admission.
-        disk::use_active_allowances(&self.state).await?;
+        self.apply_growth_locked(reply).await
+    }
+
+    async fn apply_growth_locked(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
         let current = Arc::new(self.capacity.lock().await.clone());
         let mut proposed = (*current).clone();

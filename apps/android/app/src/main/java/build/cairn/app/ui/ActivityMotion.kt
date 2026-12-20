@@ -138,9 +138,12 @@ internal class StepMotion(steps: List<AgentStep>) {
         seen = next
 
         // Opening or folding the timeline leaves every step at rest.
-        if (open != wasOpen) marks.clear()
+        val opening = open && !wasOpen
         wasOpen = open
-        if (!open) return emptyMap()
+        if (!open || opening) {
+            marks.clear()
+            return emptyMap()
+        }
 
         observation++
         // Marks of steps no longer shown are forgotten.

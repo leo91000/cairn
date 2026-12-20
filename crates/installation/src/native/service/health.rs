@@ -352,7 +352,7 @@ impl Controller {
     }
 
     pub(super) async fn sample_health(self) {
-        let reclamation_ready = self.capacity.lock().await.reclamation_report_ready();
+        let telemetry_wakeup = self.capacity.lock().await.telemetry_wakeup();
         loop {
             let started = Instant::now();
             match self.sample_health_once().await {
@@ -366,7 +366,7 @@ impl Controller {
             }
             tokio::select! {
                 () = self.stop.cancelled() => return,
-                () = reclamation_ready.notified() => {},
+                () = telemetry_wakeup.notified() => {},
                 () = tokio::time::sleep(NATIVE_CAPACITY_SAMPLE_PERIOD) => {},
             }
         }

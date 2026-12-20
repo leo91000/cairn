@@ -651,7 +651,7 @@ describe('expected command outcomes and connection recovery', () => {
   })
 })
 
-it.each([false, true])('caps activity groups at thirty tools after folding updates (chat=%s)', (chat) => {
+it.each([false, true])('keeps consecutive tools in a single group after folding updates (chat=%s)', (chat) => {
   const events = Array.from({ length: 1001 }, (_, i): ChatEvent => ({
     id: i + 1,
     chatId: 'r',
@@ -669,8 +669,7 @@ it.each([false, true])('caps activity groups at thirty tools after folding updat
   }))
   const entries = activityEntries(events, chat)
   const groups = entries.flatMap(entry => entry.kind === 'group' ? [entry] : [])
-  expect(groups).toHaveLength(34)
-  expect(groups.every(group => group.artifacts.length <= 30)).toBe(true)
+  expect(groups).toHaveLength(1)
   expect(groups.flatMap(group => group.artifacts).map(item => item.id)).toHaveLength(1001)
   expect(new Set(entries.map(entry => entry.id)).size).toBe(entries.length)
 })
@@ -717,20 +716,19 @@ it('counts visible tools rather than diagnostic events or gaps in global event I
   }
 
   const groups = activityEntries(events, true).filter(entry => entry.kind === 'group')
-  expect(groups.map(group => group.artifacts.length)).toEqual([30, 30, 5])
+  expect(groups.map(group => group.artifacts.length)).toEqual([65])
   expect(groups.flatMap(group => group.artifacts).every(item => item.kind === 'command')).toBe(true)
 })
 
-it('also caps tool groups in a subagent timeline', () => {
+it('also keeps one summary in a subagent timeline', () => {
   const artifact = activityEntries(events).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])[0]!
   const items = Array.from({ length: 1001 }, (_, i) => ({ ...artifact, kind: 'command' as const, id: `nested-${i}` }))
   const entries = teamEntries([{ kind: 'group', id: 'parent', artifacts: items }])
-  expect(entries).toHaveLength(34)
-  expect(entries.every(entry => entry.kind === 'group' && entry.artifacts.length <= 30)).toBe(true)
+  expect(entries).toHaveLength(1)
   expect(entries.flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])).toEqual(items)
 })
 
-it.each([false, true])('keeps newer tool groups stable when older pages arrive or tools append (chat=%s)', (chat) => {
+it.each([false, true])('keeps a group key stable when older pages arrive or tools append (chat=%s)', (chat) => {
   const events = Array.from({ length: 191 }, (_, i): ChatEvent => ({
     id: i + 1,
     chatId: 'r',
@@ -756,9 +754,9 @@ it.each([false, true])('keeps newer tool groups stable when older pages arrive o
     text: '',
   }
   const extended = activityEntries([turn, ...events], chat, groups).filter(entry => entry.kind === 'group')
-  // A full newer group must survive the prepend rather than being repartitioned from index zero.
-  expect(extended.find(entry => entry.id === loaded[1]!.id)?.artifacts.map(item => item.command))
-    .toEqual(loaded[1]!.artifacts.map(item => item.command))
+  expect(extended).toHaveLength(1)
+  expect(extended[0]!.id).toBe(loaded[0]!.id)
+  expect(extended[0]!.artifacts.filter(item => item.kind === 'command').slice(100, 160).map(item => item.command)).toEqual(loaded[0]!.artifacts.map(item => item.command))
 })
 
 it('reuses unchanged folded rows and refreshes a replacement with the same event ID', () => {
@@ -826,7 +824,7 @@ it('keeps cached descriptions independent of turn boundaries and later snapshots
   expect(finished[0]).toMatchObject({ id: '0:tool', status: 'done', sourceIds: ['r:2', 'r:3'] })
 })
 
-it('preserves full groups through folded older starts and reused tool IDs across turns', () => {
+it('preserves one summary through folded older starts and reused tool IDs across turns', () => {
   const tool = (id: number, item: string, type = 'item.completed'): ChatEvent => ({
     id,
     chatId: 'r',
@@ -855,13 +853,13 @@ it('preserves full groups through folded older starts and reused tool IDs across
   const groups = new ActivityGroups()
   const loaded = activityEntries(first, true, groups).filter(entry => entry.kind === 'group')
   const extended = activityEntries([...older, ...first, turn, ...second], true, groups).filter(entry => entry.kind === 'group')
-  expect(extended.map(entry => entry.artifacts.length)).toEqual([30, 30])
+  expect(extended.map(entry => entry.artifacts.length)).toEqual([60])
   expect(extended[0]!.id).toBe(loaded[0]!.id)
-  expect(extended[0]!.artifacts.map(item => item.command)).toEqual(loaded[0]!.artifacts.map(item => item.command))
+  expect(extended[0]!.artifacts.slice(0, 30).map(item => item.command)).toEqual(loaded[0]!.artifacts.map(item => item.command))
   expect(activityEntries([...older, ...first, turn, ...second], true, groups)).toEqual(extended)
 })
 
-it('keeps newer full groups stable when an older start moves a tool before a notice', () => {
+it('preserves group identity when an older start moves a tool before a notice', () => {
   const tools: ChatEvent[] = Array.from({ length: 90 }, (_, i) => ({
     id: i + 3,
     chatId: 'r',
@@ -888,12 +886,12 @@ it('keeps newer full groups stable when an older start moves a tool before a not
   const groups = new ActivityGroups()
   const loaded = activityEntries([notice, ...tools], false, groups).filter(entry => entry.kind === 'group')
   const extended = activityEntries([start, notice, ...tools], false, groups).filter(entry => entry.kind === 'group')
-  for (const group of loaded.slice(1, 3))
-    expect(extended.find(entry => entry.id === group.id)?.artifacts.map(item => item.command)).toEqual(group.artifacts.map(item => item.command))
+  expect(extended.map(group => group.id)).toEqual(loaded.map(group => group.id))
+  expect(extended.flatMap(group => group.artifacts).filter(item => item.kind === 'command')).toHaveLength(90)
   expect(new Set(extended.map(entry => entry.id)).size).toBe(extended.length)
 })
 
-it('lets partial groups grow while preserving message boundaries', () => {
+it('lets groups grow while preserving message boundaries', () => {
   const groups = new ActivityGroups()
   const tools = Array.from({ length: 12 }, (_, i): ChatEvent => ({
     id: i * 100 + 1,
@@ -956,6 +954,32 @@ it('lets partial groups grow while preserving message boundaries', () => {
   }
   const entries = activityEntries([...tools, message, next], true, groups, undefined, [card])
   expect(entries.map(entry => entry.kind)).toEqual(['group', 'message', 'group'])
+
+  const window = tools.map(item => ({ ...item, id: item.id + 1200 }))
+  const initial = activityEntries([message, ...window], true, groups, undefined, [card])
+  const start = { ...window[0]!, id: 1, type: 'item.started' }
+  const split = activityEntries([start, message, ...window], true, groups, undefined, [card])
+  expect(split.map(entry => entry.kind)).toEqual(['group', 'message', 'group'])
+  expect(split.at(-1)!.id).toBe(initial.at(-1)!.id)
+  expect(split[0]!.id).not.toBe(split.at(-1)!.id)
+
+  const focused = new ActivityGroups()
+  const key = activityEntries([message, ...window], true, focused, undefined, [card]).at(-1)!.id
+  focused.anchor(key, 'r:1201')
+  const moved = activityEntries([start, message, ...window], true, focused, undefined, [card])
+  expect(moved[0]!.id).toBe(key)
+  expect(moved.at(-1)!.id).not.toBe(key)
+
+  // A second expanded page cannot steal the selected call's row.
+  const competing = new ActivityGroups()
+  const calls = [...tools.slice(1, 3), message, window[0]!, next]
+  const before = activityEntries(calls, true, competing, undefined, [card])
+  competing.anchor(before[0]!.id, 'r:101', true)
+  competing.anchor(before[2]!.id, 'r:1300')
+  const earlier = { ...next, id: 1, type: 'item.started' }
+  const after = activityEntries([earlier, ...calls], true, competing, undefined, [card])
+  expect(after[0]!.kind === 'group' && after[0].artifacts[0]!.sourceIds).toContain('r:1300')
+  expect(after.map(entry => entry.id)).toEqual(before.map(entry => entry.id))
 })
 
 it('keeps side question identity from timeline cards even without raw reply events', () => {
