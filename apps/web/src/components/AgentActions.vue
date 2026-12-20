@@ -14,7 +14,6 @@ import {
   actionSentence,
   agentSteps,
   eventAnchor,
-  foldedStarts,
   pageMembers,
   pageRange,
   pendingCalls,
@@ -70,7 +69,6 @@ const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
   : shown.value)
 const updates = computed(() => shown.value.length - listed.value.length)
-const folds = shallowRef(new Set<string>())
 const members = ref(new Map<string, number | null>())
 const steps = computed(() => agentSteps(listed.value, members.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
@@ -132,14 +130,13 @@ function showThrough(limit: number, source = steps.value) {
   }
 
   order.value = new Map(ordered.value.map((item, index) => [eventAnchor(item), index]))
-  folds.value = foldedStarts(page)
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
 }
 
 // Observe order and membership together after a page change, before rendering.
 watch([ordered, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
-  for (const id of pendingCalls(items, page, folds.value, active && !suspended, seenThrough.value))
+  for (const id of pendingCalls(items, page, active && !suspended, seenThrough.value))
     pending.value.add(id)
 })
 
@@ -170,7 +167,6 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
-    folds.value = foldedStarts(visible.value)
     members.value = pageMembers(visible.value)
     opened.value = step
     return

@@ -145,15 +145,30 @@ internal fun readingOrder(
     return items
 }
 
+// Read steps use nonnegative page indices. Keep outside reads separate
+// without splitting the calls inside an unfolded run.
+private const val FOLD_START = -1
+private const val FOLD_END = -2
+
+private fun sameReadStep(left: Int?, right: Int?): Boolean {
+    if (left == FOLD_END || right == FOLD_START) return false
+    return left.takeUnless { it == FOLD_START } == right.takeUnless { it == FOLD_END }
+}
+
 /** Capture at most one page. Older starts can reorder parallel calls, including both edges. */
 internal fun pageMembers(page: List<AgentStep>): Map<Long, Int?> {
     val members = hashMapOf<Long, Int?>()
     page.forEachIndexed { index, step ->
         for (item in step.items) {
-            // Folded endpoints locate the page but imply no read grouping.
-            members[item.eventId] =
-                if (item.kind == ActivityKind.READ && !step.failed && !step.running) index else null
-            item.folded?.let { members[it.first] = null }
+            val run = item.folded
+            if (run != null) {
+                members[run.first] = FOLD_START
+                members[item.eventId] = FOLD_END
+            } else {
+                members[item.eventId] =
+                    if (item.kind == ActivityKind.READ && !step.failed && !step.running) index
+                    else null
+            }
         }
     }
     return members
@@ -177,7 +192,6 @@ internal fun sheetStep(
 internal fun pendingCalls(
     items: List<ActivityPresentation>,
     members: Map<Long, Int?>,
-    folds: LongArray,
     hideRunning: Boolean,
     seenThrough: Long = Long.MAX_VALUE,
 ): List<Long> {
@@ -192,7 +206,7 @@ internal fun pendingCalls(
             val item = items[index]
             if (belongs(item)) {
                 inside = true
-                unfolding = item.folded == null && item.eventId in folds
+                unfolding = item.folded == null && members[item.eventId] == FOLD_START
             } else if (
                 item.eventId > seenThrough ||
                     (inside && !unfolding) ||
@@ -236,7 +250,7 @@ internal fun agentSteps(
                         it.kind == ActivityKind.READ &&
                             !it.failed &&
                             !it.isRunning() &&
-                            membership[it.eventId] == membership[p.eventId]
+                            sameReadStep(membership[items[end].eventId], membership[it.eventId])
                     }
             ) end++
             val group = items.subList(index, end + 1)
@@ -298,11 +312,10 @@ internal fun AgentActions(
     // A parallel call may finish in the middle of the page, before its last step.
     var seenThrough by rememberSaveable(key) { mutableLongStateOf(0L) }
     var pending by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
-    var folds by rememberSaveable(key) { mutableStateOf(longArrayOf()) }
     var members by rememberSaveable(key) { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
     val deferred =
-        remember(ordered, members, folds, hideRunning, seenThrough) {
-            pendingCalls(ordered, members, folds, hideRunning, seenThrough)
+        remember(ordered, members, hideRunning, seenThrough) {
+            pendingCalls(ordered, members, hideRunning, seenThrough)
         }
     val hidden = remember(pending, deferred) { pending.toMutableSet().also { it.addAll(deferred) } }
     if (hidden.size > pending.size) SideEffect { pending = hidden.toLongArray() }
@@ -336,7 +349,6 @@ internal fun AgentActions(
         if (!expanded) seenThrough = presentations.maxOf { it.eventId }
         seenThrough = maxOf(seenThrough, page.maxOf { step -> step.items.maxOf { it.eventId } })
         orderedIds = LongArray(ordered.size) { ordered[it].eventId }
-        folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
         members = pageMembers(page)
         pageAnchor = last.eventId
     }
@@ -525,7 +537,6 @@ internal fun AgentActions(
                         ) {
                             if (folded != null) reader?.expand(folded)
                             else {
-                                folds = page.mapNotNull { it.lead.folded?.first }.toLongArray()
                                 members = pageMembers(page)
                                 opened = step.lead.eventId
                             }

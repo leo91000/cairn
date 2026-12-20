@@ -220,8 +220,15 @@ class AgentStepsTest {
         assertEquals(30, agentSteps(earlier + calls + failure).indexOfEvent(run.first))
         val members = pageMembers(agentSteps(listOf(placeholder)))
         val reads = (101L..103L).map { presentActivity(command(it, "cat file$it")) }
-        assertTrue(pendingCalls(reads, members, longArrayOf(run.first), false).isEmpty())
+        assertTrue(pendingCalls(reads, members, false).isEmpty())
         assertEquals(reads, agentSteps(reads, members).single().items)
+        val extended =
+            listOf(presentActivity(command(99, "cat before"))) +
+                reads +
+                presentActivity(command(105, "cat after"))
+        val steps = agentSteps(extended, members)
+        assertEquals(listOf(1, 3, 1), steps.map { it.items.size })
+        assertEquals(StepRange(1, 2), pageRange(steps, members))
     }
 
     @Test
@@ -280,7 +287,7 @@ class AgentStepsTest {
         val page = pageMembers(agentSteps(show(calls)))
         val earlier = calls.first().copy(id = 1, type = "item.started")
         val extended = show(listOf(earlier, command(2, "false", 1)) + calls)
-        assertEquals(listOf(2L), pendingCalls(extended, page, longArrayOf(), false))
+        assertEquals(listOf(2L), pendingCalls(extended, page, false))
     }
 
     @Test
@@ -295,7 +302,7 @@ class AgentStepsTest {
         val extended = show(listOf(earlier) + calls + failed)
         assertEquals(
             listOf(1L),
-            pendingCalls(extended, page, longArrayOf(), false, seenThrough = 61L),
+            pendingCalls(extended, page, false, seenThrough = 61L),
         )
     }
 
@@ -311,7 +318,7 @@ class AgentStepsTest {
         val earlier = calls.last().copy(id = 1, type = "item.started")
         val restored = readingOrder(show(listOf(earlier) + calls), order)
         assertEquals(initial.map { it.eventId }, restored.map { it.eventId })
-        assertTrue(pendingCalls(restored, members, longArrayOf(), false).isEmpty())
+        assertTrue(pendingCalls(restored, members, false).isEmpty())
         assertEquals(StepRange(70, 100), pageRange(agentSteps(restored, members), members))
     }
 

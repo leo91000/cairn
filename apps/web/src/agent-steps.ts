@@ -8,12 +8,24 @@ function settledRead(item: ActivityArtifact) {
   return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
 }
 
+// Read steps use nonnegative page indices. The edges of an unopened run
+// keep outside reads separate without splitting the calls inside it.
+const FOLD_START = -1
+const FOLD_END = -2
+
+function sameReadStep(left: number | null, right: number | null) {
+  if (left === FOLD_END || right === FOLD_START)
+    return false
+  return (left === FOLD_START ? null : left) === (right === FOLD_END ? null : right)
+}
+
 function endOfStep(artifacts: ActivityArtifact[], start: number, membership?: Map<string, number | null>) {
   let end = start + 1
   if (settledRead(artifacts[start]!)) {
-    const group = membership?.get(eventAnchor(artifacts[start]!)) ?? null
     while (end < artifacts.length && end - start < MAX_READS_PER_STEP && settledRead(artifacts[end]!)) {
-      if ((membership?.get(eventAnchor(artifacts[end]!)) ?? null) !== group)
+      const previous = membership?.get(eventAnchor(artifacts[end - 1]!)) ?? null
+      const next = membership?.get(eventAnchor(artifacts[end]!)) ?? null
+      if (!sameReadStep(previous, next))
         break
       end++
     }
@@ -92,10 +104,13 @@ export function pageMembers(steps: AgentStep[]) {
   const members = new Map<string, number | null>()
   steps.forEach((step, index) => {
     for (const item of step.items) {
-      // Folded endpoints locate the page but imply no read grouping.
-      members.set(eventAnchor(item), settledRead(item) ? index : null)
-      if (item.folded)
-        members.set(`${item.folded.chatId}:${item.folded.first}`, null)
+      if (item.folded) {
+        members.set(`${item.folded.chatId}:${item.folded.first}`, FOLD_START)
+        members.set(eventAnchor(item), FOLD_END)
+      }
+      else {
+        members.set(eventAnchor(item), settledRead(item) ? index : null)
+      }
     }
   })
   return members
@@ -115,7 +130,7 @@ export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, numbe
  * Defer parallel calls inserted inside the page, including a completion
  * whose start was never shown. Deliberately unfolded calls belong in place.
  */
-export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>, folds: ReadonlySet<string>, hideRunning: boolean, seenThrough = Infinity) {
+export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>, hideRunning: boolean, seenThrough = Infinity) {
   const pending: string[] = []
   if (!members.size)
     return pending
@@ -129,7 +144,7 @@ export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<str
     const id = eventAnchor(item)
     if (belongs(item)) {
       inside = true
-      unfolding = folds.has(id) && !item.folded
+      unfolding = members.get(id) === FOLD_START && !item.folded
     }
     // Loading an older start can move a live completion ahead of the entire page.
     else if ((item.eventId ?? 0) > seenThrough || (inside && !unfolding) || (hideRunning && item.status === 'running')) {
@@ -138,17 +153,6 @@ export function pendingCalls(items: ActivityArtifact[], members: ReadonlyMap<str
   }
 
   return pending
-}
-
-export function foldedStarts(page: AgentStep[]) {
-  const starts = new Set<string>()
-  for (const step of page) {
-    const item = step.items[0]!
-    if (item.folded)
-      starts.add(`${item.folded.chatId}:${item.folded.first}`)
-  }
-
-  return starts
 }
 
 /** Refresh near the current position, keeping the earliest deferred call on screen. */

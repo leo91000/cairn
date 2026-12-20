@@ -195,7 +195,7 @@ it('recognizes parallel starts delivered after the page opened', () => {
   const page = pageMembers(agentSteps(calls))
   const hidden = artifacts([command('echo pending', null, 'item.started')])[0]!
   const extended = [calls[0]!, hidden, ...calls.slice(1)]
-  const pending = new Set(pendingCalls(extended, page, new Set(), true))
+  const pending = new Set(pendingCalls(extended, page, true))
   expect(pending).toEqual(new Set([eventAnchor(hidden)]))
   const completed = { ...hidden, status: 'error' as const }
   expect(updatePageEnd(agentSteps([calls[0]!, completed, ...calls.slice(1)]), page, pending)).toBe(31)
@@ -205,7 +205,7 @@ it('defers a finished call inserted between page members without a running frame
   const calls = artifacts(Array.from({ length: 30 }, (_, i) => command(`echo ${i}`, 0)))
   const page = pageMembers(agentSteps(calls))
   const failed = artifacts([command('echo failed', 1)])[0]!
-  expect(pendingCalls([calls[0]!, failed, ...calls.slice(1)], page, new Set(), false)).toEqual([eventAnchor(failed)])
+  expect(pendingCalls([calls[0]!, failed, ...calls.slice(1)], page, false)).toEqual([eventAnchor(failed)])
 })
 
 it('retains the update when a later failure moves before the whole page', () => {
@@ -213,9 +213,9 @@ it('retains the update when a later failure moves before the whole page', () => 
   const page = pageMembers(agentSteps(calls.slice(-30)))
   const seen = calls.at(-1)!.eventId!
   const failure = artifacts([command('echo failed', 1)])[0]!
-  expect(pendingCalls([...calls, failure], page, new Set(), false, seen)).toEqual([])
+  expect(pendingCalls([...calls, failure], page, false, seen)).toEqual([])
   const moved = { ...failure, sourceIds: ['chat:0', ...failure.sourceIds!] }
-  const pending = pendingCalls([moved, ...calls], page, new Set(), false, seen)
+  const pending = pendingCalls([moved, ...calls], page, false, seen)
   expect(pending).toEqual(['chat:0'])
   expect(updatePageEnd(agentSteps([moved, ...calls]), page, new Set(pending))).toBe(30)
 })
@@ -227,6 +227,6 @@ it('preserves the displayed order without flagging previous pages as updates', (
   const moved = { ...calls.at(-1)!, sourceIds: ['chat:0', ...calls.at(-1)!.sourceIds!] }
   const restored = readingOrder([moved, ...calls.slice(0, -1)], order)
   expect(restored).toEqual([...calls.slice(0, -1), moved])
-  expect(pendingCalls(restored, page, new Set(), false)).toEqual([])
+  expect(pendingCalls(restored, page, false)).toEqual([])
   expect(pageRange(agentSteps(restored, page), page)).toEqual({ start: 70, end: 100 })
 })

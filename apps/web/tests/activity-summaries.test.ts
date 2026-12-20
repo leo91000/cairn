@@ -10,8 +10,8 @@ import {
 import {
   actionSentence,
   agentSteps,
-  foldedStarts,
   pageMembers,
+  pageRange,
   pendingCalls,
   stepIndex,
 } from '../src/agent-steps'
@@ -426,6 +426,24 @@ it('uses folded endpoints as anchors without splitting consecutive reads', () =>
     command: `cat file${id}`,
     exit_code: 0,
   }))
-  expect(pendingCalls(artifacts(calls), members, foldedStarts(page), false)).toEqual([])
+  expect(pendingCalls(artifacts(calls), members, false)).toEqual([])
   expect(agentSteps(artifacts(calls), members).map(step => step.items.length)).toEqual([3])
+  const extended = artifacts([
+    event(1, {
+      id: 'earlier',
+      type: 'command_execution',
+      command: 'cat before',
+      exit_code: 0,
+    }),
+    ...calls,
+    event(7, {
+      id: 'later',
+      type: 'command_execution',
+      command: 'cat after',
+      exit_code: 0,
+    }),
+  ])
+  const steps = agentSteps(extended, members)
+  expect(steps.map(step => step.items.length)).toEqual([1, 3, 1])
+  expect(pageRange(steps, members)).toEqual({ start: 1, end: 2 })
 })
