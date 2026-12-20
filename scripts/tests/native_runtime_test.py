@@ -1012,6 +1012,10 @@ time.sleep(60)
                     namespace = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
                     group = Path('/sys/fs/cgroup') / namespace.lstrip('/')
                     device = (state / 'native-data').stat().st_dev
+                    # Even a transient service must expose the aggregate writeback
+                    # counter used before the first charged IO reaches io.stat.
+                    memory_stats = dict(row.split() for row in (group / 'memory.stat').read_text().splitlines())
+                    assert int(memory_stats['file_writeback']) >= 0
                     # Check the actual kernel settings at both levels. After
                     # startup IO subsides, even a direct loop must relinquish a burst.
                     eventually(lambda: default_io_caps(group, device, 64) and

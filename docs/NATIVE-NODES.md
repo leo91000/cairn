@@ -400,10 +400,21 @@ de pages sales et un disque de support non rotatif identifié sans empilement, l
 contrôleur peut relever automatiquement les plafonds des sens sollicités
 d’une exécution seule. Il essaie d’abord 256 MiB/s et double selon l’usage,
 jusqu’à 8 GiB/s. Les limites restent finies dans `io.max`. Il échantillonne
-`io.stat` et les compteurs bloc toutes les 100 ms environ. Une autre exécution
-active dans les 300 dernières ms, du trafic extérieur important, une file
-chargée ou la perte des observations ramènent les limites à leur valeur de
-protection. Une saturation à faible débit suspend les essais pendant 30 s.
+les compteurs bloc, `io.stat` et `memory.stat` toutes les 100 ms environ.
+Un lot de 16 MiB ou plus en cours d’écriture peut demander le premier palier
+pendant une seconde, même si les compteurs du périphérique tardent à avancer.
+Le contrôleur exige un passage observé sous le seuil avant tout nouveau
+prêt, y compris après une perte de mesures. Au bout d’une seconde, le signal
+seul ne suffit plus à compter une exécution active. Il ne peut jamais relever
+la limite collective.
+
+Deux ou trois exécutions qui transfèrent chacune au moins 60 % du débit
+de protection dans au moins un sens pendant deux intervalles consécutifs
+peuvent se partager les 256 MiB/s de la slice à parts égales. Seuls les sens
+soutenus sont relevés. Un pair peu actif, y compris une seule lecture de
+4 Kio dans les 300 dernières ms, quatre exécutions actives ou plus, du trafic
+extérieur important, une file chargée ou la perte des observations ramènent
+les limites à leur valeur de protection. Une saturation à faible débit suspend les essais pendant 30 s.
 Si le disque traite de nombreuses petites requêtes avec une faible latence,
 le contrôleur réévalue le débit après 300 ms sans raccourcir une pause en cours.
 Ce mécanisme réactif peut occasionner des pointes transitoires de latence.
@@ -602,11 +613,13 @@ Exécuter le test Rust ignoré
 `native::io_sharing::qualification::active_burst_yields_to_a_small_reader_and_survives_reload`
 uniquement dans une VM jetable démarrée avec `cairnlab=1`. Utiliser le lanceur
 de tests backend pour construire le binaire de test de la bibliothèque.
-Préparer dans la VM Bash, GNU dd, un noyau avec `cgroup.kill`, le contrôleur
-IO activé à la racine de cgroup v2 et un pool XFS sur disque entier ou loop direct monté en
+Préparer dans la VM Bash, GNU dd, un noyau avec `cgroup.kill`, les contrôleurs
+`io` et `memory` activés à la racine de cgroup v2 et un pool XFS sur disque
+entier ou loop direct monté en
 `/pool` avec une borne stricte de pages sales de 256 MiB. Le disque non rotatif
 doit pouvoir dépasser 256 MiB/s. Le test exige une hausse effective des deux
 plafonds de lecture, puis leur retour aux valeurs de protection après une
 réapplication du budget, une lecture concurrente de 4 KiB et l’arrêt du
-contrôleur. La qualification systemd séparée vérifie aussi la reprise après
+contrôleur. Il vérifie aussi que deux lecteurs soutenus obtiennent chacun
+128 MiB/s sous le plafond collectif de 256 MiB/s. La qualification systemd séparée vérifie aussi la reprise après
 perte du superviseur et la conservation des réglages de file.
