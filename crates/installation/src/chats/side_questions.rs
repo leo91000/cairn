@@ -692,7 +692,7 @@ pub(crate) async fn forget_deliveries(run_directory: &std::path::Path) -> Result
     if kept.len() == entries.len() {
         return Ok(());
     }
-    crate::skills::atomic_write(&inbox, &serde_json::to_vec(&kept)?).await
+    crate::chat_inbox::publish(run_directory, &inbox, serde_json::to_vec(&kept)?).await
 }
 
 /// End an attempt's side-question capability and fail its pending questions before a
@@ -822,23 +822,14 @@ pub(super) async fn publish_inbox(
     crate::skills::private_dir(directory).await?;
     let target = directory.join("messages.json");
     let bytes = serde_json::to_vec(&entries)?;
-    let Some(claim) = claim else {
-        return crate::skills::atomic_write(&target, &bytes).await;
-    };
-    // Keep uncommitted content out of the directory exported to remote nodes.
     let staging = directory
         .parent()
-        .ok_or_else(|| Error::bad("The steering inbox needs a run directory."))?
-        .to_owned();
-    let staged = tokio::task::spawn_blocking(move || -> Result<_> {
-        use std::io::Write;
-        let mut file = tempfile::NamedTempFile::new_in(&staging)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        Ok(file)
-    })
-    .await
-    .map_err(Error::internal)??;
+        .ok_or_else(|| Error::bad("The steering inbox needs a run directory."))?;
+    let Some(claim) = claim else {
+        return crate::chat_inbox::publish(staging, &target, bytes).await;
+    };
+
+    let staged = crate::chat_inbox::stage(staging, bytes).await?;
 
     // The writer serializes the durable claim, rename and any compensation with
     // Stop settlement. A failed rename means these newly claimed messages could
@@ -868,7 +859,7 @@ pub(super) async fn publish_inbox(
                     data.save_message(&message)?;
                 }
                 tx.commit()?;
-                return Err(error.error.into());
+                return Err(Error::io_at("publish steering inbox", &target)(error.error));
             }
             Ok(())
         })

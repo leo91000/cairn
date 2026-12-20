@@ -47,14 +47,24 @@ pub async fn secret(directory: &Path, name: &str) -> Result<String> {
         .open(&file)
         .await
     {
-        Ok(mut file) => {
-            file.write_all(token().as_bytes()).await?;
-            file.sync_all().await?;
+        Ok(mut output) => {
+            output
+                .write_all(token().as_bytes())
+                .await
+                .map_err(Error::io_at("write secret file", &file))?;
+            output
+                .sync_all()
+                .await
+                .map_err(Error::io_at("sync secret file", &file))?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(Error::io_at("create secret file", &file)(error)),
     }
-    Ok(tokio::fs::read_to_string(file).await?.trim().to_owned())
+    Ok(tokio::fs::read_to_string(&file)
+        .await
+        .map_err(Error::io_at("read secret file", &file))?
+        .trim()
+        .to_owned())
 }
 
 fn run_directory(run: &Value, config: &Config) -> PathBuf {
@@ -89,7 +99,11 @@ pub(crate) async fn project_seed_source(
     project: &str,
 ) -> Result<PathBuf> {
     let source = project_seed_path(root, plan, project)?;
-    if tokio::fs::canonicalize(&source).await? != source {
+    if tokio::fs::canonicalize(&source)
+        .await
+        .map_err(Error::io_at("resolve project seed", &source))?
+        != source
+    {
         return Err(Error::bad("Project seed changed location."));
     }
     Ok(source)
@@ -180,10 +194,16 @@ impl UnpublishedSeed {
         if let Some(root) = self.root
             && tokio::fs::try_exists(&root).await?
         {
-            if tokio::fs::canonicalize(&root).await? != root {
+            if tokio::fs::canonicalize(&root)
+                .await
+                .map_err(Error::io_at("resolve unpublished workspace", &root))?
+                != root
+            {
                 return Err(Error::bad("Invalid unpublished workspace path."));
             }
-            tokio::fs::remove_dir_all(root).await?;
+            tokio::fs::remove_dir_all(&root)
+                .await
+                .map_err(Error::io_at("remove unpublished workspace", &root))?;
         }
         Ok(())
     }
@@ -248,7 +268,7 @@ async fn prepare_execution_with(
         match tokio::fs::create_dir(&root).await {
             Ok(()) => seed.root = Some(root.clone()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io_at("create workspace", &root)(error)),
         }
     }
     private_dir(&root).await?;

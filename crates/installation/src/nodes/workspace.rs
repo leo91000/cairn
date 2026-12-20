@@ -388,16 +388,23 @@ struct AuthorizedWorkspace {
     plan: Value,
 }
 
+pub(crate) fn runner_plan_path(s: &Service, attempt: &str) -> PathBuf {
+    s.config
+        .data_dir
+        .join("runner-plans")
+        .join(format!("{attempt}.json"))
+}
+
+pub(crate) async fn read_runner_plan(path: &Path) -> Result<Value> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(Error::io_at("read runner plan", path))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
     crate::validation::uuid(attempt)?;
-    let bytes = tokio::fs::read(
-        s.config
-            .data_dir
-            .join("runner-plans")
-            .join(format!("{attempt}.json")),
-    )
-    .await?;
-    let plan: Value = serde_json::from_slice(&bytes)?;
+    let plan = read_runner_plan(&runner_plan_path(s, attempt)).await?;
     let (run_id, node, attempt) = (
         text(&plan, "runId").to_owned(),
         node.to_owned(),
@@ -639,7 +646,9 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
 }
 
 fn initial_seed_path(path: &Path, current_project: Option<&Path>, skip_project: bool) -> bool {
-    if path == Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE) {
+    if path == Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
+        || crate::chat_inbox::is_staged_input(path)
+    {
         return false;
     }
     let Some(current) = current_project else {
@@ -741,7 +750,11 @@ async fn seed_source(
         }
         _ => return Err(Error::bad("Invalid seed selection.")),
     };
-    if tokio::fs::canonicalize(&source).await? != source {
+    if tokio::fs::canonicalize(&source)
+        .await
+        .map_err(Error::io_at("resolve seed source", &source))?
+        != source
+    {
         return Err(Error::bad("Workspace seed changed location."));
     }
     // A node may omit projects only when its disk or verified archives supply them.
@@ -2324,6 +2337,121 @@ mod seed_tests {
             bound.workload(false).inodes,
             bound.workload(true).inodes + 2
         );
+    }
+
+    #[test]
+    fn missing_seed_entries_log_the_operation_and_path_only_on_the_server() {
+        let run = tempfile::tempdir().unwrap();
+        let root = run.path();
+        let entry = root.join("required-input");
+        std::fs::write(&entry, b"private content").unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+            .finish();
+
+        let error = tracing::subscriber::with_default(subscriber, || {
+            super::super::files::staging_inventory(root, |_| {
+                std::fs::remove_file(&entry).unwrap();
+                true
+            })
+            .unwrap_err()
+        });
+        assert!(error.is_internal());
+        assert_eq!(
+            error.message,
+            "An internal error occurred. Check the server logs."
+        );
+        let diagnostic = std::fs::read_to_string(log.path()).unwrap();
+        assert!(diagnostic.contains("inspect seed entry"));
+        assert!(diagnostic.contains(entry.to_str().unwrap()));
+        assert!(!diagnostic.contains("private content"));
+    }
+
+    #[tokio::test]
+    async fn publishing_steering_during_placement_does_not_break_seed_inventory() {
+        let run = tempfile::tempdir().unwrap();
+        let root = run.path();
+        let inbox = root.join("chat-input");
+        std::fs::create_dir(&inbox).unwrap();
+        let target = inbox.join("messages.json");
+        let staged = crate::chat_inbox::stage(root, b"[]".to_vec())
+            .await
+            .unwrap();
+        let name = staged.path().file_name().unwrap().to_owned();
+        let pending = std::cell::RefCell::new(Some(staged));
+
+        // Publish after read_dir enqueued the name but before the walk can stat it.
+        let result = super::super::files::staging_inventory(root, |path| {
+            if path == Path::new(&name) {
+                pending
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .persist(&target)
+                    .unwrap();
+            }
+            initial_seed_path(path, Some(Path::new("workspace")), false)
+        });
+
+        assert_eq!(std::fs::read(target).unwrap(), b"[]");
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initial_seed_counts_and_sends_only_published_chat_inputs() {
+        let run = tempfile::tempdir().unwrap();
+        let root = run.path();
+        let project = root.join("workspace");
+        let inbox = root.join("chat-input");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let messages = inbox.join("messages.json");
+        crate::chat_inbox::publish(root, &messages, b"[]".to_vec())
+            .await
+            .unwrap();
+
+        let staged = crate::chat_inbox::stage(root, b"uncommitted".to_vec())
+            .await
+            .unwrap();
+        let name = staged.path().file_name().unwrap();
+        // The reserved name applies only at the run root.
+        std::fs::write(project.join(name), b"project data").unwrap();
+        let bound = prepared_seed_bound(root, &project, 0).unwrap();
+        let offer = native_seed_offer(root, None);
+        let response = seed_source(
+            &json!({}),
+            &json!({ "id": crate::config::id(), "projectRoot": project }),
+            root,
+            &json!({ "kind": "initial" }),
+            false,
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mut reader = tokio::io::BufReader::new(bytes.as_ref());
+        super::super::files::receive(&mut reader, target.path(), 1_000_000)
+            .await
+            .unwrap();
+        assert!(!target.path().join(name).exists());
+        assert_eq!(
+            std::fs::read(target.path().join("workspace").join(name)).unwrap(),
+            b"project data"
+        );
+        assert_eq!(
+            std::fs::read(target.path().join("chat-input/messages.json")).unwrap(),
+            b"[]"
+        );
+
+        drop(staged);
+        let published = prepared_seed_bound(root, &project, 0).unwrap();
+        assert_eq!(bound.staging_bytes, published.staging_bytes);
+        assert_eq!(bound.staging_inodes, published.staging_inodes);
+        assert_eq!(offer, native_seed_offer(root, None));
     }
 
     #[tokio::test]

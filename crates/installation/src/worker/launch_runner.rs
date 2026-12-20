@@ -214,13 +214,8 @@ impl Execution<'_> {
             .clone()
             .ok_or_else(|| Error::conflict("Missing live environment."))?;
         let paid_retry = chat["antigravityRetryAuthorized"] == true;
-        let plan_path = self
-            .s
-            .config
-            .data_dir
-            .join("runner-plans")
-            .join(format!("{}.json", held.attempt));
-        let mut plan: Value = serde_json::from_slice(&tokio::fs::read(&plan_path).await?)?;
+        let plan_path = nodes::workspace::runner_plan_path(self.s, &held.attempt);
+        let mut plan = nodes::workspace::read_runner_plan(&plan_path).await?;
         let native = plan["backend"] == "native";
         if native {
             // ResumeTurn starts the remote provider before the local relay
@@ -953,15 +948,8 @@ impl Execution<'_> {
         workspace
             .env
             .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
-        let plan: Value = serde_json::from_slice(
-            &tokio::fs::read(
-                s.config
-                    .data_dir
-                    .join("runner-plans")
-                    .join(format!("{runner}.json")),
-            )
-            .await?,
-        )?;
+        let plan_path = nodes::workspace::runner_plan_path(s, &runner);
+        let plan = nodes::workspace::read_runner_plan(&plan_path).await?;
         let observer_key = crate::runner::NATIVE_START_OBSERVE_UNTIL_ENV;
         workspace.env.remove(observer_key);
         if plan["nativeRecoveryBeforeBootMs"].is_u64()
