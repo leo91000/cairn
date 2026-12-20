@@ -137,7 +137,7 @@ fn render_message(
     // offsets always refer to the displayed transcript.
     let snapshot;
     let text = if label == "Agent" && text.contains("```cairn-ui") {
-        snapshot = crate::interactive_reply::fork_snapshot(text.to_owned());
+        snapshot = transcript_snapshot(text.to_owned());
         snapshot.as_str()
     } else {
         text
@@ -252,4 +252,176 @@ pub(crate) async fn http(
             .insert(name, HeaderValue::from_static(value));
     }
     Ok(response)
+}
+
+fn literal_end(line: &str) -> Option<&'static str> {
+    if line.starts_with("<!--") {
+        return Some("-->");
+    }
+    if line.starts_with("<![CDATA[") {
+        return Some("]]>");
+    }
+    if line.starts_with("<?") {
+        return Some("?>");
+    }
+    let tag = line
+        .strip_prefix('<')?
+        .split([' ', '\t', '\r', '\n', '>'])
+        .next()?;
+    ["</pre>", "</code>", "</script>", "</style>", "</textarea>"]
+        .into_iter()
+        .find(|end| tag.eq_ignore_ascii_case(&end[2..end.len() - 1]))
+}
+
+/// Preserve the public and forked transcript of historical messages. Only the
+/// summary was ever shared. The serialized data must stay in the original chat.
+pub(crate) fn transcript_snapshot(text: String) -> String {
+    static LIST_FENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4})(`{3,}|~{3,})([^\n]*)")
+            .unwrap()
+    });
+    if !text.contains("```cairn-ui") {
+        return text;
+    }
+
+    let mut result = String::new();
+    let mut list_indent = 0;
+    let mut literal = None;
+    let mut marker: Option<(char, usize)> = None;
+    let mut body = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if list_indent > 0
+            && !line.trim().is_empty()
+            && line.len() - line.trim_start_matches([' ', '\t']).len() < list_indent
+        {
+            list_indent = 0;
+            marker = None;
+        }
+        let content = line.get(list_indent..).unwrap_or_default();
+        let trimmed = content.trim_start_matches(' ');
+        if marker.is_none()
+            && let Some(end) = literal.or_else(|| {
+                if line.len() - trimmed.len() <= 3 {
+                    literal_end(trimmed)
+                } else {
+                    None
+                }
+            })
+        {
+            literal = (!line.to_ascii_lowercase().contains(end)).then_some(end);
+            result.push_str(line);
+            continue;
+        }
+        if marker.is_none()
+            && let Some(item) = LIST_FENCE.captures(line)
+        {
+            if !item[2].starts_with('`') || !item[3].contains('`') {
+                list_indent = item[1].len();
+                marker = Some((item[2].chars().next().unwrap(), item[2].len()));
+            }
+            result.push_str(line);
+            continue;
+        }
+        if content.len() - trimmed.len() <= 3
+            && let Some(ch @ ('`' | '~')) = trimmed.chars().next()
+        {
+            let tail = trimmed.trim_start_matches(ch);
+            let width = trimmed.len() - tail.len();
+            match marker {
+                Some((open, size)) if open == ch && width >= size && tail.trim().is_empty() => {
+                    marker = None;
+                    list_indent = 0;
+                    if let Some(from) = body.take() {
+                        result.push_str(&snapshot_label(&text[from..start]));
+                        if line.ends_with('\n') {
+                            result.push('\n');
+                        }
+                        continue;
+                    }
+                }
+                None if width >= 3 && (ch != '`' || !tail.contains('`')) => {
+                    marker = Some((ch, width));
+                    if line.trim_end_matches([' ', '\t', '\r', '\n']) == "```cairn-ui" {
+                        body = Some(offset);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if body.is_none() {
+            result.push_str(line);
+        }
+    }
+    if let Some(from) = body {
+        result.push_str(&snapshot_label(&text[from..]));
+    }
+    result
+}
+
+fn snapshot_label(source: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Summary {
+        summary: String,
+    }
+
+    let Some(summary) = (source.len() <= 65536)
+        .then(|| serde_json::from_str::<Summary>(source).ok())
+        .flatten()
+        .map(|doc| doc.summary)
+        .filter(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 500)
+    else {
+        return "Archived content omitted".into();
+    };
+    // A code fence keeps even media references and HTML in the label inert.
+    format!("```text\n{}\n```", summary.replace('`', "′"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn archived_data_stays_private_even_when_the_fence_is_unfinished() {
+        let data = json!({"summary":"Forecast", "nodes":[{"value":"private"}]});
+        for suffix in ["", "\n```"] {
+            let message = format!("Before\n```cairn-ui\n{data}{suffix}");
+            assert_eq!(
+                transcript_snapshot(message),
+                "Before\n```text\nForecast\n```"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_preserves_examples_and_never_activates_summary_markup() {
+        let quoted = "````md\n```cairn-ui\n{}\n```\n````";
+        let document = json!({ "summary": "Result\n```cairn-ui\n![image](external)" });
+        let source = format!("{quoted}\n```cairn-ui\n{document}\n```\nConclusion");
+        let projected = transcript_snapshot(source);
+        assert!(projected.starts_with(quoted));
+        assert!(projected.ends_with("```\nConclusion"));
+        assert_eq!(projected.matches("```cairn-ui").count(), 1);
+        assert_eq!(transcript_snapshot(projected.clone()), projected);
+    }
+
+    #[test]
+    fn list_examples_and_inline_code_do_not_swallow_the_next_reply() {
+        let prefix = "- ```sh\n  echo 1\n  ```\n\n```inline```\n";
+        let result = transcript_snapshot(format!("{prefix}```cairn-ui\n{{}}\n```"));
+        assert!(result.starts_with(prefix));
+        assert!(!result.contains("cairn-ui"));
+    }
+
+    #[test]
+    fn raw_examples_stay_inert_in_forks() {
+        let quoted =
+            "<PRE><code>\n```cairn-ui\n{}\n```\n</code></pre>\n<!--\n```cairn-ui\n{}\n```\n-->\n";
+        let result = transcript_snapshot(format!("{quoted}```cairn-ui\n{{}}\n```"));
+        assert!(result.starts_with(quoted));
+        assert_eq!(result.matches("```cairn-ui").count(), 2);
+    }
 }

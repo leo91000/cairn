@@ -9,8 +9,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Deliverable
 import build.cairn.app.data.artifactPathForLink
@@ -24,16 +26,25 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import org.commonmark.node.Link
 
+private val Deliverable.htmlPage: Boolean
+    get() = kind == "code" && name.substringAfterLast('.', "").lowercase() in listOf("html", "htm")
+
 internal class ArtifactSpan(
     private val destination: String,
     private val legacyPath: String? = null,
 ) {
-    fun resolve(chatId: String, items: List<Deliverable>): Deliverable? {
+    fun resolve(
+        chatId: String,
+        items: List<Deliverable>,
+        allowHtml: Boolean = false,
+    ): Deliverable? {
         val id = reference.matchEntire(destination)?.groupValues?.get(1)
         if (id == null && legacyPath == null) return null
         return items.find {
             it.chatId == chatId &&
-                (it.kind == "image" || it.kind == "video") &&
+                (it.kind == "image" ||
+                    it.kind == "video" ||
+                    (allowHtml && id != null && it.htmlPage)) &&
                 (it.id == id ||
                     (legacyPath != null && it.path().substringBefore('?') == legacyPath))
         }
@@ -88,6 +99,8 @@ internal data class MessageFiles(
     val vm: CairnViewModel,
     val chatId: String,
     val items: List<Deliverable>,
+    val selected: Boolean,
+    val pauseFollow: () -> Unit,
 )
 
 internal val LocalMessageFiles = compositionLocalOf<MessageFiles?> { null }
@@ -98,9 +111,9 @@ private val reference = Regex("artifact:([A-Za-z0-9_-]+)")
 private const val inlineLimit = 10L * 1024 * 1024
 
 @Composable
-internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
+internal fun InlineArtifact(span: ArtifactSpan, alt: String, allowHtml: Boolean) {
     val files = LocalMessageFiles.current
-    val file = files?.let { span.resolve(it.chatId, it.items) }
+    val file = files?.let { span.resolve(it.chatId, it.items, allowHtml) }
     if (files == null || file == null) {
         Text("$alt · Fichier indisponible", color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
@@ -109,6 +122,12 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
     val vm = files.vm
     val api = vm.api
     val open = LocalArtifactLinks.current
+    if (file.htmlPage) {
+        key(api, file.chatId, file.id) {
+            InlinePage(files, file, alt) { open("/api" + file.path()) }
+        }
+        return
+    }
     val preview = file.previewStatus == "ready"
     val video = file.kind == "video"
     val load = preview || (!video && file.size <= inlineLimit && file.mediaType != "image/svg+xml")
@@ -144,6 +163,75 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
                     ) {
                         if (video) Icon(Icons.Default.PlayArrow, "Lire")
                         Text(if (failed) "$alt · Aperçu indisponible" else alt)
+                    }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlinePage(files: MessageFiles, file: Deliverable, alt: String, open: () -> Unit) {
+    val vm = files.vm
+    val limit = 512L * 1024
+    var html by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    val api = vm.api
+    if (file.size <= limit) {
+        LaunchedEffect(Unit) {
+            try {
+                html =
+                    withContext(Dispatchers.IO) {
+                        val page = vm.files.fetch(api, file.path(), file.name, limit)
+                        check(page.length() <= limit)
+                        page.readText()
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+            }
+        }
+    }
+    InlineHtmlPreview(html, alt, failed, files.selected, files.pauseFollow, open)
+}
+
+@Composable
+internal fun InlineHtmlPreview(
+    html: String?,
+    alt: String,
+    failed: Boolean,
+    selected: Boolean,
+    pauseFollow: () -> Unit,
+    open: () -> Unit,
+) {
+    // The pager retains neighbouring chats. Dispose their renderer and its run state.
+    var running by remember(html, selected) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = open, modifier = Modifier.weight(1f)) {
+                Text(if (failed) "$alt · Aperçu indisponible" else alt)
+            }
+            if (html != null)
+                TextButton(
+                    enabled = selected,
+                    onClick = {
+                        pauseFollow()
+                        running = !running
+                        if (running)
+                            Analytics.track(
+                                "artifact_opened",
+                                mapOf("kind" to "code", "surface" to "inline"),
+                            )
+                    },
+                ) {
+                    Text(if (running) "Arrêter" else "Exécuter le HTML")
+                }
+        }
+        html?.let {
+            Box(Modifier.fillMaxWidth().height(320.dp)) {
+                if (selected)
+                    InertWebPage(it, alt, interactive = running) { page ->
+                        page(Modifier.onFocusChanged { focus -> if (focus.hasFocus) pauseFollow() })
                     }
             }
         }

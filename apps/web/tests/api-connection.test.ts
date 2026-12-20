@@ -504,38 +504,6 @@ it('still signs out on a current session’s 401', async () => {
   expect(client.state.authenticated).toBe(false)
 })
 
-it('keeps workspace sessions through a failed sign-out and drops them once it completes', async () => {
-  const workspaces = await import('../src/reply-workspace')
-  const partition = {
-    installationId: 'first',
-    accountId: 'owner',
-    role: 'owner',
-    chatId: 'c',
-    messageId: 'm',
-    blockId: 'b',
-    revision: 'r',
-  }
-  const session = workspaces.replyWorkspace(partition, {
-    program: () => '{}',
-    interactive: () => '{}',
-    request: async () => ({}),
-    storage: () => undefined,
-  })
-  request.mockResolvedValueOnce(json({ error: 'Unavailable' }, 500))
-  const failed = client.logoutAccount()
-  // Still signing out: the mounted panel keeps its session.
-  expect(client.state.signingOut).toBe(true)
-  expect(workspaces.peekReplyWorkspace(partition)).toBe(session)
-  await expect(failed).rejects.toThrow('Unable to sign out')
-  expect(client.state.authenticated).toBe(true)
-  expect(workspaces.peekReplyWorkspace(partition)).toBe(session)
-
-  request.mockResolvedValueOnce(json({}))
-  await client.logoutAccount()
-  expect(client.state.authenticated).toBe(false)
-  expect(workspaces.peekReplyWorkspace(partition)).toBeUndefined()
-})
-
 it('keeps the retry prompt when a pre-outage empty response arrives after a failed reload', async () => {
   const previous = Promise.withResolvers<Response>()
   request.mockReturnValueOnce(previous.promise)

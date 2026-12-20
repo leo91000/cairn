@@ -348,6 +348,16 @@ abstract class HistoryFollowCases {
     }
 
     @Test
+    fun interactingWithAPageKeepsTheReadingPositionAsTheReplyGrows() {
+        start()
+        val before = position()
+        compose.runOnIdle { gesture.pauseForPage() }
+        append()
+        assertEquals(before, position())
+        compose.runOnIdle { assertFalse(follow) }
+    }
+
+    @Test
     fun touchPausesStreamingAndSmallGestureTowardOlderTextUnpins() {
         start()
         history.performTouchInput { down(center) }
