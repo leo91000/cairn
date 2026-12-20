@@ -680,7 +680,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         budget: Arc::new(Mutex::new(
             json!({ "slots": 1, "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 } }),
         )),
-        changed: Arc::default(),
+        log_changes: Arc::default(),
         log_lock: Arc::default(),
         telemetry: health::Telemetry::default(),
         stop: CancellationToken::new(),
@@ -2805,6 +2805,47 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
     );
     assert!(stop.is_cancelled());
     assert!(controller.active.lock().await.contains_key(&id));
+}
+
+#[tokio::test]
+async fn native_append_wakes_only_subscribers_to_that_attempt_and_releases_dropped_readers() {
+    use futures_util::FutureExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = crate::config::id();
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    let open = || {
+        let request = Request::builder()
+            .uri(format!("/runs/{id}/logs?cursor=1"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap();
+        handler(State(controller.clone()), request)
+    };
+
+    let first = open().await.unwrap();
+    let second = open().await.unwrap();
+    let signal = controller.log_changes.subscribe(&id);
+    let unrelated = controller.log_changes.subscribe(&crate::config::id());
+    let listeners = [signal.notified(), signal.notified()];
+    let other = unrelated.notified();
+    controller
+        .append(&id, false, b"hello", LogPurpose::Execution)
+        .await
+        .unwrap();
+    for listener in listeners {
+        assert!(listener.now_or_never().is_some());
+    }
+    assert!(other.now_or_never().is_none());
+
+    let weak = Arc::downgrade(&signal);
+    drop(signal);
+    drop(first);
+    assert!(weak.upgrade().is_some());
+    drop(second);
+    assert!(weak.upgrade().is_none());
 }
 
 #[tokio::test]

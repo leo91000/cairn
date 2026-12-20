@@ -9,8 +9,11 @@ use axum::{
 };
 use bytes::Bytes;
 use serde_json::{Value, json};
-use std::{future::Future, path::PathBuf, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::Notify,
+};
 
 pub(crate) const CONTENT_TYPE: &str = "application/vnd.cairn.log-cursor+ndjson";
 
@@ -39,19 +42,31 @@ pub(crate) fn offset(query: Option<&str>) -> Result<Option<u64>> {
     Ok(Some(offset.unwrap_or(0)))
 }
 
+pub(crate) enum Status {
+    Active,
+    Finished,
+    // The VM broker has no signal. Native ownership can also be temporarily busy.
+    Poll,
+}
+
 struct Reader<F> {
     file: tokio::fs::File,
     offset: u64,
     pending: Vec<u8>,
     retired: bool,
     ended: bool,
-    finished: F,
+    changes: Option<Arc<Notify>>,
+    status: F,
 }
 
-pub(crate) async fn response<F, Fut>(path: PathBuf, offset: u64, finished: F) -> Result<Response>
+pub(crate) async fn response<F>(
+    path: PathBuf,
+    offset: u64,
+    changes: Option<Arc<Notify>>,
+    status: F,
+) -> Result<Response>
 where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: Future<Output = bool> + Send,
+    F: Fn() -> Status + Send + 'static,
 {
     let mut file = tokio::fs::File::open(path).await?;
     let length = file.metadata().await?.len();
@@ -73,7 +88,8 @@ where
         pending: Vec::new(),
         retired: false,
         ended: false,
-        finished,
+        changes,
+        status,
     };
     let stream = futures_util::stream::try_unfold(reader, |mut reader| async move {
         let next = reader.next().await?;
@@ -82,16 +98,15 @@ where
     Ok(([("content-type", CONTENT_TYPE)], Body::from_stream(stream)).into_response())
 }
 
-impl<F, Fut> Reader<F>
+impl<F> Reader<F>
 where
-    F: Fn() -> Fut,
-    Fut: Future<Output = bool>,
+    F: Fn() -> Status,
 {
     async fn next(&mut self) -> std::io::Result<Option<Bytes>> {
         if self.ended {
             return Ok(None);
         }
-        let heartbeat = tokio::time::Instant::now();
+        let heartbeat = tokio::time::Instant::now() + Duration::from_secs(1);
         loop {
             if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
                 let event: Value =
@@ -108,6 +123,9 @@ where
             if self.pending.len() > wire::MAX_MESSAGE - 256 {
                 return Err(std::io::Error::other("Attempt log record exceeds limit."));
             }
+            // notify_waiters covers Notified from creation, even before its first
+            // poll. An append racing the EOF read or status check cannot be lost.
+            let changed = self.changes.as_deref().map(Notify::notified);
             let mut chunk = [0; 65536];
             let count = self.file.read(&mut chunk).await?;
             if count > 0 {
@@ -127,15 +145,26 @@ where
                     self.offset
                 ))));
             }
-            if (self.finished)().await {
-                // Retirement follows the last append; read once more after observing it.
-                self.retired = true;
-                continue;
-            }
-            if heartbeat.elapsed() >= Duration::from_secs(1) {
+
+            let now = tokio::time::Instant::now();
+            let deadline = match (self.status)() {
+                Status::Finished => {
+                    // Retirement follows the last append. Drain again after observing it.
+                    self.retired = true;
+                    continue;
+                }
+                Status::Active => heartbeat,
+                Status::Poll => (now + Duration::from_millis(50)).min(heartbeat),
+            };
+            if now >= heartbeat {
                 return Ok(Some(Bytes::from_static(b"{\"type\":\"heartbeat\"}\n")));
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            if let Some(changed) = changed {
+                let _ = tokio::time::timeout_at(deadline, changed).await;
+            } else {
+                tokio::time::sleep_until(deadline).await;
+            }
         }
     }
 }
@@ -145,6 +174,78 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn append_between_eof_and_wait_wakes_without_a_timer_and_retirement_drains_again() {
+        use std::{cell::Cell, io::Write};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attempt.log");
+        std::fs::write(&path, b"{").unwrap();
+        let signal = Arc::new(Notify::new());
+        let first = Cell::new(true);
+        let response = response(path.clone(), 0, Some(signal.clone()), move || {
+            // Complete a partial record after the read, before the first poll
+            // of the listener. Next time, retire with one last unseen record.
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            if first.replace(false) {
+                file.write_all(b"}\n").unwrap();
+                signal.notify_waiters();
+                Status::Active
+            } else {
+                file.write_all(b"{}\n").unwrap();
+                Status::Finished
+            }
+        })
+        .await
+        .unwrap();
+
+        let start = tokio::time::Instant::now();
+        let mut stream = response.into_body().into_data_stream();
+        for (kind, offset) in [("log", 3), ("log", 6), ("end", 6)] {
+            let frame = stream.next().await.unwrap().unwrap();
+            let packet: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(packet["type"], kind);
+            assert_eq!(packet["offset"], offset);
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cursor_waits_until_heartbeat_and_rechecks_output_without_a_signal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attempt.log");
+        std::fs::write(&path, b"").unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = checks.clone();
+        let response = response(path.clone(), 0, Some(Arc::default()), move || {
+            if observed.fetch_add(1, Ordering::Relaxed) == 2 {
+                // Simulate an unannounced write just after the next EOF.
+                std::fs::write(&path, b"{}\n").unwrap();
+            }
+            Status::Active
+        })
+        .await
+        .unwrap();
+
+        let mut stream = response.into_body().into_data_stream();
+        let start = tokio::time::Instant::now();
+        let frame = stream.next().await.unwrap().unwrap();
+        assert_eq!(frame, b"{\"type\":\"heartbeat\"}\n".as_slice());
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], "log");
+        assert_eq!(packet["offset"], 3);
+    }
 
     #[test]
     fn cursors_reject_ambiguous_or_unknown_parameters() {
@@ -170,8 +271,12 @@ mod tests {
         tokio::fs::write(&path, [first.as_slice(), second.as_slice()].concat())
             .await
             .unwrap();
-        assert!(response(path.clone(), 2, || async { true }).await.is_err());
-        let response = response(path, first.len() as u64, || async { true })
+        assert!(
+            response(path.clone(), 2, None, || Status::Finished)
+                .await
+                .is_err()
+        );
+        let response = response(path, first.len() as u64, None, || Status::Finished)
             .await
             .unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), 10000)
@@ -194,7 +299,9 @@ mod tests {
         let path = root.path().join("attempt.log");
         let mut file = tokio::fs::File::create(&path).await.unwrap();
         file.write_all(b"{\"type\":").await.unwrap();
-        let response = response(path.clone(), 0, || async { false }).await.unwrap();
+        let response = response(path.clone(), 0, None, || Status::Poll)
+            .await
+            .unwrap();
         let mut stream = response.into_body().into_data_stream();
         let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await
@@ -204,7 +311,7 @@ mod tests {
         assert_eq!(chunk, b"{\"type\":\"heartbeat\"}\n".as_slice());
         assert!(
             axum::body::to_bytes(
-                super::response(path, 0, || async { true })
+                super::response(path, 0, None, || Status::Finished)
                     .await
                     .unwrap()
                     .into_body(),

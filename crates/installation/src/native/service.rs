@@ -33,7 +33,7 @@ use std::{
     collections::{HashMap, HashSet},
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
@@ -56,6 +56,32 @@ enum LogPurpose {
     Execution,
     Diagnostic,
     CapacityNotice,
+}
+
+// Readers own the signals. Do not take the active-attempt lock on the write
+// path or hold up a log connection while registration is doing filesystem I/O.
+#[derive(Default)]
+struct LogChanges(std::sync::Mutex<HashMap<String, Weak<Notify>>>);
+
+impl LogChanges {
+    fn subscribe(&self, id: &str) -> Arc<Notify> {
+        let mut readers = self.0.lock().unwrap();
+        if let Some(signal) = readers.get(id).and_then(Weak::upgrade) {
+            return signal;
+        }
+
+        readers.retain(|_, signal| signal.strong_count() > 0);
+        let signal = Arc::new(Notify::new());
+        readers.insert(id.into(), Arc::downgrade(&signal));
+        signal
+    }
+
+    fn notify(&self, id: &str) {
+        let signal = self.0.lock().unwrap().get(id).and_then(Weak::upgrade);
+        if let Some(signal) = signal {
+            signal.notify_waiters();
+        }
+    }
 }
 
 struct LogState {
@@ -372,7 +398,7 @@ struct Controller {
     budget: Arc<Mutex<Value>>,
     storage_policy: crate::storage::policy::Control,
     mode: Arc<Mutex<Value>>,
-    changed: Arc<Notify>,
+    log_changes: Arc<LogChanges>,
     log_lock: Arc<Mutex<LogState>>,
     telemetry: health::Telemetry,
     bootstrap: bootstrap::Registry,
@@ -1453,9 +1479,9 @@ impl Controller {
                     let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
                 }
                 controller.active.lock().await.remove(&id);
+                controller.log_changes.notify(&id);
                 controller.capacity.lock().await.retire_attempt(&id);
                 controller.leases.lock().await.remove(&id);
-                controller.changed.notify_waiters();
                 return;
             }
             // A worker only completes after the existing close phases and its
@@ -1513,9 +1539,9 @@ impl Controller {
             }
             let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
             controller.active.lock().await.remove(&id);
+            controller.log_changes.notify(&id);
             controller.capacity.lock().await.retire_attempt(&id);
             controller.leases.lock().await.remove(&id);
-            controller.changed.notify_waiters();
         })?;
         Ok(())
     }
@@ -1694,7 +1720,7 @@ impl Controller {
             stderr,
             data: STANDARD.encode(bytes),
         };
-        let changed = self.changed.clone();
+        let changes = self.log_changes.clone();
         log.epoch = uuid::Uuid::new_v4();
         let stdout_boundary = if !stderr && purpose == LogPurpose::Execution {
             bytes.last().map(|last| *last == b'\n')
@@ -1706,6 +1732,7 @@ impl Controller {
         // drains, including when a stop aborts the calling output reader.
         tokio::spawn(async move {
             wire::write(&mut file, &event).await?;
+            changes.notify(&attempt);
             if let Some(complete) = stdout_boundary {
                 if complete {
                     log.partial_stdout.remove(&attempt);
@@ -1713,7 +1740,6 @@ impl Controller {
                     log.partial_stdout.insert(attempt);
                 }
             }
-            changed.notify_waiters();
             Ok(())
         })
         .await
@@ -2897,7 +2923,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         base_warmer: Arc::new(super::bases_warmer::Warmer::new(capacity)),
         budget: Arc::new(Mutex::new(budget)),
         mode: Arc::new(Mutex::new(mode)),
-        changed: Arc::default(),
+        log_changes: Arc::default(),
         log_lock: Arc::default(),
         telemetry: health::Telemetry::default(),
         stop: stop.clone(),
