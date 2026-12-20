@@ -281,6 +281,15 @@ impl Policy {
         now: Instant,
     ) -> Result<Option<Loan>> {
         let previous = self.previous.replace((stats, now));
+        // Disk pressure can coincide with a peer arriving, a service being
+        // collected, or a shorter retry. Remember it independently of demand.
+        if let Some((prev, time)) = previous
+            && now.duration_since(time) <= SAMPLE * 2
+            && (stats[0].saturated(prev[0]) || stats[1].saturated(prev[1]))
+        {
+            self.retry = Some(now + Duration::from_secs(30));
+        }
+
         // io.stat at the service root includes all delegated Docker leaves.
         // Count even a single 4 KiB operation as an active peer.
         let mut busy = None;
@@ -333,11 +342,6 @@ impl Policy {
             .quiet_bytes(prev[0])
             .zip(stats[1].quiet_bytes(prev[1]));
         if active != 1 || elapsed > SAMPLE * 2 || self.retry.is_some_and(|t| t > now) {
-            return Ok(None);
-        }
-        if stats[0].saturated(prev[0]) || stats[1].saturated(prev[1]) {
-            // A slow device can look fast until its short burst is exhausted.
-            self.retry = Some(now + Duration::from_secs(30));
             return Ok(None);
         }
         let Some((pool_bytes, disk_bytes)) = quiet else {
@@ -654,6 +658,38 @@ mod tests {
         assert_eq!(loan.rates, [SLICE; 2]);
         let next = sample(3, 36 * MIB, 60 * MIB, Some(&loan)).unwrap();
         assert_eq!(next.caps(SLICE), [2 * SLICE; 2]);
+    }
+
+    #[test]
+    fn saturation_during_contention_extends_the_device_cooldown() {
+        let root = tempfile::tempdir().unwrap();
+        let reader = service(root.path(), 'a');
+        let peer = service(root.path(), 'b');
+        let start = Instant::now();
+        let mut policy = Policy {
+            previous: Some(([Stats::default(); 2], start)),
+            retry: Some(start + Duration::from_secs(1)),
+            ..Policy::default()
+        };
+        fs::write(
+            reader.join("io.stat"),
+            format!("{ID} rbytes={} wbytes=0", 20 * MIB),
+        )
+        .unwrap();
+        fs::write(peer.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
+        let now = start + SAMPLE;
+        let slow = Stats {
+            bytes: 20 * MIB,
+            busy: 96,
+            ..Stats::default()
+        };
+        assert_eq!(
+            policy
+                .decide(root.path(), ID, None, [slow; 2], now)
+                .unwrap(),
+            None
+        );
+        assert_eq!(policy.retry, Some(now + Duration::from_secs(30)));
     }
 
     #[test]
