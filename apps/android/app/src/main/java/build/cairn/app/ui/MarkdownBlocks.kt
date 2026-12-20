@@ -428,6 +428,9 @@ internal fun caretLeft(
     )
 }
 
+// Keep whole-document clipboard transactions within the same budget as the rule editor.
+internal const val DOCUMENT_COPY_LIMIT = 320_000
+
 /** Binding an unchanged group must not call TextView.setText or request a new text layout. */
 internal class MarkdownTextView(context: Context, copyText: (() -> String)? = null) :
     TextView(context) {
@@ -460,7 +463,8 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
                     override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
                         if (askAbout != null)
                             menu.add(Menu.NONE, askSelection, Menu.NONE, "Demander à côté")
-                        menu.add(Menu.NONE, copyAll, Menu.NONE, "Copier tout le texte")
+                        if (copyText().length <= DOCUMENT_COPY_LIMIT)
+                            menu.add(Menu.NONE, copyAll, Menu.NONE, "Copier tout le texte")
                         return true
                     }
 
@@ -476,9 +480,12 @@ internal class MarkdownTextView(context: Context, copyText: (() -> String)? = nu
                             return true
                         }
                         if (item.itemId != copyAll) return false
-                        context
-                            .getSystemService(ClipboardManager::class.java)
-                            .setPrimaryClip(ClipData.newPlainText("Cairn", copyText()))
+                        // A streaming reply can grow while the selection menu is open.
+                        val document = copyText()
+                        if (document.length <= DOCUMENT_COPY_LIMIT)
+                            context
+                                .getSystemService(ClipboardManager::class.java)
+                                .setPrimaryClip(ClipData.newPlainText("Cairn", document))
                         mode.finish()
                         return true
                     }

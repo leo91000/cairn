@@ -179,7 +179,9 @@ La vue source HTML sur le web affiche au plus 524 288 unités UTF-16 et
 permet de copier le texte original complet. Android lit la page directement
 depuis le cache et limite l’extrait source à 1 048 576 unités UTF-16. Si la source est tronquée
 ou dépasse 320 000 unités UTF-16, Android propose d’enregistrer le fichier
-pour éviter de dépasser les limites du presse-papiers.
+pour éviter de dépasser les limites du presse-papiers. La même limite de
+320 000 unités UTF-16 s’applique à « Copier tout le texte » en Markdown.
+La sélection de passages reste disponible pour les textes plus longs.
 
 Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
 déjà les versions et les octets via `list_chat_artifacts` et

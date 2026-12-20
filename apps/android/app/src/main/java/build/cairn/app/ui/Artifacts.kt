@@ -946,8 +946,7 @@ internal fun FileContent(
                             label = { Text("Source") },
                             modifier = Modifier.padding(horizontal = 20.dp),
                         )
-                        // Match the rule editor's safe limit for plain-text clipboard transactions.
-                        if (page && source && text.length <= 320_000 && !truncated)
+                        if (page && source && text.length <= DOCUMENT_COPY_LIMIT && !truncated)
                             CopyButton("Copier la source", text, sensitive = true)
                     }
                 if (page && !source) {
@@ -964,7 +963,7 @@ internal fun FileContent(
                             "Aperçu limité à ${fileSize(textLimit.toLong())}. Enregistrez le fichier pour lire la suite.",
                             Modifier.padding(horizontal = 20.dp),
                         )
-                    else if (text.length > 320_000)
+                    else if (text.length > DOCUMENT_COPY_LIMIT)
                         Text(
                             "Enregistrez le fichier pour copier toute la source.",
                             Modifier.padding(horizontal = 20.dp),
