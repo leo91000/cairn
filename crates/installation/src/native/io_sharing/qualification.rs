@@ -10,6 +10,34 @@ fn wait_for(timeout: Duration, condition: impl Fn() -> bool) {
     }
 }
 
+struct Fixture<'a> {
+    slice: &'a Path,
+    load: Option<std::process::Child>,
+}
+
+impl Drop for Fixture<'_> {
+    fn drop(&mut self) {
+        let _ = fs::write(self.slice.join("cgroup.kill"), "1");
+        if let Some(load) = self.load.as_mut() {
+            let _ = load.kill();
+            let _ = load.wait();
+        }
+        for _ in 0..100 {
+            if let Ok(entries) = self.slice.read_dir() {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        let _ = fs::remove_dir(entry.path());
+                    }
+                }
+            }
+            if fs::remove_dir(self.slice).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a disposable cairnlab VM with a direct loop mounted at /pool"]
 fn active_burst_yields_to_a_small_reader_and_survives_reload() {
@@ -27,6 +55,7 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();
     let slice = Path::new("/sys/fs/cgroup/cairn-io-qualification");
     fs::create_dir(slice).unwrap();
+    let mut fixture = Fixture { slice, load: None };
     fs::write(slice.join("cgroup.subtree_control"), "+io").unwrap();
     let service = |digit| {
         let path = slice.join(format!(
@@ -52,17 +81,19 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
     file.as_file().sync_all().unwrap();
     let governor = start(&mount, slice.to_owned(), ratio).unwrap();
-    let mut load = Command::new("/bin/bash")
-        .args([
-            "-ec",
-            r#"echo $$ > "$1/cgroup.procs"
+    fixture.load = Some(
+        Command::new("/bin/bash")
+            .args([
+                "-ec",
+                r#"echo $$ > "$1/cgroup.procs"
             for i in {1..1024}; do dd if="$2" iflag=direct bs=1M of=/dev/null status=none; done"#,
-            "reader",
-        ])
-        .arg(&reader)
-        .arg(file.path())
-        .spawn()
-        .unwrap();
+                "reader",
+            ])
+            .arg(&reader)
+            .arg(file.path())
+            .spawn()
+            .unwrap(),
+    );
     wait_for(Duration::from_secs(5), boosted);
 
     // Reassert the systemd budget while the service is still consuming it.
@@ -86,9 +117,6 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     wait_for(Duration::from_secs(5), boosted);
     drop(governor);
     assert!(defaults());
-    fs::write(reader.join("cgroup.kill"), "1").unwrap();
-    load.wait().unwrap();
-    for path in [reader.as_path(), peer.as_path(), slice] {
-        wait_for(Duration::from_secs(2), || fs::remove_dir(path).is_ok());
-    }
+    drop(fixture);
+    assert!(!slice.exists());
 }

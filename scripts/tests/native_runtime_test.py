@@ -232,14 +232,15 @@ class FixturePool:
 
     def unmount(self):
         if self.mounted:
-            for path, value in self.queue.items():
-                assert path.read_text().strip() == value, 'Controller changed the loop queue.'
+            unchanged = all(path.exists() and path.read_text().strip() == value
+                            for path, value in self.queue.items())
             for path, value in self.settings.items():
                 if path.read_text().strip() != value:
                     path.write_text(value)
             command('umount', str(self.path))
             self.mounted = False
             self.settings.clear()
+            assert unchanged, 'Controller changed the loop queue.'
 
 
 @contextmanager
@@ -664,7 +665,7 @@ def main():
             path = Path('/proc') / pid / 'root' / str(workspace).lstrip('/')
             return path / base_projects[run] if run in base_projects else path
 
-        def start_controller():
+        def start_controller(*, supervise_child=False):
             nonlocal controller_started
             environment = dict(DATA_DIR=str(data), RUNNER_STATE_DIR=str(state), RUNNER_BIND='127.0.0.1:4311',
                 CAIRN_NATIVE_TOOLS=str(tools), CAIRN_NATIVE_USER=user, CAIRN_NODE_BACKEND='native',
@@ -680,9 +681,25 @@ def main():
             node_daemon = entrypoint[0] == 'node-daemon'
             if node_daemon:
                 fixture_master.heartbeat_seen.clear()
+            launch = [str(binary), *entrypoint]
+            if supervise_child:
+                # Match the installed process hierarchy and keep the supervisor
+                # alive after killing only its own child.
+                wrapper = root / 'supervise.py'
+                wrapper.write_text('''import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(sys.argv[2:])
+Path(sys.argv[1]).with_suffix('.pid').write_text(str(child.pid))
+while not Path(sys.argv[1]).exists():
+    time.sleep(0.05)
+child.kill()
+child.wait()
+time.sleep(60)
+''')
+                launch = [sys.executable, str(wrapper), str(root / 'kill-child'), *launch]
             command('systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + supervisor,
                 '--property=LimitNOFILE=1024:524288',
-                *['--setenv=' + key + '=' + value for key, value in environment.items()], str(binary), *entrypoint)
+                *['--setenv=' + key + '=' + value for key, value in environment.items()], *launch)
             try:
                 health = ready_controller_health(api)
                 if node_daemon:
@@ -706,6 +723,8 @@ def main():
                 raise
             assert (state / 'controller.sock').stat().st_mode & 0o777 == 0o600
             pid = command('systemctl', 'show', supervisor, '--property=MainPID', '--value').stdout.strip()
+            if supervise_child:
+                pid = (root / 'kill-child.pid').read_text()
             limits = Path('/proc/' + pid + '/limits').read_text().splitlines()
             open_files = next(line.split() for line in limits if line.startswith('Max open files'))
             assert int(open_files[3]) >= 65536, 'Controller inherited the unsafe systemd open-file limit.'
@@ -1580,6 +1599,15 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             fenced(run, crashed)
             final = start(run, long=False)
             fenced(run, final)
+            command('systemctl', 'stop', supervisor)
+            start_controller(supervise_child=True)
+            orphan = start(run)
+            (root / 'kill-child').touch()
+            eventually(lambda: workload_stopped(orphan), timeout=20)
+            command('systemctl', 'is-active', '--quiet', supervisor)
+            command('systemctl', 'stop', supervisor)
+            start_controller()
+            fenced(run, orphan)
             progress('local-crash-recovery-complete')
             # Closing one retained directory must not stop another conversation
             # that shares the same filesystem device.

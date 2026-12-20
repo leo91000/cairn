@@ -464,12 +464,19 @@ pub async fn stop(attempt: &str) -> Result<()> {
 
 pub async fn start_guardian(attempt: &str, lease: &Path) -> Result<()> {
     let parent = supervisor_unit()?;
+    let owner = crate::recovery::process_identity(std::process::id())
+        .await?
+        .ok_or_else(|| Error::unavailable("Missing native controller identity."))?;
     let binary = std::env::current_exe()?;
     let args = vec![
         "--quiet".into(),
         "--collect".into(),
         "--service-type=exec".into(),
         format!("--unit={}", guardian_unit(attempt)?),
+        format!(
+            "--setenv=CAIRN_NATIVE_CONTROLLER={}:{}",
+            owner.pid, owner.start
+        ),
         format!("--property=BindsTo={parent}"),
         format!("--property=After={parent}"),
         "--property=WatchdogSec=5s".into(),

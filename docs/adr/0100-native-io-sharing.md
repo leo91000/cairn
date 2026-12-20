@@ -24,6 +24,9 @@ La borne indépendante de pages sales reste en place.
 
 Le démarrage ne lance aucune charge de mesure. Le contrôleur ne persiste aucune
 augmentation dans systemd. En cas de perte du superviseur, `BindsTo` arrête les
-services des exécutions et le démarrage suivant réapplique le budget collectif
-avant toute admission. Les quotas, la réservation d’espace et les VM conservent
+services des exécutions. Si seul le processus du contrôleur disparaît, chaque
+gardien de bail détecte sa disparition par PID et instant de démarrage et engage
+l’arrêt habituel de son exécution sans attendre la prochaine vérification du
+superviseur Python. Le démarrage suivant réapplique le budget collectif avant
+toute admission. Les quotas, la réservation d’espace et les VM conservent
 leurs contrats.
