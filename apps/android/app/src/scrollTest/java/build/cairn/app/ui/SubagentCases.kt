@@ -100,12 +100,28 @@ abstract class SubagentCases {
         val opened = AtomicReference<String>()
         val child =
             Chat(id = "bd8d3a56-d149-50fb-add8-e245382bdd5b", title = "Audit", status = "running")
-        conversation(delegated = child, openChat = opened::set) {
+        conversation(delegated = listOf(child), openChat = opened::set) {
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
             compose
                 .onNodeWithContentDescription("1 sous-agent au travail. Ouvrir leur activité")
                 .performClick()
             compose.waitUntil(5000) { opened.get() == child.id }
+            compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun opensTheSecondDelegatedConversationFromThePanel() {
+        val opened = AtomicReference<String>()
+        val first =
+            Chat(id = "bd8d3a56-d149-50fb-add8-e245382bdd5b", title = "Audit", status = "running")
+        val second = first.copy(id = "b53bca88-7792-4c1b-b0bd-43e733259135", title = "Tests")
+        conversation(delegated = listOf(first, second), openChat = opened::set) {
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            val chips = compose.onAllNodesWithTag("subagent-chip")
+            chips.assertCountEquals(2)
+            chips[1].performScrollTo().performClick()
+            compose.waitUntil(5000) { opened.get() == second.id }
             compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
         }
     }
@@ -126,7 +142,7 @@ abstract class SubagentCases {
 
     private fun conversation(
         withSubagents: Boolean = true,
-        delegated: Chat? = null,
+        delegated: List<Chat> = emptyList(),
         openChat: (String) -> Unit = {},
         check: (AtomicReference<Chat>) -> Unit,
     ) {
@@ -199,19 +215,19 @@ abstract class SubagentCases {
                 )
             val events =
                 when {
-                    delegated != null ->
-                        listOf(
-                            subagentEvents.first(),
-                            event(
-                                "chat.delegated",
-                                72000,
-                                buildJsonObject {
-                                    put("chatId", delegated.id)
-                                    put("title", delegated.title)
-                                    put("task", "Vérifier la facture")
-                                },
-                            ),
-                        )
+                    delegated.isNotEmpty() ->
+                        listOf(subagentEvents.first()) +
+                            delegated.map { child ->
+                                event(
+                                    "chat.delegated",
+                                    72000,
+                                    buildJsonObject {
+                                        put("chatId", child.id)
+                                        put("title", child.title)
+                                        put("task", "Vérifier la facture")
+                                    },
+                                )
+                            }
                     withSubagents -> subagentEvents
                     else -> emptyList()
                 }
@@ -340,12 +356,12 @@ abstract class SubagentCases {
                     vm.connect(server.url("/").toString())
                 }
                 CairnTheme {
-                    if (state.session.authenticated && delegated != null)
+                    if (state.session.authenticated && delegated.isNotEmpty())
                         ChatPage(
                             vm,
                             state,
                             chat.id,
-                            LiveSnapshot(state = LiveState(chats = listOf(chat, delegated))),
+                            LiveSnapshot(state = LiveState(chats = listOf(chat) + delegated)),
                             openChat = openChat,
                         )
                     else if (state.session.authenticated)
