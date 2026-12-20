@@ -34,12 +34,7 @@ pub(crate) fn require_admission_revision(run: &Value, expected: &Value) -> Resul
 
 /// Claim a detached disk under the same transaction as the ownership checks.
 /// Admission observes the retirement before it can materialize a replacement.
-pub(crate) fn queue_stale_disk(
-    db: &Db<'_>,
-    run: &str,
-    node: &str,
-    background: bool,
-) -> Result<Option<String>> {
+pub(crate) fn queue_stale_disk(db: &Db<'_>, run: &str, node: &str) -> Result<Option<String>> {
     if crate::validation::uuid(run).is_err()
         || pending(db, run)?
         || db
@@ -94,7 +89,9 @@ pub(crate) fn queue_stale_disk(
         run_id: run.to_owned(),
         nodes: vec![node.to_owned()],
         expired_at: now(),
-        background,
+        // Manual and automatic claims must both yield to admitted starts
+        // and must never hold a ready fallback.
+        background: true,
         stale_disk: true,
         fenced: true,
         local: true,
@@ -1727,7 +1724,7 @@ impl Service {
         let retirement = self
             .store
             .transaction(move |db| {
-                queue_stale_disk(db, &run, &node, false)?.ok_or_else(|| {
+                queue_stale_disk(db, &run, &node)?.ok_or_else(|| {
                     Error::conflict(
                         "The conversation still owns this node's disk or the inventory changed.",
                     )
@@ -1963,7 +1960,9 @@ impl Service {
                 {
                     failure.get_or_insert(fence_error);
                 }
-                if error.code.as_deref() != Some(NATIVE_START_PENDING) {
+                // A disk-only batch reports this deferral to its observers
+                // instead of keeping a dialog open for an unrelated start.
+                if retirement.stale_disk || error.code.as_deref() != Some(NATIVE_START_PENDING) {
                     failure.get_or_insert(error);
                 }
                 remaining.push(node);

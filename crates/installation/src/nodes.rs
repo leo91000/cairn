@@ -343,7 +343,7 @@ pub(crate) fn queue_stale_disks<'a>(
     for disk in stale {
         let node = text(&disk.volume, "nodeId");
         let run = text(&disk.volume, "runId");
-        if eligible.contains(node) && queue_stale_disk(db, run, node, true)?.is_some() {
+        if eligible.contains(node) && queue_stale_disk(db, run, node)?.is_some() {
             eligible.remove(node);
             queued = true;
         }

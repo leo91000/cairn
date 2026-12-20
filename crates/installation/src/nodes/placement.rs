@@ -3813,7 +3813,7 @@ mod tests {
                     "id": format!("{old}:{fallback}"), "runId": old, "nodeId": fallback,
                     "materialized": true, "diskMiB": 64 * 1024,
                 }))?;
-                let retirement = crate::environment_expiration::queue_stale_disk(db, &old, &fallback, true)?.unwrap();
+                let retirement = crate::environment_expiration::queue_stale_disk(db, &old, &fallback)?.unwrap();
                 assert_eq!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Waiting(fallback.clone())),
@@ -3836,9 +3836,8 @@ mod tests {
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim { .. }),
                 ));
-                // A manual VM deletion has no pool stamp. Its stale
-                // heartbeat cannot justify a destructive native fallback.
-                deferred["background"] = false.into();
+                // A VM deletion has no pool stamp. Its stale heartbeat
+                // cannot justify a destructive native fallback.
                 deferred["error"] = Value::Null;
                 deferred["retryAfter"] = Value::Null;
                 db.put("environment-retirements", &deferred)?;

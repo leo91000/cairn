@@ -89,7 +89,7 @@ pub(crate) async fn start(
             };
             for disk in stale_disks(db, &volumes, &db.attempts()?)? {
                 let run = text(&disk.volume, "runId");
-                if let Some(id) = expiration::queue_stale_disk(db, run, &batch.node, false)? {
+                if let Some(id) = expiration::queue_stale_disk(db, run, &batch.node)? {
                     batch.claims.push((id, disk.mi_b));
                 } else {
                     batch.skipped += 1;
@@ -154,4 +154,76 @@ pub(super) async fn legacy(s: &Service, node: &str, result: Value) -> Result<Val
         "freedMiB": summary.freed_mi_b,
         "failed": summary.failed + summary.retrying + summary.pending,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        attempt_fixture::DbAttemptFixture,
+        config::id,
+        environment_expiration::{ScheduledRetirement, scheduled_retirement},
+        node_fixture::DbNodeFixture,
+    };
+
+    #[tokio::test]
+    async fn manual_cleanup_keeps_fallback_available_and_reports_a_deferred_start() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let node = Uuid::new_v4();
+        let old = id();
+        s.store
+            .transaction(move |db| {
+                db.put_node_fixture(&json!({
+                    "id": node, "capabilities": { "backend": "native" },
+                }))?;
+                db.put_attempt_fixture(&json!({
+                    "id": id(), "runId": id(), "nodeId": node, "released": false,
+                }))?;
+                db.put(
+                    "node-volumes",
+                    &json!({
+                        "id": format!("{old}:{node}"), "nodeId": node, "runId": old,
+                        "materialized": true, "diskMiB": 256,
+                    }),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let operation = Uuid::new_v4();
+        let input = DeleteStaleDisksInput {
+            node_id: cairn_contracts::NodeId(node),
+            operation_id: Some(operation),
+            confirm: true,
+        };
+        let batch = start(&s, input.clone(), Authorization::default())
+            .await
+            .unwrap();
+        assert_eq!(batch["pending"], 1);
+        assert_eq!(
+            s.store
+                .read(move |db| scheduled_retirement(db, &node.to_string()))
+                .await
+                .unwrap(),
+            ScheduledRetirement::Background,
+        );
+
+        s.retire_environments().await.unwrap();
+        let deferred = start(&s, input, Authorization::default()).await.unwrap();
+        assert_eq!(deferred["pending"], 0);
+        assert_eq!(deferred["retrying"], 1);
+        assert_eq!(deferred["freedMiB"], 0);
+        assert_eq!(s.store.list("node-volumes").await.unwrap().len(), 1);
+        let claims = s.store.list("environment-retirements").await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert!(
+            claims[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("native execution to start")
+        );
+    }
 }
