@@ -1792,8 +1792,7 @@ pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
         .store
         .read(move |db| {
             let mut changed = Vec::new();
-            for record in db.conversations()? {
-                let owner = Owner::conversation(record);
+            for owner in db.group_wait_owners()? {
                 let Some(w) = owner
                     .wakeup
                     .as_ref()

@@ -556,11 +556,11 @@ fn progress_of(
     }
 }
 
-fn pending_slots(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
+fn pending_slots(owner: &crate::waits::Owner, time: i64) -> Vec<Slot> {
     let Some(wakeup) = owner
         .wakeup
         .as_ref()
-        .filter(|w| owner.resumable(run) && w.progress.observation.is_none() && w.wake_at > time)
+        .filter(|w| w.progress.observation.is_none() && w.wake_at > time)
     else {
         return Vec::new();
     };
@@ -592,7 +592,11 @@ fn progress(
 }
 
 fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
-    pending_slots(owner, run, time)
+    if !owner.resumable(run) {
+        return Vec::new();
+    }
+
+    pending_slots(owner, time)
         .into_iter()
         .filter(|slot| {
             progress(owner.wakeup.as_ref().unwrap(), *slot)
@@ -670,29 +674,38 @@ pub(super) fn github_webhook(
     let now = now();
     let repository = repository.to_ascii_lowercase();
     let mut changed = false;
-    for record in db.conversations()? {
-        let mut owner = crate::waits::Owner::conversation(record);
+    for mut owner in db.plugin_wait_owners(Some("github"), now)? {
+        let mut matches = Vec::new();
+        for slot in pending_slots(&owner, now) {
+            let wakeup = owner.wakeup.as_ref().unwrap();
+            let wire = crate::waits::condition_wire(condition_of(wakeup, slot).unwrap());
+            if wire["pluginId"] == "github" && github_hint(&wire, name, payload) {
+                matches.push((slot, wire["projectId"].clone()));
+            }
+        }
+        if matches.is_empty() {
+            continue;
+        }
+
         let Some(run) = db.run(owner.run_id())? else {
             continue;
         };
+        if !owner.resumable(&run) {
+            continue;
+        }
+
+        let projects = crate::project_workspaces::catalog(&run);
         let mut dirty = false;
-        for slot in pending_slots(&owner, &run, now) {
+        for (slot, project_id) in matches {
             let wakeup = owner.wakeup.as_mut().unwrap();
-            let wire = crate::waits::condition_wire(condition_of(wakeup, slot).unwrap());
-            if wire["pluginId"] != "github" || !github_hint(&wire, name, payload) {
-                continue;
-            }
-            let project_matches =
-                crate::project_workspaces::catalog(&run)
-                    .into_iter()
-                    .any(|project| {
-                        project["id"] == wire["projectId"]
-                            && project["origin"]
-                                .as_str()
-                                .and_then(github_repository)
-                                .as_deref()
-                                == Some(&repository)
-                    });
+            let project_matches = projects.iter().any(|project| {
+                project["id"] == project_id
+                    && project["origin"]
+                        .as_str()
+                        .and_then(github_repository)
+                        .as_deref()
+                        == Some(&repository)
+            });
             if project_matches
                 && let Some(progress) = progress_of(wakeup, slot)
                 && progress.next_check_at.is_none_or(|at| at <= now + POLL_MS)
@@ -721,11 +734,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
         .store
         .read(|db| {
             let mut groups = BTreeMap::<String, Vec<Watch>>::new();
-            let mut owners = Vec::new();
-            for record in db.conversations()? {
-                owners.push(crate::waits::Owner::conversation(record));
-            }
-            for owner in owners {
+            for owner in db.plugin_wait_owners(None, now())? {
                 let Some(run) = db.run(owner.run_id())? else {
                     continue;
                 };
@@ -1021,6 +1030,49 @@ mod tests {
             Some("owner/repo")
         );
         assert!(github_repository("https://github.com.evil.example/Owner/Repo").is_none());
+    }
+
+    #[tokio::test]
+    async fn github_hints_read_run_snapshots_only_for_matching_conditions() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "wakeup": {
+                        "id": "workflow", "wakeAt": now() + 60_000,
+                        "reason": "Fixture", "seconds": 60, "createdAt": now(),
+                        "condition": {
+                            "type": "plugin", "pluginId": "github", "conditionType": "github_workflow",
+                            "input": { "runId": 7, "headSha": "abc" }
+                        }
+                    }
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "succeeded", "createdAt": now(), "snapshot": {}
+                }))?;
+
+                // Fail on snapshot access, including for a matching event where
+                // the normal run read must still propagate its error.
+                db.0.execute_batch(
+                    "CREATE TEMP VIEW conversation_snapshots AS
+                     SELECT chat_id, json('invalid') AS snapshot FROM main.conversation_snapshots",
+                )?;
+                let hint = |id: u64| {
+                    github_webhook(
+                        db,
+                        "fixture/repo",
+                        "workflow_run",
+                        &json!({ "workflow_run": { "id": id, "head_sha": "abc" } }),
+                    )
+                };
+                assert!(!hint(8)?);
+                assert!(hint(7).is_err());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
