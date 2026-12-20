@@ -334,9 +334,8 @@ internal fun SideQuestionScreen(
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Column(
-                    Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Box(
+                    Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     SideQuestionPanel(vm, state, chat, side, timeline, reveal)
                 }
@@ -345,14 +344,35 @@ internal fun SideQuestionScreen(
     }
 }
 
-/** Only history scrolls. The composer stays above the keyboard. */
+/** Keep the field above the keyboard even in landscape or a split window. */
 @Composable
-internal fun ColumnScope.SideQuestionPanel(
+internal fun SideQuestionPanel(
     vm: CairnViewModel,
     state: Workspace,
     chat: Chat,
     side: SideQuestionState,
     timeline: List<TimelineCard> = emptyList(),
+    reveal: (String, Long?) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compact = maxHeight < 280.dp
+        Column(
+            Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 10.dp),
+        ) {
+            SideQuestionContent(vm, state, chat, side, timeline, compact, reveal)
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.SideQuestionContent(
+    vm: CairnViewModel,
+    state: Workspace,
+    chat: Chat,
+    side: SideQuestionState,
+    timeline: List<TimelineCard>,
+    compact: Boolean,
     reveal: (String, Long?) -> Unit,
 ) {
     val shown = chat.sideQuestions.filter(side::shows).asReversed()
@@ -365,6 +385,7 @@ internal fun ColumnScope.SideQuestionPanel(
         Modifier.weight(1f).verticalScroll(history),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (compact && chat.canAskSideQuestion) SideQuestionContext(side)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "Cet échange reste séparé du fil principal.",
@@ -481,33 +502,12 @@ internal fun ColumnScope.SideQuestionPanel(
         }
     }
     if (chat.canAskSideQuestion) {
-        if (side.itemId.isNotEmpty())
-            TextButton(onClick = { side.ask("", "") }) { Text("Poser une question générale") }
-        if (side.quote.isNotEmpty())
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.Top) {
-                    Text(
-                        side.quote,
-                        Modifier.weight(1f).padding(vertical = 10.dp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    ActionIcon("Retirer le passage cité", CairnIcons.Close) {
-                        side.clearQuote()
-                    }
-                }
-            }
-
+        if (!compact) SideQuestionContext(side)
         OutlinedTextField(
             value = side.text,
             onValueChange = { side.editText(it.takeCodePoints(4000)) },
             enabled = !state.busy,
-            maxLines = 4,
+            maxLines = if (compact) 1 else 4,
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.fillMaxWidth(),
             label = {
@@ -562,6 +562,31 @@ internal fun ColumnScope.SideQuestionPanel(
             },
         )
     }
+}
+
+@Composable
+private fun SideQuestionContext(side: SideQuestionState) {
+    if (side.itemId.isNotEmpty())
+        TextButton(onClick = { side.ask("", "") }) { Text("Poser une question générale") }
+    if (side.quote.isNotEmpty())
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(12.dp),
+        ) {
+            Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.Top) {
+                Text(
+                    side.quote,
+                    Modifier.weight(1f).padding(vertical = 10.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ActionIcon("Retirer le passage cité", CairnIcons.Close) {
+                    side.clearQuote()
+                }
+            }
+        }
 }
 
 @Composable

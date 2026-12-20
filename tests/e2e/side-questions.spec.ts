@@ -528,6 +528,16 @@ test('a filtered panel leaves hidden answers unread', async ({ page, workspace }
   await expect(await openOverview(page)).toHaveAccessibleName(/Side questions · Answer ready/)
   await page.getByRole('button', { name: /Side questions · Answer ready/ }).click()
   await expect(panel.getByText('fixture:side-slow Question B', { exact: true }).first()).toBeVisible()
+
+  // Retarget the already open, docked thread from the keyboard.
+  const second = page.locator('.activity-message').filter({ hasText: 'Reply B' }).getByRole('button', { name: 'Show 1 side question about this reply' })
+  await second.press('Enter')
+  const close = panel.getByRole('button', { name: 'Close dialog' })
+  await expect(close).toBeFocused()
+  await panel.getByRole('button', { name: 'Show all' }).press('Enter')
+  await expect(close).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(second).toBeFocused()
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })
 

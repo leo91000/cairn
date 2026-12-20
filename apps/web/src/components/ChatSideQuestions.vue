@@ -189,7 +189,12 @@ function ask(about: { itemId: string, replyEventId: number | null, quote: string
 }
 
 /** Opens the panel, on the side questions about one reply when `item` is given. */
-function show(reply?: { itemId: string, replyEventId: number | null, replyEventIds: number[] }) {
+function show(reply?: {
+  itemId: string
+  replyEventId: number | null
+  replyEventIds: number[]
+  opener?: HTMLElement
+}) {
   draftRevision++
   if (!open.value)
     openedFromDefault.value = false
@@ -207,7 +212,28 @@ function show(reply?: { itemId: string, replyEventId: number | null, replyEventI
   focusEvents.value = reply?.replyEventIds ?? []
   open.value = true
   asking.value = false
+  if (reply?.opener) {
+    openedFromDefault.value = false
+    opener = reply.opener
+    explain.value = false
+    resetListFocus()
+  }
+
   markSeen()
+}
+
+function resetListFocus() {
+  void nextTick(() => {
+    if (history.value)
+      history.value.scrollTop = 0
+    closeButton.value?.focus({ preventScroll: true })
+  })
+}
+
+function showAll() {
+  focus.value = ''
+  markSeen()
+  resetListFocus()
 }
 
 /** Each question's status, shown while it waits or was withdrawn and always read out. */
@@ -382,7 +408,7 @@ defineExpose({
         </div>
         <div v-if="focus" class="mb-3 flex items-center justify-between gap-3 text-xs text-muted">
           About one reply
-          <button type="button" class="rounded-lg px-2 py-1.5 font-medium text-accent hover:bg-hover" @click="focus = ''; markSeen()">
+          <button type="button" class="rounded-lg px-2 py-1.5 font-medium text-accent hover:bg-hover" @click="showAll">
             Show all
           </button>
         </div>

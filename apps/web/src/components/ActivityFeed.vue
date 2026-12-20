@@ -143,7 +143,12 @@ const emit = defineEmits<{
   /** Ask a side question about a reply, or the passage selected in it. */
   ask: [about: { itemId: string, replyEventId: number | null, quote: string }]
   /** Show the side questions asked about a reply. */
-  sideQuestions: [reply: { itemId: string, replyEventId: number | null, replyEventIds: number[] }]
+  sideQuestions: [reply: {
+    itemId: string
+    replyEventId: number | null
+    replyEventIds: number[]
+    opener: HTMLElement
+  }]
 }>()
 
 // Only messages with an embed need to re-render when the live file list changes.
@@ -1423,7 +1428,7 @@ defineExpose({
                           type="button"
                           class="side-question-count relative -my-1 inline-flex h-5 items-center gap-1 rounded-full bg-accent/10 px-2 text-[11px] leading-none font-medium text-accent after:absolute after:-inset-2 after:content-[''] hover:bg-accent/16 phone:after:-inset-y-3"
                           :aria-label="`Show ${replyCount(entry)} side ${replyCount(entry) === 1 ? 'question' : 'questions'} about this reply`"
-                          @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
+                          @click="emit('sideQuestions', { opener: $event.currentTarget as HTMLElement, itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
                         >
                           <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
                         </button>

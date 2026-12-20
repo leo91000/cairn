@@ -3,7 +3,9 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -12,6 +14,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -118,6 +121,35 @@ abstract class SideQuestionCases {
             },
             beaconOrigin = "",
         )
+
+    @Test
+    fun shortWindowKeepsAQuotedDraftAndSendVisible() {
+        val vm = viewModel()
+        val models = ViewModelStore().apply { put("fixture", vm) }
+        val side =
+            SideQuestionState().apply {
+                ask("reply-1", "Un long passage à éclaircir. ".repeat(10), 11)
+                text = "Une question\nsur plusieurs lignes"
+            }
+        try {
+            compose.setContent {
+                val state by vm.state.collectAsState()
+                CairnTheme {
+                    Box(Modifier.height(96.dp)) {
+                        SideQuestionPanel(vm, state, chat(canAsk = true), side) { _, _ -> }
+                    }
+                }
+            }
+            compose.onNode(hasSetTextAction()).assertIsDisplayed()
+            compose.onNodeWithContentDescription("Demander").assertIsDisplayed()
+            compose
+                .onNodeWithContentDescription("Retirer le passage cité")
+                .performScrollTo()
+                .assertIsDisplayed()
+        } finally {
+            models.clear()
+        }
+    }
 
     @Test
     fun completingAnEarlierAskKeepsANewerDraftAndItsTarget() {
