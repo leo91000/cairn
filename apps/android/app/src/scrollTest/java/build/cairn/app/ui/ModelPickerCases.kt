@@ -112,7 +112,13 @@ abstract class ModelPickerCases {
         compose.onNodeWithText("Terminé").performClick()
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithTag("model-picker").assertTextContains("Ultra").performClick()
-        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        // Sliding back to the inherited default ("high", index 2) clears the override.
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(2f)
+        }
+        compose.runOnIdle { assertEquals("", result.second) }
         compose
             .onNodeWithTag("reasoning-slider")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Élevé"))
@@ -260,18 +266,524 @@ abstract class ModelPickerCases {
         }
 
         compose.onNodeWithTag("model-picker").assertTextContains("Grand modèle").performClick()
-        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        // The default model appears once (no duplicate "Modèle de l'agent" card).
+        compose.onAllNodes(hasText("Grand modèle") and isSelectable()).assertCountEquals(1)
+        // Picking a non-default effort ("low", index 0) sets an explicit Effort intent.
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(0f)
+        }
         compose.runOnIdle {
             assertEquals("", model)
+            assertEquals("low", reasoning)
+            assertEquals(ResumeReasoningIntent.Effort("low"), intent)
+        }
+        // Sliding back to the inherited default ("high", index 2) restores Untouched.
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(2f)
+        }
+        compose.runOnIdle {
+            assertEquals("", model)
+            assertEquals("", reasoning)
             assertEquals(ResumeReasoningIntent.Untouched, intent)
         }
 
-        compose.onNode(hasText("Grand modèle") and isSelectable()).performClick()
-        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        // Switching to another model and returning to its default effort sets ModelDefault.
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("rapide")
+        compose.onNode(hasText("Modèle rapide") and isSelectable()).performScrollTo().performClick()
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(1f)
+        }
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(0f)
+        }
         compose.runOnIdle {
-            assertEquals("large", model)
+            assertEquals("fast", model)
+            assertEquals("", reasoning)
             assertEquals(ResumeReasoningIntent.ModelDefault, intent)
         }
+    }
+
+    @Test
+    fun agentSettingsOffersDiscreetFollowDefaultToggleOnByDefault() {
+        var model by mutableStateOf("")
+        var reasoning by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        catalog,
+                        model,
+                        reasoning,
+                        field = true,
+                    ) { m, r ->
+                        model = m
+                        reasoning = r
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onAllNodes(hasText("Grand modèle") and isSelectable()).assertCountEquals(1)
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn().performClick()
+        compose.runOnIdle { assertEquals("large", model) }
+        compose.onNodeWithTag("follow-default-toggle").assertIsOff().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+        // Switching away and returning to the default model re-enables the toggle by default.
+        compose.onNode(hasSetTextAction()).performTextInput("rapide")
+        compose.onNode(hasText("Modèle rapide") and isSelectable()).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("fast", model) }
+        compose.onNode(hasSetTextAction()).performTextClearance()
+        compose.onNode(hasText("Grand modèle") and isSelectable()).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn()
+    }
+
+    @Test
+    fun agentSettingsLabelsFollowInstallationDefaultsOnlyWhenThatFieldIsInherited() {
+        var model by mutableStateOf("")
+        var reasoning by mutableStateOf("")
+        var nativeDefaults by
+            mutableStateOf(build.cairn.contracts.CodingAgentPreferences("", "low", ""))
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        catalog.copy(nativeDefaults = nativeDefaults),
+                        model,
+                        reasoning,
+                        defaultModel = "",
+                        defaultReasoning = "",
+                        inherit = false,
+                        field = true,
+                    ) { m, r ->
+                        model = m
+                        reasoning = r
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        // Only reasoning is inherited from installation defaults; model still follows Codex
+        // default.
+        compose.onNodeWithText("Recommandé").assertExists()
+        compose.onNodeWithText("Défaut installation").assertDoesNotExist()
+        compose.onNodeWithText("Suivre le défaut de Codex").assertExists()
+        compose.onNodeWithText("· défaut installation").assertExists()
+        compose.runOnIdle { nativeDefaults = nativeDefaults.copy(model = "large") }
+        compose.onNodeWithText("Défaut installation").assertExists()
+        compose.onNodeWithText("Suivre le défaut de l’installation").assertExists()
+    }
+
+    @Test
+    fun unsupportedSavedEffortOnModelWithoutEffortsRemainsRecoverable() {
+        var effort by mutableStateOf("high")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(catalog, "extra-1", effort) { _, r -> effort = r }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose
+            .onNodeWithText(
+                "Ce niveau n’est pas proposé par le modèle. Choisissez un niveau disponible ou le réglage par défaut."
+            )
+            .assertExists()
+        compose.onNodeWithTag("reasoning-default").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("", effort) }
+    }
+
+    @Test
+    fun distinctNonDefaultClaudeAliasesSharingResolvedModelStaySeparate() {
+        val claudeCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opusplan",
+                            displayName = "Opus Plan",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        claudeCatalog,
+                        model,
+                        "",
+                        defaultModel = "opus",
+                        inherit = true,
+                        provider = "claude",
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNode(hasText("Opus 5.5") and isSelectable()).assertIsSelected()
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertExists().performClick()
+        compose.runOnIdle { assertEquals("opusplan", model) }
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertIsSelected()
+    }
+
+    @Test
+    fun claudeUnaliased1mDefaultCanBePinnedAndUnpinnedInAgentSettings() {
+        val claude1m =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M context)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        claude1m,
+                        model,
+                        "",
+                        provider = "claude",
+                        field = true,
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn().performClick()
+        compose.runOnIdle { assertEquals("claude-opus-5-5[1m]", model) }
+        compose.onNodeWithText("Modèle enregistré · absent du catalogue").assertDoesNotExist()
+        compose.onNodeWithTag("follow-default-toggle").assertIsOff().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+    }
+
+    @Test
+    fun claudePinned1mDefaultResolvesInInheritedChatsAndUnderOtherInstallationDefault() {
+        val claude1m =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5 (1M context)",
+                            resolvedModel = "claude-opus-5-5[1m]",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                        CodingAgentModel(
+                            model = "sonnet",
+                            displayName = "Sonnet 5.5",
+                            resolvedModel = "claude-sonnet-5-5",
+                            defaultReasoningEffort = "high",
+                            supportedReasoningEfforts =
+                                listOf("low", "high").map { ReasoningOption(reasoningEffort = it) },
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        var defaultModel by mutableStateOf("claude-opus-5-5[1m]")
+        var field by mutableStateOf(false)
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        claude1m,
+                        model,
+                        "",
+                        defaultModel = defaultModel,
+                        inherit = true,
+                        provider = "claude",
+                        field = field,
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        // Chat inheriting an agent that pinned Claude's unaliased [1m] default keeps one card and
+        // its reasoning options.
+        compose
+            .onNodeWithTag("model-picker")
+            .assertTextContains("Opus 5.5 (1M context)")
+            .performClick()
+        compose.onNode(hasText("Opus 5.5 (1M context)") and isSelectable()).assertIsSelected()
+        compose.onNodeWithText("Défaut agent").assertExists()
+        compose.onNodeWithTag("reasoning-slider").assertExists()
+        compose.onNodeWithText("Modèle enregistré · absent du catalogue").assertDoesNotExist()
+        compose.onNodeWithText("Terminé").performClick()
+
+        // Agent settings with a different installation default ("sonnet") still resolves a pinned
+        // "claude-opus-5-5[1m]" to the default catalog row instead of treating it as missing.
+        compose.runOnIdle {
+            field = true
+            defaultModel = "sonnet"
+            model = "claude-opus-5-5[1m]"
+        }
+        compose
+            .onNodeWithTag("model-picker")
+            .assertTextContains("Opus 5.5 (1M context)")
+            .performClick()
+        compose.onNode(hasText("Opus 5.5 (1M context)") and isSelectable()).assertIsSelected()
+        compose.onNodeWithTag("reasoning-slider").assertExists()
+        compose.onNodeWithText("Modèle enregistré · absent du catalogue").assertDoesNotExist()
+    }
+
+    @Test
+    fun claudeDefaultDoesNotMergeHybridOpusplanOrStampRecommendedOnIt() {
+        val hybridCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            isDefault = true,
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opusplan",
+                            displayName = "Opus Plan",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                        CodingAgentModel(
+                            model = "sonnet",
+                            displayName = "Sonnet 5.5",
+                            resolvedModel = "claude-sonnet-5-5",
+                            defaultReasoningEffort = "medium",
+                            supportedReasoningEfforts =
+                                listOf(ReasoningOption(reasoningEffort = "medium")),
+                        ),
+                    ),
+            )
+        var model by mutableStateOf("")
+        var defaultModel by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        hybridCatalog,
+                        model,
+                        "",
+                        defaultModel = defaultModel,
+                        inherit = defaultModel.isNotBlank(),
+                        provider = "claude",
+                        field = true,
+                    ) { m, _ ->
+                        model = m
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        // `default` merges with `opus`, keeps `opusplan` visible, and pins `opus` (never opusplan).
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertExists()
+        compose.onAllNodes(hasText("Opus 5.5") and isSelectable()).assertCountEquals(1)
+        compose.onNodeWithTag("follow-default-toggle").assertIsOn().performClick()
+        compose.runOnIdle { assertEquals("opus", model) }
+        compose.onNodeWithText("Terminé").performClick()
+
+        // When another model is the installation default, `Recommended` moves only to `opus`.
+        compose.runOnIdle {
+            model = ""
+            defaultModel = "sonnet"
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNode(hasText("Opus Plan") and isSelectable()).assertExists()
+        compose.onAllNodesWithText("Recommandé").assertCountEquals(1)
+        compose
+            .onNode(hasText("Opus 5.5") and hasText("Recommandé") and isSelectable())
+            .assertExists()
+        compose
+            .onNode(hasText("Opus Plan") and hasText("Recommandé") and isSelectable())
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun inheritedNonStandardSpeedStaysRecoverableAfterChoosingStandardOnModelWithoutTier() {
+        val speedCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "fast-model",
+                            displayName = "Fast Model",
+                            isDefault = true,
+                            serviceTiers = listOf(ServiceTier(id = "priority", name = "Fast")),
+                        ),
+                        CodingAgentModel(
+                            model = "deep-model",
+                            displayName = "Deep Model",
+                            serviceTiers = emptyList(),
+                        ),
+                    ),
+            )
+        var speed by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(
+                        speedCatalog,
+                        "deep-model",
+                        "",
+                        defaultModel = "fast-model",
+                        inherit = true,
+                        speed = speed,
+                        defaultSpeed = "priority",
+                        changeSpeed = { speed = it },
+                    ) { _, _ ->
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithTag("speed-default").assertIsSelected()
+        compose
+            .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
+            .performClick()
+        compose.runOnIdle { assertEquals(STANDARD_SPEED, speed) }
+        compose.onNodeWithTag("speed-default").performClick()
+        compose.runOnIdle { assertEquals("", speed) }
+    }
+
+    @Test
+    fun unknownDefaultReasoningStartsSliderAtDefaultStopInsteadOfLowestEffort() {
+        val unknownDefaultCatalog =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(
+                            model = "default",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            isDefault = true,
+                            defaultReasoningEffort = "",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high", "max").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                        CodingAgentModel(
+                            model = "opus",
+                            displayName = "Opus 5.5",
+                            resolvedModel = "claude-opus-5-5",
+                            defaultReasoningEffort = "",
+                            supportedReasoningEfforts =
+                                listOf("low", "medium", "high", "max").map {
+                                    ReasoningOption(reasoningEffort = it)
+                                },
+                        ),
+                    ),
+            )
+        var reasoning by mutableStateOf("")
+        compose.setContent {
+            CairnTheme("dark") {
+                SurfaceForTest {
+                    ModelPicker(unknownDefaultCatalog, "", reasoning, provider = "claude") { _, r ->
+                        reasoning = r
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        // Claude's "default" and "opus" sharing resolvedModel merge into a single card.
+        compose.onAllNodes(hasText("Opus 5.5") and isSelectable()).assertCountEquals(1)
+        compose
+            .onNodeWithTag("reasoning-slider")
+            .assert(
+                SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Par défaut")
+            )
+        // Stop 1 is "low" ("Faible"), stop 0 returns to "" ("Par défaut").
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(1f)
+        }
+        compose.runOnIdle { assertEquals("low", reasoning) }
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(0f)
+        }
+        compose.runOnIdle { assertEquals("", reasoning) }
     }
 
     @Test
@@ -345,17 +857,17 @@ abstract class ModelPickerCases {
                 Triple(
                     "Opus Fixture (1M context)",
                     "Model recommended for your subscription",
-                    "Modèle par défaut · Opus Fixture (1M context)",
+                    "Opus Fixture (1M context)",
                 ),
                 Triple(
                     "Opus description",
                     "Opus description · Details",
-                    "Modèle par défaut · Opus description",
+                    "Opus description",
                 ),
                 Triple(
                     "claude-opus-fixture[1m]",
                     "",
-                    "Modèle par défaut · claude-opus-fixture[1m]",
+                    "claude-opus-fixture[1m]",
                 ),
                 Triple("Default (recommended)", "", "Modèle par défaut"),
             )

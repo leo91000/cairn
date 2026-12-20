@@ -5,6 +5,7 @@ mod broker;
 mod client;
 pub(crate) mod exclusive;
 pub(crate) mod logs;
+pub(crate) mod prefix;
 mod routes;
 
 pub(crate) use broker::validate as validate_plan;

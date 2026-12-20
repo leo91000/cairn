@@ -19,7 +19,7 @@ thread_local! {
     static MEASURED_ENCODED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn size(value: &Value) -> usize {
+fn size(value: &impl serde::Serialize) -> usize {
     let bytes = encoded_size(value).expect("JSON values serialize into a byte counter");
     #[cfg(test)]
     MEASURED_ENCODED_BYTES.with(|measured| measured.set(measured.get() + bytes));
@@ -91,32 +91,14 @@ pub(super) fn finish(mut result: Value) -> Result<Value> {
                 block.as_object_mut().and_then(|block| block.remove("text"))
         {
             block["text"] = "".into();
-            if size(&block) > available_block_bytes {
+            let empty_block_bytes = size(&block);
+            let Some(text_budget) = available_block_bytes.checked_sub(empty_block_bytes) else {
                 break;
-            }
+            };
 
-            // Search UTF-8 boundaries against the remaining encoded block
-            // budget. Escaping can cost six bytes per source byte. Earlier
-            // retained blocks are never serialized again during the search.
-            let mut low = 0;
-            let mut high = text.len();
-            while low < high {
-                let mut end = low + (high - low).div_ceil(2);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end == low {
-                    break;
-                }
-                block["text"] = text[..end].into();
-                if size(&block) <= available_block_bytes {
-                    low = end;
-                } else {
-                    high = end - 1;
-                }
-            }
-            block["text"] = text[..low].into();
-            result_bytes += size(&block) + 1;
+            let (prefix, prefix_bytes) = text_prefix(&text, text_budget);
+            block["text"] = prefix.into();
+            result_bytes += empty_block_bytes + prefix_bytes + 1;
             result["content"].as_array_mut().unwrap().push(block);
         }
         // Binary/media/resource blocks are retained whole or omitted. A text
@@ -127,6 +109,38 @@ pub(super) fn finish(mut result: Value) -> Result<Value> {
     debug_assert_eq!(result_bytes, final_bytes);
     debug_assert!(final_bytes <= LIMIT);
     Ok(result)
+}
+
+/// Keep the same midpoint and UTF-8 rounding decisions as whole-prefix
+/// sizing. Only measure the undecided slice: the search interval roughly
+/// halves each time, so total serialization work is linear in the input.
+fn text_prefix(text: &str, budget: usize) -> (&str, usize) {
+    let mut low = 0;
+    let mut high = text.len();
+    let mut used = 0;
+
+    while low < high && used < budget {
+        let end = text.floor_char_boundary(low + (high - low).div_ceil(2));
+        if end == low {
+            break;
+        }
+
+        // JSON escaping is additive across character boundaries. The empty
+        // block already pays for both quotes. Escaping never shrinks a slice.
+        let remaining = budget - used;
+        let candidate = &text[low..end];
+        if candidate.len() <= remaining {
+            let extra = size(&candidate) - 2;
+            if extra <= remaining {
+                used += extra;
+                low = end;
+                continue;
+            }
+        }
+        high = end - 1;
+    }
+
+    (&text[..low], used)
 }
 
 /// Omit whole optional fields, largest first, reserving complete auth
@@ -528,6 +542,72 @@ mod tests {
         assert_eq!(result["content"][1], small);
         assert_eq!(result["content"].as_array().unwrap().len(), 2);
         assert_eq!(result["structuredContent"]["retained"], false);
+    }
+
+    #[test]
+    fn incremental_text_sizing_matches_whole_prefix_serialization() {
+        // Reference the previous search, including its rounding when the
+        // midpoint falls inside the first remaining character.
+        fn reference(text: &str, budget: usize) -> &str {
+            let mut low = 0;
+            let mut high = text.len();
+            while low < high {
+                let mut end = low + (high - low).div_ceil(2);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == low {
+                    break;
+                }
+
+                if serde_json::to_vec(&text[..end]).unwrap().len() <= budget + 2 {
+                    low = end;
+                } else {
+                    high = end - 1;
+                }
+            }
+            &text[..low]
+        }
+
+        let ascii: String = (0..=127).map(char::from).collect();
+        for text in ["", "🦀x", "é日🦀", "a\0\n\"\\é🦀日\t\r", &ascii] {
+            for budget in 0..=serde_json::to_vec(text).unwrap().len() {
+                let expected = reference(text, budget);
+                let bytes = serde_json::to_vec(expected).unwrap().len() - 2;
+                assert_eq!(
+                    text_prefix(text, budget),
+                    (expected, bytes),
+                    "{text:?} at {budget}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_text_has_linear_sizing_work_and_retains_only_the_preview() {
+        let extension = json!({ "label": "quoted \"value\"" });
+        let original = json!({
+            "content": [{
+                "type": "text",
+                "text": "a\"\n".repeat(348_000),
+                "extension": extension,
+            }],
+        });
+        let original_bytes = serde_json::to_vec(&original).unwrap().len();
+        assert!((LIMIT..2_000_000).contains(&original_bytes));
+
+        MEASURED_ENCODED_BYTES.with(|measured| measured.set(0));
+        let result = finish(original).unwrap();
+        let measured = MEASURED_ENCODED_BYTES.with(std::cell::Cell::get);
+        assert!(measured < 5 * original_bytes, "Sized {measured} bytes");
+
+        let output_bytes = serde_json::to_vec(&result).unwrap().len();
+        assert!((LIMIT - 1..=LIMIT).contains(&output_bytes));
+        assert_eq!(result["content"][1]["extension"], extension);
+        let Value::String(preview) = &result["content"][1]["text"] else {
+            panic!("Expected a text preview");
+        };
+        assert_eq!(preview.capacity(), preview.len());
     }
 
     #[test]

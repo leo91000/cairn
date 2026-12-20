@@ -3049,13 +3049,18 @@ async fn shutdown_reserves_its_diagnostic_before_retirement() {
 async fn cursor_body(controller: &Controller, id: &str, offset: u64) -> Body {
     let request = Request::builder()
         .uri(format!("/runs/{id}/logs?cursor=1&offset={offset}"))
+        .header("accept", crate::runner::prefix::CONTENT_TYPE)
         .header("authorization", "Bearer synthetic-private-controller-token")
         .body(Body::empty())
         .unwrap();
-    Box::pin(handler(State(controller.clone()), request))
+    let response = Box::pin(handler(State(controller.clone()), request))
         .await
-        .unwrap()
-        .into_body()
+        .unwrap();
+    assert_eq!(
+        response.headers()["content-type"],
+        crate::runner::prefix::CONTENT_TYPE
+    );
+    response.into_body()
 }
 
 #[tokio::test(start_paused = true)]

@@ -56,6 +56,7 @@ struct Reader<F> {
     pending: Vec<u8>,
     retired: bool,
     ended: bool,
+    prefix: Option<super::prefix::Prefix>,
     changes: Option<Arc<Notify>>,
     status: F,
 }
@@ -63,6 +64,7 @@ struct Reader<F> {
 pub(crate) async fn response<F>(
     path: PathBuf,
     offset: u64,
+    compress: bool,
     changes: Option<Arc<Notify>>,
     status: F,
 ) -> Result<Response>
@@ -89,6 +91,7 @@ where
         pending: Vec::new(),
         retired: false,
         ended: false,
+        prefix: compress.then(super::prefix::Prefix::default),
         changes,
         status,
     };
@@ -96,7 +99,12 @@ where
         let next = reader.next().await?;
         Ok::<_, std::io::Error>(next.map(|bytes| (bytes, reader)))
     });
-    Ok(([("content-type", CONTENT_TYPE)], Body::from_stream(stream)).into_response())
+    let content_type = if compress {
+        super::prefix::CONTENT_TYPE
+    } else {
+        CONTENT_TYPE
+    };
+    Ok(([("content-type", content_type)], Body::from_stream(stream)).into_response())
 }
 
 impl<F> Reader<F>
@@ -115,9 +123,19 @@ where
                 let tail = self.pending.split_off(end + 1);
                 self.pending = tail;
                 let offset = self.offset - self.pending.len() as u64;
-                let mut packet = serde_json::to_vec(
-                    &json!({ "type": "log", "offset": offset, "event": event }),
-                )?;
+                let base = offset - (end + 1) as u64;
+                let frame = self
+                    .prefix
+                    .as_mut()
+                    .and_then(|prefix| prefix.encode(&event, base, offset))
+                    .unwrap_or_else(|| {
+                        json!({
+                            "type": "log",
+                            "offset": offset,
+                            "event": event,
+                        })
+                    });
+                let mut packet = serde_json::to_vec(&frame)?;
                 packet.push(b'\n');
                 return Ok(Some(Bytes::from(packet)));
             }
@@ -188,7 +206,7 @@ mod tests {
         std::fs::write(&path, b"{").unwrap();
         let signal = Arc::new(Notify::new());
         let first = Cell::new(true);
-        let response = response(path.clone(), 0, Some(signal.clone()), move || {
+        let response = response(path.clone(), 0, false, Some(signal.clone()), move || {
             // Complete a partial record after the read, before the first poll
             // of the listener. Next time, retire with one last unseen record.
             let mut file = std::fs::OpenOptions::new()
@@ -228,7 +246,7 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         let checks = Arc::new(AtomicUsize::new(0));
         let observed = checks.clone();
-        let response = response(path.clone(), 0, Some(Arc::default()), move || {
+        let response = response(path.clone(), 0, false, Some(Arc::default()), move || {
             if observed.fetch_add(1, Ordering::Relaxed) == 2 {
                 // Simulate an unannounced write just after the next EOF.
                 std::fs::write(&path, b"{}\n").unwrap();
@@ -276,11 +294,11 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            response(path.clone(), 2, None, || Status::Finished)
+            response(path.clone(), 2, false, None, || Status::Finished)
                 .await
                 .is_err()
         );
-        let response = response(path, first.len() as u64, None, || Status::Finished)
+        let response = response(path, first.len() as u64, false, None, || Status::Finished)
             .await
             .unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), 10000)
@@ -303,7 +321,7 @@ mod tests {
         let path = root.path().join("attempt.log");
         let mut file = tokio::fs::File::create(&path).await.unwrap();
         file.write_all(b"{\"type\":").await.unwrap();
-        let response = response(path.clone(), 0, None, || Status::Poll)
+        let response = response(path.clone(), 0, false, None, || Status::Poll)
             .await
             .unwrap();
         let mut stream = response.into_body().into_data_stream();
@@ -315,7 +333,7 @@ mod tests {
         assert_eq!(chunk, b"{\"type\":\"heartbeat\"}\n".as_slice());
         assert!(
             axum::body::to_bytes(
-                super::response(path, 0, None, || Status::Finished)
+                super::response(path, 0, false, None, || Status::Finished)
                     .await
                     .unwrap()
                     .into_body(),

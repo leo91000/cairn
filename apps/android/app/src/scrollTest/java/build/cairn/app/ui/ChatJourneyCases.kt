@@ -524,11 +524,12 @@ abstract class ChatJourneyCases {
             }
             composer.performTextInput("Examiner le projet et préparer un compte rendu")
             compose.onNodeWithTag("model-picker").performClick()
-            compose.onNode(hasText("Modèle du serveur") and isSelectable()).performClick()
+            compose.onNode(hasText("Modèle du serveur") and isSelectable()).assertIsSelected()
+            // Unknown default effort adds "Par défaut" at stop 0, so "max" is at stop 3.
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
                 androidx.compose.ui.semantics.SemanticsActions.SetProgress
             ) {
-                it(2f)
+                it(3f)
             }
             compose.onNodeWithText("Terminé").performClick()
             compose.onNodeWithContentDescription("Envoyer").performClick()
@@ -576,7 +577,7 @@ abstract class ChatJourneyCases {
                 wireJson
                     .parseToJsonElement(calls.first { it.second.endsWith("/messages") }.third)
                     .jsonObject
-            assertEquals("gpt-fixture", sent["model"]?.jsonPrimitive?.content)
+            assertEquals("", sent["model"]?.jsonPrimitive?.content)
             assertEquals("max", sent["reasoning"]?.jsonPrimitive?.content)
             assertEquals(
                 "Examiner le projet et préparer un compte rendu",

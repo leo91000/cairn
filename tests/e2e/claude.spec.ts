@@ -425,10 +425,10 @@ test('switching coding agents preserves one chat, context and provider selection
   await expect(menu.getByRole('radio', { name: 'Codex', exact: true })).toHaveAttribute('aria-checked', 'true')
   await menu.getByRole('radio', { name: 'Claude Code', exact: true }).click()
   await expect(menu.getByText('The next message starts a new Claude Code session', { exact: false })).toBeVisible()
-  // Claude's own "default" alias is the same choice as the provider default row.
+  // Claude's own "default" alias is merged into one card with its resolved model name.
   await expect(menu.getByRole('radio', { name: 'Default (recommended)', exact: true })).toHaveCount(0)
-  await expect(menu.getByRole('radio', { name: 'Claude Code default · Opus Fixture (1M context)', exact: true })).toHaveAccessibleDescription('Opus with 1M context · Best for everyday tasks')
-  await expect(menu.getByRole('radio', { name: 'Claude Code default · Opus Fixture (1M context)', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await expect(menu.getByRole('radio', { name: 'Opus Fixture (1M context)', exact: true })).toHaveAccessibleDescription('Opus with 1M context · Best for everyday tasks')
+  await expect(menu.getByRole('radio', { name: 'Opus Fixture (1M context)', exact: true })).toHaveAttribute('aria-checked', 'true')
   // The picker value names the model and effort behind the default, not the alias.
   await expect(picker).toHaveAccessibleName('Agent, model, reasoning and speed: Claude Code · Opus Fixture (1M context) · Medium reasoning')
   await menu.getByRole('radio', { name: 'Sonnet', exact: true }).click()
@@ -595,7 +595,7 @@ test('Claude default names follow available metadata without pinning the model',
     displayName = name
     description = details
     await menu.getByRole('button', { name: 'Refresh models', exact: true }).click()
-    const title = name.startsWith('Default') ? 'Claude Code default' : `Claude Code default · ${name}`
+    const title = name.startsWith('Default') ? 'Claude Code default' : name
     const choice = menu.getByRole('radio', { name: title, exact: true })
     await expect(choice).toBeVisible()
     await menu.getByRole('radio', { name: 'Sonnet', exact: true }).click()
@@ -608,7 +608,7 @@ test('Claude default names follow available metadata without pinning the model',
 
   displayName = 'Opus Fixture (1M context)'
   await menu.getByRole('button', { name: 'Refresh models', exact: true }).click()
-  await expect(menu.getByRole('radio', { name: 'Claude Code default · Opus Fixture (1M context)', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await expect(menu.getByRole('radio', { name: 'Opus Fixture (1M context)', exact: true })).toHaveAttribute('aria-checked', 'true')
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: testInfo.outputPath('claude-default-mobile-dark.png'), animations: 'disabled' })

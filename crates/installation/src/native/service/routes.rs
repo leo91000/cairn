@@ -212,15 +212,21 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 let changes = signal.changed.clone();
                 let active = controller.active.clone();
                 let id = (*id).to_owned();
-                return crate::runner::logs::response(path, offset, Some(changes), move || {
-                    use crate::runner::logs::Status;
+                return crate::runner::logs::response(
+                    path,
+                    offset,
+                    crate::runner::prefix::requested(request.headers()),
+                    Some(changes),
+                    move || {
+                        use crate::runner::logs::Status;
 
-                    match active.try_lock() {
-                        Ok(attempts) if attempts.contains_key(&id) => Status::Active,
-                        Ok(_) => signal.activity.lock().unwrap().after_retirement(),
-                        Err(_) => Status::Poll,
-                    }
-                })
+                        match active.try_lock() {
+                            Ok(attempts) if attempts.contains_key(&id) => Status::Active,
+                            Ok(_) => signal.activity.lock().unwrap().after_retirement(),
+                            Err(_) => Status::Poll,
+                        }
+                    },
+                )
                 .await;
             }
             let (mut writer, reader) = tokio::io::duplex(65536);
