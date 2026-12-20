@@ -39,7 +39,7 @@ const TRANSFER_INTERRUPTED: &str = "Artifact transfer was interrupted. Retry pub
 
 pub struct Artifacts {
     transfers: tokio::sync::Semaphore,
-    pub(crate) commit: tokio::sync::Mutex<()>,
+    commit: tokio::sync::Mutex<()>,
 }
 
 impl Default for Artifacts {
@@ -74,7 +74,7 @@ impl PreviewStatus {
 pub fn tool() -> Value {
     json!({
         "name": "publish_artifact",
-        "description": "Publish a finished file for the user to view and download, including after this VM stops. Use for requested screenshots, videos, audio, documents and other deliverables. Files must be in the current run workspace or /tmp; max 512 MB. Use the same key for revisions of one deliverable. Wait for success before telling the user it is available. Publish each file separately; matching group values form a gallery. For images and videos paste the returned inlineMarkdown (![description](artifact:<id>)) into this conversation. Never embed GitHub user-attachments or private URLs. Returns a durable private URL and, when visibility is public, a publicUrl readable by anyone with the link. Files are private by default; only set visibility to public when the user requests public sharing. Each new version is private unless explicitly public. Never publish credentials or unrelated private files.",
+        "description": "Publish a finished file for the user to view and download, including after this VM stops. Use for requested screenshots, videos, audio, documents and other deliverables. Files must be in the current run workspace or /tmp; max 512 MB. Use the same key for revisions of one deliverable. Wait for success before telling the user it is available. Publish each file separately; matching group values form a gallery. For images, videos and HTML previews paste the returned inlineMarkdown (![description](artifact:<id>)) into this conversation. Never embed GitHub user-attachments or private URLs. Returns a durable private URL and, when visibility is public, a publicUrl readable by anyone with the link. Files are private by default; only set visibility to public when the user requests public sharing. Each new version is private unless explicitly public. Never publish credentials or unrelated private files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -209,12 +209,12 @@ async fn receive(
     })
 }
 
-pub(crate) fn over_limit(existing: &[Deliverable], size: u64) -> bool {
+fn over_limit(existing: &[Deliverable], size: u64) -> bool {
     let stored: u64 = existing.iter().map(|v| v.size).sum();
     existing.len() >= MAX_VERSIONS || stored + size > MAX_TOTAL_BYTES
 }
 
-pub(crate) fn next_version(existing: &[Deliverable], key: &str) -> u64 {
+fn next_version(existing: &[Deliverable], key: &str) -> u64 {
     existing
         .iter()
         .filter(|v| v.key == key)
@@ -233,7 +233,7 @@ fn preview_status(kind: &str, media_type: &str) -> PreviewStatus {
     }
 }
 
-pub(crate) fn excerpt(kind: &str, sample: &[u8]) -> Option<String> {
+fn excerpt(kind: &str, sample: &[u8]) -> Option<String> {
     ["markdown", "code"]
         .contains(&kind)
         .then(|| String::from_utf8_lossy(sample).chars().take(400).collect())

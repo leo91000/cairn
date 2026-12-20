@@ -11,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Deliverable
 import build.cairn.app.data.artifactPathForLink
@@ -24,6 +25,9 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import org.commonmark.node.Link
 
+private val Deliverable.htmlPage: Boolean
+    get() = kind == "code" && name.substringAfterLast('.', "").lowercase() in listOf("html", "htm")
+
 internal class ArtifactSpan(
     private val destination: String,
     private val legacyPath: String? = null,
@@ -33,7 +37,7 @@ internal class ArtifactSpan(
         if (id == null && legacyPath == null) return null
         return items.find {
             it.chatId == chatId &&
-                (it.kind == "image" || it.kind == "video") &&
+                (it.kind == "image" || it.kind == "video" || (id != null && it.htmlPage)) &&
                 (it.id == id ||
                     (legacyPath != null && it.path().substringBefore('?') == legacyPath))
         }
@@ -109,6 +113,12 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
     val vm = files.vm
     val api = vm.api
     val open = LocalArtifactLinks.current
+    if (file.htmlPage) {
+        key(api, file.chatId, file.id) {
+            InlinePage(vm, file, alt) { open("/api" + file.path()) }
+        }
+        return
+    }
     val preview = file.previewStatus == "ready"
     val video = file.kind == "video"
     val load = preview || (!video && file.size <= inlineLimit && file.mediaType != "image/svg+xml")
@@ -145,6 +155,56 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
                         if (video) Icon(Icons.Default.PlayArrow, "Lire")
                         Text(if (failed) "$alt · Aperçu indisponible" else alt)
                     }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlinePage(vm: CairnViewModel, file: Deliverable, alt: String, open: () -> Unit) {
+    val limit = 512L * 1024
+    var html by remember { mutableStateOf<String?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    val api = vm.api
+    if (file.size <= limit) {
+        LaunchedEffect(Unit) {
+            try {
+                html =
+                    withContext(Dispatchers.IO) {
+                        val page = vm.files.fetch(api, file.path(), file.name, limit)
+                        check(page.length() <= limit)
+                        page.readText()
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = open, modifier = Modifier.weight(1f)) {
+                Text(if (failed) "$alt · Aperçu indisponible" else alt)
+            }
+            if (html != null)
+                TextButton(
+                    onClick = {
+                        running = !running
+                        if (running)
+                            Analytics.track(
+                                "artifact_opened",
+                                mapOf("kind" to "code", "surface" to "inline"),
+                            )
+                    }
+                ) {
+                    Text(if (running) "Arrêter" else "Exécuter le HTML")
+                }
+        }
+        html?.let {
+            Box(Modifier.fillMaxWidth().height(320.dp)) {
+                InertWebPage(it, alt, interactive = running)
             }
         }
     }

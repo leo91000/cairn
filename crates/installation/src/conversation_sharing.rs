@@ -133,16 +133,6 @@ fn render_message(
     let Some((label, text)) = message_text(entry) else {
         return Ok(());
     };
-    // Apply the same static projection as forks before paging so continuation
-    // offsets always refer to the displayed transcript.
-    let snapshot;
-    let text = if label == "Agent" && text.contains("```cairn-ui") {
-        snapshot = crate::interactive_reply::fork_snapshot(text.to_owned());
-        snapshot.as_str()
-    } else {
-        text
-    };
-
     if offset > text.len() || !text.is_char_boundary(offset) {
         return Err(Error::bad("Invalid message offset."));
     }

@@ -18,7 +18,6 @@ name = "native_storage_qualifier"
 
 [dependencies]
 cairn-code-mode = { workspace = true }
-rquickjs = "=0.14.0"
 cairn-contracts = { workspace = true }
 cairn-protocol = { workspace = true }
 cairn-plugin-api = { workspace = true }

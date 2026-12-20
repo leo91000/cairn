@@ -158,7 +158,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   let rawHtml = false
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
-  const renderMedia = markdownMedia(codeRenderer, failedPreviews)
+  const renderMedia = markdownMedia(codeRenderer, failedPreviews, props.reply)
   const tableAttribute = `data-table-${crypto.randomUUID()}`
   const renderTable = codeRenderer.table.bind(codeRenderer)
   if (props.reply)

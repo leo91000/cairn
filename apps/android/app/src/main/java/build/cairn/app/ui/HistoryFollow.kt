@@ -50,9 +50,6 @@ internal class HistoryFollowGesture(
         emitFollow(value)
     }
 
-    /** Cancel queued tail work before a field's IME or changed preview resizes the list. */
-    fun pauseForReply() = changeFollow(false)
-
     var touching by mutableStateOf(false)
         private set
 

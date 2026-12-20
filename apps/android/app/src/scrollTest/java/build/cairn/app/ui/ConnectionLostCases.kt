@@ -382,7 +382,7 @@ abstract class ConnectionLostCases {
                             ConnectionFeedback(state.connectionLost, state.notice)
                     ) {
                         if (state.installation != null)
-                            QuestionDialog(model, state, question, listOf(question), {}, {})
+                            QuestionDialog(model, state, question, listOf(question), {}) {}
                     }
                 }
             val models = ViewModelStore().apply { put("fixture", vm) }

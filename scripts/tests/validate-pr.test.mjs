@@ -22,7 +22,7 @@ function runRequiredValidationCli(results) {
 
 describe('pR validation', () => {
   it('includes platform and contract checks for indirect shared inputs', () => {
-    for (const file of ['crates/contracts/src/lib.rs', 'packages/contracts/generated/models.json', 'packages/interactive/reply.js', 'scripts/dev/generate-contracts.mjs', 'tests/fixtures/resume-contracts.json', 'pnpm-lock.yaml', '.github/workflows/pr.yaml', 'scripts/ci/pr-validation-scope.mjs'])
+    for (const file of ['crates/contracts/src/lib.rs', 'packages/contracts/generated/models.json', 'scripts/dev/generate-contracts.mjs', 'tests/fixtures/resume-contracts.json', 'pnpm-lock.yaml', '.github/workflows/pr.yaml', 'scripts/ci/pr-validation-scope.mjs'])
       expect(validationScope([file])).toEqual({ android: true, contracts: true })
     expect(validationScope(['apps/web/src/main.ts'])).toEqual({ android: false, contracts: false })
     expect(validationScope(['apps/android/app/src/main/java/build/cairn/contracts/ResumeRunClient.kt'])).toEqual({ android: true, contracts: true })

@@ -61,7 +61,6 @@ pub(crate) fn authorize_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
 /// operation, including one added later, reaches the caller's conversation unless it
 /// only targets that conversation or its run.
 const OUTSIDE_CONVERSATIONS: &[&str] = &[
-    "preview_interactive_reply",
     // Hook rules
     "list_hook_rules",
     "get_hook_rule",
@@ -188,25 +187,8 @@ pub(crate) async fn record_reading(
     }
     let unattested_side_questions = matches!(
         name,
-        "list_chat_side_questions"
-            | "ask_chat_side_question"
-            | "cancel_chat_side_question"
-            // Shared views, comments and decisions come from other people.
-            | "read_reply_workspace"
-            | "manage_reply_workspace"
+        "list_chat_side_questions" | "ask_chat_side_question" | "cancel_chat_side_question"
     );
-    if matches!(name, "read_reply_workspace" | "manage_reply_workspace") {
-        match args["args"]["op"].as_str() {
-            // Views, comments and decisions of the notebook.
-            Some(
-                "list" | "save" | "delete" | "comment" | "resolve" | "decide" | "publish"
-                | "revoke",
-            ) => {}
-            // The guide and policy are installation text. Other operations record
-            // their read of the chat themselves, as `get_chat` would.
-            _ => return Ok(()),
-        }
-    }
     let run_id = text(run, "chatId").to_owned();
     let chat = args["chatId"].as_str().map(str::to_owned);
     s.store
