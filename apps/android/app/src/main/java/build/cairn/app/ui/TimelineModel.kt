@@ -12,6 +12,18 @@ import kotlinx.serialization.json.*
 
 internal fun ChatEvent.item(): JsonObject? = activityData()?.get("item") as? JsonObject
 
+// The wire can coalesce a call within one page. Live calls can also span
+// multiple pages. Carry the earliest start into the local display copy.
+private fun ChatEvent.completeSnapshot(previous: ChatEvent, item: JsonObject): ChatEvent {
+    val first =
+        (previous.item()?.get("started_at") as? JsonPrimitive)?.longOrNull ?: previous.createdAt
+    val current = (item["started_at"] as? JsonPrimitive)?.longOrNull ?: createdAt
+    if (current <= first) return copy(id = previous.id)
+
+    val timed = JsonObject(item + ("started_at" to JsonPrimitive(first)))
+    return copy(id = previous.id, payload = JsonObject(payload.orEmpty() + ("item" to timed)))
+}
+
 internal fun JsonObject?.string(key: String) =
     this?.get(key)?.let { it as? JsonPrimitive }?.contentOrNull.orEmpty()
 
@@ -171,7 +183,7 @@ internal fun timelineEntries(
                     folded.add(event)
                     sources.add(mutableListOf(event.id))
                 } else {
-                    folded[index] = event.copy(id = folded[index].id)
+                    folded[index] = event.completeSnapshot(folded[index], checkNotNull(item))
                     sources[index].add(event.id)
                 }
                 if (requestKey != null) {

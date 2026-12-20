@@ -420,6 +420,18 @@ class TimelineTest {
     }
 
     @Test
+    fun `a live call keeps its start until a later completion snapshot`() {
+        val started = event(1, "item.started", "cmd", status = "in_progress").copy(createdAt = 1000)
+        val finished =
+            event(2, "item.completed", "cmd", status = "completed").copy(createdAt = 4000)
+        val summary =
+            timelineEntries(listOf(started, finished), chat = true).single().events.single()
+        assertEquals(3000L, presentActivity(summary).durationMs)
+        assertEquals(4000L, summary.createdAt)
+        assertNull(finished.item()?.get("started_at"))
+    }
+
+    @Test
     fun `a folded command that was the only row of the first group keeps its key`() {
         val keys = TimelineKeys()
         val window =
