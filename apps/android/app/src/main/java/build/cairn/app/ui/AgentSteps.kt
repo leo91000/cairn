@@ -118,7 +118,9 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
     }
 }
 
-private fun ActivityPresentation.matchesEvent(id: Long) = eventId == id || id in sourceIds
+// A folded run represents both page edges until its individual calls arrive.
+private fun ActivityPresentation.matchesEvent(id: Long) =
+    eventId == id || folded?.first == id || id in sourceIds
 
 internal fun agentSteps(
     items: List<ActivityPresentation>,
@@ -174,7 +176,7 @@ internal fun agentSteps(
     return steps
 }
 
-private fun List<AgentStep>.indexOfEvent(id: Long): Int = indexOfLast { step ->
+internal fun List<AgentStep>.indexOfEvent(id: Long): Int = indexOfLast { step ->
     step.items.any { it.matchesEvent(id) }
 }
 

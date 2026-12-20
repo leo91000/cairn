@@ -153,6 +153,18 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `a folded first step stays anchored before and after unfolding`() {
+        val earlier = (1L..30L).map { presentActivity(command(it, "echo $it")) }
+        val run = FoldedRun(100, 103, 3, null, mapOf("command_execution" to 3L), first = 101)
+        val placeholder =
+            ActivityPresentation(ActivityKind.FOLDED, "3 actions", eventId = 103, folded = run)
+        val failure = presentActivity(command(104, "false", 1))
+        val calls = (101L..103L).map { presentActivity(command(it, "echo $it")) }
+        assertEquals(30, agentSteps(earlier + placeholder + failure).indexOfEvent(run.first))
+        assertEquals(30, agentSteps(earlier + calls + failure).indexOfEvent(run.first))
+    }
+
+    @Test
     fun `a thousand reads split into steps of at most thirty calls`() {
         val items = (1L..1001L).map { presentActivity(command(it, "cat file$it.kt")) }
         val steps = agentSteps(items)

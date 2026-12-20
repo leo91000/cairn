@@ -7,7 +7,7 @@ import {
   teamEntries,
   withDetails,
 } from '../src/activity'
-import { actionSentence, agentSteps } from '../src/agent-steps'
+import { actionSentence, agentSteps, stepIndex } from '../src/agent-steps'
 import { LiveTimeline, unfoldEvents } from '../src/live-timeline'
 
 function event(id: number, item: Record<string, unknown>, type = 'item.completed', createdAt = id * 1000): ChatEvent {
@@ -393,4 +393,19 @@ it('preserves the inline group key when a subagent poll replaces its first call'
   }
   const group = (call: ChatEvent) => teamEntries([{ kind: 'group', id: 'agent', artifacts: stepArtifacts([call]) }])[0]!
   expect(group(event(1, item, 'item.started')).id).toBe(group(event(32, { ...item, exit_code: 0 })).id)
+})
+
+it('resolves the first visible call across a prepend before and after unfolding', () => {
+  const cmd = (id: number, exit = 0) => event(id, {
+    id: `item${id}`,
+    type: 'command_execution',
+    command: `echo ${id}`,
+    exit_code: exit,
+  })
+  const earlier = Array.from({ length: 30 }, (_, i) => cmd(i + 1))
+  const run = folded(103, 100, { command_execution: 3 })
+  run.payload = { ...run.payload, first: 101 }
+  const index = (events: ChatEvent[]) => stepIndex(agentSteps(artifacts([...earlier, ...events, cmd(104, 1)])), 'chat:101')
+  expect(index([run])).toBe(30)
+  expect(index([cmd(101), cmd(102), cmd(103)])).toBe(30)
 })

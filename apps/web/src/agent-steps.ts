@@ -58,6 +58,9 @@ function isBoundary(item: ActivityArtifact, anchors?: ReadonlySet<string>) {
 }
 
 function matchesEvent(item: ActivityArtifact, anchor: string) {
+  // A folded run represents both page edges until its individual calls arrive.
+  if (item.folded && anchor === `${item.folded.chatId}:${item.folded.first}`)
+    return true
   return item.sourceIds?.includes(anchor) ?? item.id === anchor
 }
 
