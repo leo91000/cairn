@@ -47,10 +47,9 @@ def command(args, timeout=180, **kwargs):
         raise RuntimeError('Container fixture command failed:\n' + '\n'.join(details)) from error
 
 
-def port():
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        return listener.getsockname()[1]
+def reserve_port(reservation):
+    reservation.bind(('127.0.0.1', 0))
+    return reservation.getsockname()[1]
 
 
 def wait(check):
@@ -72,8 +71,6 @@ def main():
     images = []
     beacon = None
     messages = []
-    manager_port, runner_port, beacon_port = port(), port(), port()
-    origin = f'http://127.0.0.1:{beacon_port}'
     cookie, csrf = '', ''
 
     def request(route, body=None):
@@ -96,7 +93,19 @@ def main():
 
     mailbox = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Mailbox)
     threading.Thread(target=mailbox.serve_forever, daemon=True).start()
-    with tempfile.TemporaryDirectory(prefix=name) as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix=name) as directory,
+        socket.socket() as manager_reservation,
+        socket.socket() as runner_reservation,
+        socket.socket() as beacon_reservation,
+    ):
+        # Compose shares the host network with Beacon and the mailbox. Keep the
+        # ports bound through image builds and release each just before launch.
+        manager_port = reserve_port(manager_reservation)
+        runner_port = reserve_port(runner_reservation)
+        beacon_port = reserve_port(beacon_reservation)
+        origin = f'http://127.0.0.1:{beacon_port}'
+
         root = Path(directory)
         root.chmod(0o755)
         compose_file = root / 'compose.actual.json'
@@ -249,6 +258,7 @@ sys.exit(docker(*args).returncode)
                         'CAIRN_INSTALLATION_IMAGE': image,
                     })
 
+            beacon_reservation.close()
             beacon = service(approved)
             wait(lambda: request('/api/account/options'))
             challenge, _ = request('/api/account/email-code', {'email': f'{name}@example.test'})
@@ -258,6 +268,9 @@ sys.exit(docker(*args).returncode)
             claim, _ = request('/api/installations/claim-code', {})
             config['services']['manager']['environment']['CAIRN_INSTALLATION_CLAIM_CODE'] = claim['code']
             (root / 'compose.json').write_text(json.dumps(config))
+
+            manager_reservation.close()
+            runner_reservation.close()
             command([str(root / 'bin/docker'), 'compose', '-f', str(root / 'compose.json'), 'up', '-d', '--wait'], env=env)
             installation = wait(lambda: request('/api/installations')[0])[0]['id']
             base = f'/api/installations/{installation}/api'
