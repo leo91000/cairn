@@ -733,6 +733,50 @@ async fn retire_announcement(
     forget_deliveries(run_directory).await
 }
 
+/// Only reuse the canonical file in a private inbox. Any uncertainty takes
+/// the normal claim and atomic replacement path, including a missing file.
+pub(super) async fn inbox_already_empty(directory: &std::path::Path) -> Result<bool> {
+    let directory = directory.to_owned();
+    tokio::task::spawn_blocking(move || empty_inbox(&directory).unwrap_or(false))
+        .await
+        .map_err(Error::internal)
+}
+
+fn empty_inbox(directory: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let owner = unsafe { libc::geteuid() };
+    let parent = std::fs::symlink_metadata(directory)?;
+    if !parent.is_dir() || parent.uid() != owner || parent.mode() & 0o7777 != 0o700 {
+        return Ok(false);
+    }
+
+    let path = directory.join("messages.json");
+    let entry = std::fs::symlink_metadata(&path)?;
+    if !entry.is_file() || entry.len() != 2 {
+        return Ok(false);
+    }
+
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != owner
+        || meta.mode() & 0o7777 != 0o600
+        || meta.len() != 2
+    {
+        return Ok(false);
+    }
+
+    let mut bytes = [0; 2];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes == *b"[]")
+}
+
 pub(super) struct SteeringClaim {
     pub run: Value,
     pub chat_id: String,
