@@ -367,7 +367,7 @@ internal fun TimelineRow(
                 card.userMessage,
                 card.messageText(),
                 (card.content as? TimelineContent.A)?.attachments.orEmpty(),
-                card.createdAt,
+                (card.content as? TimelineContent.A)?.sentAt ?: card.createdAt,
                 if (via.isNullOrBlank()) agent else "$agent · via $via",
                 planRequest = (card.content as? TimelineContent.A)?.plan == true,
                 receivedBy = (card.content as? TimelineContent.A)?.receivedBy,

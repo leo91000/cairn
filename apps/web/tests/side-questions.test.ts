@@ -1,6 +1,6 @@
 import type { ChatSideQuestion } from '../../../packages/contracts/chats'
 import { describe, expect, it } from 'vitest'
-import { sideQuestionIndicator } from '../src/side-questions'
+import { sideQuestionAuthor, sideQuestionIndicator } from '../src/side-questions'
 
 function question(id: string, status: ChatSideQuestion['status']): ChatSideQuestion {
   return {
@@ -18,6 +18,12 @@ function question(id: string, status: ChatSideQuestion['status']): ChatSideQuest
     settledAt: status === 'pending' ? null : 2,
   }
 }
+
+it('attributes a saved answer to its own provider and keeps legacy answers neutral', () => {
+  const saved = question('q', 'answered')
+  expect(sideQuestionAuthor(saved)).toBe('Claude Code')
+  expect(sideQuestionAuthor({ ...saved, provider: null })).toBe('Agent')
+})
 
 describe('sideQuestionIndicator', () => {
   it('hides when no side questions exist and asking is unavailable', () => {

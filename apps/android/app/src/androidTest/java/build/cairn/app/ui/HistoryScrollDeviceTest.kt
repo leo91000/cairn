@@ -380,6 +380,24 @@ class HistoryScrollDeviceTest {
                 }
                 Thread.sleep(1500)
                 assertEquals("Reopening cached pages must not download them again", 5, pages.size)
+
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Aller à un message").performClick()
+                compose
+                    .onNodeWithText("Question $turns :", substring = true)
+                    .performScrollTo()
+                    .performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Fermer le panneau")
+                        .fetchSemanticsNodes()
+                        .isEmpty() &&
+                        compose
+                            .onAllNodesWithText("Question $turns :", substring = true)
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                }
+                assertEquals("The panel uses cached prompts", 5, pages.size)
             } finally {
                 vm.api.closeStreams()
             }

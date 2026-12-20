@@ -41,12 +41,11 @@ import {
   ArrowDown,
   CheckCheck,
   Hammer,
-  ListFilter,
   Maximize2,
   MessageSquareQuote,
   Minimize2,
   NotebookPen,
-  X,
+  PanelRight,
 } from '../icons'
 import { deliverableIdentity, useLiveMoments, useRestoringMotion } from '../live-moments'
 import { messageTimeContext } from '../message-times'
@@ -95,6 +94,7 @@ const props = defineProps<{
   loading: boolean
   trimmed: number
   compactToolbar?: boolean
+  panelOpen?: boolean
   chat?: boolean
   outcome?: TaskOutcome | null
   deliverables?: Deliverable[]
@@ -104,7 +104,7 @@ const props = defineProps<{
   loadingOlder?: boolean
   olderError?: string
   skills?: string[]
-  /** The page shows the current subagents beside the composer, so the feed need not. */
+  /** The open conversation panel already shows the running subagents. */
   subagentBar?: boolean
   /** The conversation's pending wakeup, which keeps its wait card live. */
   wakeup?: LiveWait
@@ -127,11 +127,10 @@ const props = defineProps<{
   awaiting?: boolean
   /** The turn still waits for a free slot to start. */
   queued?: boolean
-  /** The working row carries an action, such as asking a side question. */
-  workingAction?: boolean
 }>()
 const emit = defineEmits<{
   draftResults: [summary: string]
+  togglePanel: [trigger: HTMLElement]
   load: []
   fork: [source: number]
   position: [value: ReadingPosition, key?: string]
@@ -144,7 +143,12 @@ const emit = defineEmits<{
   /** Ask a side question about a reply, or the passage selected in it. */
   ask: [about: { itemId: string, replyEventId: number | null, quote: string }]
   /** Show the side questions asked about a reply. */
-  sideQuestions: [reply: { itemId: string, replyEventId: number | null, replyEventIds: number[] }]
+  sideQuestions: [reply: {
+    itemId: string
+    replyEventId: number | null
+    replyEventIds: number[]
+    opener: HTMLElement
+  }]
 }>()
 
 // Only messages with an embed need to re-render when the live file list changes.
@@ -226,10 +230,8 @@ const streaming = computed(() => {
   const last = activity.value.at(-1)
   return last?.kind === 'message' && last.role !== 'user' && !!last.streaming
 })
-// A row carrying an action stays while the reply streams, with only its action shown, so the
-// action never moves elsewhere and back.
 const wantsWorkingIndicator = computed(() =>
-  (props.active || !!props.awaiting) && !props.suspended && (!streaming.value || !!props.workingAction) && !(props.subagentBar && working.value.subagents),
+  (props.active || !!props.awaiting) && !props.suspended && !streaming.value && !(props.subagentBar && working.value.subagents),
 )
 const quietWorking = ref(false)
 let unquiet: ReturnType<typeof setTimeout> | undefined
@@ -408,9 +410,8 @@ const settling = idle(() => settled.value = true, { timeout: 1000 })
 const prompts = computed(() => activity.value.flatMap((entry) => {
   if (entry.kind !== 'message' || entry.role !== 'user')
     return []
-  return [{ key: entryKey(entry), label: entry.text.trim().slice(0, 160) || 'Attachment' }]
+  return [{ key: entryKey(entry), time: entry.time, label: entry.text.trim() || 'Attachment' }]
 }))
-const jumpMenu = ref<HTMLDialogElement>()
 const pauseCard = shallowRef<TimelineEntry>()
 watch([follow, () => props.cacheKey], () => {
   pauseCard.value = follow.value ? undefined : props.timeline.at(-1)
@@ -436,7 +437,6 @@ const unseen = computed(() => {
 })
 
 async function jumpToPrompt(key: string) {
-  jumpMenu.value?.close()
   follow.value = false
   pausePending.value = false
   await nextTick()
@@ -1258,29 +1258,18 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   return true
 }
 
-function canFocusWorkingAction(element: HTMLElement) {
-  const scrollerElement = scroller.value
-  if (!scrollerElement || !element.isConnected)
-    return false
-
-  // The new row can extend the following feed before its resize observer runs.
-  stick()
-  const viewport = scrollerElement.getBoundingClientRect()
-  const bounds = element.getBoundingClientRect()
-  return bounds.height > 0 && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
-}
-
 onBeforeUnmount(() => viewer.value?.close())
 defineExpose({
   reveal,
   teams,
   subagents,
   plan,
-  showsWorkingIndicator,
   fullscreen,
   fullscreenButton,
-  canFocusWorkingAction,
-  openFiles: () => { artifactViewer.value = '' },
+  prompts,
+  jumpToPrompt,
+  loadOlder,
+  openFiles: (id = '') => { artifactViewer.value = id },
   enterFullscreen,
   followLatest,
 })
@@ -1306,8 +1295,16 @@ defineExpose({
             <span class="activity-presence w-[7px] h-[7px] rounded-full bg-[light-dark(#8e8baa,_var(--dark-accent-surface))] shrink-0" :class="{ live: active && !suspended }" /><span>{{ active && suspended ? exclusiveSuspensionLabel : fullscreen ? task : chat ? (active ? 'Working' : 'Conversation') : 'Agent activity' }}</span>
           </div>
           <div class="activity-toolbar-controls ml-auto flex items-center gap-5 shrink-0 phone:flex-1 phone:justify-end phone:gap-4">
-            <slot v-if="fullscreen && !showsWorkingIndicator" name="fullscreen-action" />
-            <button v-if="deliverables?.length" class="rounded-md px-2 py-2 text-xs text-muted hover:bg-hover hover:text-ink" @click="artifactViewer = ''">
+            <button
+              v-if="chat"
+              :class="iconButton"
+              aria-label="Conversation panel"
+              :aria-expanded="panelOpen"
+              @click="emit('togglePanel', $event.currentTarget as HTMLElement)"
+            >
+              <Icon :name="PanelRight" />
+            </button>
+            <button v-else-if="deliverables?.length" class="rounded-md px-2 py-2 text-xs text-muted hover:bg-hover hover:text-ink" @click="artifactViewer = ''">
               Files · {{ latestArtifacts(deliverables).length }}
             </button>
             <button
@@ -1431,7 +1428,7 @@ defineExpose({
                           type="button"
                           class="side-question-count relative -my-1 inline-flex h-5 items-center gap-1 rounded-full bg-accent/10 px-2 text-[11px] leading-none font-medium text-accent after:absolute after:-inset-2 after:content-[''] hover:bg-accent/16 phone:after:-inset-y-3"
                           :aria-label="`Show ${replyCount(entry)} side ${replyCount(entry) === 1 ? 'question' : 'questions'} about this reply`"
-                          @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
+                          @click="emit('sideQuestions', { opener: $event.currentTarget as HTMLElement, itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
                         >
                           <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
                         </button>
@@ -1533,11 +1530,7 @@ defineExpose({
                 <div v-if="showsWorkingIndicator && !(active && suspended)" class="working-slot">
                   <div class="min-h-0">
                     <div class="activity-working pt-4 pb-0.5">
-                      <WorkingIndicator :step="working" :quiet="quietWorking">
-                        <template v-if="$slots['working-action']" #action>
-                          <slot name="working-action" />
-                        </template>
-                      </WorkingIndicator>
+                      <WorkingIndicator :step="working" :quiet="quietWorking" />
                     </div>
                   </div>
                 </div>
@@ -1547,48 +1540,6 @@ defineExpose({
               </div>
             </div>
           </div>
-          <template v-if="chat && (prompts.length > 1 || more)">
-            <button
-              type="button"
-              class="absolute bottom-[calc(var(--dock-overlap,0px)+0.5rem)] right-3 z-10 grid size-11 place-items-center rounded-full border border-line bg-raised/95 text-muted shadow-sm hover:text-ink"
-              aria-label="Jump to question"
-              title="Jump to question"
-              @click="jumpMenu?.showModal()"
-            >
-              <Icon :name="ListFilter" :size="18" />
-            </button>
-            <dialog ref="jumpMenu" class="m-auto w-[min(90vw,440px)] max-h-[75dvh] rounded-card bg-raised p-3 text-ink shadow-xl backdrop:bg-black/40" aria-label="Questions in this conversation">
-              <div class="flex items-center justify-between pl-3">
-                <strong>Questions</strong>
-                <button
-                  type="button"
-                  class="grid size-11 place-items-center"
-                  aria-label="Close questions"
-                  @click="jumpMenu?.close()"
-                >
-                  <Icon :name="X" :size="18" />
-                </button>
-              </div>
-              <button
-                v-for="prompt in prompts.toReversed()"
-                :key="prompt.key"
-                type="button"
-                class="block w-full rounded-card p-3 text-left hover:bg-hover wrap-anywhere"
-                @click="jumpToPrompt(prompt.key)"
-              >
-                {{ prompt.label }}
-              </button>
-              <button
-                v-if="more"
-                class="p-3 text-accent"
-                type="button"
-                :disabled="loadingOlder"
-                @click="loadOlder"
-              >
-                Load older questions
-              </button>
-            </dialog>
-          </template>
           <!-- An overlay keeps the reading position and the composer still while following is paused. -->
           <Transition
             enter-active-class="transition-opacity duration-180 delay-120"

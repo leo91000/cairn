@@ -174,7 +174,7 @@ const Moments = defineComponent(() => {
       active: false,
       expanded: false,
     }),
-    preview.value !== undefined && h(SubagentBar, { active: true, agents: [tester()] }),
+    preview.value !== undefined && h(SubagentBar, { active: true, agents: [tester()], groupable: true }),
     preview.value !== undefined && h(SubagentTeam, {
       active: true,
       agents: [tester()],
