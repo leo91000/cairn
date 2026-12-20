@@ -3822,7 +3822,16 @@ mod tests {
                     "nativePreparationRefusedNode": fallback,
                     "nativePreparationRefusedAt": stamp + 1,
                 });
-                let retry = Request::new(&run, &snapshot.access, &refused);
+                // A refused start loses its prior 40 GiB grant. Measure the
+                // replacement seed and make even its 4 GiB start too large.
+                let mut retry = Request::new(&run, &snapshot.access, &refused);
+                retry.preparation = PreparationProof::Measured(
+                    super::super::workspace::empty_preparation_bound(),
+                );
+                let original_limit = snapshot.nodes[0]["limits"]["diskMiB"].clone();
+                // 88 GiB is already used, leaving a 2 GiB shortfall.
+                snapshot.nodes[0]["limits"]["diskMiB"] = (90 * 1024).into();
+                assert!(snapshot.select(db, &retry, true).is_err());
                 assert!(retry.waits_for_fresh_sample(&snapshot.nodes[1]));
                 assert_eq!(
                     snapshot.pressure(db, &retry, true, None, &HashSet::new())?,
@@ -3832,6 +3841,11 @@ mod tests {
                 deferred["error"] = "offline".into();
                 deferred["retryAfter"] = (now() + 60_000).into();
                 db.put("environment-retirements", &deferred)?;
+                assert!(matches!(
+                    snapshot.pressure(db, &retry, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { .. }),
+                ));
+                snapshot.nodes[0]["limits"]["diskMiB"] = original_limit;
                 assert!(matches!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim { .. }),
