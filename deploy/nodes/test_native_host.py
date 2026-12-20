@@ -330,6 +330,22 @@ class NativeHostTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 host.validate_release(release(**change))
 
+    def test_sized_http_reads_detect_transport_loss_before_accepting_payloads(self):
+        def truncated(body):
+            connection = Mock()
+            connection.makefile.return_value = io.BytesIO(
+                b'HTTP/1.1 200 OK\r\nContent-Length: 120\r\n\r\n' + body)
+            response = host.http.client.HTTPResponse(connection)
+            response.begin()
+            return response
+
+        with patch.object(host, 'request', return_value=truncated(b'{}')), self.assertRaises(ConnectionError):
+            host.json_request('https://manager.test', '/internal/nodes/native-release')
+
+        with tempfile.TemporaryDirectory() as root, patch.object(host, 'request', return_value=truncated(b'abc')):
+            with self.assertRaises(ConnectionError):
+                host.download('https://manager.test', release(size=120), Path(root))
+
     def test_partial_or_corrupt_download_cannot_replace_an_installed_binary(self):
         payload = b'approved bytes'
         metadata = release(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
@@ -439,6 +455,97 @@ class NativeHostTests(unittest.TestCase):
             child = host.activate(candidate, active)
             self.assertIs(trial, child)
             select.assert_called_once_with(candidate)
+
+    def test_release_checks_recover_quickly_only_from_transient_failures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            identity = root / 'data/node/identity.json'
+            identity.parent.mkdir(parents=True)
+            identity.write_text(json.dumps({'token': 'synthetic-node-token'}))
+            (root / 'settings.json').write_text(json.dumps({'manager': 'https://manager.example.test'}))
+            current = release()
+            directory = root / host.version_name(current)
+            directory.mkdir()
+            (directory / 'release.json').write_text(json.dumps(current))
+
+            delays = []
+            child = Mock()
+            child.poll.return_value = None
+
+            def sleep(seconds):
+                delays[-1] += seconds
+
+            def response(status):
+                return host.urllib.error.HTTPError('https://manager.example.test', status, '', {}, io.BytesIO())
+
+            outcomes = [
+                (current, 15),
+                (response(502), 3),
+                (host.urllib.error.URLError('offline'), 6),
+                (TimeoutError(), 12),
+                (host.http.client.IncompleteRead(b''), 15),
+                (response(503), 15),
+                (current, 15),
+                (response(502), 3),
+                (response(429), 6),
+                (response(422), 300),
+                (response(403), 300),
+                (release(size=0), 300),
+            ]
+
+            def open_release(request, timeout):
+                self.assertEqual(request.selector, '/internal/nodes/native-release')
+                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 3})
+                if len(delays) == len(outcomes):
+                    host.STOP = True
+                    return io.BytesIO(json.dumps(current).encode())
+                result, _ = outcomes[len(delays)]
+                delays.append(0)
+                if isinstance(result, Exception):
+                    raise result
+                return io.BytesIO(json.dumps(result).encode())
+
+            with patch.multiple(host, ROOT=root, INSTALL=root, STOP=False, require_storage=Mock(),
+                                require_docker_host=Mock(), prepare_docker_tools=Mock(),
+                                configure_docker_apparmor=Mock(), start_node=Mock(return_value=child),
+                                health=Mock(return_value=True), prepare=Mock(), terminate=Mock()), \
+                    patch.object(host.HTTP, 'open', side_effect=open_release), \
+                    patch.object(host.time, 'sleep', sleep), contextlib.redirect_stderr(io.StringIO()):
+                host.select(directory)
+                host.run()
+                host.prepare.assert_not_called()
+
+            self.assertEqual(delays, [delay for _, delay in outcomes])
+
+    def test_drain_status_retries_keep_the_original_deadline(self):
+        for recovers in [True, False]:
+            with self.subTest(recovers=recovers):
+                elapsed = 0
+                checks = []
+
+                def sleep(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def status(manager, path, body, token):
+                    checks.append((elapsed, body['action']))
+                    if not recovers or elapsed < 9:
+                        raise TimeoutError()
+                    # A restart persisted 'draining' but lost the background task.
+                    if body['action'] == 'status' and (9, 'drain') in checks:
+                        return {'maintenance': 'ready-to-update'}
+                    return {'maintenance': 'draining'}
+
+                with patch.object(host, 'json_request', status), patch.object(host.time, 'sleep', sleep), \
+                        patch.object(host.time, 'monotonic', lambda: elapsed):
+                    if recovers:
+                        host.wait_for_drain('https://manager.example.test', 'synthetic-node-token')
+                        self.assertEqual(checks, [(0, 'status'), (3, 'status'), (9, 'status'),
+                                                  (9, 'drain'), (10, 'status')])
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, 'drain did not finish'):
+                            host.wait_for_drain('https://manager.example.test', 'synthetic-node-token')
+                        self.assertEqual(elapsed, 280)
 
     def test_restarted_healthy_candidate_completes_maintenance_even_after_a_lost_reply(self):
         for lost_reply in [False, True]:

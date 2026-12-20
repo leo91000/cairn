@@ -270,7 +270,24 @@ the lock, so the gap between `mount` and `release_base` can include this work.
 
 ## Updates and removal
 
-The native supervisor checks for an approved release every five minutes.
+The native supervisor checks the authenticated release manifest at startup
+and 15 seconds after each successful check or update. The runtime handles
+heartbeats separately. A 409 on heartbeat does not trigger a download.
+Only a validated manifest with changed artifact digests starts preparation.
+The supervisor still verifies the artifacts and drains work before switching.
+
+After a transport failure or HTTP 408, 429 or 5xx, the supervisor retries after
+3, 6, 12 and then at most 15 seconds between attempts. Other failures, including
+protocol refusal and integrity errors, retain the five-minute delay. A successful
+cycle resets the backoff. Manager downtime, transfer time, drain and startup
+add to these intervals.
+
+**Existing nodes, including protocol 3 nodes**, keep their installed schedule
+until you refresh and reload the supervisor using steps 1 and 2 below, once
+the manager serves the updated script. A runtime update alone leaves the
+supervisor unchanged. A compatible supervisor can still use the old schedule
+without showing a warning.
+
 The combined tool bundle requires native host protocol 3. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
 **Nodes** shows “The native supervisor on this node cannot install this Cairn

@@ -346,11 +346,18 @@ def request(manager, endpoint, payload=None, token=None, limit=1_000_000):
     try:
         return HTTP.open(query, timeout=30)
     except urllib.error.HTTPError as error:
+        error.close()
         # Only this endpoint reserves 422 for a host protocol refusal.
         if endpoint == '/internal/nodes/native-release' and error.code == 422:
-            error.close()
             raise PrerequisiteError('protocol') from None
         raise
+
+
+def require_complete_response(response):
+    # Sized HTTPResponse.read calls can return EOF without IncompleteRead.
+    # A positive remaining Content-Length identifies a broken transfer.
+    if getattr(response, 'length', None):
+        raise ConnectionError('Native response ended early.')
 
 
 def json_request(manager, endpoint, payload=None, token=None):
@@ -358,6 +365,7 @@ def json_request(manager, endpoint, payload=None, token=None):
         data = response.read(1_000_001)
         if len(data) > 1_000_000:
             raise ValueError('Native metadata exceeds limit.')
+        require_complete_response(response)
         return json.loads(data)
 
 
@@ -415,6 +423,7 @@ def download(manager, release, directory, tools=False, code=None, token=None):
                 raise ValueError('Native download exceeds approved size.')
             hasher.update(chunk)
             output.write(chunk)
+        require_complete_response(response)
         output.flush()
         os.fsync(output.fileno())
     if received != size or hasher.hexdigest() != digest:
@@ -733,6 +742,56 @@ def complete_update(manager, token, current):
     pending.unlink()
 
 
+# Heartbeat refusals reach the runtime, not this supervisor. Check the small
+# authenticated manifest independently, including while running older daemons.
+RELEASE_INTERVAL = 15
+INITIAL_RETRY = 3
+UPDATE_FAILURE_INTERVAL = 300
+
+
+def transient_update_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 429) or 500 <= error.code < 600
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException))
+
+
+def next_retry(previous):
+    return min(previous * 2, RELEASE_INTERVAL) if previous else INITIAL_RETRY
+
+
+def wait_for_drain(manager, token):
+    # Completing maintenance on a lost status response would cancel the
+    # manager's drain generation while its background task may still be busy.
+    deadline = time.monotonic() + 280
+    retry = 0
+    while time.monotonic() < deadline and not STOP:
+        try:
+            status = json_request(manager, '/internal/nodes/maintenance', {'action': 'status'}, token)
+            if STOP or time.monotonic() >= deadline:
+                break
+            if retry and status.get('maintenance') == 'draining':
+                # The record survives a manager restart, its task does not.
+                # The manager coalesces this request if the task is still live.
+                json_request(manager, '/internal/nodes/maintenance', {'action': 'drain'}, token)
+        except (OSError, http.client.HTTPException) as error:
+            if not transient_update_error(error):
+                raise
+            retry = next_retry(retry)
+            delay = retry
+        else:
+            if status.get('maintenance') == 'ready-to-update' and not status.get('maintenanceError'):
+                return
+            delay = 1
+            retry = 0
+
+        for _ in range(delay):
+            if STOP or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+    failure = TimeoutError if retry else RuntimeError
+    raise failure('Native update drain did not finish; preserving current version.')
+
+
 def run():
     require_storage()
     require_docker_host()
@@ -743,6 +802,7 @@ def run():
     current = (INSTALL / 'current').resolve(strict=True)
     child = None
     pending_update = ROOT / 'update-pending.json'
+    retry = 0
     try:
         child = start_node(current)
         if not health(current):
@@ -765,14 +825,7 @@ def run():
                         break
                     json_request(manager, '/internal/nodes/maintenance', {'action': 'drain'}, token)
                     draining = True
-                    deadline = time.monotonic() + 280
-                    while time.monotonic() < deadline and not STOP:
-                        status = json_request(manager, '/internal/nodes/maintenance', {'action': 'status'}, token)
-                        if status.get('maintenance') == 'ready-to-update' and not status.get('maintenanceError'):
-                            break
-                        time.sleep(1)
-                    else:
-                        raise RuntimeError('Native update drain did not finish; preserving current version.')
+                    wait_for_drain(manager, token)
                     atomic_json(pending_update, {'candidate': candidate.name})
                     previous = current
                     child = activate(candidate, child)
@@ -782,7 +835,8 @@ def run():
                     except (OSError, ValueError, KeyError):
                         print('Native version collection postponed; local versions retained.', file=sys.stderr)
                     complete_update(manager, token, current)
-            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, KeyError, TypeError, urllib.error.URLError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, KeyError, TypeError,
+                    http.client.HTTPException, subprocess.SubprocessError) as error:
                 # Do not print request bodies, response bodies, identities or credentials.
                 diagnostic = error.diagnostic if isinstance(error, PrerequisiteError) else type(error).__name__
                 print('Native update postponed: ' + diagnostic, file=sys.stderr)
@@ -791,9 +845,19 @@ def run():
                 if draining and not pending_update.exists():
                     try:
                         json_request(manager, '/internal/nodes/maintenance', {'action': 'complete', 'image': '', 'error': 'Native update failed; inspect the retained candidate.'}, token)
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, http.client.HTTPException):
                         pass
-            for _ in range(300):
+                if transient_update_error(error):
+                    retry = next_retry(retry)
+                    delay = retry
+                else:
+                    delay = UPDATE_FAILURE_INTERVAL
+                    retry = 0
+            else:
+                delay = RELEASE_INTERVAL
+                retry = 0
+
+            for _ in range(delay):
                 if STOP:
                     break
                 time.sleep(1)
