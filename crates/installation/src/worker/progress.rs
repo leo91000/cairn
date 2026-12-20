@@ -134,6 +134,36 @@ impl Progress {
         true
     }
 
+    /// Return whether this frame needs a durable progress row. Keep phase and
+    /// coverage changes immediate, and throttle ordinary digest writes to 1 Hz.
+    pub(super) fn observe_frame(
+        &mut self,
+        payload: &Value,
+        finalizing: bool,
+        complete: bool,
+    ) -> bool {
+        let phase = self.phase;
+        let coverage = self.complete;
+        let finalized = self.finalized_at;
+        let at = crate::config::now();
+        // Terminal evidence comes from the original frame, even when redacted.
+        let closing = finalizing && self.mark_finalizing(at);
+        let changed = if complete {
+            self.observe(payload, at)
+        } else {
+            self.mark_incomplete()
+        };
+        let publish = (changed || closing)
+            && (self.phase != phase
+                || self.complete != coverage
+                || self.finalized_at != finalized
+                || at.saturating_sub(self.persisted_at) >= 1000);
+        if publish {
+            self.persisted_at = at;
+        }
+        publish
+    }
+
     /// Only canonical adapter frames from this worker's execution enter here.
     /// Unknown frames and replayed/unchanged snapshots cannot refresh the clock.
     pub fn observe(&mut self, event: &Value, at: i64) -> bool {
