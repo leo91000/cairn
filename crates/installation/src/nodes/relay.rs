@@ -303,6 +303,67 @@ fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// One frame of read-ahead plus the unused tail of the current controller chunk.
+/// Both stay in the command task so cancellation drops the read and POST together.
+struct ReplyBody {
+    response: reqwest::Response,
+    remaining: bytes::Bytes,
+    frame: Vec<u8>,
+    end: Option<Result<()>>,
+}
+
+impl ReplyBody {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            remaining: bytes::Bytes::new(),
+            frame: Vec::with_capacity(FRAME_BYTES),
+            end: None,
+        }
+    }
+
+    async fn read_chunk(&mut self) {
+        if self.remaining.is_empty() {
+            match self.response.chunk().await {
+                Ok(Some(bytes)) => self.remaining = bytes,
+                Ok(None) => self.end = Some(Ok(())),
+                Err(_) => self.end = Some(Err(Error::unavailable("VM response interrupted."))),
+            }
+        }
+
+        let count = self.remaining.len().min(FRAME_BYTES - self.frame.len());
+        self.frame
+            .extend_from_slice(&self.remaining.split_to(count));
+    }
+
+    async fn send_and_buffer(&mut self, send: impl Future<Output = Result<()>>) -> Result<()> {
+        self.frame.clear();
+        tokio::pin!(send);
+
+        // Give the acknowledgement priority even on a continuously readable stream.
+        loop {
+            let can_read = self.frame.len() < FRAME_BYTES && self.end.is_none();
+            tokio::select! {
+                biased;
+                result = &mut send => return result,
+                () = self.read_chunk(), if can_read => {}
+            }
+        }
+    }
+
+    async fn next_frame(&mut self) -> Result<Option<&[u8]>> {
+        // Never wait for more bytes once we have any. Deliver a partial frame
+        // before reporting a controller error, without synthesizing an End.
+        while self.frame.is_empty() {
+            if let Some(end) = self.end.take() {
+                return end.map(|()| None);
+            }
+            self.read_chunk().await;
+        }
+        Ok(Some(&self.frame))
+    }
+}
+
 async fn forward(
     master: &Master<'_>,
     runner: &url::Url,
@@ -354,7 +415,7 @@ async fn forward(
     let native = executor.native();
     let project_import = native && crate::nodes::is_project_import_request(method, path);
     let operation = call_controller(master, runner, runner_token, command, executor);
-    let mut response =
+    let response =
         match tokio::time::timeout(controller_timeout(method, path, native), operation).await {
             Ok(Ok(response)) => response,
             Ok(Err(error))
@@ -403,18 +464,19 @@ async fn forward(
         length: response.content_length(),
         content_type: &content_type,
     };
+
     master.send(&head).await?;
+
     let waited_attempt = path
         .strip_prefix("/runs/")
         .and_then(|v| v.strip_suffix("/wait"));
     let mut native_terminal =
         (native && waited_attempt.is_some() && response.status().is_success()).then(Vec::new);
     let mut sequence = 1u64;
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(|_| Error::unavailable("VM response interrupted."))?
-    {
+
+    let mut reply = ReplyBody::new(response);
+    // Send the first controller chunk immediately, before batching subsequent output.
+    while let Some(bytes) = reply.next_frame().await? {
         if let Some(record) = &mut native_terminal {
             // Native waits may send whitespace keepalives before the terminal JSON.
             let body = if record.is_empty() {
@@ -424,7 +486,7 @@ async fn forward(
                     .unwrap_or(bytes.len());
                 &bytes[first..]
             } else {
-                &bytes
+                bytes
             };
             if record.len() + body.len() <= MAX_START_REFUSAL_BYTES {
                 record.extend_from_slice(body);
@@ -432,16 +494,16 @@ async fn forward(
                 native_terminal = None;
             }
         }
-        for chunk in bytes.chunks(FRAME_BYTES) {
-            let frame = Chunk {
-                id,
-                sequence,
-                data: STANDARD.encode(chunk),
-            };
-            master.send(&frame).await?;
-            sequence += 1;
-        }
+
+        let frame = Chunk {
+            id,
+            sequence,
+            data: STANDARD.encode(bytes),
+        };
+        reply.send_and_buffer(master.send(&frame)).await?;
+        sequence += 1;
     }
+
     if let Some(attempt) = waited_attempt {
         let refused = native_terminal
             .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
@@ -515,6 +577,74 @@ async fn call_controller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relay_reads_at_most_one_frame_ahead_and_drains_the_tail_before_error() {
+        use futures_util::{StreamExt, stream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn delayed_ack(body: &mut ReplyBody, reads: &AtomicUsize, expected: usize) {
+            let (ack, pending) = tokio::sync::oneshot::channel();
+            let send = body.send_and_buffer(async { pending.await.unwrap() });
+            tokio::pin!(send);
+            assert!(futures_util::poll!(&mut send).is_pending());
+            assert_eq!(reads.load(Ordering::Relaxed), expected);
+            ack.send(Ok(())).unwrap();
+            send.await.unwrap();
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let chunks = stream::iter([
+            Ok(vec![0; 10]),
+            Ok(vec![1; 100]),
+            Ok(vec![2; 200]),
+            Ok(vec![3; FRAME_BYTES]),
+            Err(std::io::Error::other("interrupted")),
+        ])
+        .inspect(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(chunks));
+        let mut body = ReplyBody::new(response.into());
+
+        assert_eq!(body.next_frame().await.unwrap().unwrap(), &[0; 10]);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        delayed_ack(&mut body, &reads, 4).await;
+        let bytes = body.next_frame().await.unwrap().unwrap();
+        assert_eq!(bytes.len(), FRAME_BYTES);
+        assert_eq!(&bytes[..100], &[1; 100]);
+        assert_eq!(&bytes[100..300], &[2; 200]);
+        assert!(bytes[300..].iter().all(|byte| *byte == 3));
+
+        delayed_ack(&mut body, &reads, 5).await;
+        assert_eq!(body.next_frame().await.unwrap().unwrap(), &[3; 300]);
+        body.send_and_buffer(async { Ok(()) }).await.unwrap();
+        assert_eq!(body.next_frame().await.unwrap_err().status, 503);
+    }
+
+    #[tokio::test]
+    async fn relay_flushes_a_lone_heartbeat_and_stops_on_rejection() {
+        use futures_util::{StreamExt, stream};
+
+        let heartbeat = b"{\"type\":\"heartbeat\"}\n";
+        let chunks =
+            stream::iter([Ok::<_, std::io::Error>(heartbeat.as_slice())]).chain(stream::pending());
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(chunks));
+        let mut body = ReplyBody::new(response.into());
+
+        let frame = tokio::time::timeout(Duration::from_secs(1), body.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, heartbeat);
+        let rejected = body
+            .send_and_buffer(async { Err(Error::conflict("rejected")) })
+            .await;
+        assert_eq!(rejected.unwrap_err().status, 409);
+    }
 
     #[test]
     fn cursor_wait_is_scoped_to_the_exact_start_read() {
