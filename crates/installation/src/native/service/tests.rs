@@ -2813,7 +2813,7 @@ async fn cursor_body(controller: &Controller, id: &str, offset: u64) -> Body {
         .header("authorization", "Bearer synthetic-private-controller-token")
         .body(Body::empty())
         .unwrap();
-    handler(State(controller.clone()), request)
+    Box::pin(handler(State(controller.clone()), request))
         .await
         .unwrap()
         .into_body()
