@@ -262,14 +262,25 @@ internal fun AgentActions(
         val last = page.last().items.last()
         members = pageMembers(page)
         pageAnchor = last.eventId
-        if (hideRunning) {
-            val hidden = pending.toMutableSet()
-            for (item in presentations) {
-                if (item.eventId == last.eventId) break
-                if (item.isRunning()) hidden.add(item.eventId)
+    }
+
+    // History loads can reveal parallel starts after the reader selects the page.
+    if (expanded && hideRunning) {
+        val starts =
+            remember(presentations, members) {
+                val last = presentations.indexOfLast { item ->
+                    item.eventId in members || item.sourceIds.any(members::containsKey)
+                }
+                presentations
+                    .take(last.coerceAtLeast(0))
+                    .filter { it.isRunning() }
+                    .map { it.sourceIds.firstOrNull() ?: it.eventId }
             }
-            pending = hidden.toLongArray()
-        }
+        if (starts.isNotEmpty())
+            SideEffect {
+                val hidden = pending.toMutableSet()
+                if (hidden.addAll(starts)) pending = hidden.toLongArray()
+            }
     }
 
     fun showUpdates() {

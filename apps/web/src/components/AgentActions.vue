@@ -16,6 +16,7 @@ import {
   eventAnchor,
   pageMembers,
   pageRange,
+  pendingStarts,
   sheetStep,
   STEP_PAGE_SIZE,
   stepCounts,
@@ -117,13 +118,14 @@ function showThrough(limit: number, source = steps.value) {
   const last = page.at(-1)!.items.at(-1)!
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
-  for (const item of props.artifacts) {
-    if (item === last)
-      break
-    if (running(item))
-      pending.value.add(eventAnchor(item))
-  }
 }
+
+watch([() => props.artifacts, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
+  if (!active || suspended)
+    return
+  for (const id of pendingStarts(items, page))
+    pending.value.add(id)
+}, { flush: 'sync' })
 
 function showUpdates() {
   const refreshed = agentSteps(shown.value, members.value)

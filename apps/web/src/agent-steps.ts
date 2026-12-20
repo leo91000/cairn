@@ -74,6 +74,22 @@ export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, numbe
   return { start: Math.max(first, end - STEP_PAGE_SIZE), end }
 }
 
+/** Older history can reveal a parallel start before any of the visible calls. */
+export function pendingStarts(items: ActivityArtifact[], members: ReadonlyMap<string, number | null>) {
+  const starts: string[] = []
+  if (!members.size)
+    return starts
+
+  const last = items.findLastIndex(item => (item.sourceIds ?? [item.id]).some(id => members.has(id)))
+  for (let index = 0; index < last; index++) {
+    const item = items[index]!
+    if (item.status === 'running')
+      starts.push(item.sourceIds?.[0] ?? item.id)
+  }
+
+  return starts
+}
+
 /** Refresh near the current position, keeping the earliest deferred call on screen. */
 export function updatePageEnd(steps: AgentStep[], members: ReadonlyMap<string, number | null>, pending: ReadonlySet<string>) {
   const { end } = pageRange(steps, members)

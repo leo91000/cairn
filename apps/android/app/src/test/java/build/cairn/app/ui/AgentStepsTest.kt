@@ -155,6 +155,37 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `a running call discovered by a prepend signals its later failure`() {
+        val calls = (3L..32L).map { command(it, "echo task-$it") }
+        val earlier = calls.first().copy(id = 1, type = "item.started")
+        val parallel = command(33, "echo late", exit = 1)
+        val start =
+            item(2, "command_execution", started = true) {
+                put("id", "i33")
+                put("command", "echo late")
+            }
+        var phase by mutableStateOf(0)
+        val cache = ActivityPresentationCache()
+        compose.setContent {
+            val events =
+                when (phase) {
+                    0 -> calls
+                    1 -> listOf(earlier, start) + calls
+                    else -> listOf(earlier, start) + calls + parallel
+                }
+            val row = timelineEntries(events, chat = true).single()
+            CairnTheme { AgentActions("prepended", cache.present(row), hideRunning = true) }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { phase = 1 }
+        compose.waitForIdle()
+        compose.runOnIdle { phase = 2 }
+        compose.onNodeWithText("echo task-3").assertIsDisplayed()
+        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithText("echo late").assertIsDisplayed()
+    }
+
+    @Test
     fun `an older read cannot displace any card of the open step`() {
         val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
         val groups = pageMembers(agentSteps(reads.drop(1)))

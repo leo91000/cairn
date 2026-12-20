@@ -6,6 +6,7 @@ import {
   eventAnchor,
   pageMembers,
   pageRange,
+  pendingStarts,
   sheetStep,
   stepCounts,
   updatePageEnd,
@@ -186,4 +187,15 @@ it('brings a deferred failure on an earlier page into view on refresh', () => {
   const end = updatePageEnd(steps, page, pending)
   expect(end).toBe(30)
   expect(steps.slice(end - 30, end)[0]!.failed).toBe(true)
+})
+
+it('recognizes parallel starts delivered after the page opened', () => {
+  const calls = artifacts(Array.from({ length: 30 }, (_, i) => command(`echo ${i}`, 0)))
+  const page = pageMembers(agentSteps(calls))
+  const hidden = artifacts([command('echo pending', null, 'item.started')])[0]!
+  const extended = [calls[0]!, hidden, ...calls.slice(1)]
+  const pending = new Set(pendingStarts(extended, page))
+  expect(pending).toEqual(new Set([eventAnchor(hidden)]))
+  const completed = { ...hidden, status: 'error' as const }
+  expect(updatePageEnd(agentSteps([calls[0]!, completed, ...calls.slice(1)]), page, pending)).toBe(31)
 })
