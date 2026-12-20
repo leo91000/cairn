@@ -45,7 +45,7 @@ export class MarkdownPreviews {
 
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
-export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
+export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews, renderPage?: (item: Deliverable, label: string) => HTMLElement) {
   const marker = `data-media-${crypto.randomUUID()}`
   const references: { destination: string, alt: string }[] = []
   const image = renderer.image.bind(renderer)
@@ -71,7 +71,11 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews) {
 
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
-      showArtifact(placeholder, alt, id ? resolve?.(id, 'reference') : undefined, previews)
+      const item = id ? resolve?.(id, 'reference') : undefined
+      if (renderPage && item?.kind === 'code' && /\.html?$/i.test(item.name))
+        placeholder.replaceWith(renderPage(item, alt || item.title))
+      else
+        showArtifact(placeholder, alt, item, previews)
     }
   }
 }
@@ -164,7 +168,7 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     icon.className = `${iconBase} ${CircleAlert} size-5`
     badge.append(icon)
     const message = document.createElement('span')
-    message.className = 'artifact-error'
+    message.className = 'artifact-preview-error'
     const explanation = document.createElement('span')
     explanation.className = 'artifact-explanation'
     explanation.textContent = 'Preview unavailable'

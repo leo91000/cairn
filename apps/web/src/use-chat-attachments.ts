@@ -15,7 +15,6 @@ import {
   MAX_MESSAGE_SIZE,
   validateSelection,
 } from './attachments'
-import { attachToDraft } from './reply-inspection'
 
 interface Composer {
   busy: Ref<boolean>
@@ -116,24 +115,6 @@ export function useChatAttachments({
     focus()
   }
 
-  function attachFile(file: File) {
-    const count = attachments.value.length
-    addFiles([file])
-    if (attachments.value.length === count)
-      return false
-    const id = attachments.value[count]!.id
-    const failure = attachmentStates.value[id]
-    if (failure?.status === 'rejected') {
-      error.value = failure.error ?? 'Check attachment limits.'
-      removeAttachment(id)
-      return false
-    }
-
-    focus()
-    return true
-  }
-
-  provide(attachToDraft, () => !busy.value && canAdd() ? attachFile : undefined)
   provide(reuseAttachmentKey, { chatId, reuse: reuseAttachment })
 
   function dropFiles(event: DragEvent) {

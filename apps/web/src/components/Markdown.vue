@@ -15,6 +15,7 @@ import { isDiagramLanguage } from '../diagram'
 import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
 import { Check, Copy, ExternalLink } from '../icons'
+import { inlinePage } from '../inline-page'
 import { useLiveMoments } from '../live-moments'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia, MarkdownPreviews } from '../markdown-media'
@@ -157,7 +158,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   let rawHtml = false
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
-  const renderMedia = markdownMedia(codeRenderer, previews)
+  const renderMedia = markdownMedia(codeRenderer, previews, props.reply ? inlinePage : undefined)
   const tableAttribute = `data-table-${crypto.randomUUID()}`
   const renderTable = codeRenderer.table.bind(codeRenderer)
   if (props.reply)

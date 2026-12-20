@@ -38,7 +38,7 @@
 
 .artifact-frame > :is(img, video),
 .artifact-loader,
-.artifact-error {
+.artifact-preview-error {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -80,10 +80,10 @@
   color: var(--color-on-brand);
 }
 
-.artifact-error .artifact-open { margin-top: 6px; }
+.artifact-preview-error .artifact-open { margin-top: 6px; }
 
 .artifact-loader,
-.artifact-error {
+.artifact-preview-error {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -148,7 +148,7 @@
   }
 
   .artifact-frame[data-state="ready"] > :is(img, video),
-  .artifact-error {
+  .artifact-preview-error {
     animation: artifact-reveal var(--duration-slow) var(--ease-settle);
   }
 }

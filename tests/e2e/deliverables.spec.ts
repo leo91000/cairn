@@ -275,7 +275,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
   // real loader, with its headers, outside the browser instead.
     const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
     await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
-    await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
+    const demo = await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
       '<!doctype html><html><head><style>',
       '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
       'h1 { color: rgb(0, 128, 0) }',
@@ -287,6 +287,11 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
       '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
       '</body></html>',
     ].join('')))
+    const answer = `![Demo](artifact:${demo.id})`
+    workspace.service.store.event(chat.id, 'item.completed', answer, {
+      type: 'item.completed',
+      item: { id: 'embedded-page', type: 'agent_message', text: answer },
+    })
     await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
       if (route.request().resourceType() !== 'document')
         return route.fallback()
@@ -298,7 +303,17 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.goto(workspacePath('/'))
     await authenticateWorkspace(page)
     await page.goto(workspacePath(`/chats/${chat.id}`))
-    await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
+    const inline = page.locator('cairn-html-preview')
+    await expect(inline.locator('iframe')).toHaveAttribute('sandbox', '')
+    await expect(inline.frameLocator('iframe').getByRole('heading')).toHaveText('Interactive')
+    await expect(inline.frameLocator('iframe').locator('body')).not.toHaveAttribute('data-runs')
+    await inline.getByRole('button', { name: 'Run HTML' }).click()
+    await expect(inline.frameLocator('iframe').locator('body')).toHaveAttribute('data-runs', '1')
+    await inline.frameLocator('iframe').getByRole('button', { name: 'Submit answer' }).click()
+    await expect(inline.frameLocator('iframe').locator('body')).toHaveAttribute('data-submitted', 'yes')
+    await inline.getByRole('button', { name: 'Stop' }).click()
+    await expect(inline.locator('iframe')).toHaveAttribute('sandbox', '')
+    await inline.getByRole('link', { name: 'Demo' }).click()
     const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
     const iframe = viewer.locator('iframe[title="Interactive page"]')
     await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/\\?frame=[0-9a-f-]{36}$`))
@@ -814,7 +829,7 @@ test('expanding a reply table during loading keeps artifact previews interactive
   await grid.evaluate(element => element.style.width = '340px')
   await grid.locator('img').dispatchEvent('error')
   await grid.locator('video').dispatchEvent('error')
-  await expect(grid.locator('.artifact-error .underline')).toBeVisible()
+  await expect(grid.locator('.artifact-preview-error .underline')).toBeVisible()
   await expect(grid.getByRole('link', { name: 'Preview unavailable · Open Movie' }).locator('i')).toBeVisible()
 })
 
@@ -825,6 +840,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   const first = await publish('Original', 'original.png', 'image', bytes)
   await publish('Updated', 'new.png', 'image', bytes, first.key, 2)
   const clip = await publish('Video', 'clip.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const report = await publish('Report', 'report.HTM', 'code', new TextEncoder().encode('<p>Initial value</p><script>document.body.innerText="Changed"</script>'))
   const broken = await publish('Unreadable', 'broken.png', 'image', new Uint8Array([0]))
   const otherChat = await workspace.api('/api/chats', 'POST', {})
   const foreign = {
@@ -840,6 +856,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await page.context().route(external, route => route.fulfill({ status: 404 }))
   const answer = [
     `![Before & after](artifact:${first.id})`,
+    `![Values](artifact:${report.id})`,
     `![Walkthrough](artifact:${clip.id})`,
     `![Legacy](/api/chats/${chatId}/artifacts/${first.id})`,
     `![Wrong chat](/api/chats/${otherChat.id}/artifacts/${first.id})`,
@@ -871,6 +888,10 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message).not.toContainText(foreign.title)
 
   await expect(message.getByRole('link', { name: 'Preview unavailable · Open Corrupt' })).toBeVisible()
+  const inline = message.locator('cairn-html-preview')
+  await inline.scrollIntoViewIfNeeded()
+  await expect(inline.frameLocator('iframe').locator('body')).toHaveText('Initial value')
+  await expect(inline.getByRole('button')).toHaveCount(0)
   const video = message.locator('video[controls]')
   await expect(video).toBeVisible()
   // The next render after deleting the image should retry this video even
