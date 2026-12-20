@@ -35,6 +35,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ConfirmChatInput
 import build.cairn.contracts.deleteChat
@@ -69,6 +70,7 @@ internal fun rememberConversationDeletion(
         ) {
             vm.perform {
                 api.deleteChat(ConfirmChatInput(chatId = id, confirm = true))
+                Analytics.track("conversation_deleted")
                 // Only this conversation's saved copy goes; the others remain valid.
                 historyCache.forget(historyCache.key(api.cacheScope, api.csrf, savedChatPath(id)))
                 discardDeletedChatDraft(id)

@@ -257,11 +257,48 @@ where
     .await
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Durability {
+pub(crate) enum Durability<'a> {
     PerFile,
+    /// Only for a native ingress worker that drains the queue before releasing the tree.
+    Pipelined(&'a mut FileSyncs),
     /// The caller holds a filesystem barrier opened before receiving the tree.
     StagedTree,
+}
+
+/// Bound both open files and blocking workers per native import. The original
+/// descriptor carries writeback errors that reopening by path could miss.
+#[derive(Default)]
+pub(crate) struct FileSyncs {
+    pending: tokio::task::JoinSet<std::io::Result<()>>,
+}
+
+impl FileSyncs {
+    const LIMIT: usize = 16;
+
+    async fn submit(&mut self, file: tokio::fs::File) -> Result<()> {
+        let file = file.into_std().await;
+        self.pending.spawn_blocking(move || file.sync_all());
+        if self.pending.len() == Self::LIMIT {
+            self.complete_one().await?;
+        }
+        Ok(())
+    }
+
+    async fn complete_one(&mut self) -> Result<()> {
+        if let Some(result) = self.pending.join_next().await {
+            result.map_err(Error::internal)??;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish(mut self, mut result: Result<()>) -> Result<()> {
+        // Keep the first error but always wait for every submitted sync, even
+        // after cancellation, a capacity refusal or a failed sync.
+        while !self.pending.is_empty() {
+            result = result.and(self.complete_one().await);
+        }
+        result
+    }
 }
 
 pub(crate) async fn receive_admitted<F, Fut>(
@@ -270,7 +307,7 @@ pub(crate) async fn receive_admitted<F, Fut>(
     mut budget: u64,
     maximum: u64,
     mut reclaim: F,
-    durability: Durability,
+    mut durability: Durability<'_>,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()>
 where
@@ -327,7 +364,7 @@ where
                         ));
                     }
                 }
-                receive_file(reader, &target, size, mode, durability, admit).await?;
+                receive_file(reader, &target, size, mode, &mut durability, admit).await?;
             }
             _ => return Err(Error::bad("Invalid workspace entry.")),
         }
@@ -340,7 +377,7 @@ async fn receive_file(
     target: &Path,
     size: u64,
     mode: u32,
-    durability: Durability,
+    durability: &mut Durability<'_>,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()> {
     let mut file = tokio::fs::OpenOptions::new()
@@ -355,8 +392,10 @@ async fn receive_file(
     // Creation applies the node's umask; restore the transmitted mode on the open file.
     file.set_permissions(std::fs::Permissions::from_mode(mode))
         .await?;
-    if matches!(durability, Durability::PerFile) {
-        file.sync_all().await?;
+    match durability {
+        Durability::PerFile => file.sync_all().await?,
+        Durability::Pipelined(syncs) => syncs.submit(file).await?,
+        Durability::StagedTree => {}
     }
     Ok(())
 }
@@ -411,6 +450,40 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::{io::AsyncWrite, sync::oneshot};
+
+    #[tokio::test]
+    async fn native_syncs_report_writeback_errors_and_drain_after_refusal() {
+        for refused in [false, true] {
+            let mut syncs = FileSyncs::default();
+            // A pipe cannot be fsynced. The failure must reach the caller
+            // even when the last batch never fills.
+            let (pipe, _) = std::io::pipe().unwrap();
+            let file = std::fs::File::from(std::os::fd::OwnedFd::from(pipe));
+            syncs.submit(tokio::fs::File::from_std(file)).await.unwrap();
+
+            let (release, wait) = oneshot::channel();
+            syncs.pending.spawn_blocking(move || {
+                wait.blocking_recv().unwrap();
+                Ok(())
+            });
+
+            let received = if refused {
+                Err(Error::conflict("Stopped"))
+            } else {
+                Ok(())
+            };
+            let finish = syncs.finish(received);
+            tokio::pin!(finish);
+            assert!(futures_util::poll!(&mut finish).is_pending());
+            release.send(()).unwrap();
+            let error = finish.await.unwrap_err();
+            if refused {
+                assert!(error.is_conflict());
+            } else {
+                assert_eq!(error.status, 500);
+            }
+        }
+    }
 
     #[test]
     fn seed_root_is_budgeted_but_does_not_use_up_a_wire_entry() {

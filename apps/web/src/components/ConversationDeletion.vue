@@ -2,6 +2,7 @@
 import type { ChatView } from '../../../../packages/contracts/chats'
 import { ref } from 'vue'
 import { deleteChat } from '../../../../packages/contracts/generated/deleteChat'
+import { analytics } from '../analytics'
 import { api, state } from '../api'
 import { cacheScope, forgetHistory } from '../history-cache'
 import { cacheSession } from '../use-live-run'
@@ -24,6 +25,7 @@ async function remove() {
   const installationSlug = state.installationSlug
   try {
     await deleteChat(api, { chatId: id, confirm: true })
+    analytics.track('conversation_deleted')
     forgetConversationDrafts(installationId, id, slug, installationSlug)
     // Its saved copy goes at once, as on Android; other devices drop it from list changes.
     const scope = await cacheScope(cacheSession()).catch(() => undefined)

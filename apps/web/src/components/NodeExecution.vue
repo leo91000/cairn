@@ -16,6 +16,7 @@ import {
   LOCAL_NODE_ID,
   nativeModeLabel,
 } from '../../../../packages/contracts/nodes'
+import { analytics } from '../analytics'
 import { api } from '../api'
 import {
   Check,
@@ -229,6 +230,7 @@ function move() {
       nodeId: destination.value,
       discardWorkingFiles: !props.run.environmentExpired,
     })
+    analytics.track('conversation_node_changed')
     moving.value = false
     saved.value = 'Move requested.'
   })

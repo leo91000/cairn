@@ -82,6 +82,7 @@ impl OAuthProvider {
             subject,
             email,
             profile: identity,
+            analytics_opt_out: false,
         })
     }
 
@@ -148,11 +149,17 @@ impl OAuthProviders {
 }
 
 pub(super) async fn options(State(service): State<Service>) -> Json<Value> {
-    Json(json!({
+    let mut response = json!({
         "passkeys": passkeys::available(&service),
         "google": service.oauth.google.is_some(),
         "github": service.oauth.github.is_some(),
-    }))
+    });
+    if let Some(posthog) = service.posthog.client_config()
+        && let Some(object) = response.as_object_mut()
+    {
+        object.insert("posthog".into(), posthog);
+    }
+    Json(response)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,6 +169,8 @@ struct OAuthState {
     native: bool,
     #[serde(default)]
     return_id: Option<String>,
+    #[serde(default)]
+    analytics_opt_out: bool,
 }
 
 pub(super) fn browser_cookie(service: &Service, name: &str, token: &str, max_age: u16) -> String {
@@ -231,10 +240,11 @@ pub(super) async fn start(
         lock_and_confirm_linking_session(&mut transaction, &headers, account).await?;
     }
 
+    let analytics_opt_out = !crate::posthog::analytics_allowed(&headers);
     query("INSERT INTO sign_in_challenges (id, kind, browser_digest, account_id, session_digest, state) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(&state).bind(format!("oauth:{name}")).bind(digest(&browser)).bind(&account_id)
         .bind(digest(session_token(&headers)))
-        .bind(serde_json::to_string(&OAuthState { verifier, native, return_id }).map_err(|_| unavailable())?)
+        .bind(serde_json::to_string(&OAuthState { verifier, native, return_id, analytics_opt_out }).map_err(|_| unavailable())?)
         .execute(&mut *transaction).await?;
 
     if native {
@@ -466,13 +476,14 @@ async fn complete_callback(
     // session when GitHub refuses to revoke the identification token.
     provider.revoke_token(&client, access_token).await?;
 
-    let identity = identity?;
+    let mut identity = identity?;
+    identity.analytics_opt_out = state.analytics_opt_out;
 
     if state.native {
         return native_confirmation(service, name, &input.state, identity).await;
     }
     let session_response =
-        complete_identity(service, name, headers, identity, link_account, None).await?;
+        complete_identity(service, name, headers, identity, link_account, None, false).await?;
 
     // Provider tokens are deliberately discarded: GitHub identification grants no agent access.
     let mut response =
@@ -491,6 +502,8 @@ struct VerifiedIdentity {
     subject: String,
     email: String,
     profile: Value,
+    #[serde(default)]
+    analytics_opt_out: bool,
 }
 
 // The browser which proved the GitHub identity must explicitly authorize the
@@ -576,6 +589,7 @@ pub(super) async fn native_confirm(
         identity,
         link_account,
         Some(&input.challenge),
+        true,
     )
     .await?;
     response.headers_mut().insert(
@@ -611,11 +625,13 @@ async fn complete_identity(
     identity: VerifiedIdentity,
     link_account: Option<String>,
     native: Option<&str>,
+    native_client: bool,
 ) -> Result<Response, ApiError> {
     let VerifiedIdentity {
         subject,
         email,
         profile,
+        analytics_opt_out,
     } = identity;
     let email = normalized_email(&email).map_err(|_| rejected())?;
     let domain = email
@@ -714,6 +730,14 @@ async fn complete_identity(
             return Err(rejected());
         }
         transaction.commit().await?;
+        if new_account && !analytics_opt_out {
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_created",
+                json!({ "method": name, "native": true }),
+            );
+        }
         let html = signal_oauth_html(
             "fr",
             "Cairn",
@@ -741,6 +765,28 @@ async fn complete_identity(
     )
     .await?;
     transaction.commit().await?;
+
+    if !analytics_opt_out {
+        service
+            .posthog
+            .identify(headers, &account_id, &email, json!({}));
+        if new_account {
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_created",
+                json!({ "method": name, "native": native_client }),
+            );
+        }
+        if link_account.is_none() {
+            service.posthog.capture(
+                headers,
+                &account_id,
+                "account_signed_in",
+                json!({ "method": name, "native": native_client }),
+            );
+        }
+    }
 
     Ok(session_response)
 }
@@ -913,9 +959,11 @@ pub(super) async fn google_credential(
             subject,
             email,
             profile: claims.custom,
+            analytics_opt_out: false,
         },
         link_account,
         None,
+        true,
     )
     .await
 }
@@ -1021,7 +1069,7 @@ pub(super) async fn native_finish(
         return Err(rejected());
     }
     let method: Option<(String,)> = query_as("SELECT id FROM sign_in_methods WHERE account_id = $1 AND kind = $2 AND subject = $3 AND NOT removed AND EXISTS(SELECT 1 FROM native_oauth_handovers h WHERE h.id = $4 AND h.expires_at > clock_timestamp())")
-        .bind(&account).bind(name).bind(subject).bind(&input.challenge).fetch_optional(&mut *transaction).await?;
+        .bind(&account).bind(&name).bind(subject).bind(&input.challenge).fetch_optional(&mut *transaction).await?;
     if method.is_none() {
         return Err(rejected());
     }
@@ -1039,6 +1087,18 @@ pub(super) async fn native_finish(
     )
     .await?;
     transaction.commit().await?;
+
+    service
+        .posthog
+        .identify(&headers, &account, &email, json!({}));
+    if link.is_none() {
+        service.posthog.capture(
+            &headers,
+            &account,
+            "account_signed_in",
+            json!({ "method": name, "native": true }),
+        );
+    }
     Ok(response)
 }
 

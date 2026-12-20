@@ -21,6 +21,7 @@ mod notifications;
 mod oauth;
 mod passkeys;
 mod plugin_oauth;
+mod posthog;
 mod provider_webhooks;
 mod relay;
 mod sharing;
@@ -33,6 +34,7 @@ pub use hosts::InstallationHosts;
 pub use network::TrustedProxies;
 pub use notifications::{PushError, PushSender, PushSubscription, WebPushSender};
 pub use oauth::{OAuthProvider, OAuthProviders};
+pub use posthog::PostHog;
 pub use relay::Relay;
 
 use async_trait::async_trait;
@@ -79,6 +81,7 @@ struct Service {
     push: Option<Arc<dyn PushSender>>,
     push_receipts: Arc<notifications::DeliveryReceipts>,
     push_pool: PgPool,
+    posthog: PostHog,
 }
 
 enum ApiError {
@@ -165,8 +168,41 @@ pub async fn router_with_installation_hosts(
     trusted_proxies: TrustedProxies,
     push: Option<Arc<dyn PushSender>>,
 ) -> Result<Router, sqlx_core::migrate::MigrateError> {
-    let (router, _) =
-        router_and_push_pool(pool, sender, hosts, oauth, relay, trusted_proxies, push).await?;
+    router_with_posthog(
+        pool,
+        sender,
+        hosts,
+        oauth,
+        relay,
+        trusted_proxies,
+        push,
+        PostHog::disabled(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn router_with_posthog(
+    pool: PgPool,
+    sender: Arc<dyn EmailSender>,
+    hosts: InstallationHosts,
+    oauth: OAuthProviders,
+    relay: Relay,
+    trusted_proxies: TrustedProxies,
+    push: Option<Arc<dyn PushSender>>,
+    posthog: PostHog,
+) -> Result<Router, sqlx_core::migrate::MigrateError> {
+    let (router, _) = router_and_push_pool_with_posthog(
+        pool,
+        sender,
+        hosts,
+        oauth,
+        relay,
+        trusted_proxies,
+        push,
+        posthog,
+    )
+    .await?;
 
     Ok(router)
 }
@@ -175,11 +211,35 @@ pub async fn router_with_installation_hosts(
 pub async fn router_and_push_pool(
     pool: PgPool,
     sender: Arc<dyn EmailSender>,
+    hosts: InstallationHosts,
+    oauth: OAuthProviders,
+    relay: Relay,
+    trusted_proxies: TrustedProxies,
+    push: Option<Arc<dyn PushSender>>,
+) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
+    router_and_push_pool_with_posthog(
+        pool,
+        sender,
+        hosts,
+        oauth,
+        relay,
+        trusted_proxies,
+        push,
+        PostHog::disabled(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn router_and_push_pool_with_posthog(
+    pool: PgPool,
+    sender: Arc<dyn EmailSender>,
     mut hosts: InstallationHosts,
     oauth: OAuthProviders,
     relay: Relay,
     trusted_proxies: TrustedProxies,
     push: Option<Arc<dyn PushSender>>,
+    posthog: PostHog,
 ) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
     let origin = hosts.origin().to_owned();
     if hosts.enabled() {
@@ -194,6 +254,9 @@ pub async fn router_and_push_pool(
             }
         }
         if let Some(url) = &oauth.google_jwks_url {
+            hosts.reserve_endpoint(url);
+        }
+        if let Some(url) = posthog.host() {
             hosts.reserve_endpoint(url);
         }
     }
@@ -217,6 +280,7 @@ pub async fn router_and_push_pool(
         push,
         push_receipts: Arc::default(),
         push_pool: push_pool.clone(),
+        posthog,
     };
     let router = Router::new()
         .route("/.well-known/assetlinks.json", get(passkeys::assetlinks))
@@ -233,6 +297,10 @@ pub async fn router_and_push_pool(
             post(telemetry::receive)
                 .get(telemetry::list)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/account/analytics/posthog/{*path}",
+            post(posthog::proxy).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
         )
         .route(
             "/api/account/sessions/revoke-others",
@@ -743,6 +811,12 @@ async fn verify_email(
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
+        service.posthog.capture(
+            headers,
+            &account,
+            "account_reauthenticated",
+            json!({ "method": "email" }),
+        );
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
@@ -751,7 +825,7 @@ async fn verify_email(
         .execute(&mut *transaction)
         .await?;
 
-    let (account_id,): (String,) = query_as("INSERT INTO cairn_accounts (id, email) VALUES ($1, $2) ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id")
+    let (account_id, created): (String, bool) = query_as("INSERT INTO cairn_accounts (id, email) VALUES ($1, $2) ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id, (xmax = 0)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(&email).fetch_one(&mut *transaction).await?;
 
     let removed: Option<(bool,)> =
@@ -782,6 +856,24 @@ async fn verify_email(
     )
     .await?;
     transaction.commit().await?;
+
+    service
+        .posthog
+        .identify(headers, &account_id, &email, json!({}));
+    if created {
+        service.posthog.capture(
+            headers,
+            &account_id,
+            "account_created",
+            json!({ "method": "email" }),
+        );
+    }
+    service.posthog.capture(
+        headers,
+        &account_id,
+        "account_signed_in",
+        json!({ "method": "email" }),
+    );
     Ok(response)
 }
 
@@ -824,24 +916,27 @@ async fn create_session(
     query("INSERT INTO web_sessions (digest, account_id, csrf, expires_at, device, last_proof_at) VALUES ($1, $2, $3, now() + interval '7 days', $4, CASE WHEN $5 THEN clock_timestamp() END)")
         .bind(digest(&token)).bind(account_id).bind(&csrf).bind(device).bind(recent_proof).execute(&mut *connection).await?;
 
-    Ok((
-        service.hosts.session_cookies(&token, 604800),
-        Json(json!({
-            "authenticated": true,
-            "account": { "id": account_id, "email": email },
-            "csrf": csrf,
-            "installationSubdomains": service.hosts.enabled(),
-            "installations": installations::list(&mut *connection, account_id, &service.relay).await?,
-        })),
-    )
-        .into_response())
+    let mut body = json!({
+        "authenticated": true,
+        "account": { "id": account_id, "email": email },
+        "csrf": csrf,
+        "installationSubdomains": service.hosts.enabled(),
+        "installations": installations::list(&mut *connection, account_id, &service.relay).await?,
+    });
+    if let Some(posthog) = service.posthog.client_config()
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("posthog".into(), posthog);
+    }
+
+    Ok((service.hosts.session_cookies(&token, 604800), Json(body)).into_response())
 }
 
 async fn session(State(service): State<Service>, headers: HeaderMap) -> Result<Response, ApiError> {
     let token = session_token(&headers);
     let row: Option<(String, String, String)> = query_as("SELECT a.id, a.email, s.csrf FROM web_sessions s JOIN cairn_accounts a ON a.id = s.account_id WHERE s.digest = $1 AND s.expires_at > clock_timestamp()")
         .bind(digest(token)).fetch_optional(&service.pool).await?;
-    let body = match row {
+    let mut body = match row {
         Some((id, email, csrf)) => json!({
             "authenticated": true,
             "account": { "id": id, "email": email },
@@ -856,6 +951,11 @@ async fn session(State(service): State<Service>, headers: HeaderMap) -> Result<R
             "installations": [],
         }),
     };
+    if let Some(posthog) = service.posthog.client_config()
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("posthog".into(), posthog);
+    }
     Ok(Json(body).into_response())
 }
 
@@ -902,14 +1002,14 @@ async fn logout(State(service): State<Service>, headers: HeaderMap) -> Result<Re
         .unwrap_or("");
 
     let mut transaction = service.pool.begin().await?;
-    let row: Option<(String,)> = query_as(
-        "SELECT csrf FROM web_sessions WHERE digest = $1 AND expires_at > now() FOR UPDATE",
+    let row: Option<(String, String)> = query_as(
+        "SELECT account_id, csrf FROM web_sessions WHERE digest = $1 AND expires_at > now() FOR UPDATE",
     )
     .bind(digest(token))
     .fetch_optional(&mut *transaction)
     .await?;
 
-    let Some((csrf,)) = row else {
+    let Some((account_id, csrf)) = row else {
         return Err(ApiError::Http(
             StatusCode::UNAUTHORIZED,
             "Session expired. Please sign in again.",
@@ -926,6 +1026,9 @@ async fn logout(State(service): State<Service>, headers: HeaderMap) -> Result<Re
         .await?;
     transaction.commit().await?;
     service.relay.revoke_session(&digest(token));
+    service
+        .posthog
+        .capture(&headers, &account_id, "account_signed_out", json!({}));
 
     Ok(clear_session_cookie(&service))
 }

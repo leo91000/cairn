@@ -4,6 +4,7 @@ import { onBeforeUnmount, ref } from 'vue'
 import { getChatShare } from '../../../../packages/contracts/generated/getChatShare'
 import { revokeChatShare } from '../../../../packages/contracts/generated/revokeChatShare'
 import { setChatShare } from '../../../../packages/contracts/generated/setChatShare'
+import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
@@ -33,6 +34,10 @@ async function update(action: 'get' | 'set' | 'revoke') {
       : action === 'revoke'
         ? await revokeChatShare(request, input)
         : await setChatShare(request, { ...input, expiresInHours: hours.value })
+    if (action === 'set')
+      analytics.track('conversation_share_link_created', { expires_hours: hours.value })
+    else if (action === 'revoke')
+      analytics.track('conversation_share_link_revoked')
   }
   catch (cause) {
     if (!controller.signal.aborted)

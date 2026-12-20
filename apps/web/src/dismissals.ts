@@ -1,6 +1,7 @@
 import type { ConversationSnoozeAction } from '../../../packages/contracts/generated/typescript/ConversationSnoozeAction'
 import { watch } from 'vue'
 import { snoozeChat } from '../../../packages/contracts/generated/snoozeChat'
+import { analytics } from './analytics'
 import { api, notify, state } from './api'
 import { clearLocalRead } from './reads'
 
@@ -18,9 +19,11 @@ async function send(chatId: string, action: ConversationSnoozeAction) {
 
     if (action.kind === 'restore') {
       clearLocalRead(chatId)
+      analytics.track('conversation_unsnoozed')
       notify('Back in For you')
     }
     else if (snoozedUntil) {
+      analytics.track('conversation_snoozed')
       const date = new Date(snoozedUntil).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
       notify(`Snoozed until ${date}`)
     }

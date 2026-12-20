@@ -264,6 +264,14 @@ async fn issue(
             "Installation access revoked",
         ));
     }
+    if renew.is_none() {
+        service.posthog.capture(
+            headers,
+            &account,
+            "direct_connection_authorized",
+            json!({ "role": role }),
+        );
+    }
     Ok(Json(json!({
         "available": true,
         "grant": authorization,

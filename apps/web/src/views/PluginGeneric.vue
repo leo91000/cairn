@@ -17,6 +17,7 @@ import {
 } from 'vue'
 import { useRoute } from 'vue-router'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
+import { analytics } from '../analytics'
 import {
   api,
   notify,
@@ -454,12 +455,14 @@ async function save() {
       // New instances grant the chosen agents; editing keeps current grants.
       ...(!editing.value && grants.value.length ? { agentIds: grants.value } : {}),
     }
+    const wasNew = !editing.value
     await pluginCommand({
       kind: 'save',
       pluginId: id.value,
       instanceId: editing.value?.id ?? null,
       data: body,
     }, 'saved')
+    analytics.track(wasNew ? 'plugin_instance_created' : 'plugin_instance_updated', { plugin_id: id.value })
     signIn.consumed()
     form.value.token = ''
     secrets.value = pluginFormSecrets()
@@ -497,6 +500,7 @@ async function personAction(connection: PluginConnection, userId: string, operat
 async function test(connection: PluginConnection) {
   await action(async () => {
     const result = await pluginCommand({ kind: 'test', pluginId: id.value, instanceId: connection.id }, 'tested')
+    analytics.track('plugin_instance_tested', { plugin_id: id.value, ok: true })
     notify(`${connection.name}: ${result.message || 'it works'}`)
   })
 }
@@ -512,6 +516,7 @@ async function disconnect(connection: PluginConnection) {
 async function remove() {
   await action(async () => {
     await pluginCommand({ kind: 'delete', pluginId: id.value, instanceId: removing.value!.id }, 'deleted')
+    analytics.track('plugin_instance_deleted', { plugin_id: id.value })
     removing.value = undefined
     await load()
   })
