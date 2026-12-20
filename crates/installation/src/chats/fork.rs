@@ -109,7 +109,7 @@ pub(crate) fn fork(
                 echo: false,
                 ..
             } => {
-                let text = crate::interactive_reply::fork_snapshot(text);
+                let text = crate::conversation_sharing::transcript_snapshot(text);
                 let payload = json!({
                     "item": {
                         "id": id(),

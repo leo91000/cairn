@@ -292,7 +292,7 @@ async function freshMarkdownHtml(content: string, compact = false) {
 const reply = shallowRef<TimelineEntry>()
 const published = shallowRef<Deliverable[]>([])
 
-async function publishReport() {
+async function publishReport(html = false) {
   published.value = [{
     id: 'report',
     messageId: null,
@@ -300,10 +300,10 @@ async function publishReport() {
     key: 'report',
     version: 1,
     title: 'Report',
-    name: 'report.md',
+    name: html ? 'report.html' : 'report.md',
     group: '',
-    kind: 'markdown',
-    mediaType: 'text/markdown',
+    kind: html ? 'code' : 'markdown',
+    mediaType: html ? 'text/plain' : 'text/markdown',
     size: 120,
     createdAt: Date.now(),
     url: '/files/report',
@@ -332,6 +332,7 @@ function startConversation(question: string, reportOutcome = false) {
       loading: false,
       trimmed: 0,
       chat: true,
+      chatId: 'measurement',
       compactToolbar: !reportOutcome,
       outcome: reportOutcome
         ? {

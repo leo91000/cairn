@@ -360,13 +360,6 @@ fn gate(
             let chat = required(db.conversation(id)?, "Chat not found")?;
             require_agent(db, identity, &chat.agent_id)
         }
-        // Workspace writes need access to the chat's agent. Reading the views (the read
-        // route) and removing one's own view or publication stay open to every member.
-        ("POST", ["chats", id, "reply-workspace", "manage"])
-            if !matches!(body["op"].as_str(), Some("delete" | "revoke")) =>
-        {
-            require_chat(db, identity, id)
-        }
         ("POST", ["chats", id, "side-questions"])
         | ("POST", ["chats", id, "messages"])
         | ("POST", ["chats", id, "messages", _, "resolve"])

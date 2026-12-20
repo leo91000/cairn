@@ -3,12 +3,13 @@ import type { Deliverable } from '../../../packages/contracts/artifacts'
 import { apiResourceUrl } from './api'
 import { beaconOrigin, installationSubdomains } from './beacon-location'
 import { artifactLink, artifactUrl } from './deliverables'
+import { inlinePage } from './inline-page'
 
 export type ArtifactResolver = (id: string, source: 'reference' | 'url') => Deliverable | undefined
 
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
-export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
+export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>, reply = false) {
   const marker = `data-media-${crypto.randomUUID()}`
   const references: { destination: string, alt: string }[] = []
   const image = renderer.image.bind(renderer)
@@ -30,7 +31,11 @@ export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
     for (const placeholder of container.querySelectorAll(`span[${marker}]`)) {
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
-      showArtifact(placeholder, alt, id ? resolve?.(id, 'reference') : undefined, failedPreviews)
+      const item = id ? resolve?.(id, 'reference') : undefined
+      if (reply && item?.kind === 'code' && /\.html?$/i.test(item.name))
+        placeholder.replaceWith(inlinePage(item, alt || item.title))
+      else
+        showArtifact(placeholder, alt, item, failedPreviews)
     }
   }
 }

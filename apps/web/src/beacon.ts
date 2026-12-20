@@ -16,6 +16,17 @@ import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
 
+// Retire private offline snapshots left by older clients, including on shared devices.
+try {
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('cairn-reply-workspace:'))
+      localStorage.removeItem(key)
+  }
+}
+catch {
+  // Storage may be disabled.
+}
+
 listenForDraftCleanup()
 reconcileWorkspaceDrafts()
 window.addEventListener('pageshow', reconcileWorkspaceDrafts)

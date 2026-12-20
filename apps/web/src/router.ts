@@ -20,7 +20,6 @@ import {
   workspaceKeyboardReturnParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
-import { blockLinkParam, releaseBlockLink } from './reply-workspace'
 import { preloadQuietly, whenPageIdle } from './web-update'
 import { newComposerHash } from './workspace-actions'
 import {
@@ -187,8 +186,6 @@ export function workspaceRouter(base = '/') {
   router.afterEach((to, _from, failure) => {
     if (failure)
       return
-    if (to.query[blockLinkParam] === undefined)
-      releaseBlockLink()
     if (activeWorkingDraftId())
       rememberWorkingDraft(activeWorkingDraftId(), activeWorkingDraftScope())
     if (state.accountId && state.installationId && to.path !== '/settings/account') {
