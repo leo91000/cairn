@@ -2500,9 +2500,11 @@ function key(event: KeyboardEvent) {
                 </div>
               </div>
             </details>
-            <PlanBar v-if="currentPlan" :plan="currentPlan" />
+            <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
+            <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
             <SubagentBar
               v-if="subagentBar"
+              :key="streamPath"
               :agents="currentSubagents"
               :active="runActive"
               :selected="openedSubagent"
