@@ -648,6 +648,34 @@ async function holdNextSubmission(page: Page, chatId: string, submission: Promis
   })
 }
 
+test('opening a later teammate reveals its focused tab in the conversation panel', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  try {
+    await waitForWorkingSubagents(workspace, chat.id)
+    for (let index = 1; index <= 5; index++) {
+      const item = {
+        id: `agent-${index}`,
+        type: 'subagent',
+        name: `Accessibility reviewer ${index}`,
+        status: 'in_progress',
+      }
+      workspace.service.store.event(chat.id, 'item.completed', '', { type: 'item.completed', item })
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+    await page.getByTestId('subagent-bar').getByRole('button', { name: /^Accessibility reviewer 5,/ }).press('Enter')
+    const tab = page.getByRole('tab', { name: 'Accessibility reviewer 5' })
+    await expect(tab).toBeFocused()
+    await expect(tab).toBeInViewport({ ratio: 0.99 })
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+  }
+})
+
 test('working subagents open from the conversation panel on desktop and phones', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)

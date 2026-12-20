@@ -151,6 +151,7 @@ import { connectionTone, installationKey, routeLabel } from '../installation-con
 import { provideLiveMoments } from '../live-moments'
 import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
+import { focusAndReveal } from '../navigation-focus'
 import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
 import { decisionChat, decisionComposer, decisionFork } from '../reply-decision'
@@ -513,7 +514,7 @@ async function openSubagent(id: string, opener?: HTMLElement) {
   if (panelOpen.value && docked.value) {
     await nextTick()
     const target = subagentActivity.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"], button:not([role="tab"])')
-    target?.focus({ preventScroll: true })
+    focusAndReveal(target)
   }
 }
 
