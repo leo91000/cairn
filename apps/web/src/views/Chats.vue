@@ -2253,9 +2253,10 @@ function key(event: KeyboardEvent) {
         @close="closePanel"
         @reveal="revealSideReply"
       />
-      <Transition name="conversation-panel">
+      <!-- Retire the desktop transition with its layout, even mid-exit, before the drawer takes over. -->
+      <Transition v-if="docked" name="conversation-panel">
         <aside
-          v-if="panelOpen && activity && docked"
+          v-if="panelOpen && activity"
           v-show="!subagentTeam"
           class="absolute right-6 top-1/2 z-10 flex max-h-[calc(100%-168px)] w-80 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
           aria-label="Conversation panel"

@@ -716,10 +716,15 @@ test('working subagents open from the conversation panel on desktop and phones',
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeInViewport()
     await panel.getByRole('button', { name: 'Close subagent activity' }).click()
     await expect(chip).toBeFocused()
-    await bar.evaluate(el => Promise.all(el.closest('aside')!.getAnimations().map(animation => animation.finished)))
+    // Vue applies the starting transform before the browser registers a transition.
+    const desktopPanel = page.locator('aside[aria-label="Conversation panel"]')
+    await expect(desktopPanel).toHaveCSS('transform', 'none')
+
+    // Make a second desktop exit on resize outlast the assertion timeout.
+    await desktopPanel.evaluate(el => el.style.transitionDuration = '10s')
+
     // A click just inside a chip's left edge opens it. WebKit truncates mouse coordinates, so with
-    // the edge on a half pixel the click reads as a quarter pixel left of the chip. The first
-    // chip's edge only follows the static label: later chips shift as running timers tick.
+    // the edge on a half pixel the click reads as a quarter pixel left of the chip.
     await expect(bar.getByTestId('subagent-chip').first()).toContainText('Review the keyboard handling')
     await chip.evaluate((element) => {
       const left = element.getBoundingClientRect().left
@@ -734,6 +739,7 @@ test('working subagents open from the conversation panel on desktop and phones',
 
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(page.getByRole('complementary', { name: 'Subagent activity' })).toHaveCount(0)
+    await expect(desktopPanel).toHaveCount(0)
     const drawer = page.getByRole('dialog', { name: 'Subagent activity' })
     await expect(drawer.getByTestId('subagent-panel')).toContainText('Review the keyboard handling')
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
