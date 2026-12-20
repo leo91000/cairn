@@ -55,6 +55,15 @@ private const val MAX_READS_PER_STEP = 30
 /** What the folded summary says; a change crossfades it in place. */
 private data class StepSummary(val sentence: String, val count: Int, val failures: Int)
 
+/** Freeze the last visible page while the collapsed summary returns to the latest calls. */
+private data class StepPage(
+    val rows: List<AgentStep>,
+    val start: Int,
+    val end: Int,
+    val total: Int,
+    val updates: Int,
+)
+
 /** One line of the agent's timeline; consecutive reads fold into a single step. */
 internal data class AgentStep(
     val items: List<ActivityPresentation>,
@@ -486,11 +495,11 @@ internal fun AgentActions(
                         }
                         Spacer(Modifier.width(10.dp))
                     }
-                    if (expanded && failures == 0 && steps.none { it.running }) {
+                    if (expanded && shown.none { it.failed || it.isRunning() }) {
                         Icon(
                             CairnIcons.Check,
                             null,
-                            Modifier.size(17.dp),
+                            Modifier.size(17.dp).testTag("agent-actions-success"),
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         Spacer(Modifier.width(10.dp))
@@ -555,12 +564,16 @@ internal fun AgentActions(
             }
             // The timeline opens and closes its height in place.
             AnimatedVisibility(expanded, enter = revealIn(moving), exit = revealOut(moving)) {
+                val current = StepPage(page, start, end, steps.size, updates)
+                var retained by remember { mutableStateOf(current) }
+                if (expanded) SideEffect { retained = current }
+                val (rows, first, limit, total, changes) = if (expanded) current else retained
                 Column(
                     Modifier.testTag("agent-timeline")
                         .padding(start = 14.dp, end = 10.dp, bottom = 12.dp)
                 ) {
                     val reader = LocalActivityReader.current
-                    val newer = steps.size - end
+                    val newer = total - limit
 
                     // The range and its controls share one line. An arriving call
                     // must not push the step being read down by a button height.
@@ -569,32 +582,34 @@ internal fun AgentActions(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        if (start > 0)
+                        if (first > 0)
                             TextButton(
+                                enabled = expanded,
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 2.dp),
-                                onClick = { showThrough(start) },
+                                onClick = { showThrough(first) },
                             ) {
                                 Text("Précédentes", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                        if (updates > 0)
+                        if (changes > 0)
                             TextButton(
+                                enabled = expanded,
                                 onClick = { showUpdates() },
                                 contentPadding = PaddingValues(horizontal = 2.dp),
                             ) {
-                                Text("Actualiser ($updates)", maxLines = 1)
+                                Text("Actualiser ($changes)", maxLines = 1)
                             }
                         else
                             Text(
-                                if (steps.size == 1) "1 étape"
-                                else "${start + 1}–$end sur ${steps.size}",
+                                if (total == 1) "1 étape" else "${first + 1}–$limit sur ${total}",
                                 style = MaterialTheme.typography.labelSmall,
                             )
                         if (newer > 0)
                             TextButton(
+                                enabled = expanded,
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 2.dp),
-                                onClick = { showThrough(end + STEP_PAGE_SIZE) },
+                                onClick = { showThrough(limit + STEP_PAGE_SIZE) },
                             ) {
                                 Text(
                                     "Suivantes ($newer)",
@@ -603,48 +618,52 @@ internal fun AgentActions(
                                 )
                             }
                     }
-                    page.forEachIndexed { index, item ->
+                    rows.forEachIndexed { index, item ->
                         val step = remember(item) { item }
                         // A folded run of calls opens in place, as the calls it stood for.
                         val folded = step.lead.takeIf { it.folded != null }
                         key(step.id) {
                             StepRow(
                                 step,
-                                last = index == page.lastIndex,
+                                last = index == rows.lastIndex,
+                                enabled = expanded,
                                 fold = folded?.let { reader?.fold(it) },
                                 marks = marks[step.id] ?: StepMarks(),
                                 connector =
-                                    page.getOrNull(index + 1)?.let { marks[it.id]?.arrival },
+                                    rows.getOrNull(index + 1)?.let { marks[it.id]?.arrival },
                             ) {
+                                if (pageAnchor == null) return@StepRow
                                 if (folded != null) reader?.expand(folded)
                                 else {
-                                    members = pageMembers(page)
+                                    members = pageMembers(rows)
                                     opened = step.lead.eventId
                                 }
                             }
                         }
                     }
                     // When following the tail, the header can be several screens away.
-                    if (page.size > 1)
+                    if (rows.size > 1)
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             horizontalArrangement = Arrangement.Center,
                         ) {
-                            if (updates > 0)
+                            if (changes > 0)
                                 TextButton(
+                                    enabled = expanded,
                                     modifier = Modifier.weight(1f),
                                     onClick = { showUpdates() },
                                 ) {
                                     Text(
-                                        "Voir les mises à jour ($updates)",
+                                        "Voir les mises à jour ($changes)",
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             if (newer > 0)
                                 TextButton(
+                                    enabled = expanded,
                                     modifier = Modifier.weight(1f),
-                                    onClick = { showThrough(steps.size) },
+                                    onClick = { showThrough(total) },
                                 ) {
                                     Text(
                                         "Dernières étapes ($newer)",
@@ -652,8 +671,8 @@ internal fun AgentActions(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                            if (updates == 0 && newer == 0)
-                                TextButton(onClick = { collapse() }) {
+                            if (changes == 0 && newer == 0)
+                                TextButton(enabled = expanded, onClick = { collapse() }) {
                                     Text(
                                         "Masquer les étapes",
                                         maxLines = 1,
@@ -680,6 +699,7 @@ internal fun AgentActions(
 internal fun StepRow(
     step: AgentStep,
     last: Boolean,
+    enabled: Boolean = true,
     /** A folded run being read, or that failed to be. */
     fold: Opened<Unit>? = null,
     /** The motion the step plays, observed live. */
@@ -722,6 +742,7 @@ internal fun StepRow(
         }
     Surface(
         onClick = open,
+        enabled = enabled,
         color = Color.Transparent,
         shape = RoundedCornerShape(12.dp),
         modifier =

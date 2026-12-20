@@ -477,11 +477,17 @@ class TimelineTest {
         val started = event(1, "item.started", "cmd", status = "in_progress").copy(createdAt = 1000)
         val finished =
             event(2, "item.completed", "cmd", status = "completed").copy(createdAt = 4000)
-        val summary =
-            timelineEntries(listOf(started, finished), chat = true).single().events.single()
-        assertEquals(3000L, presentActivity(summary).durationMs)
-        assertEquals(4000L, summary.createdAt)
-        assertNull(finished.item()?.get("started_at"))
+        val entry = timelineEntries(listOf(started, finished), chat = true).single()
+        val cache = ActivityPresentationCache()
+        val presentation = cache.present(entry).single()
+        assertEquals(3000L, presentation.durationMs)
+        assertEquals(4000L, entry.events.single().createdAt)
+        assertEquals(finished.payload, entry.events.single().payload)
+        assertEquals(presentActivity(finished).raw, presentation.raw)
+
+        val revised =
+            timelineEntries(listOf(started.copy(createdAt = 500), finished), chat = true).single()
+        assertEquals(3500L, cache.present(revised).single().durationMs)
     }
 
     @Test

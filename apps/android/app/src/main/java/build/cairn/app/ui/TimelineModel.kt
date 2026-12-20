@@ -12,17 +12,9 @@ import kotlinx.serialization.json.*
 
 internal fun ChatEvent.item(): JsonObject? = activityData()?.get("item") as? JsonObject
 
-// The wire can coalesce a call within one page. Live calls can also span
-// multiple pages. Carry the earliest start into the local display copy.
-private fun ChatEvent.completeSnapshot(previous: ChatEvent, item: JsonObject): ChatEvent {
-    val first =
-        (previous.item()?.get("started_at") as? JsonPrimitive)?.longOrNull ?: previous.createdAt
-    val current = (item["started_at"] as? JsonPrimitive)?.longOrNull ?: createdAt
-    if (current <= first) return copy(id = previous.id)
-
-    val timed = JsonObject(item + ("started_at" to JsonPrimitive(first)))
-    return copy(id = previous.id, payload = JsonObject(payload.orEmpty() + ("item" to timed)))
-}
+// Keep presentation timing separate from the recorded payload shown in the details.
+private fun ChatEvent.callStart(): Long =
+    (item()?.get("started_at") as? JsonPrimitive)?.longOrNull ?: createdAt
 
 internal fun JsonObject?.string(key: String) =
     this?.get(key)?.let { it as? JsonPrimitive }?.contentOrNull.orEmpty()
@@ -107,6 +99,8 @@ internal data class TimelineEntry(
     val notices: Map<Long, build.cairn.app.data.TimelineNotice> = emptyMap(),
     /** Persisted events folded into each activity; item IDs may repeat in later turns. */
     val sourceIds: Map<Long, List<Long>> = emptyMap(),
+    /** Earliest observed start for calls folded across multiple snapshots. */
+    val callStarts: Map<Long, Long> = emptyMap(),
     /** Subagents started one after another work as a team, shown apart from the agent's steps. */
     val agents: List<Subagent> = emptyList(),
     /** A scheduled wait, shown as one card from its scheduling to its resumption. */
@@ -137,6 +131,7 @@ internal fun timelineEntries(
     Performance.measure(PerfOperation.TIMELINE) {
         val folded = mutableListOf<ChatEvent>()
         val sources = mutableListOf<MutableList<Long>>()
+        val callStarts = mutableMapOf<Long, Long>()
         val positions = mutableMapOf<List<String>, Int>()
         val proposals = mutableMapOf<List<String>, Int>()
         val proposalRequests = mutableMapOf<Int, String>()
@@ -194,7 +189,10 @@ internal fun timelineEntries(
                     folded.add(event)
                     sources.add(mutableListOf(event.id))
                 } else {
-                    folded[index] = event.completeSnapshot(folded[index], checkNotNull(item))
+                    val previous = folded[index]
+                    val first = callStarts[previous.id] ?: previous.callStart()
+                    callStarts[previous.id] = minOf(first, event.callStart())
+                    folded[index] = event.copy(id = previous.id)
                     sources[index].add(event.id)
                 }
                 if (requestKey != null) {
@@ -230,6 +228,10 @@ internal fun timelineEntries(
                         activity,
                         false,
                         sourceIds = activity.associate { it.id to sourceIds.getValue(it.id) },
+                        callStarts =
+                            activity
+                                .mapNotNull { e -> callStarts[e.id]?.let { e.id to it } }
+                                .toMap(),
                         notices =
                             activity.mapNotNull { e -> runLog[e.id]?.let { e.id to it } }.toMap(),
                     )

@@ -138,6 +138,29 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `closing an older page keeps its rows and disables them during the exit`() {
+        val calls = (1L..31L).map { presentActivity(command(it, "echo task-$it")) }
+        compose.setContent {
+            CairnTheme { AgentActions("closing", calls, hideRunning = false) }
+        }
+        val toggle = compose.onNodeWithTag("agent-actions")
+        toggle.performClick()
+        compose.onNodeWithText("Précédentes").performClick()
+        compose.onNodeWithText("echo task-1").assertExists()
+        compose.mainClock.autoAdvance = false
+        toggle.performClick()
+        compose.mainClock.advanceTimeBy(48)
+        compose.onNodeWithText("echo task-1").assertIsNotEnabled()
+        compose.onNodeWithText("Suivantes (30)").assertIsNotEnabled()
+        compose.onNodeWithText("echo task-2").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(BASE_MS + 100L)
+        compose.onNodeWithText("echo task-1").assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+        toggle.performClick()
+        compose.onNodeWithText("echo task-2").assertIsEnabled()
+    }
+
+    @Test
     fun `refresh shows a newly failed call before the visible page`() {
         val calls = (1L..32L).map { presentActivity(command(it, "echo task-$it")) }
         var failed by mutableStateOf(false)
@@ -149,7 +172,10 @@ class AgentStepsTest {
             }
         }
         compose.onNodeWithTag("agent-actions").performClick()
+        val success = compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true)
+        success.assertExists()
         compose.runOnIdle { failed = true }
+        success.assertDoesNotExist()
         compose.onNodeWithText("echo task-1").assertDoesNotExist()
         compose.onNodeWithText("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-1").assertIsDisplayed()

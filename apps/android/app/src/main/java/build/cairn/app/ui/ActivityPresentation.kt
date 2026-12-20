@@ -300,14 +300,15 @@ internal fun foldedRun(event: ChatEvent): FoldedRun? {
     )
 }
 
-internal fun presentActivity(event: ChatEvent): ActivityPresentation {
+internal fun presentActivity(event: ChatEvent, observedStart: Long? = null): ActivityPresentation {
     val presentation =
         if (event.type == "diagnostic")
             presentEvent(event).copy(title = "Diagnostic de l’agent", verbatim = true)
         else presentEvent(event)
     // A summary replacing earlier snapshots of its call says when the call started.
     val startedAt =
-        (presentation.item?.get("started_at") as? JsonPrimitive)?.longOrNull
+        observedStart
+            ?: (presentation.item?.get("started_at") as? JsonPrimitive)?.longOrNull
             ?: presentation.folded?.startedAt
             ?: event.createdAt
     return presentation.copy(
