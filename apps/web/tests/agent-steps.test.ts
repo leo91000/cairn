@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest'
 import {
   actionSentence,
   agentSteps,
+  eventAnchor,
   pageMembers,
   pageRange,
   sheetStep,
   stepCounts,
+  updatePageEnd,
 } from '../src/agent-steps'
 import { fixtureEntries } from './timeline-fixture'
 
@@ -174,4 +176,14 @@ it('preserves ordered sheet cards when an older start splits a read step', () =>
   const reordered = [reads[1]!, reads[2]!, reads[0]!]
   const current = agentSteps(reordered)[2]!
   expect(sheetStep(selected, current, reordered).items).toEqual(reads.slice(0, 2))
+})
+
+it('brings a deferred failure on an earlier page into view on refresh', () => {
+  const calls = artifacts(Array.from({ length: 32 }, (_, i) => command(`echo ${i}`, i === 0 ? 1 : 0)))
+  const page = pageMembers(agentSteps(calls.slice(2)))
+  const steps = agentSteps(calls, page)
+  const pending = new Set([eventAnchor(calls[0]!), eventAnchor(calls[1]!)])
+  const end = updatePageEnd(steps, page, pending)
+  expect(end).toBe(30)
+  expect(steps.slice(end - 30, end)[0]!.failed).toBe(true)
 })

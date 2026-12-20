@@ -20,6 +20,7 @@ import {
   STEP_PAGE_SIZE,
   stepCounts,
   stepIndex,
+  updatePageEnd,
 } from '../agent-steps'
 import {
   Check,
@@ -57,7 +58,7 @@ watch([openedAnchor, pageAnchor], ([detail, page]) => emit('anchor', { event: de
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
-// Defer out-of-order completions inside the page until the reader asks for them.
+// A parallel call may finish on this page or an earlier one.
 const pending = ref(new Set<string>())
 const listed = computed(() => pending.value.size
   ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
@@ -104,20 +105,31 @@ const openedStep = computed(() => {
   return opened.value && current ? sheetStep(opened.value, current, listed.value) : undefined
 })
 
-function showThrough(limit: number) {
-  const end = Math.min(limit, steps.value.length)
+function showThrough(limit: number, source = steps.value) {
+  const end = Math.min(limit, source.length)
   if (!end) {
     pending.value.clear()
     pageAnchor.value = null
     return
   }
 
-  const page = steps.value.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
-  const first = page[0]!.items[0]!
+  const page = source.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
   const last = page.at(-1)!.items.at(-1)!
   members.value = pageMembers(page)
   pageAnchor.value = eventAnchor(last)
-  pending.value = new Set(props.artifacts.slice(props.artifacts.indexOf(first), props.artifacts.indexOf(last)).filter(running).map(eventAnchor))
+  for (const item of props.artifacts) {
+    if (item === last)
+      break
+    if (running(item))
+      pending.value.add(eventAnchor(item))
+  }
+}
+
+function showUpdates() {
+  const refreshed = agentSteps(shown.value, members.value)
+  const limit = updatePageEnd(refreshed, members.value, pending.value)
+  pending.value.clear()
+  showThrough(limit, refreshed)
 }
 
 function toggle() {
@@ -218,7 +230,7 @@ function stepState(step: (typeof steps.value)[number]) {
       <button v-if="start" class="min-h-11 truncate text-accent" @click="showThrough(start)">
         Previous steps
       </button>
-      <button v-if="updates" class="min-h-11 shrink-0 text-accent" @click="showThrough(end)">
+      <button v-if="updates" class="min-h-11 shrink-0 text-accent" @click="showUpdates">
         Show updates ({{ updates }})
       </button>
       <span v-else class="shrink-0 text-muted">{{ steps.length === 1 ? '1 step' : `${start + 1}–${end} of ${steps.length}` }}</span>
@@ -271,7 +283,7 @@ function stepState(step: (typeof steps.value)[number]) {
     </ol>
     <!-- The header scrolls out of view when following the last steps. -->
     <div v-if="expanded && visible.length > 1" class="flex min-h-11 items-center justify-center gap-3 border-t border-line px-3 text-xs">
-      <button v-if="updates" class="min-h-11 truncate text-accent" @click="showThrough(end)">
+      <button v-if="updates" class="min-h-11 truncate text-accent" @click="showUpdates">
         Refresh steps ({{ updates }})
       </button>
       <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(steps.length)">

@@ -251,26 +251,38 @@ internal fun AgentActions(
         members = emptyMap()
     }
 
-    fun showThrough(limit: Int) {
-        val end = minOf(limit, steps.size)
+    fun showThrough(limit: Int, source: List<AgentStep> = steps) {
+        val end = minOf(limit, source.size)
         if (end == 0) {
             pending = longArrayOf()
             pageAnchor = null
             return
         }
-        val page = steps.subList((end - STEP_PAGE_SIZE).coerceAtLeast(0), end)
-        val first = page.first().lead
+        val page = source.subList((end - STEP_PAGE_SIZE).coerceAtLeast(0), end)
         val last = page.last().items.last()
         members = pageMembers(page)
         pageAnchor = last.eventId
         if (hideRunning) {
-            val hidden =
-                presentations
-                    .dropWhile { it.eventId != first.eventId }
-                    .takeWhile { it.eventId != last.eventId }
-                    .filter { it.isRunning() }
-            pending = hidden.map { it.eventId }.toLongArray()
-        } else pending = longArrayOf()
+            val hidden = pending.toMutableSet()
+            for (item in presentations) {
+                if (item.eventId == last.eventId) break
+                if (item.isRunning()) hidden.add(item.eventId)
+            }
+            pending = hidden.toLongArray()
+        }
+    }
+
+    fun showUpdates() {
+        // Keep the earliest deferred call on screen even if it finished on an earlier page.
+        val refreshed = agentSteps(shown, members)
+        val hidden = pending.toSet()
+        val first = refreshed.indexOfFirst { step ->
+            step.items.any { it.eventId in hidden || it.sourceIds.any(hidden::contains) }
+        }
+        val end = pageRange(refreshed, members).end
+        val limit = if (first < 0) end else end.coerceIn(first + 1, first + STEP_PAGE_SIZE)
+        pending = longArrayOf()
+        showThrough(limit, refreshed)
     }
 
     val sentence = remember(shown) { actionSentence(shown.filter { !it.isRunning() }) }
@@ -409,7 +421,7 @@ internal fun AgentActions(
                             }
                         if (updates > 0)
                             TextButton(
-                                onClick = { showThrough(end) },
+                                onClick = { showUpdates() },
                                 contentPadding = PaddingValues(horizontal = 2.dp),
                             ) {
                                 Text("Actualiser ($updates)", maxLines = 1)
@@ -459,7 +471,7 @@ internal fun AgentActions(
                             if (updates > 0)
                                 TextButton(
                                     modifier = Modifier.weight(1f),
-                                    onClick = { showThrough(end) },
+                                    onClick = { showUpdates() },
                                 ) {
                                     Text(
                                         "Voir les mises à jour ($updates)",

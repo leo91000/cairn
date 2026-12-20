@@ -137,6 +137,24 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `refresh shows a newly failed call before the visible page`() {
+        val calls = (1L..32L).map { presentActivity(command(it, "echo task-$it")) }
+        var failed by mutableStateOf(false)
+        compose.setContent {
+            val first =
+                calls.first().copy(state = if (failed) "Échec" else "En cours", failed = failed)
+            CairnTheme {
+                AgentActions("earlier", listOf(first) + calls.drop(1), hideRunning = true)
+            }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { failed = true }
+        compose.onNodeWithText("echo task-1").assertDoesNotExist()
+        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithText("echo task-1").assertIsDisplayed()
+    }
+
+    @Test
     fun `an older read cannot displace any card of the open step`() {
         val reads = (1L..31L).map { presentActivity(command(it, "cat file$it.kt")) }
         val groups = pageMembers(agentSteps(reads.drop(1)))

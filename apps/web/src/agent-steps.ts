@@ -74,6 +74,14 @@ export function pageRange(steps: AgentStep[], members: ReadonlyMap<string, numbe
   return { start: Math.max(first, end - STEP_PAGE_SIZE), end }
 }
 
+/** Refresh near the current position, keeping the earliest deferred call on screen. */
+export function updatePageEnd(steps: AgentStep[], members: ReadonlyMap<string, number | null>, pending: ReadonlySet<string>) {
+  const { end } = pageRange(steps, members)
+  const first = steps.findIndex(step => step.items.some(item =>
+    (item.sourceIds ?? [item.id]).some(id => pending.has(id))))
+  return first < 0 ? end : Math.min(Math.max(end, first + 1), first + STEP_PAGE_SIZE)
+}
+
 function matchesEvent(item: ActivityArtifact, anchor: string) {
   // A folded run represents both page edges until its individual calls arrive.
   if (item.folded && anchor === `${item.folded.chatId}:${item.folded.first}`)
