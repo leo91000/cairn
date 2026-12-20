@@ -3322,6 +3322,68 @@ async fn stale_disk_sweep_waits_for_online_node_and_protects_active_and_uncertai
 }
 
 #[tokio::test]
+async fn stale_disk_backoff_does_not_starve_another_detached_disk() {
+    let locked = id();
+    let refused = format!("/disks/{locked}/delete");
+    let runner = Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+        let deleted = uri.path() != refused;
+        async move { Json(json!({ "deleted": deleted, "retirementId": body["retirementId"] })) }
+    });
+    let (url, _runner) = common::serve_locally(runner).await;
+    let owner = Owner::with_runner(common::HOST.into(), url).await;
+    owner
+        .put_node_fixture(json!({ "id": LOCAL_NODE_ID, "local": true }))
+        .await;
+    // Explicitly requested offline disks must not hold up the local node.
+    let remote = id();
+    owner
+        .put_node_fixture(json!({
+            "id": remote, "lastSeen": 1, "capabilities": { "backend": "native" },
+        }))
+        .await;
+    owner.put("node-volumes", old_volume(&id(), &remote)).await;
+    let operation = id();
+    let (status, batch) = owner
+        .send(
+            "POST",
+            &format!("/api/nodes/{remote}/stale-disks/delete"),
+            json!({ "operationId": operation, "confirm": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(batch["pending"], 1);
+
+    let mut large = old_volume(&locked, LOCAL_NODE_ID);
+    large["diskMiB"] = 2048.into();
+    owner.put("node-volumes", large).await;
+    owner
+        .put("node-volumes", old_volume(&id(), LOCAL_NODE_ID))
+        .await;
+
+    let s = &owner.service;
+    s.cleanup_conversations().await.unwrap();
+    s.retire_environments().await.unwrap();
+    let (_, progress) = owner
+        .get(&format!("/api/nodes/{remote}/stale-disks/{operation}"))
+        .await;
+    assert_eq!(progress["pending"], 0);
+    assert_eq!(progress["retrying"], 1);
+    assert_eq!(s.store.list("node-volumes").await.unwrap().len(), 3);
+    s.cleanup_conversations().await.unwrap();
+    s.retire_environments().await.unwrap();
+    let retained = s.store.list("node-volumes").await.unwrap();
+    assert_eq!(retained.len(), 2);
+    assert!(retained.iter().any(|v| v["runId"] == locked));
+    let pending = s.store.list("environment-retirements").await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|entry| {
+        entry["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("reconnects"))
+    }));
+}
+
+#[tokio::test]
 async fn stale_disks_on_revoked_nodes_only_release_references() {
     let owner = Owner::new().await;
     let node = id();

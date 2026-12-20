@@ -3850,6 +3850,8 @@ mod tests {
                 assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
                 vm["lastSeen"] = (now() + 1).into();
                 db.put_node_fixture(&vm)?;
+                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                db.set(&format!("vm-disk-release:{fallback}"), &json!(stamp), Some(now() - 1))?;
                 assert!(!crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
                 snapshot.priorities.reverse();
                 snapshot.nodes[1] = backup;

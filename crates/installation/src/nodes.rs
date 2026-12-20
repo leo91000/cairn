@@ -307,6 +307,14 @@ fn stale_disks(
     Ok(stale)
 }
 
+/// Local controllers do not push heartbeats. Revocation only forgets
+/// inventory, without contacting the node.
+pub(crate) fn stale_cleanup_reachable(node: &Value) -> bool {
+    node["revoked"] == true
+        || node["id"] == LOCAL_NODE_ID
+        || seen_within(node, placement::FRESH_HEARTBEAT_MS)
+}
+
 /// At most one new retirement per online node. Keep the usual deletion
 /// receipts and capacity barriers ahead of any early inactivity expiration.
 pub(crate) fn queue_stale_disks<'a>(
@@ -316,20 +324,13 @@ pub(crate) fn queue_stale_disks<'a>(
     attempts: &[attempts::Attempt],
 ) -> Result<bool> {
     use crate::environment_expiration::{
-        ScheduledRetirement, queue_stale_disk, scheduled_retirement,
+        queue_stale_disk, retiring_nodes, stale_cleanup_available,
     };
 
     let mut eligible = std::collections::HashSet::new();
     for node in nodes {
         let id = text(node, "id");
-        // The bundled controller has no push heartbeat. Its configured
-        // endpoint can acknowledge deletion even while placement is idle.
-        // Revocation only forgets inventory, without contacting the node.
-        if (node["revoked"] == true
-            || id == LOCAL_NODE_ID
-            || seen_within(node, placement::FRESH_HEARTBEAT_MS))
-            && scheduled_retirement(db, id)? == ScheduledRetirement::Clear
-        {
+        if stale_cleanup_reachable(node) && stale_cleanup_available(db, id)? {
             eligible.insert(id);
         }
     }
@@ -343,7 +344,10 @@ pub(crate) fn queue_stale_disks<'a>(
     for disk in stale {
         let node = text(&disk.volume, "nodeId");
         let run = text(&disk.volume, "runId");
-        if eligible.contains(node) && queue_stale_disk(db, run, node)?.is_some() {
+        if eligible.contains(node)
+            && !retiring_nodes(db, run)?.iter().any(|target| target == node)
+            && queue_stale_disk(db, run, node)?.is_some()
+        {
             eligible.remove(node);
             queued = true;
         }

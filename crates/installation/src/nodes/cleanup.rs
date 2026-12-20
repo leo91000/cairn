@@ -177,7 +177,7 @@ mod tests {
         s.store
             .transaction(move |db| {
                 db.put_node_fixture(&json!({
-                    "id": node, "capabilities": { "backend": "native" },
+                    "id": node, "lastSeen": now(), "capabilities": { "backend": "native" },
                 }))?;
                 db.put_attempt_fixture(&json!({
                     "id": id(), "runId": id(), "nodeId": node, "released": false,

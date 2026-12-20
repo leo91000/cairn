@@ -491,16 +491,29 @@ pub(crate) fn scheduled_retirement(db: &Db<'_>, node: &str) -> Result<ScheduledR
     })
 }
 
+/// A failed disk must not starve other detached disks on a healthy
+/// controller. Preserve the native post-delete measurement barrier.
+pub(crate) fn stale_cleanup_available(db: &Db<'_>, node: &str) -> Result<bool> {
+    if db.get(DISK_RELEASES, &disk_release_key(node))?.is_some() {
+        return Ok(false);
+    }
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM records, json_each(records.data, '$.nodes') AS n
+         WHERE records.kind=?1 AND n.value=?2 AND json_extract(records.data, '$.error') IS NULL)",
+        )?
+        .query_row([RETIREMENTS, node], |row| row.get(0))?)
+}
+
 /// When every destination is full, give newly detached disks a bounded
 /// chance to satisfy admission before sacrificing a usable workspace elsewhere.
 /// A failed request in backoff must not stall the other nodes.
 pub(crate) fn awaiting_detached_capacity(db: &Db<'_>, node: &str) -> Result<bool> {
     let since = now() - RETRY_MS;
-    if let Some(released) = db.kv_as::<i64>(&format!("vm-disk-release:{node}"))?
-        && db
-            .node_boundary(node)?
-            .is_some_and(|record| record["lastSeen"].as_i64().unwrap_or_default() <= released)
-    {
+    // A VM heartbeat is dated on arrival and may have been collected
+    // before the ACK. A ready destination bypasses this wait altogether.
+    if db.kv(&format!("vm-disk-release:{node}"))?.is_some() {
         return Ok(true);
     }
     if db

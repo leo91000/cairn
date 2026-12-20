@@ -217,10 +217,18 @@ pub(crate) async fn delete_retired_disk(
     if forget_revoked_disk(s, run, node, retirement.physical_id()).await? {
         return Ok(());
     }
-    let native = s
-        .store
-        .node_boundary(node)
-        .await?
+    let record = s.store.node_boundary(node).await?;
+    if retirement.stale_disk
+        && node != crate::nodes::LOCAL_NODE_ID
+        && !record
+            .as_ref()
+            .is_some_and(crate::nodes::stale_cleanup_reachable)
+    {
+        return Err(Error::unavailable(
+            "Old disk cleanup will retry when the node reconnects.",
+        ));
+    }
+    let native = record
         .as_ref()
         .is_some_and(crate::native::policy::node_native);
     let request_timeout = if native {
