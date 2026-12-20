@@ -4,15 +4,47 @@ use crate::{
     error::{Error, Result},
     plugins::run_credentials::GitAccess,
     process::{bounded_output, codex_environment, command},
-    skills::atomic_write,
     validation::text,
 };
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 fn path(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::bad("Workspace paths must use UTF-8."))
+}
+
+async fn credential_store(credentials: &[GitAccess]) -> Result<(tempfile::TempDir, PathBuf)> {
+    let lines = credentials
+        .iter()
+        .filter_map(GitAccess::store_line)
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+
+    // Only this command reads the store. Finish and close it before starting Git,
+    // but do not wait for crash durability. The worker owns cleanup even on cancellation.
+    tokio::task::spawn_blocking(move || {
+        let store = tempfile::Builder::new()
+            .prefix("cairn-git-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = store.path().join("credentials");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(lines.as_bytes())?;
+
+        Ok((store, path))
+    })
+    .await
+    .map_err(Error::internal)?
 }
 
 /// Runs Git with only the given credentials, from a private credential-store file
@@ -34,14 +66,7 @@ where
     let mut env = codex_environment(config, &config.home.join(".codex"));
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     env.insert("GIT_NO_LAZY_FETCH".into(), "0".into());
-    let store = tempfile::Builder::new().prefix("cairn-git-").tempdir()?;
-    let file = store.path().join("credentials");
-    let lines = credentials
-        .iter()
-        .filter_map(GitAccess::store_line)
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-    atomic_write(&file, lines.as_bytes()).await?;
+    let (_store, file) = credential_store(credentials).await?;
     let helper = format!(
         "credential.helper=store --file='{}'",
         path(&file)?.replace('\'', "'\"'\"'")
@@ -387,6 +412,79 @@ where
 mod tests {
     use super::*;
 
+    fn config(root: &Path) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "dataDir": root.join("data"),
+            "home": root,
+            "workspaceRoots": [root],
+            "publicUrl": "http://localhost:4310",
+            "host": "127.0.0.1",
+            "port": 0,
+            "codexBin": "false",
+            "concurrency": 1,
+            "logger": false,
+            "workerEnabled": false,
+            "runnerUrl": "",
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn credential_stores_are_private_complete_and_independent() {
+        let access = GitAccess {
+            url: "https://forge.example".into(),
+            username: "test".into(),
+            password: "a@b".into(),
+        };
+        let (store, file) = credential_store(&[access]).await.unwrap();
+        let (_empty_store, empty) = credential_store(&[]).await.unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for path in [&file, &empty] {
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+            assert_eq!(mode(path), 0o600);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "https://test:a%40b@forge.example\n"
+        );
+        assert!(std::fs::read(&empty).unwrap().is_empty());
+
+        drop(store);
+        assert!(!file.parent().unwrap().exists());
+        assert!(empty.exists());
+    }
+
+    #[tokio::test]
+    async fn git_resets_inherited_helpers_and_removes_even_an_empty_store_after_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let helpers = git(
+            &config(root.path()),
+            &[],
+            &[
+                "-C",
+                path(root.path()).unwrap(),
+                "config",
+                "--null",
+                "--get-all",
+                "credential.helper",
+            ],
+        )
+        .await
+        .unwrap();
+
+        let mut entries = helpers.split_terminator('\0').rev();
+        let helper = entries.next().unwrap();
+        assert_eq!(entries.next(), Some(""));
+        let file = helper
+            .strip_prefix("store --file='")
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap()
+            .replace("'\"'\"'", "'");
+        assert!(!Path::new(&file).parent().unwrap().exists());
+    }
+
     #[tokio::test]
     async fn clone_rechecks_authority_after_reading_the_remote() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -408,20 +506,7 @@ mod tests {
                     .success()
             );
         }
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "dataDir": root.path().join("data"),
-            "home": root.path(),
-            "workspaceRoots": [root.path()],
-            "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1",
-            "port": 0,
-            "codexBin": "false",
-            "concurrency": 1,
-            "logger": false,
-            "workerEnabled": false,
-            "runnerUrl": "",
-        }))
-        .unwrap();
+        let config = config(root.path());
         let calls = AtomicUsize::new(0);
         let result = clone_authorized(
             &source,
