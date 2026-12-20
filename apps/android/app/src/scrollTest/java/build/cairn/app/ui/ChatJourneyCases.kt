@@ -188,7 +188,9 @@ abstract class ChatJourneyCases {
                     "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events,state,false,false))}\n\n"
                 return MockResponse()
                     .setHeader("Content-Type", "text/event-stream")
-                    .setBody(body + ": keepalive\n\n")
+                    // EOF would put the reconnect notice over the command row during the click.
+                    // Keep the stream live after the initial batch, as in UnifiedHeaderCases.
+                    .setBody(body + ": keepalive\n\n".repeat(100_000))
                     .throttleBody(
                         body.toByteArray().size.toLong(),
                         1,
@@ -476,6 +478,16 @@ abstract class ChatJourneyCases {
                     vault,
                     beaconOrigin = "",
                 )
+
+            fun waitForComposer() {
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodes(hasSetTextAction() and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty() && !vm.state.value.busy
+                }
+            }
+
             var compact by mutableStateOf(false)
             lateinit var focus: FocusManager
             compose.setContent {
@@ -647,6 +659,8 @@ abstract class ChatJourneyCases {
                         it.second.endsWith("/messages/00000000-0000-4000-8000-000000000089")
                 }
             }
+            waitForComposer()
+            compose.onNodeWithText("Modifier le message en attente").assertDoesNotExist()
             compose.onNodeWithContentDescription("Fichiers · 3").performClick()
             waitText("Compte rendu")
             compose.onAllNodesWithText("Compte rendu").onLast().assertExists()
@@ -734,12 +748,7 @@ abstract class ChatJourneyCases {
                             ?.content == "steer"
                 }
             }
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasSetTextAction() and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty() && !vm.state.value.busy
-            }
+            waitForComposer()
             compose.onNode(hasSetTextAction()).performTextInput("Brouillon à conserver")
             compose.onNode(hasSetTextAction() and hasText("Brouillon à conserver")).assertExists()
             // New conversations start from the conversation list, not the conversation's options.
