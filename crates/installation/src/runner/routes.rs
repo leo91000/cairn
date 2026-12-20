@@ -372,14 +372,17 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                     path,
                     offset,
                     crate::runner::prefix::requested(request.headers()),
+                    None,
                     move || {
-                        let (broker, id) = (broker.clone(), id.clone());
-                        async move {
-                            broker.state_file(&id, "exit").exists()
-                                && broker
-                                    .active
-                                    .try_lock()
-                                    .is_ok_and(|active| !active.contains_key(&id))
+                        if broker.state_file(&id, "exit").exists()
+                            && broker
+                                .active
+                                .try_lock()
+                                .is_ok_and(|active| !active.contains_key(&id))
+                        {
+                            super::logs::Status::Finished
+                        } else {
+                            super::logs::Status::Poll
                         }
                     },
                 )
