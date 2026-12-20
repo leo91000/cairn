@@ -47,10 +47,10 @@ watch(frame, (element, _, cleanup) => {
 </script>
 
 <template>
-  <span v-if="page" class="controls">
+  <span class="controls">
     <slot />
     <small v-if="failed">Preview unavailable</small>
-    <button v-else-if="usercontentOrigin && preview" type="button" @click="running = running ? '' : deliverableFrameUrl(usercontentOrigin)">
+    <button v-else-if="page && usercontentOrigin && preview" type="button" @click="running = running ? '' : deliverableFrameUrl(usercontentOrigin)">
       {{ running ? 'Stop' : 'Run HTML' }}
     </button>
   </span>

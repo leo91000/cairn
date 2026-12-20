@@ -567,8 +567,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             to public or use cairn_workspace.set_artifact_visibility on an existing \
             artifact, and share its returned publicUrl. Never make an artifact public \
             merely because it is a deliverable. Store export files in the current run \
-            workspace or /tmp. Wait for successful publication. To show a screenshot \
-            or video in this conversation, paste the returned inlineMarkdown \
+            workspace or /tmp. Wait for successful publication. To show a screenshot, \
+            video or HTML preview in this conversation, paste the returned inlineMarkdown \
             (![description](artifact:<id>)) in your reply. Never embed GitHub \
             user-attachments or private URLs. For other files include the returned \
             durable URL in your reply. When the request ends blocked, call \
@@ -649,7 +649,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         },
         presentation = if run["isolated"] == true && !crate::chats::planning(run) {
             "Use prose for facts and simple tables for short comparisons. Respect requests for text alone. \
-                Embed a published, self-contained HTML file with its returned inlineMarkdown only \
+                Embed a published, self-contained HTML file (up to 512 KiB) with its returned inlineMarkdown only \
                 for requested prototypes or when changing a value or exploring a visualization \
                 materially helps answer the question. Skip controls that merely restate a fact. \
                 Give the conclusion, assumptions and sources in Markdown. Keep the page compact, \

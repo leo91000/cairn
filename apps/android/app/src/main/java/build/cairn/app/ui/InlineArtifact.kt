@@ -9,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
@@ -32,12 +33,18 @@ internal class ArtifactSpan(
     private val destination: String,
     private val legacyPath: String? = null,
 ) {
-    fun resolve(chatId: String, items: List<Deliverable>): Deliverable? {
+    fun resolve(
+        chatId: String,
+        items: List<Deliverable>,
+        allowHtml: Boolean = false,
+    ): Deliverable? {
         val id = reference.matchEntire(destination)?.groupValues?.get(1)
         if (id == null && legacyPath == null) return null
         return items.find {
             it.chatId == chatId &&
-                (it.kind == "image" || it.kind == "video" || (id != null && it.htmlPage)) &&
+                (it.kind == "image" ||
+                    it.kind == "video" ||
+                    (allowHtml && id != null && it.htmlPage)) &&
                 (it.id == id ||
                     (legacyPath != null && it.path().substringBefore('?') == legacyPath))
         }
@@ -92,6 +99,7 @@ internal data class MessageFiles(
     val vm: CairnViewModel,
     val chatId: String,
     val items: List<Deliverable>,
+    val pauseFollow: () -> Unit,
 )
 
 internal val LocalMessageFiles = compositionLocalOf<MessageFiles?> { null }
@@ -102,9 +110,9 @@ private val reference = Regex("artifact:([A-Za-z0-9_-]+)")
 private const val inlineLimit = 10L * 1024 * 1024
 
 @Composable
-internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
+internal fun InlineArtifact(span: ArtifactSpan, alt: String, allowHtml: Boolean) {
     val files = LocalMessageFiles.current
-    val file = files?.let { span.resolve(it.chatId, it.items) }
+    val file = files?.let { span.resolve(it.chatId, it.items, allowHtml) }
     if (files == null || file == null) {
         Text("$alt · Fichier indisponible", color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
@@ -115,7 +123,7 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
     val open = LocalArtifactLinks.current
     if (file.htmlPage) {
         key(api, file.chatId, file.id) {
-            InlinePage(vm, file, alt) { open("/api" + file.path()) }
+            InlinePage(files, file, alt) { open("/api" + file.path()) }
         }
         return
     }
@@ -161,10 +169,10 @@ internal fun InlineArtifact(span: ArtifactSpan, alt: String) {
 }
 
 @Composable
-private fun InlinePage(vm: CairnViewModel, file: Deliverable, alt: String, open: () -> Unit) {
+private fun InlinePage(files: MessageFiles, file: Deliverable, alt: String, open: () -> Unit) {
+    val vm = files.vm
     val limit = 512L * 1024
     var html by remember { mutableStateOf<String?>(null) }
-    var running by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val api = vm.api
     if (file.size <= limit) {
@@ -183,6 +191,18 @@ private fun InlinePage(vm: CairnViewModel, file: Deliverable, alt: String, open:
             }
         }
     }
+    InlineHtmlPreview(html, alt, failed, files.pauseFollow, open)
+}
+
+@Composable
+internal fun InlineHtmlPreview(
+    html: String?,
+    alt: String,
+    failed: Boolean,
+    pauseFollow: () -> Unit,
+    open: () -> Unit,
+) {
+    var running by remember(html) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = open, modifier = Modifier.weight(1f)) {
@@ -191,6 +211,7 @@ private fun InlinePage(vm: CairnViewModel, file: Deliverable, alt: String, open:
             if (html != null)
                 TextButton(
                     onClick = {
+                        pauseFollow()
                         running = !running
                         if (running)
                             Analytics.track(
@@ -204,7 +225,9 @@ private fun InlinePage(vm: CairnViewModel, file: Deliverable, alt: String, open:
         }
         html?.let {
             Box(Modifier.fillMaxWidth().height(320.dp)) {
-                InertWebPage(it, alt, interactive = running)
+                InertWebPage(it, alt, interactive = running) { page ->
+                    page(Modifier.onFocusChanged { focus -> if (focus.hasFocus) pauseFollow() })
+                }
             }
         }
     }

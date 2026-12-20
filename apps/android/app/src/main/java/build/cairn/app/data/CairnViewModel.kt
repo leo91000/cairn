@@ -309,6 +309,10 @@ internal constructor(
         get() = checkNotNull(connection) { "Choisissez une installation." }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Retire private offline snapshots from older installations.
+            application.noBackupFilesDir.resolve("reply-workspaces-v1").deleteRecursively()
+        }
         perform {
             val origin = beaconOrigin
             if (origin.isNotBlank()) connect(origin)

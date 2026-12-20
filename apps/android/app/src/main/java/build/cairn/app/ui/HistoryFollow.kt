@@ -50,6 +50,9 @@ internal class HistoryFollowGesture(
         emitFollow(value)
     }
 
+    /** Keep an active HTML page in view when the keyboard opens or the reply grows. */
+    fun pauseForPage() = changeFollow(false)
+
     var touching by mutableStateOf(false)
         private set
 

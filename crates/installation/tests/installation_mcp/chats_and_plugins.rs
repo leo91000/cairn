@@ -1297,7 +1297,7 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
             )
             .await
             .unwrap();
-        let reply = "Reply\n```text\nForecast\n```\nConclusion";
+        let reply = "Reply\n```cairn-ui\n{\"summary\":\"Forecast\",\"nodes\":[]}\n```\nConclusion";
         s.store
             .event(
                 chat,
