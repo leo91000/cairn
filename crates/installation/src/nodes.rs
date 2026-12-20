@@ -307,12 +307,9 @@ fn stale_disks(
     Ok(stale)
 }
 
-/// Local controllers do not push heartbeats. Revocation only forgets
-/// inventory, without contacting the node.
+/// Local controllers do not push heartbeats.
 pub(crate) fn stale_cleanup_reachable(node: &Value) -> bool {
-    node["revoked"] == true
-        || node["id"] == LOCAL_NODE_ID
-        || seen_within(node, placement::FRESH_HEARTBEAT_MS)
+    node["id"] == LOCAL_NODE_ID || seen_within(node, placement::FRESH_HEARTBEAT_MS)
 }
 
 /// At most one new retirement per online node. Keep the usual deletion
@@ -330,7 +327,10 @@ pub(crate) fn queue_stale_disks<'a>(
     let mut eligible = std::collections::HashSet::new();
     for node in nodes {
         let id = text(node, "id");
-        if stale_cleanup_reachable(node) && stale_cleanup_available(db, id)? {
+        // Revocation only forgets inventory, so no capacity sample is needed.
+        if node["revoked"] == true
+            || stale_cleanup_reachable(node) && stale_cleanup_available(db, id)?
+        {
             eligible.insert(id);
         }
     }

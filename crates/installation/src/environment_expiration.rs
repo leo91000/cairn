@@ -658,9 +658,18 @@ fn confirm_pressure_release(
     fallback_after: Option<i64>,
     background: bool,
 ) -> Result<()> {
+    // Revocation can commit while a deletion is awaiting its ACK. Keep
+    // the erasure receipt, but never reinstate a capacity fence for a
+    // controller that can no longer publish a fresh observation.
+    let record = db.node_boundary(node)?;
+    if record
+        .as_ref()
+        .is_some_and(|record| record["revoked"] == true)
+    {
+        return Ok(());
+    }
     if stamp.is_some()
-        || db
-            .node_boundary(node)?
+        || record
             .as_ref()
             .is_some_and(crate::native::policy::node_native)
     {
@@ -2600,6 +2609,56 @@ mod tests {
                 let fresh = stamp(4)?;
                 observe_pressure_release(db, &node, Some(&fresh), at)?;
                 assert!(usable_capacity_sample(db, &node, Some(&fresh), at)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_ack_after_revocation_cannot_strand_other_detached_disks() {
+        use crate::node_fixture::DbNodeFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = id();
+                let mut record = json!({
+                    "id": node, "capabilities": { "backend": "native" },
+                });
+                db.put_node_fixture(&record)?;
+                let run = id();
+                let retirement = id();
+                begin_disk_deletion(db, &run, &node, Some(&retirement))?;
+
+                record["revoked"] = true.into();
+                db.put_node_fixture(&record)?;
+                abandon_revoked_reclaim(db, &node)?;
+                let stamp = serde_json::from_value(json!({ "bootId": "fixture", "bootMs": 5 }))?;
+                finish_disk_deletion(db, &run, &node, Some(&retirement), Some(&stamp))?;
+                assert_eq!(scheduled_retirement(db, &node)?, ScheduledRetirement::Clear);
+
+                // Pre-existing receipts from an older manager are obsolete too.
+                db.put(
+                    DISK_RELEASES,
+                    &json!({ "id": disk_release_key(&node), "releasedAt": now() }),
+                )?;
+                let other = id();
+                db.put(
+                    "node-volumes",
+                    &json!({
+                        "id": format!("{other}:{node}"), "runId": other, "nodeId": node,
+                        "materialized": true, "diskMiB": 256,
+                    }),
+                )?;
+                assert!(crate::nodes::queue_stale_disks(
+                    db,
+                    [&record],
+                    &db.list("node-volumes")?,
+                    &[]
+                )?);
+                assert_eq!(retiring_nodes(db, &other)?, [node]);
                 Ok(())
             })
             .await
