@@ -727,9 +727,6 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message.getByRole('img', { name: 'Legacy' })).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
   await image.scrollIntoViewIfNeeded()
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
-  const video = message.locator('video[controls]')
-  await expect(video).toBeVisible()
-  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(0)
   await expect(message.getByRole('link', { name: 'Private screenshot' })).toHaveAttribute('href', external)
   await expect(message.locator('code')).toHaveText(`![Example](artifact:${first.id})`)
   for (const label of ['Foreign', 'Invalid', 'Wrong chat', 'Wrong installation'])
@@ -738,18 +735,30 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message).not.toContainText(foreign.title)
 
   await expect(message.getByRole('link', { name: 'Preview unavailable · Open Corrupt' })).toBeVisible()
-  // A decoder error after loadedmetadata may already have replaced the video
-  // with its fallback. Dispatch only if the preview is still mounted.
-  await message.evaluate(root => root.querySelector('video[controls]')?.dispatchEvent(new Event('error')))
-  await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
-  await expect(page.getByRole('dialog').locator('video')).toBeVisible()
-  await page.getByRole('button', { name: 'Close viewer' }).click()
+  const video = message.locator('video[controls]')
+  await expect(video).toBeVisible()
+  // The next render after deleting the image should retry this video even
+  // if the discarded element reported a late load error.
+  await video.evaluate((element) => {
+    element.remove()
+    element.dispatchEvent(new Event('error'))
+  })
+
   await image.click()
   await expect(page.getByRole('dialog').getByRole('img', { name: 'Original' })).toBeVisible()
   await page.getByRole('button', { name: 'Delete file', exact: true }).click()
   await page.getByRole('button', { name: 'Delete permanently' }).click()
   await expect(message.getByText('Before & after · File unavailable')).toBeVisible()
   await expect(image).toHaveCount(0)
+
+  await expect(video).toBeVisible()
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(0)
+  // A decoder error after loadedmetadata may already have replaced the video
+  // with its fallback. Dispatch only if the preview is still mounted.
+  await message.evaluate(root => root.querySelector('video[controls]')?.dispatchEvent(new Event('error')))
+  await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
+  await expect(page.getByRole('dialog').locator('video')).toBeVisible()
+  await page.getByRole('button', { name: 'Close viewer' }).click()
 })
 
 test('Live sessions explain an unconfigured Beacon without opening a preview', async ({ page, workspace }) => {
