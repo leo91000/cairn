@@ -2034,3 +2034,22 @@ events. This preference is UI-only and excluded from public MCP and `cairn_insta
 Web uses the bundled `posthog-js/no-external` SDK (no external scripts, no autocapture, no
 session replay, `localStorage` persistence); Android batches events directly over OkHttp
 using PostHog's `/batch/` wire protocol.
+
+Both clients correlate acknowledged composer sends with the matching execution in
+a synchronized conversation. `conversation_first_response_received` records
+`latency_ms` from the server's user message send time to the first nonempty,
+non-echo agent card's creation time, including queueing. `conversation_run_finished`
+records the first terminal status observed for that message (`succeeded`, `failed`,
+`cancelled` or `interrupted`) and whether a reply was observed. Both include
+`coding_agent`. Divide successes by observed terminal events for the share that
+succeeded. This measures client-observed turns. Background tasks, steering that
+does not start a turn, and completions missed while away may be absent.
+Correlation uses at most 128 pending message IDs in memory and clears on
+sign-out, account change or analytics opt-out. Reopening history alone sends nothing.
+
+On route changes both apps report the previous route, connection loss and
+installation availability. Web also reports document visibility. Web bounds
+recovery and availability probes at ten seconds and tolerates one failed Beacon
+poll. An explicit offline reply takes effect immediately. Android retains its
+native OkHttp deadlines. JVM tests use explicit fixtures even for APKs configured
+with a distribution Beacon origin.

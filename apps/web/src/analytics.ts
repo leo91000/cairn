@@ -1,5 +1,7 @@
 import type { PostHog } from 'posthog-js/no-external'
 import type { Router } from 'vue-router'
+import type { ConversationExecution } from '../../../packages/contracts/generated/typescript/ConversationExecution'
+import type { TimelineEntry } from '../../../packages/contracts/live'
 import { ref } from 'vue'
 import {
   installationSubdomains,
@@ -62,6 +64,8 @@ export type AnalyticsEventName
     | 'search_opened'
     | 'conversation_created'
     | 'conversation_message_sent'
+    | 'conversation_first_response_received'
+    | 'conversation_run_finished'
     | 'conversation_composer_expanded'
     | 'conversation_panel_opened'
     | 'conversation_prompt_selected'
@@ -405,6 +409,8 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let pendingIdentity: { accountId: string, email: string } | null = null
   let pendingReset = false
   let pendingResetIfIdentified = false
+  // Only correlate turns submitted on this client. Never persist or send these IDs.
+  const turns = new Map<string, { chatId: string, responded: boolean }>()
   let lastScreen: AnalyticsScreen | '' = ''
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
@@ -561,6 +567,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
         client.opt_out_capturing()
       }
 
+      turns.clear()
       pending.length = 0
       identifiedAccountId = ''
       enabled.value = preference.set(false)
@@ -582,12 +589,15 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   function identify(accountId: string, email: string) {
     if (!accountId)
       return
+    if (pendingIdentity?.accountId !== accountId)
+      turns.clear()
     pendingResetIfIdentified = false
     pendingIdentity = { accountId, email }
     flushIdentity()
   }
 
   function reset() {
+    turns.clear()
     pendingIdentity = null
     identifiedAccountId = ''
     lastScreen = ''
@@ -606,6 +616,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   }
 
   function resetIfIdentified() {
+    turns.clear()
     pendingIdentity = null
     identifiedAccountId = ''
     lastScreen = ''
@@ -637,6 +648,45 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     enqueue((sdk) => {
       sdk.capture(event, payload)
     })
+  }
+
+  function turnSent(chatId: string, messageId: string) {
+    if (!enabled.value || !config?.apiKey || !messageId || turns.has(messageId))
+      return
+    if (turns.size >= 128)
+      turns.delete(turns.keys().next().value!)
+    turns.set(messageId, { chatId, responded: false })
+  }
+
+  function observeTurn(run: ConversationExecution, cards: readonly TimelineEntry[]) {
+    const messageId = run.chatExecution?.messageId
+    if (!messageId)
+      return
+    const turn = turns.get(messageId)
+    if (!turn || turn.chatId !== run.chatId)
+      return
+    const provider = run.provider ?? run.snapshot?.agent?.provider
+    const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
+    if (!turn.responded) {
+      let sentAt = 0
+      for (const card of cards) {
+        if (card.chatId !== run.chatId)
+          continue
+        const content = card.content
+        if (content.kind === 'userMessage' && content.messageId === messageId)
+          sentAt = content.sentAt
+        if (sentAt > 0 && content.kind === 'agentMessage' && !content.echo && content.text.trim() && card.createdAt >= sentAt) {
+          turn.responded = true
+          track('conversation_first_response_received', { coding_agent: codingAgent, latency_ms: card.createdAt - sentAt })
+          break
+        }
+      }
+    }
+
+    if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status)) {
+      turns.delete(messageId)
+      track('conversation_run_finished', { coding_agent: codingAgent, status: run.status, responded: turn.responded })
+    }
   }
 
   function trackScreen(screen: AnalyticsScreen, properties?: AnalyticsProperties) {
@@ -680,6 +730,8 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     resetIfIdentified,
     setContext,
     track,
+    turnSent,
+    observeTurn,
     trackScreen,
     trackRoute,
     attachRouter,

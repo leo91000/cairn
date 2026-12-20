@@ -22,7 +22,7 @@ private val nativeSeenKey = stringSetPreferencesKey("native_push_seen")
 class NativeNotificationReceiver(
     private val context: Context,
     private val vault: SessionVault = KeystoreSessionVault(context),
-    private val beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+    private val beaconOrigin: String = defaultBeaconOrigin,
 ) {
     suspend fun receive(data: Map<String, String>): Boolean {
         val account = data["accountId"] ?: return false

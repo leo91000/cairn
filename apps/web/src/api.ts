@@ -224,13 +224,21 @@ function recoverConnection(
     let delay = 1000
     while (true) {
       await recoveryDelay(delay, signal)
+      // Only bound the idempotent probe. A stalled body must not hold every
+      // read in this scope until the browser's own network timeout.
+      const probeController = new AbortController()
+      const deadline = setTimeout(() => probeController.abort(), 10_000)
       try {
-        await request(signal)
+        await request(AbortSignal.any([signal, probeController.signal]))
         return
       }
       catch (error) {
-        if (!(error instanceof ConnectionError))
+        signal.throwIfAborted()
+        if (!probeController.signal.aborted && !(error instanceof ConnectionError))
           throw error
+      }
+      finally {
+        clearTimeout(deadline)
       }
 
       delay = Math.min(delay * 2, 10000)

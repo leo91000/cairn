@@ -263,3 +263,50 @@ it('marks keyboard settings destinations leaving central Account without marking
     vi.resetModules()
   }
 })
+
+it('does not drop an online installation on one failed Beacon status check', async () => {
+  const fixture = await navigationSetup()
+  try {
+    fixture.transfer.reject(new Error('Stay here'))
+    await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
+    expect(fixture.state.installationOnline).toBe(true)
+    fixture.fetch.mockRejectedValueOnce(new Error('transient'))
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(true)
+    fixture.fetch.mockRejectedValueOnce(new Error('persistent'))
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(false)
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(true)
+    fixture.fetch.mockResolvedValueOnce(Response.json([{ id: 'install', online: false }]))
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(false)
+  }
+  finally {
+    fixture.scope.stop()
+  }
+})
+
+it('reschedules availability when an unresponsive Beacon poll times out', async () => {
+  vi.useFakeTimers()
+  const fixture = await navigationSetup()
+  try {
+    fixture.transfer.reject(new Error('Stay here'))
+    await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
+    let signal: AbortSignal | undefined
+    fixture.fetch.mockImplementationOnce((...args: any[]) => new Promise((_resolve, reject) => {
+      signal = args[1].signal
+      signal!.addEventListener('abort', () => reject(signal!.reason))
+    }))
+    const pending = fixture.page.refreshAvailability()
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(signal?.aborted).toBe(true)
+    await pending
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(fixture.availability()).toHaveLength(3)
+  }
+  finally {
+    fixture.scope.stop()
+    vi.useRealTimers()
+  }
+})

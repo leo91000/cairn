@@ -163,6 +163,12 @@ internal fun ChatPage(
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
+    // If the stream wins the race against the POST, recheck after acknowledgement.
+    var acceptedMessage by remember(id) { mutableStateOf("") }
+    val synced = selected && live.synced && !live.catchingUp
+    LaunchedEffect(synced, chat?.execution, live.entries, acceptedMessage) {
+        if (synced) chat?.execution?.let { Analytics.client.observeTurn(it, live.entries) }
+    }
     val savedResumeExecution = chat?.execution
     val savedResumeAgent = savedResumeExecution?.snapshot?.agent
     val savedResumeTurnId = savedResumeExecution?.chatExecution?.messageId
@@ -871,12 +877,13 @@ internal fun ChatPage(
             try {
                 val edited = editing
                 if (edited == null) {
+                    val messageId = submissionId
                     api.sendChatMessage(
                         SendChatMessageInput(
                             chatId = chatId,
                             message =
                                 ChatMessageInput(
-                                    id = submissionId,
+                                    id = messageId,
                                     text = content.text,
                                     mode = content.mode,
                                     provider = content.provider,
@@ -889,6 +896,8 @@ internal fun ChatPage(
                                 ),
                         )
                     )
+                    Analytics.client.turnSent(chatId, messageId)
+                    acceptedMessage = messageId
                     Analytics.track(
                         "conversation_message_sent",
                         mapOf(

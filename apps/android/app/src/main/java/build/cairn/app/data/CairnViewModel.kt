@@ -118,7 +118,7 @@ internal constructor(
     constructor(
         application: Application,
         vault: SessionVault = KeystoreSessionVault(application),
-        beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+        beaconOrigin: String = defaultBeaconOrigin,
     ) : this(
         application,
         vault,
@@ -628,7 +628,15 @@ internal constructor(
         )
         val previous = lastTrackedTransportRoute
         if (previous != null && previous != "none" && route != "none" && route != previous) {
-            Analytics.track("transport_route_changed", mapOf("route" to route))
+            Analytics.track(
+                "transport_route_changed",
+                mapOf(
+                    "route" to route,
+                    "previous_route" to previous,
+                    "connection_lost" to workspace.connectionLost,
+                    "installation_online" to workspace.installation?.online,
+                ),
+            )
         }
         lastTrackedTransportRoute = if (route == "none") null else route
     }

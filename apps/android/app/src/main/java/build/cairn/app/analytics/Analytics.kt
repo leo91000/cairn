@@ -2,6 +2,9 @@ package build.cairn.app.analytics
 
 import android.os.Build
 import build.cairn.app.BuildConfig
+import build.cairn.contracts.ConversationExecution
+import build.cairn.contracts.TimelineContent
+import build.cairn.contracts.TimelineEntry
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -79,7 +82,10 @@ class PostHogClient(
     private val deviceProperties: () -> Map<String, Any> = ::defaultDeviceProperties,
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
+    private data class Turn(val chatId: String, var responded: Boolean = false)
+
     private val lock = Any()
+    private val turns = linkedMapOf<String, Turn>()
     private var endpoint: HttpUrl? = null
     private var originHeader: String = ""
     private var apiKey: String = ""
@@ -148,6 +154,7 @@ class PostHogClient(
                 jobToCancel = flushLoop
                 flushLoop = null
                 queue.clear()
+                turns.clear()
             }
             jobToCancel?.cancel()
             if (recordChange && isConfigured) {
@@ -191,6 +198,7 @@ class PostHogClient(
                 anonymousId = UUID.randomUUID().toString()
                 lastScreen = null
                 queue.clear()
+                turns.clear()
             }
             pendingIdentity = accountId to email
         }
@@ -236,12 +244,68 @@ class PostHogClient(
             anonymousId = UUID.randomUUID().toString()
             lastScreen = null
             queue.clear()
+            turns.clear()
         }
     }
 
     fun track(event: String, properties: Map<String, Any?> = emptyMap()) {
         if (!enabled) return
         enqueueEvent(event, properties, bypassEnabled = false)
+    }
+
+    // Correlation lives only in this client. Neither ID goes into the event.
+    internal fun turnSent(chatId: String, messageId: String) {
+        synchronized(lock) {
+            if (!enabled || !isConfigured || messageId.isEmpty() || messageId in turns) return
+            if (turns.size >= 128) turns.remove(turns.keys.first())
+            turns[messageId] = Turn(chatId)
+        }
+    }
+
+    internal fun observeTurn(run: ConversationExecution, cards: List<TimelineEntry>) {
+        val messageId = run.chatExecution?.messageId ?: return
+        synchronized(lock) {
+            val turn = turns[messageId]?.takeIf { it.chatId == run.chatId } ?: return
+            val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
+            if (!turn.responded) {
+                var sentAt = 0L
+                for (card in cards) {
+                    if (card.chatId != run.chatId) continue
+                    val content = card.content
+                    if (content is TimelineContent.A && content.messageId == messageId)
+                        sentAt = content.sentAt
+                    if (
+                        sentAt > 0 &&
+                            content is TimelineContent.B &&
+                            content.echo != true &&
+                            content.text.isNotBlank() &&
+                            card.createdAt >= sentAt
+                    ) {
+                        turn.responded = true
+                        track(
+                            "conversation_first_response_received",
+                            mapOf(
+                                "coding_agent" to provider,
+                                "latency_ms" to card.createdAt - sentAt,
+                            ),
+                        )
+                        break
+                    }
+                }
+            }
+
+            if (run.status in listOf("succeeded", "failed", "cancelled", "interrupted")) {
+                turns.remove(messageId)
+                track(
+                    "conversation_run_finished",
+                    mapOf(
+                        "coding_agent" to provider,
+                        "status" to run.status,
+                        "responded" to turn.responded,
+                    ),
+                )
+            }
+        }
     }
 
     fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {
@@ -274,6 +338,7 @@ class PostHogClient(
             originHeader = ""
             httpClient = null
             queue.clear()
+            turns.clear()
         }
         job?.cancel()
     }

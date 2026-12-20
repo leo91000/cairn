@@ -1,5 +1,9 @@
 package build.cairn.app.analytics
 
+import build.cairn.contracts.ChatExecution
+import build.cairn.contracts.ConversationExecution
+import build.cairn.contracts.TimelineContent
+import build.cairn.contracts.TimelineEntry
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -15,6 +19,110 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PostHogClientTest {
+    @Test
+    fun correlatesLocalTurnsOnceWithoutSendingMessageOrChatData() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200))
+        server.start()
+        val http = OkHttpClient()
+        val client = PostHogClient(deviceProperties = { emptyMap() })
+        try {
+            client.configure(server.url("/"), PostHogOptions(apiKey = "fixture"), http)
+            val run =
+                ConversationExecution(
+                    chatId = "private-chat",
+                    chatExecution = ChatExecution(messageId = "private-message"),
+                    provider = "claude",
+                    status = "running",
+                )
+            fun card(position: Long, content: TimelineContent) =
+                TimelineEntry(
+                    attempt = 0,
+                    chatId = run.chatId,
+                    content = content,
+                    createdAt = 1000 + position * 500,
+                    updatedAt = 3000,
+                    id = "private-card",
+                    position = position,
+                    revision = position,
+                    source = position,
+                    turn = 1,
+                )
+            val cards =
+                listOf(
+                    card(
+                        1,
+                        TimelineContent.A(
+                            emptyList(),
+                            messageId = "private-message",
+                            sentAt = 1000,
+                            text = "private request",
+                        ),
+                    ),
+                    card(
+                        2,
+                        TimelineContent.B(
+                            itemId = "private-item",
+                            state = "running",
+                            text = "private response",
+                        ),
+                    ),
+                )
+            client.observeTurn(run, cards)
+            client.turnSent(run.chatId, "private-message")
+            client.observeTurn(run.copy(chatId = "other"), cards)
+            repeat(2) { client.observeTurn(run, cards) }
+            repeat(2) { client.observeTurn(run.copy(status = "succeeded"), cards) }
+            client.turnSent(run.chatId, "another")
+            client.observeTurn(
+                run.copy(status = "failed", chatExecution = ChatExecution(messageId = "another")),
+                emptyList(),
+            )
+            client.flushNow()
+
+            val payload = server.takeRequest().body.readUtf8()
+            assertFalse(payload.contains("private"))
+            val batch = Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray
+            assertEquals(3, batch.size)
+            assertEquals(
+                "conversation_first_response_received",
+                batch[0].jsonObject["event"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "1000",
+                batch[0]
+                    .jsonObject["properties"]!!
+                    .jsonObject["latency_ms"]!!
+                    .jsonPrimitive
+                    .content,
+            )
+            assertEquals(
+                "conversation_run_finished",
+                batch[1].jsonObject["event"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "succeeded",
+                batch[1].jsonObject["properties"]!!.jsonObject["status"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "failed",
+                batch[2].jsonObject["properties"]!!.jsonObject["status"]!!.jsonPrimitive.content,
+            )
+
+            client.turnSent(run.chatId, "private-message")
+            client.setEnabled(false, recordChange = false)
+            client.setEnabled(true, recordChange = false)
+            client.observeTurn(run, cards)
+            client.flushNow()
+            assertEquals(1, server.requestCount)
+        } finally {
+            client.close()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+
     @Test
     fun normalizesRoutesWithoutLeakingIdsOrQueries() {
         assertEquals("fil", normalizeAndroidScreen("fil"))
