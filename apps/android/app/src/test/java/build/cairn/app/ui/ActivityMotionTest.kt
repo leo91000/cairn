@@ -102,6 +102,14 @@ class ActivityMotionTest {
             StepChanges(),
             stepChanges(before, listOf(step(4, StepPhase.DONE), step(2, StepPhase.DONE))),
         )
+        // A folded run usually ends its group: its calls take the last place.
+        assertEquals(
+            StepChanges(),
+            stepChanges(
+                before,
+                listOf(step(1, StepPhase.DONE), step(4, StepPhase.DONE), step(5, StepPhase.DONE)),
+            ),
+        )
         val running = listOf(step(1, StepPhase.RUNNING), step(2, StepPhase.RUNNING))
         val settled = listOf(step(1, StepPhase.FAILED), step(2, StepPhase.DONE))
         assertEquals(

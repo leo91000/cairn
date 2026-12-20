@@ -31,6 +31,11 @@ describe('step changes', () => {
     const before = steps(['folded', 'done'], ['last', 'done'])
     const opened = steps(['call-1', 'done'], ['call-2', 'done'], ['last', 'done'])
     expect(stepChanges(before, opened).joined).toEqual([])
+
+    // A folded run usually ends its group: its calls take the last place.
+    const endingFolded = steps(['first', 'failed'], ['folded', 'done'])
+    const openedAtEnd = steps(['first', 'failed'], ['call-1', 'done'], ['call-2', 'done'])
+    expect(stepChanges(endingFolded, openedAtEnd).joined).toEqual([])
   })
 
   it('shakes a step that fails and pops one that finishes, once', () => {

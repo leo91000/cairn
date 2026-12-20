@@ -75,10 +75,13 @@ internal data class StepChanges(
 internal fun stepChanges(previous: List<StepSnapshot>, next: List<StepSnapshot>): StepChanges {
     val before = previous.associate { it.id to it.phase }
 
-    // Only the end of the timeline grows: a step that takes the place of others, such as the calls
-    // of an opened folded run, is already where the reader is looking.
+    // Only the end of the timeline grows: steps that take the place of others, such as the calls of
+    // an opened folded run, even the last one, are already where the reader is looking.
+    val nextIds = next.mapTo(HashSet()) { it.id }
+    val replaced = previous.any { it.id !in nextIds }
     val lastKnown = next.indexOfLast { it.id in before }
-    val joined = if (previous.isEmpty()) emptyList() else next.drop(lastKnown + 1).map { it.id }
+    val joined =
+        if (previous.isEmpty() || replaced) emptyList() else next.drop(lastKnown + 1).map { it.id }
 
     val failed =
         next

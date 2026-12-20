@@ -28,10 +28,12 @@ export function stepPhase(step: { failed: boolean, running: boolean }): StepPhas
 export function stepChanges(previous: readonly StepSnapshot[], next: readonly StepSnapshot[]): StepChanges {
   const before = new Map(previous.map(step => [step.id, step.phase]))
 
-  // Only the end of the timeline grows: a step that takes the place of others, such as the calls
-  // of an opened folded run, is already where the reader is looking.
+  // Only the end of the timeline grows: steps that take the place of others, such as the calls of
+  // an opened folded run, even the last one, are already where the reader is looking.
+  const nextIds = new Set(next.map(step => step.id))
+  const replaced = previous.some(step => !nextIds.has(step.id))
   const lastKnown = next.findLastIndex(step => before.has(step.id))
-  const joined = previous.length ? next.slice(lastKnown + 1).map(step => step.id) : []
+  const joined = previous.length && !replaced ? next.slice(lastKnown + 1).map(step => step.id) : []
 
   const failed = next
     .filter(step => step.phase === 'failed' && before.has(step.id) && before.get(step.id) !== 'failed')
