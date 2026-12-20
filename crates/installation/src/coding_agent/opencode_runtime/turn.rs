@@ -636,6 +636,28 @@ impl Turn<'_> {
     async fn recover(&mut self) -> Result<Recovery> {
         let path = format!("/api/session/{}/inbox", self.session);
         let rows = self.server.inbox(&self.session).await?;
+        let reconcile = self.plan["reconcileNativeInput"] == true;
+        if reconcile {
+            // Validate before filtering notices or collecting user IDs into
+            // a set. Either operation could hide a conflicting delivery.
+            let mut ids = HashSet::new();
+            for row in &rows {
+                if !valid_id(&row.id, "msg_")
+                    || !ids.insert(&row.id)
+                    || !matches!(row.kind.as_str(), "user" | "synthetic")
+                    || (row.kind != "user"
+                        && self
+                            .receipt
+                            .submissions
+                            .iter()
+                            .any(|(_, wire)| wire == &row.id))
+                {
+                    return Err(Error::conflict(
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+                    ));
+                }
+            }
+        }
         let notice = rows
             .iter()
             .find(|row| row.kind == "synthetic")
@@ -733,6 +755,29 @@ impl Turn<'_> {
             }
         }
 
+        if reconcile
+            && (self.plan["requireNativeInput"] == true
+                || self.receipt.delivered.contains(&self.receipt.message_id))
+            && !self
+                .receipt
+                .submissions
+                .iter()
+                .any(|(id, wire)| *id == self.receipt.message_id && received.contains(wire))
+        {
+            return Err(Error::conflict(
+                crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
+        if reconcile
+            && !self.receipt.submissions.iter().any(|(id, wire)| {
+                *id == self.receipt.message_id && (received.contains(wire) || queued.contains(wire))
+            })
+            && self.receipt.submissions.len() != 1
+        {
+            return Err(Error::conflict(
+                crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
         let mut wake = None;
         self.receipt.submissions.retain(|(id, wire)| {
             if queued.contains(wire) && !received.contains(wire) {
@@ -780,7 +825,7 @@ impl Turn<'_> {
                 let steered = self.receipt.submissions.iter().any(|(id, _)| {
                     id != &self.receipt.message_id && !self.receipt.operational_notices.contains(id)
                 });
-                if !steered {
+                if !steered && !reconcile {
                     return Ok(Recovery::Submit);
                 }
             }
@@ -803,8 +848,18 @@ impl Turn<'_> {
     }
 
     async fn continue_history(&self, notice: Option<String>) -> Result<()> {
+        let prompt = if self.plan["reconcileNativeInput"] == true {
+            self.plan["nativeHistoryPrompt"]
+                .as_str()
+                .filter(|prompt| !prompt.is_empty())
+                .ok_or_else(|| {
+                    Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE)
+                })?
+        } else {
+            "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action."
+        };
         let mut input = json!({
-            "text": "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action.",
+            "text": prompt,
             "delivery": "steer",
         });
         if let Some(id) = notice {
@@ -854,7 +909,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    fn observe_user(&mut self, info: &Value) -> Result<()> {
+    fn observe_user(&self, info: &Value) -> Result<()> {
         if self.receipt.unexpected_user(info) {
             return Err(Error::bad_gateway(
                 "OpenCode created an unsupported continuation. Automatic compaction is disabled for this integration. Start a new conversation; working files were preserved.",
@@ -1230,6 +1285,11 @@ impl Turn<'_> {
     // V2 returns a newest-first transcript without parent IDs. Pair the
     // latest answer with the user immediately preceding it in transcript order.
     async fn messages(&self, queued: &HashSet<String>) -> Result<Vec<Value>> {
+        const TURN_LIMIT: usize = 2000;
+
+        let reconcile = self.plan["reconcileNativeInput"] == true;
+        let mut seen_users = HashSet::new();
+        let mut cursors = HashSet::new();
         let mut remaining = self
             .receipt
             .submissions
@@ -1237,6 +1297,7 @@ impl Turn<'_> {
             .map(|(_, wire)| wire.as_str())
             .filter(|wire| !queued.contains(*wire))
             .collect::<HashSet<_>>();
+        let mut scanning_older_pages = false;
         let mut limit = 32;
         let mut after = String::new();
         let mut rows = Vec::new();
@@ -1258,9 +1319,48 @@ impl Turn<'_> {
                 limit = 1;
                 continue;
             };
+            let uncertain =
+                || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
+            if reconcile {
+                if !page["cursor"].is_object() {
+                    return Err(uncertain());
+                }
+                let cursor = &page["cursor"]["next"];
+                if !cursor.is_null() {
+                    let key = cursor
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(uncertain)?;
+                    if cursors.len() >= 100_000 || !cursors.insert(blake3::hash(key.as_bytes())) {
+                        return Err(uncertain());
+                    }
+                }
+            }
             let messages = page["data"]
                 .as_array_mut()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
+            if reconcile {
+                for row in messages.iter() {
+                    let id = text(row, "id");
+                    if scanning_older_pages && row["type"] == "user" {
+                        // A late match would require a larger turn than we
+                        // can restore. Never misclassify it as missing.
+                        if remaining.contains(id) {
+                            return Err(uncertain());
+                        }
+                        self.observe_user(row)?;
+                    }
+                    if text(row, "type").is_empty()
+                        || (row["type"] == "user"
+                            && (!valid_id(id, "msg_")
+                                || (!scanning_older_pages && !seen_users.insert(id.to_owned()))))
+                        || (row["type"] != "user"
+                            && self.receipt.submissions.iter().any(|(_, wire)| wire == id))
+                    {
+                        return Err(uncertain());
+                    }
+                }
+            }
             // Overlapping prompts can be promoted in reverse order. Stop
             // only after every submitted user row or a historical boundary
             // (a POST recorded in the receipt might never have arrived).
@@ -1277,22 +1377,33 @@ impl Turn<'_> {
                 }
             }
             let empty = messages.is_empty();
-            for row in messages.iter_mut() {
-                if let Some(fields) = row.as_object_mut() {
-                    fields.remove("files");
+            if !scanning_older_pages {
+                for row in messages.iter_mut() {
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.remove("files");
+                    }
                 }
+                rows.append(messages);
             }
-            rows.append(messages);
             let Some(cursor) = page["cursor"]["next"].as_str() else {
                 break;
             };
-            if remaining.is_empty() || historical || empty {
+            if empty && reconcile {
+                return Err(uncertain());
+            }
+            if remaining.is_empty() || (historical && !reconcile) || empty {
                 break;
             }
-            if rows.len() >= 2000 {
-                return Err(Error::bad_gateway(
-                    "OpenCode turn exceeded the transcript limit.",
-                ));
+            if rows.len() >= TURN_LIMIT {
+                // A receipt predating its POST may have no corresponding
+                // turn at all. Scan older pages for the exact key without
+                // retaining a whole session or relying on timestamps.
+                if !reconcile || self.receipt.submissions.len() != 1 {
+                    return Err(Error::bad_gateway(
+                        "OpenCode turn exceeded the transcript limit.",
+                    ));
+                }
+                scanning_older_pages = true;
             }
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("cursor", cursor)
@@ -1534,6 +1645,33 @@ async fn execute(
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("opencode-receipt.json");
     let saved = Receipt::read(&receipt_path, &plan).await?;
+    if plan["reconcileNativeInput"] == true {
+        // Only a session-bound receipt can map the Cairn input to the
+        // idempotency key persisted before POST. Never invent a new key.
+        let uncertain =
+            || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
+        let receipt = saved.as_ref().ok_or_else(uncertain)?;
+        // Each side of the mapping must be unique before replaying a
+        // completion, changing the inbox or waking a pending submission.
+        let mut inputs = HashMap::new();
+        let mut keys = HashSet::new();
+        for (id, wire) in &receipt.submissions {
+            if id.is_empty()
+                || !valid_id(wire, "msg_")
+                || !keys.insert(wire)
+                || inputs.insert(id.as_str(), wire.as_str()).is_some()
+            {
+                return Err(uncertain());
+            }
+        }
+        let wire = inputs.get(initial).copied().ok_or_else(uncertain)?;
+        if receipt.session_id.is_none()
+            || receipt.session_id.as_deref() != plan["sessionId"].as_str()
+            || receipt.fingerprints.get(wire) != Some(&fingerprint(&plan["execution"]))
+        {
+            return Err(uncertain());
+        }
+    }
     if let Some(receipt) = saved
         .as_ref()
         .filter(|r| r.complete && r.delivered.contains(initial))
@@ -1711,7 +1849,13 @@ async fn execute(
         Recovery::Resumed => {}
         Recovery::Submit => {
             let mut message = crate::chats::execution_text(&plan);
-            if plan["execution"]["recovery"] == true {
+            if plan["reconcileNativeInput"] == true {
+                if !turn.retries.contains_key(initial) {
+                    return Err(Error::conflict(
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+                    ));
+                }
+            } else if plan["execution"]["recovery"] == true {
                 message = format!(
                     "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
                 );

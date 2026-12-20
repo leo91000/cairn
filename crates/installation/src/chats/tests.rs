@@ -967,6 +967,40 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
 }
 
 #[tokio::test]
+async fn native_history_cannot_switch_agents_while_waiting_for_an_account() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "accountWaitReason": "Waiting for a Codex account with available usage.",
+                "chatExecution": { "messageId": "input", "text": "Continue", "attachments": [] },
+                "snapshot": { "agent": { "provider": "codex" } },
+                "sessionId": "saved-session",
+            }))?;
+            assert!(super::coding_agent::provider_blocked(db, &run)?);
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({
+                    "launched": true,
+                    "launchedTurn": "input",
+                    "nativeHistory": {
+                        "messageId": "input",
+                        "provider": "codex",
+                        "sessionId": "saved-session",
+                        "requireSaved": false,
+                    },
+                }),
+            )?;
+            assert!(!super::coding_agent::provider_blocked(db, &run)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_dispatched_wait_cannot_replay_when_switching_coding_agents() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

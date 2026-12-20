@@ -17,21 +17,17 @@ Infrastructure changes have their own scope and are not part of a routine releas
 ## Release checklist
 
 1. **Choose the version and exact source.** Use a stable `vMAJOR.MINOR.PATCH` tag
-   and a reviewed commit. A successful `Quality and container` run must cover its
-   exact Git tree. One schema-3 `validated-image-<tree>/image.json` records both
-   immutable image digests, the tested commit, run ID, CLI versions and the served
-   engine releases its rollback checks used
-   ([tool versions](CLI-UPDATES.md)). Take the
-   Beacon and installation images from that same evidence. Nightly qualification produces reusable evidence; historical complete main/PR
-   evidence remains compatible. Short PR checks provide no image provenance.
+   and a reviewed commit that passed [local validation](agents/pr-validation.md).
    When the candidate changes installation migrations, complete the
    [private upgrade rehearsal](#private-installation-upgrade-rehearsal) before
    pushing the tag.
 2. **Create the tag and release notes.** A pushed version tag starts the container
-   and Android workflows. They reuse compatible validation evidence or run fresh
-   checks; a tag can wait for nightly qualification already running on main. For Android,
-   compatibility includes the version and build configuration. Prepare notes in
-   a draft release if needed. The Android workflow signs the validated APK,
+   and Android workflows. For a fresh build, `Quality and container` qualifies
+   both images and deploys the paired digests from its `image` and `beacon-image`
+   jobs. Historical reuse requires a single compatible schema-3 record covering
+   both digests, the exact tree and [tool versions](CLI-UPDATES.md).
+   Android reuse requires the exact commit, version and build configuration.
+   Prepare notes in a draft release if needed. The Android workflow signs the validated APK,
    attaches it and its update manifest, then publishes the release atomically.
    Leave the draft unpublished until that workflow completes.
 3. **Follow automatic deployment.** The production job first checks that

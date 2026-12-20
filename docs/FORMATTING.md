@@ -48,11 +48,9 @@ Kotlin files change, it also runs `pnpm format:android`. If fixes change tracked
 files, the commit stops so you can review and stage the changes. The hook never
 stages changes for you. It then checks Rust compilation and Clippy.
 
-The short PR workflow runs the same lint and Rust formatting checks through
-`pnpm validate:pr quality`, with contracts and Android checks selected from changed
-inputs. Full container and Android qualification remains a publication prerequisite
-on nightly, manual and version-tag runs. See [PR validation](agents/pr-validation.md)
-for local coverage requirements and shared commands.
+Run `pnpm validate:pr quality` locally for lint, formatting, tests and the web
+build. See [PR validation](agents/pr-validation.md) for additional coverage.
+Full container and Android workflows run on version tags and manual dispatch.
 
 ## What still needs review
 
@@ -104,10 +102,10 @@ a shared `target/debug` cache. Native qualification retains its separate exact
 reference-binary cache, keyed by revision, host image and toolchain; the separate
 Firecracker discard workflow also retains its specialized build cache.
 
-Nightly image reuse requires successful validation of the exact Git tree, paired Beacon
-and installation digests, matching freshly resolved CLI versions, served engine
-releases matching what production serves, and schema-3 provenance from this
-repository. Historical complete main/PR evidence remains usable; the short PR
-workflow, fork runs and manual runs cannot provide release proof. Missing or stale evidence requires full validation. See the
+Reuse of historical images requires successful validation of the exact Git tree,
+paired Beacon and installation digests, matching freshly resolved CLI versions,
+matching served engine releases and schema-3 provenance from this repository.
+Fork and manual runs cannot provide release proof. Missing or stale evidence
+requires full validation. See the
 [release runbook](PRODUCTION-CAIRN.md) and
 [Android publication guards](../apps/android/docs/UPDATES.md#fast-tag-publication).
