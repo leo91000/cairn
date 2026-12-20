@@ -344,6 +344,15 @@ impl Policy {
             }
         }
 
+        // A missing or late interval establishes a baseline only. Keep the
+        // disk cooldown above, but never infer sustained demand across a gap.
+        let interval = previous
+            .map(|(_, time)| now.duration_since(time))
+            .filter(|elapsed| !elapsed.is_zero() && *elapsed <= SAMPLE * 2);
+        if interval.is_none() {
+            self.attempts.clear();
+        }
+
         // io.stat at the service root includes all delegated Docker leaves.
         // Count even a single 4 KiB operation as an active peer.
         let mut busy = Vec::new();
@@ -381,10 +390,8 @@ impl Policy {
                 .last
                 .map(|t| t.is_some_and(|last| now.duration_since(last) < ACTIVE));
             let bulk = delta.map(|bytes| {
-                previous.is_some_and(|(_, time)| {
-                    let elapsed = now.duration_since(time);
-                    !elapsed.is_zero()
-                        && bytes as f64 >= ATTEMPT as f64 * 0.6 * elapsed.as_secs_f64()
+                interval.is_some_and(|elapsed| {
+                    bytes as f64 >= ATTEMPT as f64 * 0.6 * elapsed.as_secs_f64()
                 })
             });
             if recent.contains(&true) || batch {
@@ -401,18 +408,13 @@ impl Policy {
             attempts.insert(path, demand);
         }
         self.attempts = attempts;
-        let Some((prev, time)) = previous else {
+        let Some(((prev, _), elapsed)) = previous.zip(interval) else {
             return Ok(None);
         };
-        let elapsed = now.duration_since(time);
         let quiet = stats[0]
             .quiet_bytes(prev[0])
             .zip(stats[1].quiet_bytes(prev[1]));
-        if busy.is_empty()
-            || elapsed.is_zero()
-            || elapsed > SAMPLE * 2
-            || self.retry.is_some_and(|t| t > now)
-        {
+        if busy.is_empty() || self.retry.is_some_and(|t| t > now) {
             return Ok(None);
         }
         let Some((pool_bytes, disk_bytes)) = quiet else {
@@ -773,8 +775,13 @@ mod tests {
         assert_eq!(sample(&mut policy, 16, None).unwrap(), None);
         fs::write(&memory, "file_writeback 134217728\n").unwrap();
         assert_eq!(sample(&mut policy, 17, None).unwrap(), Some(loan));
+        fs::write(&memory, "file_writeback 0\n").unwrap();
+        assert_eq!(sample(&mut policy, 18, None).unwrap(), None);
+        fs::write(&memory, "file_writeback 134217728\n").unwrap();
+        assert_eq!(sample(&mut policy, 38, None).unwrap(), None);
+        assert_eq!(sample(&mut policy, 39, None).unwrap(), None);
         fs::write(&memory, "file_writeback bad\n").unwrap();
-        assert!(sample(&mut policy, 18, None).is_err());
+        assert!(sample(&mut policy, 40, None).is_err());
     }
 
     #[test]
@@ -813,7 +820,11 @@ mod tests {
         fs::write(peer.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
         assert_eq!(sample(3, Some(&loans)), None);
         assert_eq!(sample(5, None), None);
-        assert_eq!(sample(6, None), Some(loans));
+        assert_eq!(sample(6, None), Some(loans.clone()));
+
+        assert_eq!(sample(26, Some(&loans)), None);
+        assert_eq!(sample(27, None), None);
+        assert_eq!(sample(28, None), Some(loans));
     }
 
     #[test]
