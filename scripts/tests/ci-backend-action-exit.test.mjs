@@ -206,7 +206,7 @@ async function action(t, {
       const env={PATH:process.env.PATH,HOME:${JSON.stringify(root)},GITHUB_RUN_ATTEMPT:'1',ACTIONS_RUNTIME_TOKEN:'synthetic-private-token'};
       // Only expiry controls shorten the production upload clock. The outer
       // autonomous-exit assertion still bounds every successful fixture.
-      const publishArtifact=artifactPublisher({uploader:${JSON.stringify(uploader)},directory:${JSON.stringify(path.join(root, 'publication'))},env,uploadMs:${uploadMs ?? (['linger', 'periodic-expiry'].includes(sdk) || receiptMode === 'interrupted' ? 300 : 'undefined')},closeMs:50});
+      const publishArtifact=artifactPublisher({uploader:${JSON.stringify(uploader)},directory:${JSON.stringify(path.join(root, 'publication'))},env,uploadMs:${uploadMs ?? (['linger', 'periodic-expiry'].includes(sdk) ? 300 : 'undefined')},closeMs:50});
       let admissions=0;
       const withUploader=withAdmittedUploader(publishArtifact,{uploader:${JSON.stringify(uploader)},env,admissionMs:${uploaderAdmissionMs},onSpawn:child=>{
         const fields=fs.readFileSync('/proc/'+child.pid+'/stat','utf8').split(') ')[1].split(' ');
@@ -567,6 +567,8 @@ it('does not treat an interrupted local upload as a committed receipt', async (t
     code: 0,
     cancel: 'finished',
     receiptMode: 'interrupted',
+    // Exceed the expiry controls’ short upload clock before cancelling the staged final upload.
+    uploaderWorkDelayMs: 400,
   })
   assert.equal(result.code, 130)
   assert.equal(result.returned.publisherClosureVerified, false)
