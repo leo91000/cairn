@@ -62,6 +62,7 @@ async function executeSetup(fault = '', {
   blockedOutput = false,
   throwingMarker = false,
   cancelMarkerFailure = false,
+  entryAllowanceSeconds = 0.65,
   aptStartupDelayMs = 0,
   aptEntryDelayMs = 0,
   faultStartupDelayMs = 0,
@@ -221,7 +222,7 @@ exec ${realSetsid} "$@"
   const workSeconds = faultWorkSeconds ?? (fault === 'controller-crash' ? 2 : interruptSignal && !cancelMarkerFailure ? 5 : exercisesDeadline ? fixtureWorkSeconds : undefined)
   const phaseSeconds = workSeconds === undefined ? {} : { [deadlinePhase]: workSeconds }
   const cancelFault = cancelMarkerFailure ? `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; const mkdir = fs.mkdirSync; fs.mkdirSync = function(candidate, ...args) { if (candidate.endsWith('owner.sock.cancel')) throw new Error('fixture metadata refusal'); return mkdir.call(this, candidate, ...args); }; syncBuiltinESMExports();` : ''
-  const driver = `${cancelFault} import { writeSync, appendFileSync } from 'node:fs'; import { installNativeCiDependencies } from ${JSON.stringify(new URL('scripts/ci/install-native-ci-dependencies.mjs', root).href)}; ${blockedOutput ? fillOutput : ''} process.exitCode = await installNativeCiDependencies({ profile: ${JSON.stringify(profile)}, phaseSeconds: ${JSON.stringify(phaseSeconds)}, entryAllowanceSeconds: 0.65, killAfterSeconds: 0.4${throwingMarker ? ', write: () => { throw new Error("fixture marker failure") }' : ''} });`
+  const driver = `${cancelFault} import { writeSync, appendFileSync } from 'node:fs'; import { installNativeCiDependencies } from ${JSON.stringify(new URL('scripts/ci/install-native-ci-dependencies.mjs', root).href)}; ${blockedOutput ? fillOutput : ''} process.exitCode = await installNativeCiDependencies({ profile: ${JSON.stringify(profile)}, phaseSeconds: ${JSON.stringify(phaseSeconds)}, entryAllowanceSeconds: ${entryAllowanceSeconds}, killAfterSeconds: 0.4${throwingMarker ? ', write: () => { throw new Error("fixture marker failure") }' : ''} });`
   const unsupportedProfile = !['native', 'android-network'].includes(profile)
   const useDriver = fault || closeOutput || blockedOutput || throwingMarker
   const androidCommand = 'node scripts/ci/install-native-ci-dependencies.mjs --profile android-network'
@@ -598,6 +599,10 @@ describe('native CI dependency setup', () => {
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
   })
 
+  // Cancellation starts at admission. A stalled controller can consume both
+  // 400 ms kill allowances after the work deadline. Move 300 ms from work to
+  // privilege entry so the controller can settle before the outer timeout,
+  // keeping that timeout and the independent two-second harness unchanged.
   it.each([
     ['SIGINT', 130, 0],
     ['SIGTERM', 143, 0],
@@ -608,12 +613,17 @@ describe('native CI dependency setup', () => {
       interruptSignal,
       interruptPhase: 'apt-start',
       cancelMarkerFailure: true,
+      entryAllowanceSeconds: 0.95,
+      workSeconds: admittedExpirySeconds,
+      recordOwnerLimits: true,
       aptEntryDelayMs,
     })
     expect(result.status).toBe(code)
     expect(result.signalSent).toBe(true)
     expect(result.harnessKilled).toBe(false)
     expect(result.output).toContain('phase=control event=cancel-marker-error')
+    expect(result.output).not.toContain('event=cleanup-unknown')
+    expect(result.calls.filter(call => call.phase === 'owner-limit').map(call => call.limit)).toEqual([`${admittedExpirySeconds}s`])
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
