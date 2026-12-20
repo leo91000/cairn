@@ -33,7 +33,10 @@ use std::{
     collections::{HashMap, HashSet},
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -58,29 +61,52 @@ enum LogPurpose {
     CapacityNotice,
 }
 
-// Readers own the signals. Do not take the active-attempt lock on the write
-// path or hold up a log connection while registration is doing filesystem I/O.
+// Readers and admitted writes own the signals. Keep subscription and writes
+// independent of the active-attempt lock, which spans registration I/O.
 #[derive(Default)]
-struct LogChanges(std::sync::Mutex<HashMap<String, Weak<Notify>>>);
+struct LogChanges(std::sync::Mutex<HashMap<String, Weak<LogSignal>>>);
 
 impl LogChanges {
-    fn subscribe(&self, id: &str) -> Arc<Notify> {
-        let mut readers = self.0.lock().unwrap();
-        if let Some(signal) = readers.get(id).and_then(Weak::upgrade) {
+    fn subscribe(&self, id: &str) -> Arc<LogSignal> {
+        let mut signals = self.0.lock().unwrap();
+        if let Some(signal) = signals.get(id).and_then(Weak::upgrade) {
             return signal;
         }
 
-        readers.retain(|_, signal| signal.strong_count() > 0);
-        let signal = Arc::new(Notify::new());
-        readers.insert(id.into(), Arc::downgrade(&signal));
+        signals.retain(|_, signal| signal.strong_count() > 0);
+        let signal = Arc::new(LogSignal::default());
+        signals.insert(id.into(), Arc::downgrade(&signal));
         signal
+    }
+
+    fn begin_write(&self, id: &str) -> PendingWrite {
+        let signal = self.subscribe(id);
+        signal.pending.fetch_add(1, Ordering::Release);
+        PendingWrite(signal)
     }
 
     fn notify(&self, id: &str) {
         let signal = self.0.lock().unwrap().get(id).and_then(Weak::upgrade);
         if let Some(signal) = signal {
-            signal.notify_waiters();
+            signal.changed.notify_waiters();
         }
+    }
+}
+
+#[derive(Default)]
+struct LogSignal {
+    changed: Arc<Notify>,
+    pending: AtomicUsize,
+}
+
+// Cancelling the caller detaches an admitted write. Keep the cursor open
+// through retirement until that task flushes or fails, even on reconnect.
+struct PendingWrite(Arc<LogSignal>);
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::Release);
+        self.0.changed.notify_waiters();
     }
 }
 
@@ -1720,7 +1746,7 @@ impl Controller {
             stderr,
             data: STANDARD.encode(bytes),
         };
-        let changes = self.log_changes.clone();
+        let pending = self.log_changes.begin_write(id);
         log.epoch = uuid::Uuid::new_v4();
         let stdout_boundary = if !stderr && purpose == LogPurpose::Execution {
             bytes.last().map(|last| *last == b'\n')
@@ -1731,8 +1757,8 @@ impl Controller {
         // Once admitted, keep the observation fence until the buffered write
         // drains, including when a stop aborts the calling output reader.
         tokio::spawn(async move {
+            let _pending = pending;
             wire::write(&mut file, &event).await?;
-            changes.notify(&attempt);
             if let Some(complete) = stdout_boundary {
                 if complete {
                     log.partial_stdout.remove(&attempt);

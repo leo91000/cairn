@@ -2807,6 +2807,50 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
     assert!(controller.active.lock().await.contains_key(&id));
 }
 
+#[tokio::test(start_paused = true)]
+async fn retired_cursor_waits_for_a_detached_final_write_even_on_reconnect() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = crate::config::id();
+    let path = controller.file(&id, "log");
+    atomic_write(&path, b"{}\n").await.unwrap();
+
+    // The output reader drops its join handle on cancellation. Hold the
+    // admitted write across a reconnect after removal from active attempts.
+    let pending = controller.log_changes.begin_write(&id);
+    let (release, wait) = tokio::sync::oneshot::channel();
+    drop(tokio::spawn(async move {
+        let _pending = pending;
+        wait.await.unwrap();
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .await
+            .unwrap();
+        wire::write(&mut file, &json!({})).await.unwrap();
+    }));
+
+    let request = Request::builder()
+        .uri(format!("/runs/{id}/logs?cursor=1&offset=3"))
+        .header("authorization", "Bearer synthetic-private-controller-token")
+        .body(Body::empty())
+        .unwrap();
+    let response = handler(State(controller), request).await.unwrap();
+    let mut stream = response.into_body().into_data_stream();
+    let heartbeat = stream.next().await.unwrap().unwrap();
+    assert_eq!(heartbeat, b"{\"type\":\"heartbeat\"}\n".as_slice());
+
+    release.send(()).unwrap();
+    for kind in ["log", "end"] {
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+        assert_eq!(packet["offset"], 6);
+    }
+    assert!(stream.next().await.is_none());
+}
+
 #[tokio::test]
 async fn native_append_wakes_only_subscribers_to_that_attempt_and_releases_dropped_readers() {
     use futures_util::FutureExt;
@@ -2829,8 +2873,8 @@ async fn native_append_wakes_only_subscribers_to_that_attempt_and_releases_dropp
     let second = open().await.unwrap();
     let signal = controller.log_changes.subscribe(&id);
     let unrelated = controller.log_changes.subscribe(&crate::config::id());
-    let listeners = [signal.notified(), signal.notified()];
-    let other = unrelated.notified();
+    let listeners = [signal.changed.notified(), signal.changed.notified()];
+    let other = unrelated.changed.notified();
     controller
         .append(&id, false, b"hello", LogPurpose::Execution)
         .await

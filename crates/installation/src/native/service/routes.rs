@@ -208,7 +208,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             uuid(id)?;
             if let Some(offset) = crate::runner::logs::offset(request.uri().query())? {
                 let path = controller.file(id, "log");
-                let changes = controller.log_changes.subscribe(id);
+                let signal = controller.log_changes.subscribe(id);
+                let changes = signal.changed.clone();
                 let active = controller.active.clone();
                 let id = (*id).to_owned();
                 return crate::runner::logs::response(path, offset, Some(changes), move || {
@@ -216,6 +217,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
 
                     match active.try_lock() {
                         Ok(attempts) if attempts.contains_key(&id) => Status::Active,
+                        Ok(_) if signal.pending.load(Ordering::Acquire) > 0 => Status::Active,
                         Ok(_) => Status::Finished,
                         Err(_) => Status::Poll,
                     }
