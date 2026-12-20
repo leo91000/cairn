@@ -71,14 +71,16 @@ function record(value: unknown): Record<string, unknown> {
 function merge(reader: Reader, events: ChatEvent[]) {
   for (const event of events) {
     const item = record(record(event.payload).item)
-    // A hidden start must not reserve a place in an already visible read step.
-    if (hiddenWorkspaceCall(event, item))
-      continue
-
     const id = typeof item.id === 'string' && item.id ? `${String(item.parent_id ?? '')}\n${item.id}` : `event:${event.id}`
     const previous = reader.events.get(id)
+    const previousItem = record(previous?.payload?.item)
+    // Keep a hidden wait's or delegation's start time across polls. Reinsert it
+    // at the end so a later failure cannot split steps already being read.
+    if (previous && hiddenWorkspaceCall(previous, previousItem))
+      reader.events.delete(id)
+
     // A step read over several polls started at the earliest snapshot read of it.
-    const known = previous && (record(record(previous.payload).item).started_at ?? previous.createdAt)
+    const known = previous && (previousItem.started_at ?? previous.createdAt)
     const started = typeof known === 'number' && !(typeof item.started_at === 'number' && item.started_at <= known)
       ? known
       : undefined

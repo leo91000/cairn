@@ -249,6 +249,6 @@ it.each(['wait_for', 'delegate_task'])('places a failed %s after calls completed
   expect(steps.of(worker)!.steps.map(item => item.kind)).toEqual(['read', 'read'])
   pages({ events: [event(4, { ...wait, status: 'failed' })], nextAfter: 4, hasMore: false })
   await vi.advanceTimersByTimeAsync(STEPS_POLL)
-  expect(steps.of(worker)!.steps).toMatchObject([{ command: 'cat a' }, { command: 'cat b' }, { status: 'error' }])
+  expect(steps.of(worker)!.steps).toMatchObject([{ command: 'cat a' }, { command: 'cat b' }, { status: 'error', time: 2000, durationMs: 2000 }])
   stop()
 })
