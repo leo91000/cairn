@@ -420,6 +420,33 @@ test('retained questions without a reply stay accessible after reopening', async
   await fullscreen.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
 })
 
+test('a saved general answer can be read by keyboard without a reply link', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  try {
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
+    // The fixture echoes the question in its answer. Plain paragraphs have no tab stops.
+    const text = 'What does this step mean?\n\n'.repeat(40).trim()
+    await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', { id: randomUUID(), text })
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[0]?.status).toBe('answered')
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  }
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  await (await openOverview(page)).press('Enter')
+  const panel = page.getByRole('dialog', { name: 'Side questions' })
+  const history = panel.getByRole('region', { name: 'Side question history' })
+  await expect(panel.getByRole('button', { name: /^Go to original message/ })).toHaveCount(0)
+  await panel.getByRole('button', { name: 'Close dialog' }).press('Tab')
+  await expect(history).toBeFocused()
+  await page.keyboard.press('PageDown')
+  await expect.poll(() => history.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
+})
+
 test('keyboard focus stays in the conversation panel when asking becomes unavailable', async ({ page, workspace }) => {
   for (const openDrawer of [false, true]) {
     const chat = await workspace.api('/api/chats', 'POST', {})

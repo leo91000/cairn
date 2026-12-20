@@ -401,7 +401,13 @@ defineExpose({
           <Icon :name="X" :size="17" />
         </button>
       </header>
-      <div ref="history" class="min-h-0 grow overflow-y-auto overscroll-contain px-4 py-3">
+      <div
+        ref="history"
+        role="region"
+        aria-label="Side question history"
+        tabindex="0"
+        class="min-h-0 grow overflow-y-auto overscroll-contain px-4 py-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-ring"
+      >
         <div v-if="explain" class="mb-3 space-y-2 rounded-xl bg-inset p-3">
           <p class="text-xs leading-relaxed text-muted">
             {{ engine }} answers from the conversation so far and denies requested tools while it keeps working. Side questions never steer the reply and are not added to the conversation.
