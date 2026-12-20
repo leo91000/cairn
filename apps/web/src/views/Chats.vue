@@ -88,6 +88,7 @@ import ChatSwitcher from '../components/ChatSwitcher.vue'
 import ComposerAttachments from '../components/ComposerAttachments.vue'
 import ConnectionSheet from '../components/ConnectionSheet.vue'
 import ConversationDeletion from '../components/ConversationDeletion.vue'
+import ConversationPanel from '../components/ConversationPanel.vue'
 import ConversationRename from '../components/ConversationRename.vue'
 import ConversationSharing from '../components/ConversationSharing.vue'
 import ConversationSummary from '../components/ConversationSummary.vue'
@@ -104,9 +105,7 @@ import PlanBar from '../components/PlanBar.vue'
 import QueueStrip from '../components/QueueStrip.vue'
 import RecoveryNotice from '../components/RecoveryNotice.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
-import SideQuestionButton from '../components/SideQuestionButton.vue'
 import SkillTextarea from '../components/SkillTextarea.vue'
-import SubagentBar from '../components/SubagentBar.vue'
 import SubagentPanel from '../components/SubagentPanel.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
@@ -137,6 +136,7 @@ import {
   Minimize2,
   MoreHorizontal,
   NotebookPen,
+  PanelRight,
   Paperclip,
   Pencil,
   Plug,
@@ -377,33 +377,8 @@ const detailsOpen = ref(false)
 const detailsButton = ref<HTMLButtonElement>()
 const activity = ref<InstanceType<typeof ActivityFeed>>()
 const sideQuestions = ref<InstanceType<typeof ChatSideQuestions>>()
-const headerSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
-const workingSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
-const fullscreenSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
 const sideQuestionIndicator = computed(() => sideQuestions.value?.indicator ?? null)
-
-function sideQuestionFocusTarget(leaving?: HTMLButtonElement) {
-  const workingButton = workingSideQuestionButton.value?.button
-  if (workingButton && workingButton !== leaving && activity.value?.canFocusWorkingAction(workingButton))
-    return workingButton
-
-  const fullscreen = activity.value?.fullscreen
-  const toolbarButton = fullscreen ? fullscreenSideQuestionButton.value?.button : headerSideQuestionButton.value?.button
-  if (toolbarButton && toolbarButton !== leaving)
-    return toolbarButton
-
-  return fullscreen ? activity.value?.fullscreenButton : visibleMenuTrigger()
-}
-
-async function moveSideQuestionFocus(leaving: HTMLButtonElement) {
-  const conversation = detail.value?.id
-  await nextTick()
-
-  // The working row can keep the unmounted button in the DOM until its leave transition ends.
-  const focused = document.activeElement
-  if (detail.value?.id === conversation && (focused === document.body || focused === leaving))
-    sideQuestionFocusTarget(leaving)?.focus({ preventScroll: true })
-}
+const sideOpen = computed(() => !!sideQuestions.value?.open)
 
 // How many side questions each reply has, for its badge in the conversation.
 const sideQuestionCounts = computed(() => {
@@ -426,17 +401,94 @@ const connectionOpen = ref(false)
 const connectionOpener = ref<HTMLElement>()
 const technicalDetailsOpen = ref(false)
 const technicalDetailsOpener = ref<HTMLElement>()
-const fileCount = computed(() => latestArtifacts(deliverables.value).length)
+const nodeExecution = ref<InstanceType<typeof NodeExecution>>()
+const files = computed(() => latestArtifacts(deliverables.value).sort((a, b) => b.createdAt - a.createdAt))
+const fileCount = computed(() => files.value.length)
 
 // A subagent's full activity opens beside the conversation on wide screens, in a drawer otherwise.
-// The current request's subagents stay in sight beside the composer while one of them works.
+// The overview and subagent activity share the same space beside the transcript.
 const openedSubagent = ref<string | null>(null)
 let subagentOpener: HTMLElement | null = null
-const wideQuery = window.matchMedia('(width > 1200px)')
-const wide = ref(wideQuery.matches)
-const onWide = () => wide.value = wideQuery.matches
-wideQuery.addEventListener('change', onWide)
-onBeforeUnmount(() => wideQuery.removeEventListener('change', onWide))
+const overview = ref<InstanceType<typeof ConversationPanel>>()
+const panelOpen = ref(false)
+const panelQuery = window.matchMedia('(width > 1200px) and (height >= 520px)')
+const panelFits = ref(panelQuery.matches)
+const onPanelResize = () => panelFits.value = panelQuery.matches
+panelQuery.addEventListener('change', onPanelResize)
+onBeforeUnmount(() => panelQuery.removeEventListener('change', onPanelResize))
+const docked = computed(() => panelFits.value && !activity.value?.fullscreen)
+let panelTrigger: HTMLElement | null = null
+
+function togglePanel(trigger: HTMLElement) {
+  panelTrigger = trigger
+  if (sideOpen.value) {
+    sideQuestions.value?.close()
+    return
+  }
+
+  panelOpen.value = !panelOpen.value
+  openedSubagent.value = null
+  if (panelOpen.value) {
+    analytics.track('conversation_panel_opened')
+  }
+}
+
+watch(sideOpen, (open) => {
+  if (open) {
+    panelOpen.value = false
+    openedSubagent.value = null
+  }
+}, { flush: 'sync' })
+
+async function backToPanel() {
+  panelOpen.value = true
+  await nextTick()
+  overview.value?.focusSideQuestions()
+}
+
+function closePanel() {
+  panelOpen.value = false
+  panelTrigger?.focus({ preventScroll: true })
+}
+
+watch([chatId, () => activity.value?.fullscreen], () => {
+  panelOpen.value = false
+  panelTrigger = null
+})
+
+const chatBody = ref<HTMLElement>()
+
+async function revealSideReply(reply: { itemId: string, replyEventId: number | null }) {
+  const feed = activity.value
+  await nextTick()
+  // The transcript widens as the panel closes. Scrolling before the last
+  // reflow can leave a focused reply outside the viewport.
+  const transitions = chatBody.value?.getAnimations() ?? []
+  await Promise.allSettled(transitions.map(animation => animation.finished))
+
+  if (feed && activity.value === feed && !sideOpen.value && !feed.reveal(reply))
+    sideQuestions.value?.unreachable(reply)
+}
+
+async function selectPrompt(key: string) {
+  analytics.track('conversation_prompt_selected')
+  if (!docked.value) {
+    closePanel()
+    await nextTick()
+    await new Promise(requestAnimationFrame)
+  }
+
+  await activity.value?.jumpToPrompt(key)
+}
+
+async function openPanelFiles(id?: string) {
+  if (!docked.value) {
+    closePanel()
+    await nextTick()
+  }
+
+  activity.value?.openFiles(id)
+}
 
 const currentSubagents = computed(() => activity.value?.subagents ?? [])
 
@@ -448,6 +500,8 @@ function openSubagent(id: string, opener?: HTMLElement) {
     return
   }
 
+  if (sideOpen.value)
+    sideQuestions.value?.close()
   subagentOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   openedSubagent.value = id
 }
@@ -636,6 +690,28 @@ const headerProject = computed(() => {
     return heading.value.projectName
   return route.params.id ? undefined : state.projects.find(project => project.id === projectId.value)?.name
 })
+const panelProps = computed(() => ({
+  docked: docked.value,
+  project: headerProject.value,
+  origin: state.projects.find(project => project.id === detail.value?.projectId)?.origin,
+  prompts: activity.value?.prompts ?? [],
+  files: files.value,
+  node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,
+  sideQuestions: sideQuestionIndicator.value,
+  onAskSide: () => sideQuestions.value?.openDefault(),
+  agents: subagentBar.value ? currentSubagents.value : [],
+  active: runActive.value,
+  selected: openedSubagent.value,
+  onOpenAgent: openSubagent,
+  more: live.hasOlder.value,
+  loading: live.loadingOlder.value || catchingUp.value,
+  error: live.olderError.value,
+  onClose: closePanel,
+  onFiles: openPanelFiles,
+  onLoad: () => activity.value?.loadOlder(),
+  onJump: selectPrompt,
+}))
+
 // The avatar's ring is the header's only sign of work, on every width.
 const working = computed(() => detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
 // Phones name the installation and its route with the connection dot, not in words.
@@ -1241,7 +1317,6 @@ const compactionOpener = ref<HTMLElement>()
 const context = computed(() => contextSummary(detail.value?.contextUsage))
 const contextAlert = computed(() => contextNeedsAttention(context.value))
 const canCompact = computed(() => !!detail.value?.compaction?.supported && !inactive.value && !readOnly.value)
-const nodeExecution = ref<InstanceType<typeof NodeExecution>>()
 const menuButton = ref<InstanceType<typeof MenuButton>>()
 const contextPill = ref<HTMLElement>()
 // One region stays mounted so screen readers hear a new status, the conversation's or its node's;
@@ -1947,7 +2022,7 @@ function key(event: KeyboardEvent) {
     @close="technicalDetailsOpen = false"
   />
   <div class="flex h-full min-h-0 min-w-0 flex-1">
-    <div :class="{ 'restoring-motion': restoringMotion }" class="chat-page flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
+    <div :class="{ 'restoring-motion': restoringMotion }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
       <ChatSwitcher
         v-if="history"
         :chats="chats"
@@ -1957,7 +2032,7 @@ function key(event: KeyboardEvent) {
         @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
         @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
       />
-      <!-- One row, as on Android: who and what on the left, files and the ⋯ menu on the right. -->
+      <!-- One row, as on Android: who and what on the left, the panel and the ⋯ menu on the right. -->
       <header class="chat-header flex min-h-15 shrink-0 items-center gap-3 border-b border-line/70 pb-3 phone:h-15 phone:gap-2 phone:pb-0">
         <span role="status" class="sr-only">{{ announcedStatus }}</span>
         <h1 class="sr-only hidden phone:block">
@@ -2069,34 +2144,17 @@ function key(event: KeyboardEvent) {
           </div>
         </div>
         <div class="flex shrink-0 items-center gap-1">
-          <SideQuestionButton
-            v-if="sideQuestionIndicator && !activity?.showsWorkingIndicator && !activity?.fullscreen"
-            ref="headerSideQuestionButton"
-            :indicator="sideQuestionIndicator"
-            header
-            @click="sideQuestions?.openDefault()"
-            @move-focus="moveSideQuestionFocus"
-          />
           <button
-            v-if="detail?.execution && fileCount"
-            :class="iconButton"
-            class="w-auto! gap-1.5 px-2.5! text-xs font-semibold tabular-nums phone:hidden! pointer-coarse:h-10!"
-            :aria-label="`Files: ${fileCount}`"
-            :title="`Files: ${fileCount}`"
-            @click="activity?.openFiles()"
+            v-if="activity"
+            :class="[iconButton, { 'bg-hover text-accent!': panelOpen || sideOpen }]"
+            class="relative pointer-coarse:size-10!"
+            aria-label="Conversation panel"
+            :aria-expanded="panelOpen || sideOpen"
+            :title="fileCount ? `Prompts and files (${fileCount})` : 'Conversation panel'"
+            @click="togglePanel($event.currentTarget as HTMLElement)"
           >
-            <Icon :name="Layers" :size="18" /><span aria-hidden="true">{{ fileCount }}</span>
-          </button>
-          <button
-            v-if="detail?.execution"
-            :class="iconButton"
-            class="relative hidden! phone:inline-flex!"
-            :aria-label="`Files: ${fileCount}`"
-            :disabled="!fileCount"
-            @click="activity?.openFiles()"
-          >
-            <Icon :name="Layers" :size="19" />
-            <span v-if="fileCount" aria-hidden="true" class="absolute right-1 top-1 grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 text-[10px] font-bold text-surface">{{ fileCount }}</span>
+            <Icon :name="PanelRight" :size="19" />
+            <span v-if="fileCount" aria-hidden="true" class="absolute right-0 top-0 grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 text-[10px] font-bold text-on-brand">{{ fileCount }}</span>
           </button>
           <MenuButton
             ref="menuButton"
@@ -2168,7 +2226,41 @@ function key(event: KeyboardEvent) {
           </button>
         </div>
       </header>
-      <div class="flex min-h-0 flex-1 flex-col">
+      <ChatSideQuestions
+        v-if="detail"
+        ref="sideQuestions"
+        :chat-id="detail.id"
+        :questions="detail.sideQuestions || []"
+        :timeline="timeline"
+        :can-ask="!readOnly && !!detail.canAskSideQuestion"
+        :reason="detail.sideQuestionReason"
+        :provider="detail.provider"
+        :docked="docked"
+        @back="backToPanel"
+        @close="closePanel"
+        @reveal="revealSideReply"
+      />
+      <Transition name="conversation-panel">
+        <aside
+          v-if="panelOpen && activity && docked"
+          v-show="!subagentTeam"
+          class="absolute right-6 top-1/2 z-10 flex max-h-[calc(100%-168px)] w-80 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
+          aria-label="Conversation panel"
+        >
+          <ConversationPanel ref="overview" v-bind="panelProps" />
+        </aside>
+      </Transition>
+      <aside v-if="subagentTeam && docked" class="absolute inset-y-[84px] right-6 z-10 w-100 overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg" aria-label="Subagent activity">
+        <SubagentPanel
+          :class="{ 'restoring-motion': restoringMotion }"
+          :team="subagentTeam"
+          :selected="openedSubagent!"
+          :active="runActive"
+          @select="openedSubagent = $event"
+          @close="closeSubagent"
+        />
+      </aside>
+      <div ref="chatBody" class="flex min-h-0 flex-1 flex-col motion-safe:transition-[margin] motion-safe:duration-260 motion-safe:ease-[var(--ease-signal)]" :class="docked && (subagentTeam || sideOpen ? 'mr-104' : panelOpen && 'mr-84')">
         <section
           class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
@@ -2314,7 +2406,6 @@ function key(event: KeyboardEvent) {
             :active="detail?.execution?.status === 'running' && !quota"
             :awaiting="awaitingReply"
             :queued="detail?.execution?.status === 'queued' && !waitNotice"
-            :working-action="!!sideQuestionIndicator"
             :suspended="suspended"
             :agent-id="detail?.agentId || selectedAgent?.id"
             :agent="detail?.agentName || selectedAgent?.name || 'Main agent'"
@@ -2325,14 +2416,16 @@ function key(event: KeyboardEvent) {
             :loading="catchingUp"
             :trimmed="0"
             :skills="skillNames"
-            :subagent-bar="subagentBar"
+            :subagent-bar="panelOpen && subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
             :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
+            :panel-open="panelOpen || sideOpen"
             compact-toolbar
             chat
             :can-draft-results="!readOnly && !editing && !busy && !inactive && !noAgent"
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            @toggle-panel="togglePanel"
             @draft-results="appendResults"
             @fork="openFork"
             @ask="sideQuestions?.ask($event)"
@@ -2349,23 +2442,6 @@ function key(event: KeyboardEvent) {
               <p class="sr-only" role="status" data-testid="side-question-status">
                 {{ sideQuestionIndicator && sideQuestionIndicator.kind !== 'idle' && sideQuestionIndicator.kind !== 'saved' ? sideQuestionIndicator.label : '' }}
               </p>
-            </template>
-            <template v-if="sideQuestionIndicator" #working-action>
-              <SideQuestionButton
-                ref="workingSideQuestionButton"
-                :indicator="sideQuestionIndicator"
-                @click="sideQuestions?.openDefault()"
-                @move-focus="moveSideQuestionFocus"
-              />
-            </template>
-            <template v-if="sideQuestionIndicator" #fullscreen-action>
-              <SideQuestionButton
-                ref="fullscreenSideQuestionButton"
-                :indicator="sideQuestionIndicator"
-                header
-                @click="sideQuestions?.openDefault()"
-                @move-focus="moveSideQuestionFocus"
-              />
             </template>
           </ActivityFeed>
           <div
@@ -2421,18 +2497,6 @@ function key(event: KeyboardEvent) {
                 {{ readOnlyText }}
               </p>
             </UiNotice>
-            <ChatSideQuestions
-              v-if="detail"
-              ref="sideQuestions"
-              :chat-id="detail.id"
-              :questions="detail.sideQuestions || []"
-              :timeline="timeline"
-              :can-ask="!readOnly && !!detail.canAskSideQuestion"
-              :reason="detail.sideQuestionReason"
-              :provider="detail.provider"
-              :default-trigger="sideQuestionFocusTarget"
-              @reveal="activity?.reveal($event) || sideQuestions?.unreachable($event)"
-            />
             <section
               v-if="openCodeRegionBlocked && !dismissedError"
               role="alert"
@@ -2561,14 +2625,6 @@ function key(event: KeyboardEvent) {
             </details>
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
-            <SubagentBar
-              v-if="subagentBar"
-              :key="streamPath"
-              :agents="currentSubagents"
-              :active="runActive"
-              :selected="openedSubagent"
-              @open="openSubagent"
-            />
             <form
               ref="composerForm"
               :class="{ 'is-compact': compactComposer }"
@@ -2748,19 +2804,19 @@ function key(event: KeyboardEvent) {
         </section>
       </div>
     </div>
-    <aside v-if="subagentTeam && wide" class="w-100 shrink-0 border-l border-line" aria-label="Subagent activity">
-      <SubagentPanel
-        :class="{ 'restoring-motion': restoringMotion }"
-        :team="subagentTeam"
-        :selected="openedSubagent!"
-        :active="runActive"
-        @select="openedSubagent = $event"
-        @close="closeSubagent"
-      />
-    </aside>
+    <Modal
+      v-if="panelOpen && activity && !docked"
+      title="Conversation panel"
+      floating
+      drawer
+      headless
+      @close="closePanel"
+    >
+      <ConversationPanel ref="overview" v-bind="panelProps" />
+    </Modal>
   </div>
   <Modal
-    v-if="subagentTeam && !wide"
+    v-if="subagentTeam && !docked"
     title="Subagent activity"
     drawer
     headless
@@ -2778,6 +2834,19 @@ function key(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+@media (prefers-reduced-motion: no-preference) {
+  .conversation-panel-enter-active,
+  .conversation-panel-leave-active {
+    transition: transform 260ms var(--ease-signal), opacity 180ms ease;
+    transform-origin: center right;
+  }
+  .conversation-panel-enter-from,
+  .conversation-panel-leave-to {
+    transform: translateX(24px) scale(.97);
+    opacity: 0;
+    pointer-events: none;
+  }
+}
 .chat-detail-action {
   display: flex;
   align-items: center;

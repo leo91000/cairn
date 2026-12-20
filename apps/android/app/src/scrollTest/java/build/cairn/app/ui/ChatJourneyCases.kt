@@ -661,7 +661,11 @@ abstract class ChatJourneyCases {
             }
             waitForComposer()
             compose.onNodeWithText("Modifier le message en attente").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Fichiers · 3").performClick()
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            waitText("Tout voir · 2")
+            compose.onNodeWithText("rapport.md").assertHasClickAction()
+            screenshot("conversation-panel", true)
+            compose.onNodeWithText("Tout voir · 2").performClick()
             waitText("Compte rendu")
             compose.onAllNodesWithText("Compte rendu").onLast().assertExists()
             screenshot("artifacts", true)

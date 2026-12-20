@@ -26,7 +26,11 @@ private val nodeStates =
     )
 
 @Composable
-fun NodePlacement(vm: CairnViewModel, execution: ConversationExecution) {
+fun NodePlacement(
+    vm: CairnViewModel,
+    execution: ConversationExecution,
+    showCurrent: Boolean = false,
+) {
     val chatId = execution.chatId
     val exclusive = execution.suspendedByExclusive.takeIf { execution.active }
     var expanded by remember(chatId) { mutableStateOf(false) }
@@ -86,7 +90,7 @@ fun NodePlacement(vm: CairnViewModel, execution: ConversationExecution) {
             execution.storage?.mode == "vm-image" ||
             exclusive != null ||
             error != null
-    if (!relevant) return
+    if (!relevant && !showCurrent) return
     val currentNode = placement.nodes.find { it.id == execution.nodeId }
     val current =
         currentNode?.name

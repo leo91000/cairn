@@ -612,7 +612,7 @@ async function holdNextSubmission(page: Page, chatId: string, submission: Promis
   })
 }
 
-test('working subagents stay in sight beside the composer and open as a drawer on phones', async ({ page, workspace }) => {
+test('working subagents open from the conversation panel on desktop and phones', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -622,12 +622,17 @@ test('working subagents stay in sight beside the composer and open as a drawer o
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
+    const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
+    const closeOverview = page.getByRole('button', { name: 'Close conversation panel', exact: true })
     const bar = page.getByTestId('subagent-bar')
+    await expect(bar).toHaveCount(0)
+    await overview.click()
     await expect(bar).toContainText('2 running')
     // The bar replaces the working indicator while the agent only waits for its subagent.
     await expect(page.locator('.agent-working')).toHaveCount(0)
     await expect(page.getByText('Waiting for the worker…')).toHaveCount(0)
     const chip = bar.getByTestId('subagent-chip').filter({ hasText: 'Review the keyboard handling' })
+    await page.screenshot({ path: test.info().outputPath('conversation-subagents.png'), animations: 'disabled' })
     await chip.click()
     await expect(chip).toHaveAttribute('aria-pressed', 'true')
     const panel = page.getByRole('complementary', { name: 'Subagent activity' }).getByTestId('subagent-panel')
@@ -647,6 +652,7 @@ test('working subagents stay in sight beside the composer and open as a drawer o
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeInViewport()
     await panel.getByRole('button', { name: 'Close subagent activity' }).click()
     await expect(chip).toBeFocused()
+    await bar.evaluate(el => Promise.all(el.closest('aside')!.getAnimations().map(animation => animation.finished)))
     // A click just inside a chip's left edge opens it. WebKit truncates mouse coordinates, so with
     // the edge on a half pixel the click reads as a quarter pixel left of the chip. The first
     // chip's edge only follows the static label: later chips shift as running timers tick.
@@ -670,14 +676,16 @@ test('working subagents stay in sight beside the composer and open as a drawer o
     await page.screenshot({ path: test.info().outputPath('subagent-drawer-390.png'), animations: 'disabled' })
     await drawer.getByRole('button', { name: 'Close subagent activity' }).click()
     await expect(drawer).toHaveCount(0)
-    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+    await closeOverview.click()
     const followUp = 'Keep going while I check the panel.'
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill(followUp)
     await holdNextSubmission(page, chat.id, submission)
     await page.getByRole('button', { name: 'Send after this turn', exact: true }).click()
+    await overview.click()
     await expect(bar).toContainText('2 running')
     const phoneButton = bar.getByRole('button', { name: /2 subagents working/ })
     await expect(phoneButton).toBeInViewport()
+    await bar.evaluate(el => Promise.all(el.closest('dialog')!.getAnimations().map(animation => animation.finished)))
     const buttonBounds = (await phoneButton.boundingBox())!
     const pressX = buttonBounds.x + buttonBounds.width / 2
     const pressY = buttonBounds.y + buttonBounds.height / 2
@@ -686,8 +694,8 @@ test('working subagents stay in sight beside the composer and open as a drawer o
     submission.resolve()
     try {
       await expect(page.getByTestId('queued-message').getByText(followUp, { exact: true })).toBeVisible()
-      // The queue moved the button away from the press before the release.
-      await expect.poll(async () => Math.abs((await phoneButton.boundingBox())!.y - buttonBounds.y)).toBeGreaterThan(10)
+      // Changes to the queue behind the panel must leave the button under the pointer.
+      await expect.poll(async () => Math.abs((await phoneButton.boundingBox())!.y - buttonBounds.y)).toBeLessThan(1)
       await page.mouse.move(pressX + 1, pressY + 1)
     }
     finally {
@@ -716,7 +724,7 @@ test('working subagents stay in sight beside the composer and open as a drawer o
   }
 })
 
-test('a touch on working subagents opens them even when the queue moves the button before release', async ({
+test('a touch on working subagents survives changes behind the conversation panel', async ({
   page,
   context,
   workspace,
@@ -732,13 +740,18 @@ test('a touch on working subagents opens them even when the queue moves the butt
     await page.setViewportSize({ width: 390, height: 844 })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
+    const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
+    const closeOverview = page.getByRole('button', { name: 'Close conversation panel', exact: true })
     const bar = page.getByTestId('subagent-bar')
+    await expect(bar).toHaveCount(0)
+    await overview.click()
     await expect(bar).toContainText('2 running')
     const phoneButton = bar.getByRole('button', { name: /2 subagents working/ })
     const drawer = page.getByRole('dialog', { name: 'Subagent activity' })
     const input = await context.newCDPSession(page)
 
     // A tap that drifts a few pixels past the edge of the unmoved button still opens it.
+    await bar.evaluate(el => Promise.all(el.closest('dialog')!.getAnimations().map(animation => animation.finished)))
     const edge = (await phoneButton.boundingBox())!
     const near = { x: edge.x + edge.width / 2, y: edge.y + 2 }
     await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [near] })
@@ -754,8 +767,8 @@ test('a touch on working subagents opens them even when the queue moves the butt
     await page.evaluate(() => window.addEventListener('pointerup', () => {
       const shift = document.createElement('div')
       shift.dataset.testid = 'late-shift'
-      shift.style.height = '80px'
-      document.querySelector('[data-testid="subagent-bar"]')!.after(shift)
+      shift.style.flex = '0 0 80px'
+      document.querySelector('[data-testid="subagent-bar"]')!.before(shift)
     }, { once: true }))
     const center = { x: edge.x + edge.width / 2, y: edge.y + edge.height / 2 }
     await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [center] })
@@ -767,16 +780,19 @@ test('a touch on working subagents opens them even when the queue moves the butt
     await drawer.getByRole('button', { name: 'Close subagent activity' }).click()
     await expect(drawer).toHaveCount(0)
 
+    await closeOverview.click()
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Keep going while I check the panel.')
     await holdNextSubmission(page, chat.id, submission)
     await page.getByRole('button', { name: 'Send after this turn', exact: true }).click()
+    await overview.click()
+    await bar.evaluate(el => Promise.all(el.closest('dialog')!.getAnimations().map(animation => animation.finished)))
     const bounds = (await phoneButton.boundingBox())!
     const touch = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }
     await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [touch] })
     submission.resolve()
     try {
       await expect(page.getByTestId('queued-message')).toBeVisible()
-      await expect.poll(async () => Math.abs((await phoneButton.boundingBox())!.y - bounds.y)).toBeGreaterThan(10)
+      await expect.poll(async () => Math.abs((await phoneButton.boundingBox())!.y - bounds.y)).toBeLessThan(1)
     }
     finally {
       await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
@@ -789,6 +805,7 @@ test('a touch on working subagents opens them even when the queue moves the butt
     await expect(drawer).toHaveCount(0)
     await expect(phoneButton).toBeFocused()
 
+    await closeOverview.click()
     // A later tap on the queued message still opens it.
     const queued = (await page.getByTestId('queued-message').getByRole('button').first().boundingBox())!
     const tap = { x: queued.x + queued.width / 2, y: queued.y + queued.height / 2 }

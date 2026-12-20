@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import type { SideQuestionIndicator } from '../side-questions'
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { MessageSquareQuote } from '../icons'
+import { ChevronRight, MessageSquareQuote } from '../icons'
 import Icon from './Icon.vue'
 
 const props = defineProps<{
   indicator: SideQuestionIndicator
-  /** Shown in the conversation header when the working row is absent. */
-  header?: boolean
 }>()
 const emit = defineEmits<{ click: [], moveFocus: [leaving: HTMLButtonElement] }>()
 const button = ref<HTMLButtonElement>()
@@ -16,21 +14,6 @@ defineExpose({ button })
 onBeforeUnmount(() => {
   if (button.value && button.value === document.activeElement)
     emit('moveFocus', button.value)
-})
-
-const surfaceClass = computed(() => {
-  switch (props.indicator.kind) {
-    case 'pending':
-      return 'border-accent/30 bg-soft text-accent hover:bg-accent/15'
-    case 'ready':
-      return 'border-accent/65 bg-soft text-accent hover:bg-accent/15'
-    case 'failed':
-      return 'border-danger/55 bg-danger/12 text-danger hover:bg-danger/18'
-    case 'saved':
-      return 'border-line bg-surface text-ink hover:bg-hover'
-    default:
-      return 'border-line bg-surface text-muted hover:bg-hover hover:text-ink'
-  }
 })
 
 const badgeClass = computed(() => {
@@ -50,39 +33,23 @@ const badgeClass = computed(() => {
     ref="button"
     type="button"
     data-testid="side-question-button"
-    class="relative inline-grid size-9 shrink-0 place-items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-    :class="[
-      header ? 'pointer-coarse:size-10' : '',
-      surfaceClass,
-    ]"
+    class="flex min-h-11 shrink-0 items-center gap-2.5 rounded-xl px-2 text-sm transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
     :aria-label="indicator.label"
     :title="indicator.label"
+    aria-haspopup="dialog"
     @click="emit('click')"
   >
-    <svg
-      v-if="indicator.kind === 'pending'"
-      aria-hidden="true"
-      viewBox="0 0 36 36"
-      class="side-question-spin pointer-events-none absolute -inset-px size-[calc(100%+2px)]"
-    >
-      <circle
-        cx="18"
-        cy="18"
-        r="17"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-dasharray="28 79"
-        transform="rotate(-90 18 18)"
-      />
-    </svg>
-    <Icon :name="MessageSquareQuote" :size="header ? 17 : 16" />
-    <span
-      v-if="indicator.badge"
-      aria-hidden="true"
-      class="pointer-events-none absolute -top-1 -right-1 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] leading-none font-bold ring-2 ring-canvas"
-      :class="badgeClass"
-    >{{ indicator.badge }}</span>
+    <Icon :name="MessageSquareQuote" class="text-muted" :size="16" />
+    Side questions
+    <span class="ml-auto flex items-center gap-2 text-xs text-muted">
+      <span v-if="indicator.kind === 'pending'" class="side-question-spin size-3.5 rounded-full border-2 border-accent border-r-transparent" />
+      <span
+        v-if="indicator.badge"
+        aria-hidden="true"
+        class="min-w-5 rounded-full px-1.5 text-center text-[11px] font-semibold leading-5"
+        :class="badgeClass"
+      >{{ indicator.badge }}</span>
+      <Icon :name="ChevronRight" :size="14" />
+    </span>
   </button>
 </template>

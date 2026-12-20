@@ -18,7 +18,7 @@ function formatBadgeCount(count: number): string {
 }
 
 /**
- * Summarizes the icon-only side-question trigger state, accessible label and badge from the
+ * Summarizes the conversation panel's side-question state, accessible label and badge from the
  * conversation's retained side questions and unread settled answers.
  */
 export function sideQuestionIndicator(input: {

@@ -246,6 +246,11 @@ internal fun ChatPage(
     var submissionKey by rememberSaveable(id) { mutableStateOf(savedDraft.submissionKey) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     var showLive by rememberSaveable(id) { mutableStateOf(false) }
+    var panelOpen by rememberSaveable(id) { mutableStateOf(false) }
+    fun openPanel() {
+        Analytics.track("conversation_panel_opened")
+        panelOpen = true
+    }
     var gallery by rememberSaveable(id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var fullscreen by rememberSaveable(id) { mutableStateOf(false) }
@@ -430,8 +435,7 @@ internal fun ChatPage(
         remember(live.entries, running) {
             if (running) backgroundWait(live.entries) else null
         }
-    // A subagent's full activity opens in a sheet. The current request's subagents stay in sight
-    // above the composer while one of them works.
+    // A subagent's full activity opens above the conversation panel.
     var openedSubagent by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val subagentTeams = remember(timeline) { subagentTeams(timeline) }
     // A delegated task is a conversation of its own: open it rather than a sheet.
@@ -444,7 +448,7 @@ internal fun ChatPage(
         }
     val currentSubagents = remember(timeline) { currentSubagents(timeline) }
     val subagentBar =
-        !fullscreen && currentSubagents.any { it.state(active) == SubagentState.RUNNING }
+        panelOpen && currentSubagents.any { it.state(active) == SubagentState.RUNNING }
     // The plan of the current request stays in sight above the composer while the agent follows
     // it; only its latest card is live.
     val following = running && !chat.exclusiveSuspended
@@ -541,9 +545,7 @@ internal fun ChatPage(
         chat?.exclusiveSuspended != true &&
             working != null &&
             (!live.catchingUp || handedOff) &&
-            // A row carrying an action stays while the reply streams, with only its action shown,
-            // so the action never moves elsewhere and back.
-            (!streaming || sideStatus != null) &&
+            !streaming &&
             // The bar already shows the subagents it waits for.
             !(subagentBar && working.subagents)
     // After a reply streamed, the indicator returns only once the agent stays quiet for a moment,
@@ -585,17 +587,7 @@ internal fun ChatPage(
     val lastStep = remember(id) { arrayOfNulls<WorkingStep>(1) }
     if (working != null) lastStep[0] = working
     val shownStep = working ?: lastStep[0]
-    val sidePlacement =
-        when {
-            sideStatus == null -> null
-            showWorkingIndicator && working?.waiting != null -> SideQuestionPlacement.Waiting
-            showWorkingIndicator -> SideQuestionPlacement.Working
-            fullscreen -> SideQuestionPlacement.FullscreenHeader
-            else -> SideQuestionPlacement.Header
-        }
     val sideFocusFallback = remember(id) { FocusRequester() }
-    val sideButtonFocus =
-        key(id) { rememberSideQuestionButtonFocus(sidePlacement, sideFocusFallback) }
     val conversationError = conversationError(chat, readOnly)
     val error = conversationError?.takeUnless {
         quota != null && (isQuotaMessage(it) || it == quota.message)
@@ -1173,6 +1165,10 @@ internal fun ChatPage(
             }
         }
     val activityReader = rememberActivityReader(vm, state, id?.let(::savedChatPath), live)
+    val publishedFiles =
+        remember(live.state?.artifacts) {
+            latestArtifacts(live.state?.artifacts.orEmpty()).asReversed()
+        }
     val messageFiles = chat?.let { MessageFiles(vm, it.id, live.state?.artifacts.orEmpty()) }
     CompositionLocalProvider(
         LocalLiveMoments provides isLive,
@@ -1240,20 +1236,15 @@ internal fun ChatPage(
                             choosing = true
                         },
                     ) {
-                        if (sideChat != null && sideStatus != null && !showWorkingIndicator)
-                            SideQuestionButton(
-                                sideChat,
-                                side,
-                                sideButtonFocus,
-                                size = 40.dp,
-                                status = sideStatus,
-                            )
-                        val files = live.state?.artifacts?.size ?: 0
+                        val files = publishedFiles.size
                         if (id != null) {
                             Box {
-                                RoundAction("Fichiers · $files", CairnIcons.Layers, size = 40.dp) {
-                                    gallery = true
-                                }
+                                RoundAction(
+                                    "Panneau de la conversation",
+                                    CairnIcons.PanelRight,
+                                    size = 40.dp,
+                                    onClick = ::openPanel,
+                                )
                                 if (files > 0)
                                     Box(
                                         Modifier.align(Alignment.TopEnd)
@@ -1483,13 +1474,11 @@ internal fun ChatPage(
                             Modifier.weight(1f).padding(start = 16.dp),
                             style = MaterialTheme.typography.titleSmall,
                         )
-                        if (sideChat != null && sideStatus != null && !showWorkingIndicator)
-                            SideQuestionButton(
-                                sideChat,
-                                side,
-                                sideButtonFocus,
-                                size = 40.dp,
-                                status = sideStatus,
+                        if (id != null)
+                            ActionIcon(
+                                "Panneau de la conversation",
+                                CairnIcons.PanelRight,
+                                onClick = ::openPanel,
                             )
                         Box(Modifier.focusRequester(sideFocusFallback)) {
                             ActionIcon("Quitter le plein écran", Icons.Default.Close) {
@@ -1651,6 +1640,39 @@ internal fun ChatPage(
                         },
                         live = isLive(),
                     )
+                if (panelOpen && !side.open && id != null) {
+                    ConversationPanel(
+                        project = chat?.projectName,
+                        origin = state.projects.find { it.id == chat?.projectId }?.origin,
+                        executionInfo = {
+                            if (state.isOwner)
+                                chat?.execution?.let {
+                                    NodePlacement(vm, it, showCurrent = it.nodeId != null)
+                                }
+                            if (sideChat != null && sideStatus != null)
+                                SideQuestionButton(sideChat, side, status = sideStatus)
+                            if (subagentBar) SubagentBar(currentSubagents, active, openSubagent)
+                        },
+                        files = publishedFiles,
+                        timeline = timeline,
+                        more = live.hasOlder,
+                        loading = live.loadingOlder,
+                        failed = live.olderError != null,
+                        load = loadOlder,
+                        close = { panelOpen = false },
+                        openFiles = { gallery = true },
+                        jump = { key ->
+                            Analytics.track("conversation_prompt_selected")
+                            followGesture.syncFollow(false)
+                            follow = false
+                            sideScope.launch {
+                                withFrameNanos {}
+                                val index = timeline.indexOfFirst { it.key == key }
+                                if (index >= 0) listState.animateScrollToItem(index)
+                            }
+                        },
+                    )
+                }
                 if (gallery) {
                     ModalBottomSheet(
                         onDismissRequest = { gallery = false },
@@ -2283,20 +2305,6 @@ internal fun ChatPage(
                                                     WorkingIndicator(
                                                         step,
                                                         quiet = quietWorking,
-                                                        action =
-                                                            if (
-                                                                sideChat != null &&
-                                                                    sideStatus != null
-                                                            ) {
-                                                                {
-                                                                    SideQuestionButton(
-                                                                        sideChat,
-                                                                        side,
-                                                                        sideButtonFocus,
-                                                                        status = sideStatus,
-                                                                    )
-                                                                }
-                                                            } else null,
                                                     )
                                                 }
                                             }
@@ -2313,23 +2321,6 @@ internal fun ChatPage(
                                             it != "En direct" && !(handedOff && live.catchingUp)
                                         },
                                 )
-                                PromptNavigator(
-                                    timeline,
-                                    live.hasOlder,
-                                    live.loadingOlder,
-                                    loadOlder,
-                                ) { key ->
-                                    followGesture.syncFollow(false)
-                                    follow = false
-                                    sideScope.launch {
-                                        withFrameNanos {}
-                                        val index = timeline.indexOfFirst { it.key == key }
-                                        if (index >= 0)
-                                            listState.animateScrollToItem(
-                                                index + if (id == null) 1 else 0
-                                            )
-                                    }
-                                }
                                 HistoryBottomButton(
                                     listState,
                                     follow,
@@ -2343,7 +2334,6 @@ internal fun ChatPage(
                             if (selected) SideQuestionAnnouncement(sideStatus)
                         }
                         if (!fullscreen) requestPlan?.let { PlanBar(it) }
-                        if (subagentBar) SubagentBar(currentSubagents, active, openSubagent)
                         openedSubagent?.let { selected ->
                             SubagentSheet(
                                 subagentTeams,
@@ -2843,11 +2833,14 @@ internal fun ChatPage(
                     QuestionDialog(vm, state, current, questions, { asking = it }) { asking = null }
             }
             if (side.open && chat != null)
-                SideQuestionSheet(
+                SideQuestionScreen(
                     vm,
                     state,
                     if (readOnly) chat.copy(canAskSideQuestion = false) else chat,
                     side,
+                    timeline = live.entries,
+                    fromPanel = panelOpen,
+                    closePanel = { panelOpen = false },
                 ) { itemId, replyEventId ->
                     // Follow a side question back to its reply in the history.
                     val index = timeline.indexOfFirst { entry ->
@@ -2860,11 +2853,12 @@ internal fun ChatPage(
                             } == true
                     }
                     if (index >= 0) {
+                        panelOpen = false
                         followGesture.syncFollow(false)
                         follow = false
                         sideScope.launch {
                             if (inputMode.inputMode == InputMode.Keyboard) {
-                                // The working-row opener can scroll out of view with the reply.
+                                // Return keyboard focus to a stable control before scrolling.
                                 withFrameNanos {}
                                 runCatching { sideFocusFallback.requestFocus() }
                             }

@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
-import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -28,7 +28,8 @@ abstract class SubagentCases {
         compose
             .onNode(hasText("2 en cours") and hasAnyAncestor(hasTestTag("subagent-team")))
             .assertExists()
-        // The bar names the subagents the agent waits for, instead of the working indicator.
+        compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         compose.onNodeWithTag("subagent-bar").assertIsDisplayed()
         compose.onAllNodesWithTag("agent-working").assertCountEquals(0)
         // Their steps and messages stay out of the agent's own timeline.
@@ -66,8 +67,8 @@ abstract class SubagentCases {
         compose.waitUntil(10000) {
             compose.onAllNodesWithTag("queued-message").fetchSemanticsNodes().isNotEmpty()
         }
-        // The queued message moved the button before the release.
-        assertNotEquals(pressedTop, activityButton.getBoundsInRoot().top)
+        // The queue changes behind the panel without displacing its button.
+        assertEquals(pressedTop, activityButton.getBoundsInRoot().top)
         // The finger jitters where the button was, then lifts.
         activityButton.performTouchInput {
             moveBy(androidx.compose.ui.geometry.Offset(0f, 2f))
@@ -81,11 +82,15 @@ abstract class SubagentCases {
             compose.onAllNodesWithTag("subagent-sheet").fetchSemanticsNodes().isEmpty()
         }
 
+        compose.onNodeWithContentDescription("Fermer le panneau").performClick()
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithTag("subagent-bar").fetchSemanticsNodes().isEmpty()
+        }
         compose.onNodeWithContentDescription("Options de la conversation").performClick()
         compose.onNodeWithText("Plein écran").performClick()
         compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
         compose.onNodeWithTag("agent-working").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Quitter le plein écran").performClick()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         compose.onNodeWithTag("subagent-bar").assertIsDisplayed()
         compose.onNodeWithTag("agent-working").assertDoesNotExist()
     }
@@ -312,7 +317,7 @@ abstract class SubagentCases {
                 }
             }
             compose.waitUntil(20000) {
-                val tag = if (withSubagents) "subagent-bar" else "agent-working"
+                val tag = if (withSubagents) "subagent-team" else "agent-working"
                 compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
             }
             try {

@@ -277,7 +277,18 @@ abstract class UnifiedHeaderCases {
 
                 // Conversation: a single row right under the status bar.
                 compose.onNodeWithText(chat.title).performClick()
-                waitDescription("Fichiers · 4")
+                waitDescription("Panneau de la conversation")
+                // The panel is available as soon as the conversation opens. The file count
+                // arrives with the live snapshot.
+                compose.waitUntil(30000) {
+                    compose
+                        .onAllNodes(
+                            hasText("4") and hasAnyAncestor(hasTestTag("conversation-header")),
+                            useUnmergedTree = true,
+                        )
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose
                     .onNodeWithContentDescription(
                         "Changer de conversation : ${chat.title} · Dernier harness : Claude Code"

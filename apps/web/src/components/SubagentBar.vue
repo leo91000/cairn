@@ -25,15 +25,14 @@ import {
 } from '../subagents'
 import SubagentMark from './SubagentMark.vue'
 
-// The subagents of the current request, beside the composer so they stay in sight while the
-// conversation scrolls. Each one opens its full activity; on phones they fold into one button.
+// The current request's team in the conversation panel. Phones fold it into one button.
 const props = defineProps<{ agents: ActivityArtifact[], active: boolean, selected?: string | null }>()
 const emit = defineEmits<{ open: [id: string, opener: HTMLElement] }>()
 const now = ref(Date.now())
 const timer = setInterval(() => now.value = Date.now(), 1000)
 onBeforeUnmount(() => clearInterval(timer))
 
-// The dots only show beside the composer on wider screens; on phones they rest.
+// The dots only show in the conversation panel on wider screens; on phones they rest.
 const phoneQuery = globalThis.matchMedia?.('(width <= 640px)')
 const phone = ref(phoneQuery?.matches ?? false)
 const followPhone = (event: MediaQueryListEvent) => phone.value = event.matches
@@ -213,9 +212,9 @@ function openFromClick(id: string, event: MouseEvent) {
 </script>
 
 <template>
-  <section class="subagent-bar mb-2 flex min-w-0 items-center gap-2 rounded-2xl border border-line bg-surface px-2.5 py-1.5" aria-label="Subagents at work" data-testid="subagent-bar">
+  <section class="subagent-bar my-1 grid min-w-0 shrink-0 grid-cols-[1fr_auto] items-center gap-2 rounded-xl bg-inset px-2.5 py-2 phone:flex" aria-label="Subagents at work" data-testid="subagent-bar">
     <span class="shrink-0 pl-1 font-heading text-xs font-semibold text-ink phone:hidden">Subagents</span>
-    <div class="flex min-w-0 flex-1 gap-1.5 overflow-x-auto [scrollbar-width:none] phone:hidden" @scroll="rowScrolled">
+    <div class="col-span-2 row-start-2 flex max-h-48 min-w-0 flex-col gap-1.5 overflow-y-auto [scrollbar-width:none] phone:hidden" @scroll="rowScrolled">
       <button
         v-for="agent in agents"
         :key="agent.id"
@@ -231,7 +230,7 @@ function openFromClick(id: string, event: MouseEvent) {
         @click="openFromClick(agent.id, $event)"
       >
         <SubagentMark :agent="agent" :size="20" />
-        <span class="max-w-40 truncate">{{ agent.title }}</span>
+        <span class="min-w-0 flex-1 truncate text-left">{{ agent.title }}</span>
         <span
           class="size-1.5 shrink-0 rounded-full transition-colors duration-(--duration-base) motion-reduce:transition-none"
           :class="[dots[state(agent)], { 'subagent-settle': settling.has(agent.id) }]"
@@ -243,7 +242,7 @@ function openFromClick(id: string, event: MouseEvent) {
         <span v-if="state(agent) === 'running'" class="tabular-nums text-muted" aria-hidden="true">{{ subagentElapsed(agent, active, now) }}</span>
       </button>
     </div>
-    <span class="shrink-0 pr-1 text-2xs text-muted phone:hidden">{{ running.length === 1 ? '1 running' : `${running.length} running` }}</span>
+    <span class="shrink-0 pr-1 text-2xs text-muted phone:hidden">{{ running.length }} running</span>
     <button
       v-if="first"
       class="hidden min-h-11 min-w-0 flex-1 items-center gap-2 text-left phone:flex"

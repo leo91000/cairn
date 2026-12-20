@@ -425,13 +425,13 @@ test('phone headers carry the installation, its route and the conversation conne
   await connection.getByRole('button', { name: 'Installation settings', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/settings/installation'))
 
-  // A conversation keeps one row: agent, title and its route, files and the ⋯ menu. The installation names the route.
+  // A conversation keeps one row: agent, title and its route, the panel and the ⋯ menu. The installation names the route.
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const header = page.locator('.chat-header')
   await expect(header.getByRole('button', { name: 'Conversations', exact: true }).getByTitle(/^Browser workspace · /)).toBeVisible()
   await expect(header.getByRole('button', { name: 'Conversations', exact: true })).toHaveAccessibleDescription(/^Main agent · Latest harness: Codex · Browser workspace · Online · (Direct|Relais)$/)
   expect(Math.round((await header.boundingBox())!.height)).toBeLessThanOrEqual(60)
-  await expect(header.getByRole('button', { name: /^Files: \d+$/ })).toBeVisible()
+  await expect(header.getByRole('button', { name: 'Conversation panel', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'New chat', exact: true })).toBeHidden()
   await expectSingleScroll(page)
   await page.getByRole('button', { name: 'Chat details', exact: true }).click()
@@ -445,7 +445,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await expect(header.getByRole('heading', { name: 'Check the phone header.', exact: true })).toBeVisible()
   await expect(header.getByRole('img', { name: 'Latest harness: Codex', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'New chat', exact: true })).toHaveCount(0)
-  await expect(header.getByRole('button', { name: /^Files: / })).toBeHidden()
+  await expect(header.getByRole('button', { name: 'Conversation panel', exact: true })).toBeVisible()
   await page.goto(workspacePath('/'))
   await expect(page.locator('.installation-header')).toHaveCount(1)
   await expect(installation).toBeVisible()
@@ -1583,6 +1583,77 @@ test('returning from Account reconciles a provisional slug draft and reload keep
     hold.resolve()
     await page.unroute(streams, delay)
   }
+})
+
+isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and closes on phones', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(90000)
+  initializeRepository(workspace.projectPath)
+  const project = workspace.service.store.projects()[0]!
+  const chat = await workspace.api('/api/chats', 'POST', { projectId: project.id })
+  const prompts = ['Compare two release strategies', 'Show me the changes', 'Prepare a checklist', 'Run the tests', 'Summarize the results', 'Review the mobile layout']
+  for (const prompt of prompts)
+    await sendMessageAndWaitForSuccess(workspace, chat.id, prompt)
+
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/projects', route => route.fulfill({
+    json: { projects: [{ ...project, origin: 'https://github.com/example/design.git' }] },
+  }))
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
+  await expect(page.locator('.user-bubble')).toHaveCount(prompts.length)
+  await expect(page.getByRole('button', { name: 'Jump to question' })).toHaveCount(0)
+  const header = page.locator('.chat-header')
+  const headerWidth = (await header.boundingBox())!.width
+  await trigger.click()
+  const panel = page.getByRole('complementary', { name: 'Conversation panel' })
+  const expand = panel.getByRole('button', { name: /Go to prompt/ })
+  await expect(expand).toHaveAttribute('aria-expanded', 'false')
+  await expect(panel.getByText('Unknown node')).toHaveCount(0)
+  await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-overview.png') })
+  await expand.click()
+  const items = panel.getByTestId('panel-prompts').getByRole('button')
+  await expect(items).toContainText(prompts.toReversed())
+  await expect(panel.getByRole('link', { name: 'VS Code Web' })).toHaveAttribute('href', 'https://vscode.dev/github/example/design')
+  await expect.poll(() => panel.evaluate((el) => {
+    const card = el.getBoundingClientRect()
+    return Math.abs(card.top + card.height / 2 - innerHeight / 2) <= 1
+      && card.right < innerWidth && el.scrollWidth <= el.clientWidth
+  })).toBe(true)
+  await panel.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
+  expect((await header.boundingBox())!.width).toBe(headerWidth)
+  const scroll = page.locator('.activity-scroll')
+  const before = await panel.boundingBox()
+  await scroll.evaluate(el => el.scrollTo(0, 0))
+  await expect(scroll).toHaveJSProperty('scrollTop', 0)
+  await scroll.evaluate(el => el.scrollTo(0, el.scrollHeight))
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+  expect((await panel.boundingBox())!.y).toBe(before!.y)
+  await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-panel.png') })
+  await panel.getByRole('searchbox').fill('STRATEGIES')
+  await expect(items).toHaveCount(1)
+  await items.first().click()
+  await expect(page.locator('[data-prompt]').first()).toBeFocused()
+  await expect(panel).toBeVisible()
+  await panel.getByRole('button', { name: 'Close conversation panel' }).click()
+  await expect(trigger).toBeFocused()
+  await expect(panel).toHaveCount(0)
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' })
+  await trigger.click()
+  const sheet = page.getByRole('dialog', { name: 'Conversation panel' })
+  await expect(sheet).toBeVisible()
+  await expect(sheet).toBeInViewport({ ratio: 0.99 })
+  const bounds = (await sheet.boundingBox())!
+  expect(bounds.height).toBeLessThan(400)
+  expect(bounds.y + bounds.height / 2).toBeCloseTo(844 / 2, 0)
+  await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-sheet.png') })
+  await sheet.getByRole('button', { name: /Go to prompt/ }).click()
+  await sheet.getByRole('button', { name: /Review the mobile layout/ }).click()
+  await expect(sheet).toBeHidden()
+  await expect(page.locator('[data-prompt]').last()).toBeFocused()
 })
 
 // Both source turns need a free worker, independent of earlier interrupted conversations.
