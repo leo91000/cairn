@@ -281,7 +281,7 @@ defineExpose({ focus: () => panel.value?.focus() })
     data-reply-workspace
     :aria-label="t('Workspace', 'Espace de travail')"
     :aria-busy="busy"
-    class="space-y-3 rounded-[20px] border border-line bg-surface p-4 text-sm text-ink shadow-soft phone:p-3"
+    class="space-y-3 rounded-card border border-line bg-surface p-4 text-sm text-ink shadow-soft phone:p-3"
   >
     <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
       <span class="reply-badge" aria-hidden="true">🧭</span>
@@ -401,7 +401,7 @@ defineExpose({ focus: () => panel.value?.focus() })
           <p
             v-else-if="item.style === 'note'"
             dir="auto"
-            class="w-full rounded-xl bg-surface px-3 py-2.5 whitespace-pre-wrap break-words text-ink [overflow-wrap:anywhere]"
+            class="w-full rounded-card bg-surface px-3 py-2.5 whitespace-pre-wrap break-words text-ink [overflow-wrap:anywhere]"
             :title="item.title"
           >
             {{ item.text }}

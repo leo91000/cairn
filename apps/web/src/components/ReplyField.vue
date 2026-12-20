@@ -46,7 +46,7 @@ function change(value: Field['value']) {
     <legend :class="['toggle', 'checkbox'].includes(node.kind) ? 'sr-only' : 'mb-2 text-[13px] font-semibold text-ink'">
       {{ label }}
     </legend>
-    <div v-if="node.kind === 'toggle'" class="flex items-center justify-between gap-3 rounded-2xl border border-line bg-inset py-1 ps-3.5 pe-2">
+    <div v-if="node.kind === 'toggle'" class="flex items-center justify-between gap-3 rounded-card border border-line bg-inset py-1 ps-3.5 pe-2">
       <span class="font-medium">{{ label }}</span>
       <UiSwitch
         :model-value="!!node.value"
@@ -55,7 +55,7 @@ function change(value: Field['value']) {
         @update:model-value="change"
       />
     </div>
-    <label v-else-if="node.kind === 'checkbox'" class="flex min-h-11 cursor-pointer flex-row items-center justify-between gap-3 rounded-2xl border border-line bg-inset px-3.5 text-base font-medium text-ink">
+    <label v-else-if="node.kind === 'checkbox'" class="flex min-h-11 cursor-pointer flex-row items-center justify-between gap-3 rounded-card border border-line bg-inset px-3.5 text-base font-medium text-ink">
       {{ label }}
       <input
         type="checkbox"
@@ -148,7 +148,7 @@ function change(value: Field['value']) {
         v-for="opt in node.options"
         :key="opt.id"
         class="min-h-11 cursor-pointer flex-row items-center"
-        :class="node.kind === 'segmented' ? 'reply-segment' : 'rounded-xl border border-line bg-inset px-3 py-2 text-sm text-ink transition-colors hover:bg-hover motion-reduce:transition-none has-checked:border-accent has-checked:bg-sky has-checked:text-ink'"
+        :class="node.kind === 'segmented' ? 'reply-segment' : 'rounded-card border border-line bg-inset px-3 py-2 text-sm text-ink transition-colors hover:bg-hover motion-reduce:transition-none has-checked:border-accent has-checked:bg-sky has-checked:text-ink'"
       >
         <input
           :type="node.kind === 'multi' ? 'checkbox' : 'radio'"

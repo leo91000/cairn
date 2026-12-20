@@ -92,7 +92,7 @@ function apply() {
     </details>
     <div
       v-if="node.analysis"
-      class="max-h-60 overflow-auto rounded-2xl border border-line bg-lilac/60 px-3.5 py-2.5"
+      class="max-h-60 overflow-auto rounded-card border border-line bg-lilac/60 px-3.5 py-2.5"
       tabindex="0"
       role="region"
       aria-label="Aggregation"

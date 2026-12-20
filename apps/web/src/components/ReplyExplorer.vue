@@ -382,7 +382,7 @@ function keyboard(event: KeyboardEvent) {
     </div>
     <div
       ref="frame"
-      class="space-y-2 rounded-2xl border border-line bg-inset p-2.5 focus-visible:outline-2 focus-visible:outline-accent"
+      class="space-y-2 rounded-card border border-line bg-inset p-2.5 focus-visible:outline-2 focus-visible:outline-accent"
       role="group"
       :tabindex="node.disabled ? -1 : 0"
       :aria-label="marks.length ? 'Enter advances, Space plays, plus and minus zoom, arrows pan' : 'Enter advances, Space plays'"
@@ -390,7 +390,7 @@ function keyboard(event: KeyboardEvent) {
     >
       <div
         v-if="marks.length && node.kind !== 'trace'"
-        class="reply-map relative aspect-[2/1] min-h-44 w-full overflow-hidden rounded-2xl"
+        class="reply-map relative aspect-[2/1] min-h-44 w-full overflow-hidden rounded-card"
         :class="{ 'touch-none cursor-grab': zoom > 1 }"
         aria-hidden="true"
         @pointerdown="down"
@@ -637,7 +637,7 @@ function keyboard(event: KeyboardEvent) {
         </template>
       </div>
     </div>
-    <div aria-live="polite" class="rounded-2xl bg-sky px-3.5 py-2.5 text-ink">
+    <div aria-live="polite" class="rounded-card bg-sky px-3.5 py-2.5 text-ink">
       <strong class="font-heading font-extrabold">{{ active.label }}</strong>
       <p class="text-[13px]">
         {{ active.caption }}
@@ -676,7 +676,7 @@ function keyboard(event: KeyboardEvent) {
         v-for="(item, i) of entries"
         :key="item.id"
         type="button"
-        class="block min-h-11 w-full rounded-xl border border-transparent py-1.5 pe-2 text-start transition-colors hover:bg-hover motion-reduce:transition-none aria-pressed:border-halo aria-pressed:border-s-4 aria-pressed:bg-sun aria-pressed:text-sun-ink"
+        class="block min-h-11 w-full rounded-card border border-transparent py-1.5 pe-2 text-start transition-colors hover:bg-hover motion-reduce:transition-none aria-pressed:border-halo aria-pressed:border-s-4 aria-pressed:bg-sun aria-pressed:text-sun-ink"
         :aria-pressed="active.id === item.id"
         :disabled="node.disabled"
         :style="{ paddingInlineStart: `${0.6 + (item.level ?? 0) * 0.7}rem` }"

@@ -51,7 +51,7 @@ function move(i: number, direction: number) {
         :key="option.id"
         type="button"
         :aria-pressed="selected.includes(option.id)"
-        class="min-h-11 rounded-xl border border-line bg-inset px-3 py-2 text-start transition-colors hover:bg-hover motion-reduce:transition-none aria-pressed:border-accent aria-pressed:bg-sky"
+        class="min-h-11 rounded-card border border-line bg-inset px-3 py-2 text-start transition-colors hover:bg-hover motion-reduce:transition-none aria-pressed:border-accent aria-pressed:bg-sky"
         @click="choose(option.id)"
       >
         <span v-if="selected.includes(option.id)" aria-hidden="true">✓ </span>{{ option.label }}{{ option.recommended ? ' (recommended)' : '' }}
@@ -81,7 +81,7 @@ function move(i: number, direction: number) {
       No matching choices
     </p>
     <ol v-if="details.length" class="space-y-1.5">
-      <li v-for="(opt, i) of details" :key="opt.id" class="flex flex-wrap items-center gap-1 rounded-2xl border border-line bg-inset py-1 ps-3 pe-1">
+      <li v-for="(opt, i) of details" :key="opt.id" class="flex flex-wrap items-center gap-1 rounded-card border border-line bg-inset py-1 ps-3 pe-1">
         <span v-if="node.format === 'rank'" class="reply-pill reply-tone-sun font-heading font-extrabold">{{ `${i + 1}. ` }}</span>
         <span class="me-auto min-w-0 font-medium">{{ opt.label }} <small>{{ opt.caption }}</small></span>
         <template v-if="node.format === 'rank'">

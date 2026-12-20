@@ -31,6 +31,7 @@ async function openWorkspace(page: Page) {
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   const panel = reply.getByRole('region', { name: 'Workspace' })
   await expect(panel).toHaveAttribute('aria-busy', 'false')
+  await expect(panel).toHaveCSS('border-radius', await reply.evaluate(el => getComputedStyle(el).borderRadius))
   await expect(panel.getByRole('button', { name: 'My view', exact: true })).toBeVisible()
   return { reply, panel }
 }
