@@ -2662,6 +2662,7 @@ internal fun ChatPage(
                                                         onReasoningIntent =
                                                             ::setResumeReasoningIntent,
                                                         catalogs = state.modelCatalogs,
+                                                        searchCatalog = { vm.refreshModels(it) },
                                                         savedProvider =
                                                             editedProvider ?: currentProvider,
                                                         refreshCatalog = {

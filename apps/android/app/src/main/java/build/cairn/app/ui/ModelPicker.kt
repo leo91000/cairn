@@ -7,12 +7,13 @@ package build.cairn.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -49,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -264,6 +267,7 @@ internal fun ModelPicker(
     savedProvider: String? = null,
     requireConnection: Boolean = false,
     refreshCatalog: (suspend (String) -> ModelCatalog?)? = null,
+    searchCatalog: (suspend (String) -> ModelCatalog?)? = null,
     openConnections: (() -> Unit)? = null,
     onOpen: () -> Unit = {},
     change: (String, String) -> Unit,
@@ -392,17 +396,18 @@ internal fun ModelPicker(
                 speedTag.ifBlank { null }?.let { "vitesse $it" },
             )
             .joinToString(" · ")
+    fun show() {
+        Analytics.track(
+            "model_picker_opened",
+            mapOf("coding_agent" to provider, "surface" to if (field) "field" else "pill"),
+        )
+        onOpen()
+        open = true
+    }
     Box(modifier) {
         if (field)
-            FieldTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary) {
-                onOpen()
-                open = true
-            }
-        else
-            PillTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary) {
-                onOpen()
-                open = true
-            }
+            FieldTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary, ::show)
+        else PillTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary, ::show)
     }
     if (open)
         ModalBottomSheet(
@@ -438,6 +443,12 @@ internal fun ModelPicker(
             }
             if (refresh != null) Poll(provider, 300_000) { refreshInventory() }
             var query by rememberSaveable { mutableStateOf("") }
+            var searching by rememberSaveable { mutableStateOf(false) }
+            var pendingResult by remember { mutableStateOf<Pair<String, String>?>(null) }
+            fun finishSearch() {
+                searching = false
+                query = ""
+            }
             val connect = openConnections?.let {
                 {
                     open = false
@@ -491,8 +502,96 @@ internal fun ModelPicker(
                     addAll(filtered)
                 }
             }
-            val models = visible.filter {
-                it.displayName.contains(query, true) || it.model.contains(query, true)
+            fun selectedRow(item: CodingAgentModel) =
+                if (item == defaultEntry)
+                    model.isBlank() ||
+                        explicitMatch == item ||
+                        (mergedDefaultAlias != null && explicitMatch == mergedDefaultAlias)
+                else model.isNotBlank() && explicitMatch == item
+
+            fun chooseRow(item: CodingAgentModel) {
+                finishSearch()
+                if (!selectedRow(item)) {
+                    onReasoningIntent(ResumeReasoningIntent.Untouched)
+                    change(if (item == defaultEntry) "" else item.model, "")
+                }
+            }
+
+            // Resolve the result after the destination's saved selection and defaults are in scope.
+            LaunchedEffect(provider, pendingResult) {
+                val (target, id) = pendingResult ?: return@LaunchedEffect
+                if (target == provider) {
+                    pendingResult = null
+                    visible
+                        .find {
+                            it.model == id ||
+                                (it == defaultEntry && mergedDefaultAlias?.model == id) ||
+                                (id == redundantClaudeDefault?.first?.model &&
+                                    it == redundantClaudeDefault.second)
+                        }
+                        ?.let(::chooseRow)
+                }
+            }
+
+            val words = query.trim().split(Regex("\\s+"))
+            fun matches(value: String, item: CodingAgentModel): Boolean {
+                val text = "${providerLabel(value)} ${item.displayName} ${item.model}"
+                return words.all { text.contains(it, ignoreCase = true) }
+            }
+            val models = if (disconnected) emptyList() else visible.filter { matches(provider, it) }
+            val searchAgents =
+                codingAgents
+                    .map { it.provider }
+                    .filter {
+                        query.isNotBlank() &&
+                            changeProvider != null &&
+                            it != provider &&
+                            connectionFor(it) == true &&
+                            (refreshCatalog == null || verified[it] == true)
+                    }
+            // Visiting an agent refreshes its inventory. Recheck on the next search and
+            // always read rows from the same catalog used to resolve the selection.
+            val searched =
+                remember(provider, discoveryAttempt) { mutableStateMapOf<String, Boolean>() }
+            LaunchedEffect(searchAgents, discoveryAttempt) {
+                if (searchCatalog != null) {
+                    searchAgents
+                        .filter { it !in searched }
+                        .forEach { value ->
+                            launch {
+                                val request = ++nextConnectionRequest
+                                val fresh = searchCatalog(value)
+                                if (fresh != null) applyConnection(value, fresh.connected, request)
+                                searched[value] = fresh != null && !fresh.stale
+                            }
+                        }
+                }
+            }
+            val otherResults = searchAgents.flatMap { value ->
+                // A cached catalog can have different defaults. Only offer refreshed results.
+                val inventory = catalogs?.get(value)
+                if (
+                    inventory == null ||
+                        inventory.stale ||
+                        (searchCatalog != null && searched[value] != true)
+                )
+                    return@flatMap emptyList()
+                val rows = inventory.models
+                rows
+                    .filter { item ->
+                        val resolved = item.resolvedModel
+                        !item.hidden &&
+                            matches(value, item) &&
+                            !(value == "claude" &&
+                                item.model == "default" &&
+                                !resolved.isNullOrBlank() &&
+                                rows.any {
+                                    !it.hidden &&
+                                        isClaudeDirectDefaultAlias(it, resolved) &&
+                                        matches(value, it)
+                                })
+                    }
+                    .map { value to it }
             }
             val inheritedBadge =
                 if (field) "Défaut installation"
@@ -548,23 +647,29 @@ internal fun ModelPicker(
                 Modifier.fillMaxWidth()
                     .testTag("model-settings-sheet")
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(
                             if (changeProvider != null) "Assistant et modèle" else "Modèle",
-                            style = MaterialTheme.typography.titleLarge,
+                            style = MaterialTheme.typography.titleMedium,
                         )
-                        if (inheriting)
+                        if (inheriting && !field)
                             Text(
                                 "Ces réglages s’appliquent au prochain message.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                     }
+                    if (disconnected || visible.size <= 6)
+                        IconButton(
+                            onClick = { if (searching) finishSearch() else searching = true }
+                        ) {
+                            Icon(Icons.Default.Search, "Rechercher un modèle")
+                        }
                     if (refresh != null || refreshCatalog != null)
                         IconButton(
                             onClick = {
@@ -595,25 +700,48 @@ internal fun ModelPicker(
                         codingAgents.partition {
                             retained(it.provider) || connectionFor(it.provider) != false
                         }
-                    SectionLabel("Assistant de code")
-                    ProviderTiles(offered.map { it.provider to it.vendor }) {
-                        value,
-                        vendor,
-                        tileModifier ->
-                        ProviderTile(
-                            value,
-                            vendor,
-                            provider == value,
-                            enabled &&
-                                (retained(value) ||
-                                    refreshCatalog == null ||
-                                    verified[value] == true),
-                            tileModifier,
-                            connectionRequired = connectionFor(value) == false,
-                        ) {
-                            if (provider != value) {
-                                query = ""
-                                changeProvider(value)
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                        offered.forEach { agent ->
+                            val value = agent.provider
+                            val active = provider == value
+                            Column(
+                                Modifier.weight(1f).fillMaxHeight().selectable(
+                                    selected = active,
+                                    enabled =
+                                        enabled &&
+                                            (retained(value) ||
+                                                refreshCatalog == null ||
+                                                verified[value] == true),
+                                    role = Role.Tab,
+                                ) {
+                                    if (!active) {
+                                        finishSearch()
+                                        changeProvider(value)
+                                    }
+                                },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                ProviderMark(value, 20.dp)
+                                Text(
+                                    agent.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                )
+                                if (connectionFor(value) == false)
+                                    Text(
+                                        "Connexion requise",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                Spacer(Modifier.weight(1f))
+                                HorizontalDivider(
+                                    Modifier.padding(top = 6.dp),
+                                    thickness = 2.dp,
+                                    color =
+                                        if (active) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.outlineVariant,
+                                )
                             }
                         }
                     }
@@ -655,9 +783,9 @@ internal fun ModelPicker(
                             )
                         }
                     }
-                    Spacer(Modifier.height(4.dp))
                 }
-                SectionLabel("Modèle")
+                if (searching || (!disconnected && visible.size > 6) || query.isNotBlank())
+                    SearchField("Rechercher un modèle", query) { query = it }
                 if (disconnected) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -698,9 +826,9 @@ internal fun ModelPicker(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    return@Column
+                    if (query.isBlank()) return@Column
                 }
-                if (provider == "opencode" || provider == "antigravity")
+                if (!disconnected && (provider == "opencode" || provider == "antigravity"))
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -729,151 +857,190 @@ internal fun ModelPicker(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
-                if (visible.size > 6) SearchField("Rechercher un modèle", query) { query = it }
-                val fallback =
-                    selectedModel(catalog, "", inheritedModel, provider)?.let {
-                        it.displayName.ifBlank { it.model }
-                    } ?: inheritedModel
-                if (allowsDefaultModel && defaultEntry == null && query.isBlank())
-                    ModelCard(
-                        if (hasInheritedModelBadge) {
-                            if (field) "Modèle de l’installation"
-                            else if (conversationDefault) "Modèle de la conversation"
-                            else "Modèle de l’agent"
-                        } else "Modèle par défaut",
-                        if (hasInheritedModelBadge) {
-                            val source =
-                                if (field) "réglage de l’installation"
-                                else if (conversationDefault) "réglage de la conversation"
-                                else "réglage de l’agent"
-                            fallback.ifBlank { null }?.let { "$it · $source" }
-                                ?: "Suivre le $source"
-                        } else
-                            fallback
-                                .ifBlank { null }
-                                ?.let { "$it · choisi par ${providerLabel(provider)}" }
-                                ?: "Suivre le réglage par défaut ${deProvider(provider)}",
-                        model.isBlank(),
-                        enabled,
-                        badge = if (!hasInheritedModelBadge) "Recommandé" else "",
-                        reasoning = reasoningFor,
-                    ) {
-                        if (model.isNotBlank()) {
-                            onReasoningIntent(ResumeReasoningIntent.Untouched)
-                            change("", "")
+                val listScroll = rememberScrollState()
+                LaunchedEffect(provider, query) {
+                    if (query.isNotBlank()) listScroll.scrollTo(0)
+                }
+                Column(
+                    Modifier.fillMaxWidth()
+                        .heightIn(max = 224.dp)
+                        .verticalScroll(listScroll)
+                        .testTag("model-list")
+                ) {
+                    val fallback =
+                        selectedModel(catalog, "", inheritedModel, provider)?.let {
+                            it.displayName.ifBlank { it.model }
+                        } ?: inheritedModel
+                    if (allowsDefaultModel && defaultEntry == null && query.isBlank())
+                        ModelCard(
+                            if (hasInheritedModelBadge) {
+                                if (field) "Modèle de l’installation"
+                                else if (conversationDefault) "Modèle de la conversation"
+                                else "Modèle de l’agent"
+                            } else "Modèle par défaut",
+                            if (hasInheritedModelBadge) {
+                                val source =
+                                    if (field) "réglage de l’installation"
+                                    else if (conversationDefault) "réglage de la conversation"
+                                    else "réglage de l’agent"
+                                fallback.ifBlank { null }?.let { "$it · $source" }
+                                    ?: "Suivre le $source"
+                            } else
+                                fallback
+                                    .ifBlank { null }
+                                    ?.let { "$it · choisi par ${providerLabel(provider)}" }
+                                    ?: "Suivre le réglage par défaut ${deProvider(provider)}",
+                            model.isBlank(),
+                            enabled,
+                            badge = if (!hasInheritedModelBadge) "Recommandé" else "",
+                        ) {
+                            if (model.isNotBlank()) {
+                                onReasoningIntent(ResumeReasoningIntent.Untouched)
+                                change("", "")
+                            }
+                        }
+                    models.forEach { item ->
+                        val isDefaultChoice = item == defaultEntry
+                        val isSelected = selectedRow(item)
+                        val routes =
+                            item.routes.filter {
+                                !it.hidden || it.model == model.ifBlank { inheritedModel }
+                            }
+                        val cardTitle =
+                            if (
+                                item.model == "default" &&
+                                    (item.displayName.isBlank() ||
+                                        item.displayName.startsWith("Default"))
+                            )
+                                "Modèle par défaut"
+                            else item.displayName.ifBlank { item.model }
+                        val cardBadge =
+                            when {
+                                isDefaultChoice && hasInheritedModelBadge -> inheritedBadge
+                                item.isDefault || item == redundantClaudeDefault?.second ->
+                                    if (provider == "opencode" || provider == "antigravity")
+                                        "Défaut du fournisseur"
+                                    else "Recommandé"
+                                else -> ""
+                            }
+                        ModelCard(
+                            cardTitle,
+                            routes
+                                .takeIf { it.isNotEmpty() }
+                                ?.joinToString(", puis ", "Via ") { it.providerName }
+                                ?: item.description,
+                            isSelected,
+                            enabled,
+                            badge = cardBadge,
+                        ) {
+                            chooseRow(item)
                         }
                     }
-                models.forEach { item ->
-                    val isDefaultChoice = item == defaultEntry
-                    val isSelected =
-                        if (isDefaultChoice)
-                            model.isBlank() ||
-                                explicitMatch == item ||
-                                (mergedDefaultAlias != null && explicitMatch == mergedDefaultAlias)
-                        else model.isNotBlank() && explicitMatch == item
-                    val routes =
-                        item.routes.filter {
-                            !it.hidden || it.model == model.ifBlank { inheritedModel }
+                    otherResults.forEach { (value, item) ->
+                        ModelCard(
+                            item.displayName.ifBlank { item.model },
+                            providerLabel(value),
+                            false,
+                            enabled,
+                        ) {
+                            pendingResult = value to item.model
+                            finishSearch()
+                            changeProvider?.invoke(value)
                         }
-                    val cardTitle =
-                        if (
-                            item.model == "default" &&
-                                (item.displayName.isBlank() ||
-                                    item.displayName.startsWith("Default"))
+                    }
+                    if (
+                        searchAgents.any {
+                            searched[it] == false || !catalogs?.get(it)?.error.isNullOrBlank()
+                        }
+                    )
+                        Text(
+                            "Certains résultats peuvent manquer.",
+                            style = MaterialTheme.typography.bodySmall,
                         )
-                            "Modèle par défaut"
-                        else item.displayName.ifBlank { item.model }
-                    val cardBadge =
-                        when {
-                            isDefaultChoice && hasInheritedModelBadge -> inheritedBadge
-                            item.isDefault || item == redundantClaudeDefault?.second ->
-                                if (provider == "opencode" || provider == "antigravity")
-                                    "Défaut du fournisseur"
-                                else "Recommandé"
-                            else -> ""
-                        }
-                    ModelCard(
-                        cardTitle,
-                        routes
-                            .takeIf { it.isNotEmpty() }
-                            ?.joinToString(", puis ", "Via ") { it.providerName }
-                            ?: item.description,
-                        isSelected,
-                        enabled,
-                        badge = cardBadge,
-                        reasoning = {
-                            if (
-                                field &&
-                                    isDefaultChoice &&
-                                    defaultPinModel.isNotBlank() &&
-                                    allowsDefaultModel
-                            ) {
-                                Row(
-                                    Modifier.fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .toggleable(
-                                            value = model.isBlank(),
-                                            enabled = enabled,
-                                            role = Role.Switch,
-                                        ) { follow ->
-                                            onReasoningIntent(ResumeReasoningIntent.Untouched)
-                                            change(if (follow) "" else defaultPinModel, reasoning)
-                                        }
-                                        .testTag("follow-default-toggle"),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Text(
-                                        followDefaultLabel,
-                                        Modifier.weight(1f),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Switch(
-                                        checked = model.isBlank(),
-                                        onCheckedChange = null,
-                                        enabled = enabled,
-                                    )
-                                }
-                                HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                    if (searchCatalog != null && searchAgents.any { it !in searched })
+                        Text("Recherche en cours…", style = MaterialTheme.typography.bodySmall)
+                    else if (models.isEmpty() && otherResults.isEmpty() && query.isNotBlank())
+                        Text(
+                            "Aucun modèle trouvé.",
+                            Modifier.fillMaxWidth()
+                                .padding(vertical = 12.dp)
+                                .wrapContentWidth(Alignment.CenterHorizontally),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    if (query.isBlank() && model.isNotBlank() && explicitMatch == null)
+                        ModelCard(
+                            model,
+                            "Modèle enregistré · absent du catalogue",
+                            true,
+                            enabled,
+                        ) {}
+                }
+                if (disconnected) return@Column
+                val item = visible.find(::selectedRow)
+                if (
+                    item != null ||
+                        (allowsDefaultModel && model.isBlank()) ||
+                        (model.isNotBlank() && explicitMatch == null)
+                ) {
+                    HorizontalDivider()
+                    if (query.isNotBlank())
+                        Text(modelLabel, style = MaterialTheme.typography.labelLarge)
+                    if (item != null) {
+                        val isDefaultChoice = item == defaultEntry
+                        val routes =
+                            item.routes.filter {
+                                !it.hidden || it.model == model.ifBlank { inheritedModel }
                             }
-                            RouteControl(item, routes, route, enabled) { value ->
-                                onReasoningIntent(ResumeReasoningIntent.Untouched)
-                                val efforts =
-                                    (item.route(value)?.supportedReasoningEfforts
-                                            ?: item.supportedReasoningEfforts)
-                                        .map { it.reasoningEffort }
-                                change(
-                                    value,
-                                    effectiveEffort.takeIf { it in efforts }.orEmpty(),
+                        if (
+                            field &&
+                                isDefaultChoice &&
+                                defaultPinModel.isNotBlank() &&
+                                allowsDefaultModel
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = model.isBlank(),
+                                        enabled = enabled,
+                                        role = Role.Switch,
+                                    ) { follow ->
+                                        onReasoningIntent(ResumeReasoningIntent.Untouched)
+                                        change(if (follow) "" else defaultPinModel, reasoning)
+                                    }
+                                    .testTag("follow-default-toggle"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    followDefaultLabel,
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Switch(
+                                    checked = model.isBlank(),
+                                    onCheckedChange = null,
+                                    enabled = enabled,
                                 )
                             }
-                            reasoningFor()
-                        },
-                    ) {
-                        if (!isSelected) {
+                            HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                        }
+                        RouteControl(item, routes, route, enabled) { value ->
                             onReasoningIntent(ResumeReasoningIntent.Untouched)
-                            change(if (isDefaultChoice) "" else item.model, "")
+                            val efforts =
+                                (item.route(value)?.supportedReasoningEfforts
+                                        ?: item.supportedReasoningEfforts)
+                                    .map { it.reasoningEffort }
+                            change(
+                                value,
+                                effectiveEffort.takeIf { it in efforts }.orEmpty(),
+                            )
                         }
                     }
+                    reasoningFor()
                 }
-                if (models.isEmpty() && query.isNotBlank())
-                    Text(
-                        "Aucun modèle trouvé.",
-                        Modifier.fillMaxWidth()
-                            .padding(vertical = 12.dp)
-                            .wrapContentWidth(Alignment.CenterHorizontally),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                if (model.isNotBlank() && explicitMatch == null)
-                    ModelCard(
-                        model,
-                        "Modèle enregistré · absent du catalogue",
-                        true,
-                        enabled,
-                        reasoning = reasoningFor,
-                    ) {}
                 if (catalog.models.isEmpty())
                     Field(
                         "Nom du modèle",
@@ -1043,17 +1210,6 @@ private fun FieldTrigger(
     }
 }
 
-@Composable
-private fun SectionLabel(text: String) {
-    Text(
-        text.uppercase(),
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 4.dp).semantics { heading() },
-    )
-}
-
 /** Coding-agent tiles two per row, so four agents keep readable labels on a phone. */
 @Composable
 internal fun ProviderTiles(
@@ -1172,28 +1328,30 @@ private fun ModelCard(
     selected: Boolean,
     enabled: Boolean,
     badge: String = "",
-    reasoning: @Composable () -> Unit,
     choose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val requester = remember { BringIntoViewRequester() }
+    LaunchedEffect(selected, title) {
+        if (selected) requester.bringIntoView()
+    }
     Surface(
         shape = ModelCardShape,
-        color =
-            if (selected) colors.primaryContainer else colors.surfaceVariant.copy(alpha = 0.55f),
+        color = if (selected) colors.primaryContainer else colors.surface,
         contentColor = colors.onSurface,
-        border = if (selected) BorderStroke(1.5.dp, colors.primary) else null,
-        modifier = Modifier.fillMaxWidth().animateContentSize(),
+        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester),
     ) {
         Column {
             Row(
                 Modifier.fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .selectable(
                         selected = selected,
                         enabled = enabled,
                         role = Role.RadioButton,
                         onClick = choose,
                     )
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1233,24 +1391,7 @@ private fun ModelCard(
                             tint = colors.onPrimary,
                         )
                     }
-                else
-                    Box(
-                        Modifier.size(24.dp)
-                            .border(1.5.dp, colors.outline.copy(alpha = 0.5f), CircleShape)
-                    )
             }
-            // The effort belongs to the chosen model, so it opens inside that model's card.
-            if (selected)
-                Column(
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .padding(bottom = 12.dp)
-                        .background(colors.surface, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    reasoning()
-                }
         }
     }
 }

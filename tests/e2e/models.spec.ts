@@ -308,7 +308,26 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
   await expect(menu.getByText('Codex needs a connection')).toBeVisible()
   await expect(menu.getByRole('radio', { name: 'Codex', exact: true })).toHaveCount(0)
   const antigravity = menu.getByRole('radio', { name: 'Antigravity', exact: true })
-  await antigravity.click()
+  // The earlier chat populated a cache. Don't select from it before the new
+  // inventory establishes the destination's defaults, even with Codex offline.
+  const resumeSearch = Promise.withResolvers<void>()
+  await page.route(antigravityInventory, async (route) => {
+    await resumeSearch.promise
+    await route.continue()
+  }, { times: 1 })
+  const neon = menu.getByRole('button', { name: 'Gemini 4 Neon Antigravity' })
+  try {
+    await menu.getByRole('button', { name: 'Search models' }).click()
+    await menu.getByRole('searchbox').fill('Neon')
+    await expect(menu.getByText('Searching connected agents…')).toBeVisible()
+    await expect(neon).toHaveCount(0)
+    await expect(menu.getByRole('radiogroup', { name: 'Model', exact: true })).toHaveCount(0)
+  }
+  finally {
+    resumeSearch.resolve()
+  }
+
+  await neon.click()
   await expect(menu.getByRole('radio', { name: 'Gemini 4 Neon', exact: true })).toHaveAttribute('aria-checked', 'true')
   await menu.getByRole('switch', { name: 'Follow Antigravity default', exact: true }).click()
   await menu.getByRole('radiogroup', { name: 'Reasoning' }).getByRole('radio', { name: 'Extra high', exact: true }).click()
@@ -365,4 +384,104 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
   await expect(menu.getByText('gemini-4-neon', { exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(picker).toHaveAccessibleName(/Antigravity · gemini-4-neon · Extra high reasoning$/)
+})
+
+test('searches connected agents and keeps model settings outside the filtered list', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const model = {
+    hidden: false,
+    description: '',
+    supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }],
+    defaultReasoningEffort: 'high',
+  }
+  const catalog = {
+    connected: true,
+    checkedAt: Date.now(),
+    stale: false,
+    error: '',
+  }
+  await page.route('**/claude/model-availability', route => route.fulfill({ json: catalog }))
+  await page.route('**/claude/models', route => route.fulfill({
+    json: {
+      ...catalog,
+      error: 'One connection could not be refreshed',
+      models: [
+        {
+          ...model,
+          model: 'opus',
+          displayName: 'Opus',
+          isDefault: true,
+        },
+        {
+          ...model,
+          model: 'sonnet',
+          displayName: 'Sonnet',
+          isDefault: false,
+        },
+        {
+          ...model,
+          model: 'sonnet-hidden',
+          displayName: 'Sonnet hidden',
+          isDefault: false,
+          hidden: true,
+        },
+      ],
+    },
+  }))
+  await page.route('**/codex/models', route => route.fulfill({
+    json: {
+      ...catalog,
+      models: [
+        {
+          ...model,
+          model: 'quick',
+          displayName: 'Quick',
+          isDefault: true,
+          serviceTiers: [
+            { id: 'priority', name: 'Fast', description: '' },
+            {
+              id: 'ultrafast',
+              name: 'Ultra Fast',
+              description: '',
+              limited: true,
+            },
+          ],
+        },
+        {
+          ...model,
+          model: 'slow',
+          displayName: 'Slow',
+          isDefault: false,
+          serviceTiers: [],
+        },
+      ],
+    },
+  }))
+  await page.goto(workspacePath('/agents/new'))
+  await authenticateWorkspace(page)
+  await openAgentSection(page, 'Coding agent & model')
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  await picker.click()
+  const menu = page.getByRole('dialog', { name: 'Agent & model' })
+  const speeds = menu.getByRole('radiogroup', { name: 'Speed' })
+  await expect(speeds.getByRole('radio')).toHaveText(['Standard', 'Fast', 'Ultra Fast'])
+  const ultra = speeds.getByRole('radio', { name: 'Ultra Fast' })
+  await ultra.click()
+  await expect(menu.getByText(/Not every Codex account/)).toBeVisible()
+  await menu.getByRole('radio', { name: 'Slow' }).click()
+  await expect(ultra).toBeDisabled()
+  await menu.getByRole('radio', { name: 'Quick' }).click()
+  await expect(ultra).toBeEnabled()
+  await expect(ultra).toHaveAttribute('aria-checked', 'true')
+  await menu.getByRole('button', { name: 'Search models' }).click()
+  await menu.getByRole('searchbox').fill('claude sonnet')
+  await expect(menu.getByRole('radio', { name: 'Quick' })).toHaveCount(0)
+  await expect(ultra).toBeInViewport()
+  await expect(menu.getByText('Some model results may be missing.')).toBeVisible()
+  await expect(menu.getByText('Sonnet hidden')).toHaveCount(0)
+  await menu.getByRole('button', { name: 'Sonnet Claude Code' }).click()
+  await expect(menu.getByRole('radio', { name: 'Sonnet', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await expect(speeds).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(picker).toHaveAccessibleName(/Claude Code · Sonnet · High reasoning/)
 })

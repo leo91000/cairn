@@ -84,6 +84,107 @@ abstract class ModelPickerCases {
     }
 
     @Test
+    fun searchSwitchesToAMatchingConnectedAgentAndKeepsSettingsVisible() {
+        var provider by mutableStateOf("codex")
+        var model by mutableStateOf("")
+        val claude =
+            ModelCatalog(
+                connected = true,
+                error = "Un compte est indisponible.",
+                models =
+                    listOf(
+                        CodingAgentModel(model = "opus", displayName = "Opus", isDefault = true),
+                        CodingAgentModel(model = "sonnet", displayName = "Sonnet"),
+                        CodingAgentModel(
+                            model = "sonnet-old",
+                            displayName = "Sonnet masqué",
+                            hidden = true,
+                        ),
+                    ),
+            )
+        var catalogs by
+            mutableStateOf(mapOf("codex" to catalog.copy(connected = true), "claude" to claude))
+        compose.setContent {
+            CairnTheme {
+                ModelPicker(
+                    catalogs.getValue(provider),
+                    model,
+                    "",
+                    provider = provider,
+                    catalogs = catalogs,
+                    changeProvider = { provider = it },
+                    refreshCatalog = { catalogs[it] },
+                    searchCatalog = { catalogs[it] },
+                ) { m, _ ->
+                    model = m
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("claude sonnet")
+        compose.onNodeWithTag("reasoning-slider").assertExists()
+        compose.onNodeWithText("Certains résultats peuvent manquer.").assertExists()
+        compose.onNodeWithText("Sonnet masqué").assertDoesNotExist()
+        compose.onNodeWithText("Sonnet").performScrollTo().performClick()
+        compose.onNode(hasText("Sonnet") and isSelectable()).assertIsSelected()
+        compose.runOnIdle {
+            assertEquals("claude", provider)
+            assertEquals("sonnet", model)
+            catalogs = catalogs + ("claude" to claude.copy(models = claude.models.take(1)))
+        }
+        compose.onNodeWithText("Codex").performScrollTo().performClick()
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("claude sonnet")
+        compose.onNodeWithText("Aucun modèle trouvé.").assertExists()
+        compose.onNode(hasText("Sonnet") and isSelectable()).assertDoesNotExist()
+    }
+
+    @Test
+    fun disconnectedAgentCanSearchOtherAgentsAfterTheirInventoryRefreshes() {
+        var provider by mutableStateOf("codex")
+        var model by mutableStateOf("saved")
+        val fresh = CompletableDeferred<ModelCatalog>()
+        val claude =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        CodingAgentModel(model = "opus", displayName = "Opus", isDefault = true)
+                    ),
+            )
+        val catalogs = mapOf("codex" to ModelCatalog(connected = false), "claude" to claude)
+        compose.setContent {
+            CairnTheme {
+                ModelPicker(
+                    catalogs.getValue(provider),
+                    model,
+                    "",
+                    provider = provider,
+                    catalogs = catalogs,
+                    changeProvider = {
+                        provider = it
+                        model = ""
+                    },
+                    refreshCatalog = { catalogs[it] },
+                    searchCatalog = { fresh.await() },
+                ) { m, _ ->
+                    model = m
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithContentDescription("Rechercher un modèle").performClick()
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("Opus")
+        compose.onNodeWithText("Recherche en cours…").assertExists()
+        val result = hasText("Opus") and isSelectable()
+        compose.onNode(result).assertDoesNotExist()
+        compose.runOnIdle { assertEquals("saved", model) }
+        fresh.complete(claude)
+        compose.waitUntil(10000) { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(result).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("claude", provider) }
+    }
+
+    @Test
     fun selectionSurvivesRecreationAndModelChangeResetsEffort() {
         val restoration = StateRestorationTester(compose)
         var result = "" to ""

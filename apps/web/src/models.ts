@@ -100,8 +100,10 @@ function createCatalog(provider: Provider) {
           void (pendingConnection ?? Promise.resolve()).then(checkConnection)
       })
       .catch((error: Error) => {
-        if (requestRevision === revision)
+        if (requestRevision === revision) {
           catalog.error = error.message
+          catalog.stale = true
+        }
       })
       .finally(() => {
         if (requestRevision === revision) {
