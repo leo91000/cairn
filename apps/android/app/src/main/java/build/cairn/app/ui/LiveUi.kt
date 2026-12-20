@@ -390,7 +390,7 @@ internal fun TimelineRow(
             remember(entry.events, entry.sourceIds, entry.callStarts, entry.notices, entry.card) {
                 cache.present(entry)
             }
-        AgentActions(entry.key, presentations, hideRunning, timelineKeys)
+        AgentActions(entry.key, presentations, hideRunning, timelineKeys, active = active)
     }
 }
 

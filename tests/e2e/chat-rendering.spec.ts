@@ -362,6 +362,24 @@ test('unfolding calls in a retained group leaves its updated summary still', asy
   expect(await group.evaluate(element => element.getAnimations({ subtree: true }).length)).toBe(0)
 })
 
+test('fullscreen activity keeps its gutters clear of display cutouts', async ({ page, browserName }) => {
+  await page.evaluate(() => window.chatRendering.startConversation('Report', true))
+  await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
+  await page.setViewportSize({ width: 600, height: 390 })
+  const feed = page.locator('.activity-fullscreen-host .activity-conversation')
+  await expect(feed).toHaveCSS('padding-left', '7px')
+  if (browserName === 'chromium') {
+    const session = await page.context().newCDPSession(page)
+    await session.send('Emulation.setSafeAreaInsetsOverride', { insets: { left: 44, right: 20 } })
+    await expect(feed).toHaveCSS('padding-left', '44px')
+    await expect(feed).toHaveCSS('padding-right', '20px')
+  }
+
+  await page.setViewportSize({ width: 850, height: 390 })
+  await expect(feed).toHaveCSS('padding-right', '34px')
+  await expect(feed).toHaveCSS('padding-left', browserName === 'chromium' ? '44px' : '34px')
+})
+
 test('an outcome stays settled through fullscreen and a late publication', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.startConversation('Report', true))
   await page.waitForTimeout(800)

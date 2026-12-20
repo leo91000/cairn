@@ -87,6 +87,17 @@ internal data class AgentStep(
         get() = items.any { it.state == SubagentState.STOPPED.label }
 }
 
+// Do not regroup a pinned page or turn an interruption into a successful completion.
+private fun AgentStep.forRun(active: Boolean): AgentStep {
+    if (active || !running) return this
+    return copy(
+        items =
+            items.map {
+                if (it.isRunning()) it.copy(state = SubagentState.STOPPED.label) else it
+            }
+    )
+}
+
 private val ActivityPresentation.stepId
     get() = callId.takeIf { it > 0 }?.let { "call:$it" } ?: "notice:$eventId:$title"
 
@@ -339,6 +350,7 @@ internal fun AgentActions(
     presentations: List<ActivityPresentation>,
     hideRunning: Boolean,
     timelineKeys: TimelineKeys? = null,
+    active: Boolean = true,
 ) {
     // Lazy rows may leave composition while expanded. Save just the event IDs
     // and rebuild the lookup with the rest of the saved page.
@@ -627,7 +639,7 @@ internal fun AgentActions(
                             }
                     }
                     rows.forEachIndexed { index, item ->
-                        val step = remember(item) { item }
+                        val step = remember(item, active) { item.forRun(active) }
                         // A folded run of calls opens in place, as the calls it stood for.
                         val folded = step.lead.takeIf { it.folded != null }
                         key(step.id) {
@@ -698,7 +710,9 @@ internal fun AgentActions(
         if (step == null) LaunchedEffect(id) { opened = null }
         else {
             val selected = remember(key, id) { step }
-            StepSheet(sheetStep(selected, step, listed), index, steps.size) { opened = null }
+            StepSheet(sheetStep(selected, step, listed).forRun(active), index, steps.size) {
+                opened = null
+            }
         }
     }
 }

@@ -255,9 +255,6 @@
   .is-fullscreen .activity-toolbar {
     padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 12px max(16px, env(safe-area-inset-left));
   }
-  .is-fullscreen .activity-conversation {
-    padding-inline: max(20px, env(safe-area-inset-left)) max(20px, env(safe-area-inset-right));
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -742,9 +739,15 @@
 }
 
 :is(.chat-page, .activity-fullscreen-host) .activity-conversation {
+  --feed-gutter: 34px;
   max-width: 804px;
-  padding-inline: 34px;
+  padding-inline: var(--feed-gutter);
   padding-top: 14px;
+}
+
+.activity-fullscreen-host .activity-conversation {
+  padding-left: max(var(--feed-gutter), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--feed-gutter), env(safe-area-inset-right, 0px));
 }
 
 .chat-page .activity-scroll {
@@ -833,7 +836,7 @@
 
 @media (max-width: 640px) {
   :is(.chat-page, .activity-fullscreen-host) .activity-conversation {
-    padding-inline: 7px;
+    --feed-gutter: 7px;
     padding-top: 0;
   }
   :is(.chat-page, .activity-fullscreen-host) .user-bubble { padding: 11px 13px 8px; }

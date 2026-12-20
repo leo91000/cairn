@@ -490,6 +490,24 @@ class AgentStepsTest {
     }
 
     @Test
+    fun `an unfinished command is stopped on the page and in the sheet after the run ends`() {
+        var active by mutableStateOf(true)
+        val command = presentations.last()
+        compose.setContent {
+            CairnTheme {
+                AgentActions("activity:7", listOf(command), hideRunning = active, active = active)
+            }
+        }
+        compose.onNodeWithTag("agent-actions").assertDoesNotExist()
+        compose.runOnIdle { active = false }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText("Arrêté").performClick()
+        compose.onNodeWithText("Arrêté · étape 1 sur 1").assertExists()
+        assertTrue(command.isRunning())
+    }
+
+    @Test
     fun `a group with only the running step shows nothing while the agent works`() {
         compose.setContent {
             CairnTheme { AgentActions("activity:7", presentations.takeLast(1), hideRunning = true) }
