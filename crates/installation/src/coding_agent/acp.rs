@@ -60,8 +60,8 @@ pub(super) enum Message {
 }
 
 pub(super) struct Client<W> {
-    output: W,
-    output_closed: bool,
+    output: Option<W>,
+    write_incomplete: bool,
     input: mpsc::Receiver<Result<Message>>,
     reader: JoinHandle<()>,
     next_id: u64,
@@ -133,8 +133,8 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             }
         });
         Self {
-            output,
-            output_closed: false,
+            output: Some(output),
+            write_incomplete: false,
             input: receiver,
             reader,
             next_id: 0,
@@ -377,14 +377,23 @@ impl<W: AsyncWrite + Unpin> Client<W> {
         self.write(&encode(&value)?).await
     }
 
+    /// Release the writer without interrupting the reader.
+    pub fn close_output(&mut self) {
+        self.output = None;
+    }
+
     async fn write(&mut self, frame: &[u8]) -> Result<()> {
         self.require_output()?;
         // A failed or interrupted write can leave a partial frame. Keep the
         // receive half available for requests already dispatched.
-        self.output_closed = true;
-        self.output.write_all(frame).await?;
-        self.output.flush().await?;
-        self.output_closed = false;
+        self.write_incomplete = true;
+        let output = self
+            .output
+            .as_mut()
+            .expect("require_output checked the writer");
+        output.write_all(frame).await?;
+        output.flush().await?;
+        self.write_incomplete = false;
         Ok(())
     }
 
@@ -407,7 +416,10 @@ impl<W: AsyncWrite + Unpin> Client<W> {
 
     fn require_output(&self) -> Result<()> {
         self.require_connection()?;
-        if self.output_closed {
+        if self.output.is_none() {
+            return Err(Error::unavailable("The ACP connection closed for writes."));
+        }
+        if self.write_incomplete {
             return Err(Error::unavailable(
                 "The ACP connection closed for writes after an incomplete frame.",
             ));
@@ -858,6 +870,31 @@ mod tests {
         ] {
             assert!(decode(frame).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn closing_output_signals_eof_and_keeps_the_reader_alive() {
+        let (output, mut agent_input) = tokio::io::duplex(8192);
+        let (input, mut agent_output) = tokio::io::duplex(8192);
+        let mut client = Client::new(output, input, |_, _| async { Ok(Value::Null) });
+
+        client.close_output();
+        let eof = tokio::time::timeout(Duration::from_secs(5), agent_input.read_u8())
+            .await
+            .expect("the agent saw EOF");
+        assert_eq!(eof.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(client.cancel("saved-session").await.is_err());
+
+        let frame = json!({ "jsonrpc": "2.0", "method": "_fixture/notice" });
+        agent_output
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(agent_output);
+        assert!(matches!(
+            client.receive().await.unwrap(),
+            Some(Message::Notification { method, .. }) if method == "_fixture/notice"
+        ));
     }
 
     #[tokio::test]
