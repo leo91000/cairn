@@ -352,15 +352,40 @@ fn drain_final(fd: RawFd, tail: &mut Tail) -> io::Result<()> {
 
 fn read_request(control: &mut UnixStream) -> io::Result<Request> {
     let mut bytes = Vec::new();
-    let mut byte = [0];
+    let mut buffer = [0; 8192];
     loop {
-        control.read_exact(&mut byte)?;
-        if byte[0] == b'\n' {
-            break;
+        // This is the only reader. Leave everything after LF in the socket for
+        // cancellation, including the final pre-exec check in the forked child.
+        let limit = buffer.len().min(MAX_REQUEST + 1 - bytes.len());
+        let count = unsafe {
+            libc::recv(
+                control.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                limit,
+                libc::MSG_PEEK,
+            )
+        };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
         }
-        bytes.push(byte[0]);
-        if bytes.len() > MAX_REQUEST {
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+
+        let chunk = &mut buffer[..count as usize];
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let size = newline.unwrap_or(chunk.len());
+        if bytes.len() + size > MAX_REQUEST {
             return Err(io::Error::other("Job request is too large"));
+        }
+        control.read_exact(&mut chunk[..size + usize::from(newline.is_some())])?;
+        bytes.extend_from_slice(&chunk[..size]);
+        if newline.is_some() {
+            break;
         }
     }
     let request: Request = serde_json::from_slice(&bytes)?;
@@ -629,6 +654,15 @@ fn supervise(
     for stream in &output {
         nonblocking(stream.as_raw_fd())?;
     }
+    let mut descriptors = std::iter::once(control.as_raw_fd())
+        .chain(output.iter().map(AsRawFd::as_raw_fd))
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
+
     let mut known = HashMap::new();
     let mut tail = Tail::default();
     let mut root_status = None;
@@ -641,9 +675,6 @@ fn supervise(
     let mut force_started = None;
     let mut killed = HashSet::new();
     loop {
-        for stream in &output {
-            drain(stream.as_raw_fd(), &mut tail)?;
-        }
         let mut command = [0; 32];
         match control.read(&mut command) {
             Ok(size) => {
@@ -804,19 +835,47 @@ fn supervise(
                 check_force_deadline(started.elapsed(), &known, &killed)?;
             }
         }
-        let mut poll = libc::pollfd {
-            // The graceful request already closed this half of the socket.
-            // Polling that EOF would spin until the wrapper or deadline wins.
-            fd: if wrapper_grace.is_some() {
-                -1
-            } else {
-                control.as_raw_fd()
-            },
-            events: libc::POLLIN,
-            revents: 0,
+        // A stop is latched. Polling a subsequent EOF would spin through grace.
+        if stopped {
+            descriptors[0].fd = -1;
+        }
+        wait_for_control(&mut descriptors, &mut tail)?;
+    }
+}
+
+// Service ready pipes between inventory passes. Output must neither trigger a
+// /proc scan per wakeup nor reset the wait for reaping and termination checks.
+fn wait_for_control(descriptors: &mut [libc::pollfd], tail: &mut Tail) -> io::Result<()> {
+    let next_pass = Instant::now() + Duration::from_millis(20);
+    loop {
+        let remaining = next_pass.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let timeout = remaining.as_nanos().div_ceil(1_000_000) as i32;
+        let ready = unsafe {
+            libc::poll(
+                descriptors.as_mut_ptr(),
+                descriptors.len() as libc::nfds_t,
+                timeout,
+            )
         };
-        // Bounded cadence also discovers children that detach and close output.
-        unsafe { libc::poll(&raw mut poll, 1, 20) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 || descriptors[0].revents != 0 {
+            return Ok(());
+        }
+
+        for pipe in &mut descriptors[1..] {
+            if pipe.revents != 0 {
+                drain(pipe, tail)?;
+            }
+        }
     }
 }
 
@@ -909,26 +968,29 @@ struct Tail {
 
 impl Tail {
     fn push(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            if self.bytes.len() == LOG_LIMIT {
-                self.bytes.pop_front();
+        for chunk in bytes.chunks(LOG_LIMIT) {
+            let overflow = (self.bytes.len() + chunk.len()).saturating_sub(LOG_LIMIT);
+            if overflow > 0 {
+                self.bytes.drain(..overflow);
                 self.truncated = true;
             }
-            self.bytes.push_back(*byte);
+            self.bytes.extend(chunk);
         }
     }
 }
 
-fn drain(fd: RawFd, tail: &mut Tail) -> io::Result<()> {
+fn drain(pipe: &mut libc::pollfd, tail: &mut Tail) -> io::Result<()> {
     let mut buffer = [0; 4096];
     // A continuous output producer cannot starve cancellation or deadline checks.
     for _ in 0..16 {
-        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        let count = unsafe { libc::read(pipe.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         if count > 0 {
             tail.push(&buffer[..count as usize]);
             continue;
         }
         if count == 0 {
+            // HUP may arrive with more than a batch queued. Retire only at EOF.
+            pipe.fd = -1;
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -1464,6 +1526,69 @@ mod tests {
     }
 
     #[test]
+    fn request_leaves_coalesced_controls_and_eof_for_pre_exec() {
+        for suffix in [b"s".as_slice(), GRACEFUL_PROVIDER_STOP, PAUSE_PROVIDER, b""] {
+            let (mut sender, mut control) = UnixStream::pair().unwrap();
+            let frame: &[u8] = br#"{"program":["/bin/true"],"command":"","deadlineBootMs":1}"#;
+            sender.write_all(&[frame, b"\n", suffix].concat()).unwrap();
+            if suffix.is_empty() {
+                sender.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+
+            let request = read_request(&mut control).unwrap();
+            let mut command = Command::new(&request.program.unwrap()[0]);
+            require_start_before_exec(
+                &mut command,
+                Arc::new(AtomicU64::new(boot_ms().unwrap() + 10_000)),
+                None,
+                None,
+                None,
+                Some(control.as_raw_fd()),
+                None,
+            );
+            assert_eq!(
+                command.spawn().unwrap_err().raw_os_error(),
+                Some(libc::ECANCELED)
+            );
+            control.set_nonblocking(true).unwrap();
+            let mut byte = [0];
+            let count = control.read(&mut byte).unwrap();
+            assert_eq!(&byte[..count], suffix);
+        }
+    }
+
+    #[test]
+    fn request_limit_excludes_newline_and_requires_it() {
+        for size in [MAX_REQUEST, MAX_REQUEST + 1] {
+            let (mut sender, mut control) = UnixStream::pair().unwrap();
+            let writer = std::thread::spawn(move || {
+                let mut frame = br#"{"command":"true","deadlineBootMs":1}"#.to_vec();
+                frame.resize(size, b' ');
+                frame.extend_from_slice(b"\np");
+                sender.write_all(&frame).unwrap();
+            });
+            let request = read_request(&mut control);
+            writer.join().unwrap();
+            if size == MAX_REQUEST {
+                assert_eq!(request.unwrap().command, "true");
+                let mut byte = [0];
+                control.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"p");
+            } else {
+                assert_eq!(request.unwrap_err().to_string(), "Job request is too large");
+            }
+        }
+
+        let (mut sender, mut control) = UnixStream::pair().unwrap();
+        sender.write_all(b"{}").unwrap();
+        drop(sender);
+        assert_eq!(
+            read_request(&mut control).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
     fn final_drain_keeps_tail_beyond_normal_iteration_limit() {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let bytes = [vec![b'x'; 150000], b"final-marker".to_vec()].concat();
@@ -1597,10 +1722,10 @@ mod tests {
     }
 
     #[test]
-    fn deadline_stops_a_job_ignoring_term() {
+    fn deadline_stops_a_job_ignoring_term_after_closing_both_pipes() {
         let (child, control) = launch_with_helper(
             "helper_ignoring_term",
-            "while :; do sleep 1; done",
+            "exec >&- 2>&-; while :; do sleep 1; done",
             100,
             HashMap::new(),
         );
@@ -1608,16 +1733,44 @@ mod tests {
         assert!(result.timed_out);
         assert_eq!(result.signal, Some(libc::SIGKILL));
         assert!(result.elapsed_ms >= 2000 && result.elapsed_ms < 5000);
+        assert!(result.log_tail.is_empty());
+        assert!(!result.log_truncated);
+    }
+
+    #[test]
+    fn verbose_job_retains_the_exact_tail_after_one_pipe_closes() {
+        let (child, control) = launch(
+            "exec >&-; head -c 33554432 /dev/zero >&2; printf final >&2",
+            5000,
+        );
+        let result = receipt(child, control);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.log_truncated);
+        assert_eq!(result.log_tail, "\0".repeat(LOG_LIMIT - 5) + "final");
     }
 
     #[test]
     fn control_cancellation_preempts_continuous_output() {
-        let (child, control) = launch("yes", 5000);
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("running");
+        let (child, control) = launch(
+            &format!(
+                "head -c 131072 /dev/zero; touch '{}'; exec yes",
+                marker.display()
+            ),
+            5000,
+        );
+        let start = Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         control.shutdown(std::net::Shutdown::Write).unwrap();
         let result = receipt(child, control);
+        assert!(marker.exists());
         assert!(result.stopped);
         assert!(!result.timed_out);
         assert!(result.elapsed_ms < 4000);
-        assert!(result.log_tail.len() <= LOG_LIMIT);
+        assert!(result.log_truncated);
+        assert_eq!(result.log_tail.len(), LOG_LIMIT);
     }
 }
