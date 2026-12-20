@@ -165,6 +165,22 @@ internal fun workingStep(
     }
 }
 
+/**
+ * Whether the agent is actively streaming a reply at the tail of the conversation. Any activity
+ * following a reply, or a message the user just sent, hands the tail back to the working indicator,
+ * matching the web feed.
+ */
+internal fun isStreamingReply(
+    timeline: List<TimelineEntry>,
+    active: Boolean,
+    hasSending: Boolean = false,
+): Boolean {
+    if (!active || hasSending) return false
+    val last = timeline.lastOrNull { it.files.isEmpty() } ?: return false
+    return last.message &&
+        (last.card?.content as? build.cairn.contracts.TimelineContent.B)?.state == "running"
+}
+
 /** Seconds precision for the live indicator: "45 s", "2 min 14 s", "1 h 05". */
 internal fun liveElapsed(start: Long?, now: Long = System.currentTimeMillis()): String {
     if (start == null || start <= 0) return ""
