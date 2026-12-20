@@ -788,6 +788,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
 
     let matching = case != PauseCase::WrongReceipt;
+    let in_flight = provider == Provider::Codex && !maintenance && case == PauseCase::Active;
     let retained = case != PauseCase::FirstTurn;
     let unsent = case == PauseCase::BeforeSubmission;
     let repeated = case == PauseCase::BeforeResumedSubmission;
@@ -846,7 +847,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             deadline: Some(deadline),
         });
         saved.native_recovery_turn = Some(turn.clone());
-        saved.native_steering_ready = Some(true);
+        saved.native_steering_ready = (!in_flight).then_some(true);
         saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {
             attempt: runner.clone(),
             generation: "generation".into(),
@@ -901,6 +902,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         ],
     );
     let (sender, mut events) = mpsc::channel(32);
+    let delayed_ack = in_flight.then(|| sender.clone());
     let sender = Arc::new(tokio::sync::Mutex::new(
         (agy || completed).then_some(sender),
     ));
@@ -993,8 +995,35 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         } else {
+            if let Some(tx) = delayed_ack {
+                let drain = service.worker.drain_native_deliveries();
+                tokio::pin!(drain);
+                assert!(futures_util::poll!(&mut drain).is_pending());
+                let frame = json!({ "type": "chat.delivered", "messageId": "message" });
+                output::read_output(format!("{frame}\n").as_bytes(), false, tx, Vec::new()).await;
+                drain.await;
+                assert_eq!(
+                    RunCheckpoint::load(&service.store, &run_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .native_steering_ready,
+                    Some(true)
+                );
+            }
             service.shutdown.cancel();
         }
+    };
+    let delivery = if in_flight {
+        Some(
+            service
+                .worker
+                .native_delivery(&service.shutdown)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
     };
     let mut total = 0;
     let wait = Box::pin(execution.wait(
@@ -1007,6 +1036,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         },
         None,
         RelayControl {
+            delivery,
             native: Some(native),
             retained_stop: None,
         },

@@ -720,7 +720,7 @@ pub(super) async fn record(
                 if saved.native_recovery_turn.is_some()
                     && saved.launched_turn.as_deref() == Some(message.as_str())
                 {
-                    saved.native_steering_ready = Some(true);
+                    saved.acknowledge_native_input();
                 }
                 Ok(())
             })

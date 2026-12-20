@@ -651,6 +651,8 @@ async fn record_failure_for_revision(
                 "Run exceeded its time limit."
             } else if paused {
                 "Native turn paused. The saved conversation will resume automatically."
+            } else if native_uncertain && shutdown.is_cancelled() {
+                "Recovering after worker restart."
             } else if native_uncertain {
                 super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else {

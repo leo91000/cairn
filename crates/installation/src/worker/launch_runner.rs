@@ -447,6 +447,11 @@ impl Execution<'_> {
                                     Ok(())
                                 };
                                 require_dispatchable()?;
+                                if native {
+                                    launch.delivery = Some(
+                                        self.s.worker.native_delivery(&self.s.shutdown).await?,
+                                    );
+                                }
                                 let owner = owner.clone();
                                 let revision = self.admission_revision.clone();
                                 let authorization = authorization.clone();
@@ -556,6 +561,7 @@ impl Execution<'_> {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
                 record_refusal(*pending_wait).await?;
+                launch.delivery = None;
                 *launch_claimed = false;
                 // Only an actual submission allocates a durable dispatch ID.
                 // Dry readiness checks preserve the same request without growing
@@ -775,7 +781,16 @@ impl Execution<'_> {
         )?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
-        if self.provider == Provider::Codex
+        if let Some(history) = self
+            .checkpoint
+            .read(|saved| saved.native_history.clone())
+            .await
+        {
+            if workspace.prepared["backend"] != "native" {
+                return Err(Error::conflict(NativeResume::UNCERTAIN_MESSAGE));
+            }
+            history.configure(&run, &mut chat)?;
+        } else if self.provider == Provider::Codex
             && self
                 .checkpoint
                 .read(|saved| saved.resumes_paused_native_input(&run))
@@ -1343,6 +1358,19 @@ impl Execution<'_> {
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before launch."));
                     }
+                    if let Some(history) = &c.native_history {
+                        if !history.matches(&current) {
+                            return Err(Error::conflict(NativeResume::UNCERTAIN_MESSAGE));
+                        }
+                        if crate::chats::conversation(db, &run_id)?.paused {
+                            c.defer_native_admission();
+                            return Ok(Some(Error::coded(
+                                409,
+                                super::super::held::PAUSE_DURING_ADMISSION,
+                                "Execution stopped before launch.",
+                            )));
+                        }
+                    }
                     if let Some(wait_input) = wait_input {
                         wait_input.authorize(db, &current)?;
                     }
@@ -1493,6 +1521,7 @@ impl Execution<'_> {
             antigravity_adapter: self.provider == Provider::Antigravity,
         };
         let native = launch.native;
+        let mut delivery = launch.delivery;
         let admission = if !self.retained && workspace.prepared["backend"] == "native" {
             let runner = native
                 .as_ref()
@@ -1591,6 +1620,18 @@ impl Execution<'_> {
             child.stop().await;
             return Err(error);
         }
+        if admission.as_ref().is_some_and(|native| native.replacement) {
+            match self.s.worker.native_delivery(&self.s.shutdown).await {
+                Ok(token) => delivery = Some(token),
+                Err(error) => {
+                    child.stop().await;
+                    self.checkpoint
+                        .update(RunCheckpoint::defer_native_admission)
+                        .await?;
+                    return Err(error);
+                }
+            }
+        }
         let claim_at_start = admission.is_some() || (!self.retained && launch.wait_input.is_some());
         if let Err(error) = self
             .publish_launch(
@@ -1665,6 +1706,7 @@ impl Execution<'_> {
             attempt,
             observed.then_some(reports),
             RelayControl {
+                delivery,
                 native,
                 retained_stop,
             },
@@ -1791,12 +1833,29 @@ impl Execution<'_> {
             })
             .await;
         let RelayControl {
+            mut delivery,
             mut native,
             mut retained_stop,
         } = control;
         let mut paused = None;
         let mut receipt_wait_started = None;
         while exit.code.is_none() || open || reports.is_some() {
+            // Accepted means the controller started the wrapper. Keep the
+            // shutdown guard until the adapter acknowledges this exact input
+            // durably, refuses it, or exits.
+            if delivery.is_some()
+                && self
+                    .checkpoint
+                    .read(|saved| {
+                        saved.native_steering_ready == Some(true)
+                            || saved.start_rejected == Some(true)
+                            || saved.provider_failed()
+                            || saved.completed()
+                    })
+                    .await
+            {
+                delivery = None;
+            }
             let running = exit.code.is_none();
             tokio::select! {
                 () = cancel.cancelled(), if running => {
