@@ -81,18 +81,23 @@ impl LogChanges {
         {
             // A reserved producer may still append while draining. Once the
             // last reservation leaves, a late execution cannot reopen the log.
-            let mut pending = signal.pending.lock().unwrap();
-            if *pending == 0 && signal.retired.is_cancelled() {
+            let mut activity = signal.activity.lock().unwrap();
+            if activity.deadline.is_some() && (activity.pending == 0 || activity.expired()) {
                 return None;
             }
-            *pending += 1;
+            activity.pending += 1;
         }
-        Some(PendingWrite(signal))
+        Some(PendingWrite {
+            signal,
+            admitted: false,
+        })
     }
 
     fn retire(&self, id: &str) {
         let signal = self.0.lock().unwrap().get(id).and_then(Weak::upgrade);
         if let Some(signal) = signal {
+            signal.activity.lock().unwrap().deadline =
+                Some(tokio::time::Instant::now() + LOG_RETIREMENT_LIMIT);
             signal.retired.cancel();
             signal.changed.notify_waiters();
         }
@@ -102,20 +107,68 @@ impl LogChanges {
 #[derive(Default)]
 struct LogSignal {
     changed: Arc<Notify>,
-    pending: std::sync::Mutex<usize>,
+    activity: std::sync::Mutex<LogActivity>,
     retired: CancellationToken,
+}
+
+// A producer's own drain timer may be stranded on a blocked execution
+// runtime. Enforce an outer bound on the controller, covering shutdown too.
+const LOG_RETIREMENT_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct LogActivity {
+    pending: usize,
+    admitted: usize,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl LogActivity {
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    fn after_retirement(&self) -> crate::runner::logs::Status {
+        use crate::runner::logs::Status;
+
+        if self.pending == 0 {
+            Status::Finished
+        } else if !self.expired() {
+            Status::Active
+        } else if self.admitted > 0 {
+            // The file can still grow. Let the client retry from its cursor.
+            Status::Interrupted
+        } else {
+            Status::Finished
+        }
+    }
 }
 
 // Cancelling the caller detaches an admitted write. Keep the cursor open
 // through retirement until that task flushes or fails, even on reconnect.
-struct PendingWrite(Arc<LogSignal>);
+struct PendingWrite {
+    signal: Arc<LogSignal>,
+    admitted: bool,
+}
 
 impl PendingWrite {
+    fn admit(mut self) -> Result<Self> {
+        {
+            let mut activity = self.signal.activity.lock().unwrap();
+            if activity.expired() {
+                return Err(Error::conflict("Native log has retired."));
+            }
+            activity.admitted += 1;
+        }
+        self.admitted = true;
+        Ok(self)
+    }
+
     // An early supervisor error can detach a reader between records. Give
     // it the normal drain interval after retirement, even for inherited FDs.
     async fn drain<T>(self, reader: impl Future<Output = T>, bound: Duration) -> Option<T> {
         let deadline = async {
-            self.0.retired.cancelled().await;
+            self.signal.retired.cancelled().await;
             tokio::time::sleep(bound).await;
         };
         tokio::select! {
@@ -127,8 +180,14 @@ impl PendingWrite {
 
 impl Drop for PendingWrite {
     fn drop(&mut self) {
-        *self.0.pending.lock().unwrap() -= 1;
-        self.0.changed.notify_waiters();
+        {
+            let mut activity = self.signal.activity.lock().unwrap();
+            activity.pending -= 1;
+            if self.admitted {
+                activity.admitted -= 1;
+            }
+        }
+        self.signal.changed.notify_waiters();
     }
 }
 
@@ -1807,6 +1866,7 @@ impl Controller {
             None
         };
         let attempt = id.to_owned();
+        let pending = pending.admit()?;
         // Once admitted, keep the observation fence until the buffered write
         // drains, including when a stop aborts the calling output reader.
         tokio::spawn(async move {
@@ -2747,7 +2807,10 @@ impl Controller {
             .clone();
         let (protection_id, protection_stop) = (id.to_owned(), stop.clone());
         let protection_controller = self.clone();
+        // The monitor can outlive execute and report an error after cleanup.
+        let protection_log = self.log_changes.subscribe(id);
         let protection = tokio::spawn(async move {
+            let _protection_log = protection_log;
             if let Err(error) = super::protection::monitor(
                 mounted.volume.clone(),
                 &protection_id,

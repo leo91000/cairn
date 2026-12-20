@@ -2837,12 +2837,63 @@ async fn active_log(controller: &Controller) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn controller_bounds_retired_producers_even_when_their_runtime_stops_polling() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let stalled = controller.log_changes.begin_write(&id).unwrap();
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    controller.retire_log(&id).await;
+    tokio::time::advance(LOG_RETIREMENT_LIMIT).await;
+
+    let frame = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frame).unwrap()["type"],
+        "end"
+    );
+    assert!(stalled.admit().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn overdue_admitted_write_interrupts_the_cursor_until_it_settles() {
+    use futures_util::StreamExt;
+
+    let (_fixture, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let writing = controller
+        .log_changes
+        .begin_write(&id)
+        .unwrap()
+        .admit()
+        .unwrap();
+    controller.retire_log(&id).await;
+    tokio::time::advance(LOG_RETIREMENT_LIMIT).await;
+
+    let mut stream = cursor_body(&controller, &id, 0).await.into_data_stream();
+    assert!(stream.next().await.unwrap().is_err());
+    tokio::fs::write(controller.file(&id, "log"), b"{}\n")
+        .await
+        .unwrap();
+    drop(writing);
+
+    let mut retry = cursor_body(&controller, &id, 0).await.into_data_stream();
+    for kind in ["log", "end"] {
+        let frame = retry.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+        assert_eq!(packet["offset"], 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn environment_output_can_drain_but_late_execution_cannot_reopen_the_log() {
     use futures_util::StreamExt;
 
     let (_fixture, controller) = fixture().await;
     let id = active_log(&controller).await;
-    let _execution_log = controller.log_changes.subscribe(&id);
+    let execution_log = controller.log_changes.subscribe(&id);
+    let _protection_log = execution_log.clone();
     let pending = controller.log_changes.begin_write(&id).unwrap();
     let (release, wait) = tokio::sync::oneshot::channel();
     let event = async {
@@ -2872,6 +2923,10 @@ async fn environment_output_can_drain_but_late_execution_cannot_reopen_the_log()
     let path = controller.file(&id, "log");
     let bytes = tokio::fs::read(&path).await.unwrap();
     controller.record_stop(&id, "cancelled", Value::Null).await;
+    drop(execution_log);
+    controller
+        .record_stop(&id, "storage_protection_failed", Value::Null)
+        .await;
     assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
 }
 

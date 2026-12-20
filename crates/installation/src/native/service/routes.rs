@@ -217,8 +217,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
 
                     match active.try_lock() {
                         Ok(attempts) if attempts.contains_key(&id) => Status::Active,
-                        Ok(_) if *signal.pending.lock().unwrap() > 0 => Status::Active,
-                        Ok(_) => Status::Finished,
+                        Ok(_) => signal.activity.lock().unwrap().after_retirement(),
                         Err(_) => Status::Poll,
                     }
                 })

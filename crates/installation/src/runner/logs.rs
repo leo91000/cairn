@@ -45,6 +45,7 @@ pub(crate) fn offset(query: Option<&str>) -> Result<Option<u64>> {
 pub(crate) enum Status {
     Active,
     Finished,
+    Interrupted,
     // The VM broker has no signal. Native ownership can also be temporarily busy.
     Poll,
 }
@@ -152,6 +153,9 @@ where
                     // Retirement follows the last append. Drain again after observing it.
                     self.retired = true;
                     continue;
+                }
+                Status::Interrupted => {
+                    return Err(std::io::Error::other("Native log write did not settle."));
                 }
                 Status::Active => heartbeat,
                 Status::Poll => (now + Duration::from_millis(50)).min(heartbeat),
