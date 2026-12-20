@@ -1,5 +1,7 @@
 # Répertoires natifs et images VM locales sans transport applicatif
 
+[ADR-0100 sur le partage automatique du débit](0100-native-io-sharing.md) remplace uniquement les plafonds IO fixes des exécutions natives.
+
 Décision demandée par Léo le 14 novembre 2026. Cette décision remplace la partie
 format/transport de l’[ADR-0083](0083-local-conversation-disks-without-s3.md), les
 journaux et les bases préparées de l’[ADR-0052](0052-native-ublk-workspaces-and-idle-eviction.md),

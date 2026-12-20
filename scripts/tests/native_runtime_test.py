@@ -201,6 +201,14 @@ def fixture_pool_pressure(state, api, run, *, timeout=60):
             api('/node-budget', budget)
 
 
+def default_io_caps(group, device, mib):
+    for line in (group / 'io.max').read_text().splitlines():
+        if line.startswith(f'{os.major(device)}:{os.minor(device)} '):
+            caps = dict(field.split('=') for field in line.split()[1:])
+            return caps.get('rbps') == caps.get('wbps') == str(mib * 1024**2)
+    return False
+
+
 class FixturePool:
     """Save each mount's writeback share, even across a forced controller stop."""
 
@@ -209,6 +217,7 @@ class FixturePool:
         self.devices = devices
         self.mounted = False
         self.settings = {}
+        self.queue = {}
 
     def mount(self, image):
         command('mount', '-o', 'loop,prjquota', str(image), str(self.path))
@@ -216,17 +225,25 @@ class FixturePool:
         device = self.path.stat().st_dev
         assert os.major(device) == 7 and self.path.is_mount()
         bdi = self.devices / f'7:{os.minor(device)}' / 'bdi'
+        queue = bdi.parent / 'queue'
+        self.queue = {path: path.read_text().strip() for path in
+                      (queue / 'max_sectors_kb', queue / 'scheduler') if path.exists()}
         self.settings = {path: path.read_text().strip() for path in
                          (bdi / 'strict_limit', bdi / 'max_ratio_fine') if path.exists()}
 
     def unmount(self):
         if self.mounted:
-            for path, value in self.settings.items():
-                if path.read_text().strip() != value:
-                    path.write_text(value)
-            command('umount', str(self.path))
-            self.mounted = False
-            self.settings.clear()
+            try:
+                for path, value in self.queue.items():
+                    assert path.read_text().strip() == value, 'Controller changed the loop queue.'
+            finally:
+                for path, value in self.settings.items():
+                    if path.read_text().strip() != value:
+                        path.write_text(value)
+                command('umount', str(self.path))
+                self.mounted = False
+                self.settings.clear()
+                self.queue.clear()
 
 
 @contextmanager
@@ -651,7 +668,7 @@ def main():
             path = Path('/proc') / pid / 'root' / str(workspace).lstrip('/')
             return path / base_projects[run] if run in base_projects else path
 
-        def start_controller():
+        def start_controller(*, supervise_child=False):
             nonlocal controller_started
             environment = dict(DATA_DIR=str(data), RUNNER_STATE_DIR=str(state), RUNNER_BIND='127.0.0.1:4311',
                 CAIRN_NATIVE_TOOLS=str(tools), CAIRN_NATIVE_USER=user, CAIRN_NODE_BACKEND='native',
@@ -667,9 +684,25 @@ def main():
             node_daemon = entrypoint[0] == 'node-daemon'
             if node_daemon:
                 fixture_master.heartbeat_seen.clear()
+            launch = [str(binary), *entrypoint]
+            if supervise_child:
+                # Match the installed process hierarchy and keep the supervisor
+                # alive after killing only its own child.
+                wrapper = root / 'supervise.py'
+                wrapper.write_text('''import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(sys.argv[2:])
+Path(sys.argv[1]).with_suffix('.pid').write_text(str(child.pid))
+while not Path(sys.argv[1]).exists():
+    time.sleep(0.05)
+child.kill()
+child.wait()
+time.sleep(60)
+''')
+                launch = [sys.executable, str(wrapper), str(root / 'kill-child'), *launch]
             command('systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + supervisor,
                 '--property=LimitNOFILE=1024:524288',
-                *['--setenv=' + key + '=' + value for key, value in environment.items()], str(binary), *entrypoint)
+                *['--setenv=' + key + '=' + value for key, value in environment.items()], *launch)
             try:
                 health = ready_controller_health(api)
                 if node_daemon:
@@ -693,6 +726,8 @@ def main():
                 raise
             assert (state / 'controller.sock').stat().st_mode & 0o777 == 0o600
             pid = command('systemctl', 'show', supervisor, '--property=MainPID', '--value').stdout.strip()
+            if supervise_child:
+                pid = (root / 'kill-child.pid').read_text()
             limits = Path('/proc/' + pid + '/limits').read_text().splitlines()
             open_files = next(line.split() for line in limits if line.startswith('Max open files'))
             assert int(open_files[3]) >= 65536, 'Controller inherited the unsafe systemd open-file limit.'
@@ -975,10 +1010,12 @@ def main():
             if long:
                 if not connector_reference:
                     namespace = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
-                    io = (Path('/sys/fs/cgroup') / namespace.lstrip('/') / 'io.max').read_text()
+                    group = Path('/sys/fs/cgroup') / namespace.lstrip('/')
                     device = (state / 'native-data').stat().st_dev
-                    line = next(value for value in io.splitlines() if value.startswith(f'{os.major(device)}:{os.minor(device)} '))
-                    assert 'rbps=67108864' in line and 'wbps=67108864' in line, 'Missing native IO rate caps.'
+                    # Check the actual kernel settings at both levels. After
+                    # startup IO subsides, even a direct loop must relinquish a burst.
+                    eventually(lambda: default_io_caps(group, device, 64) and
+                               default_io_caps(group.parent, device, 256), timeout=5)
                     # The candidate controller bounds the pool's dirty pages so a
                     # whole-pool syncfs never waits for gigabytes of other attempts'
                     # writes. The connector reference runs the reference binary.
@@ -1548,13 +1585,32 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', 'cairn-native-guardian-' + guardian + '.service')
             fenced(run, guardian)
             crashed = start(run)
+            group = command('systemctl', 'show', f'cairn-native-{crashed}.service',
+                            '--property=ControlGroup', '--value').stdout.strip()
+            assert group.endswith(f'/cairn-native-{crashed}.service')
+            slice_group = (Path('/sys/fs/cgroup') / group.lstrip('/')).parent
+            device = (state / 'native-data').stat().st_dev
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', supervisor)
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=ActiveState', '--value').stdout.strip() not in ('active', 'activating'))
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=LoadState', '--value').stdout.strip() == 'not-found')
+            # A hard kill cannot run the governor's destructor. Simulate its
+            # surviving kernel override on the fixture's own workload slice.
+            (slice_group / 'io.max').write_text(f'{os.major(device)}:{os.minor(device)} rbps=536870912')
+            assert not default_io_caps(slice_group, device, 256)
             start_controller()
+            assert default_io_caps(slice_group, device, 256), 'Stale slice IO burst survived restart.'
             fenced(run, crashed)
             final = start(run, long=False)
             fenced(run, final)
+            command('systemctl', 'stop', supervisor)
+            start_controller(supervise_child=True)
+            orphan = start(run)
+            (root / 'kill-child').touch()
+            eventually(lambda: workload_stopped(orphan), timeout=20)
+            command('systemctl', 'is-active', '--quiet', supervisor)
+            command('systemctl', 'stop', supervisor)
+            start_controller()
+            fenced(run, orphan)
             progress('local-crash-recovery-complete')
             # Closing one retained directory must not stop another conversation
             # that shares the same filesystem device.

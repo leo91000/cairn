@@ -29,8 +29,11 @@ its current data would fit. Closing the confirmed VMM releases the unused promis
 while retained image bytes continue to count. Retained live VMMs keep their promise.
 
 CPU, memory, process count and IO throughput use cgroup controls; cgroups do not
-limit occupied storage bytes. Native execution has per-attempt read/write caps of
-64 MiB/s and a shared 256 MiB/s cap against the data pool's backing device. Project
+limit occupied storage bytes. Systemd sets native read and write limits of
+64 MiB/s per attempt and 256 MiB/s in aggregate. On a dedicated non-rotating disk
+or a direct loop backed by one, [automatic sharing](adr/0100-native-io-sharing.md) can temporarily
+raise either or both limits for a single busy attempt. Another active attempt, disk
+pressure or missing observations return the pool to conservative limits. Project
 quotas enforce native allocated bytes and inodes for ordinary protected workloads.
 An unrestricted administrator can change or bypass kernel limits; in particular
 `CAP_SYS_RESOURCE` bypasses ext4 project hard limits. Controller pressure accounting
