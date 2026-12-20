@@ -121,9 +121,6 @@ fn watch_delay(stats: [Stats; 2], old: [Stats; 2], elapsed: Duration) -> Option<
     if elapsed >= Duration::from_millis(25) {
         return Some(Duration::from_secs(30));
     }
-    if elapsed < Duration::from_millis(3) {
-        return None;
-    }
     stats
         .into_iter()
         .zip(old)
@@ -232,10 +229,33 @@ impl Governor {
 #[derive(Default)]
 pub(super) struct Watch {
     last: Option<Instant>,
+    previous_pressure: bool,
     previous: Option<([Stats; 2], Instant)>,
 }
 
 impl Watch {
+    fn sample(&mut self, stats: [Stats; 2], now: Instant) -> Option<Duration> {
+        let Some((old, then)) = self.previous else {
+            self.previous = Some((stats, now));
+            self.previous_pressure = false;
+            return None;
+        };
+        let elapsed = now.duration_since(then);
+        if elapsed < Duration::from_millis(3) {
+            return None;
+        }
+        self.previous = Some((stats, now));
+        let delay = watch_delay(stats, old, elapsed);
+        // A scheduling delay can dominate one short window.
+        // Confirm pressure on the next sample unless a
+        // queue is building or the watchdog itself has missed its deadline.
+        let immediate =
+            elapsed >= Duration::from_millis(25) || stats.iter().any(|s| s.pending >= 4);
+        let confirmed = self.previous_pressure || immediate;
+        self.previous_pressure = delay.is_some();
+        if confirmed { delay } else { None }
+    }
+
     pub(super) fn wait(&self, governor: &Governor) -> Duration {
         let remaining = self
             .last
@@ -251,17 +271,15 @@ impl Watch {
         let now = Instant::now();
         if governor.loans.len() > 1 {
             let stats = governor.pool.stats()?;
-            if let Some((old, then)) = self.previous.replace((stats, now)) {
-                let elapsed = now.duration_since(then);
-                if let Some(delay) = watch_delay(stats, old, elapsed) {
-                    policy.retry = policy.retry.max(Some(now + delay));
-                    policy.discard_samples();
-                    self.previous = None;
-                    return governor.restore();
-                }
+            if let Some(delay) = self.sample(stats, now) {
+                policy.retry = policy.retry.max(Some(now + delay));
+                policy.discard_samples();
+                self.previous = None;
+                return governor.restore();
             }
         } else {
             self.previous = None;
+            self.previous_pressure = false;
         }
 
         if self
@@ -300,6 +318,70 @@ mod tests {
                 Some(Duration::from_secs(30))
             );
         }
+    }
+
+    #[test]
+    fn short_scheduling_spikes_need_confirmation_but_backlog_does_not() {
+        let start = Instant::now();
+        let initial = [Stats::default(); 2];
+        // Real loop/backing sample on a busy guest. Both queues drained
+        // within 4.46 ms despite one full tick of reported device activity.
+        let spike = [
+            Stats {
+                busy: 5,
+                bytes: 1_052_672,
+                millis: 2,
+                operations: 3,
+                pending: 0,
+            },
+            Stats {
+                busy: 0,
+                bytes: 1_056_768,
+                millis: 1,
+                operations: 4,
+                pending: 0,
+            },
+        ];
+        let interval = Duration::from_micros(4463);
+        let mut watch = Watch::default();
+        assert_eq!(watch.sample(initial, start), None);
+        assert_eq!(watch.sample(spike, start + interval), None);
+        assert_eq!(watch.sample(spike, start + interval * 2), None);
+        let next = Stats {
+            busy: 10,
+            bytes: 2_105_344,
+            millis: 4,
+            operations: 6,
+            pending: 0,
+        };
+        assert_eq!(watch.sample([next, spike[1]], start + interval * 3), None);
+        let repeated = Stats {
+            busy: 15,
+            bytes: 3_158_016,
+            millis: 6,
+            operations: 9,
+            pending: 0,
+        };
+        let long = Some(Duration::from_secs(30));
+        assert_eq!(
+            watch.sample([repeated, spike[1]], start + interval * 4),
+            long
+        );
+
+        let mut watch = Watch::default();
+        assert_eq!(watch.sample(initial, start), None);
+        let queued = Stats {
+            pending: 4,
+            ..spike[0]
+        };
+        assert_eq!(watch.sample([queued, spike[1]], start + interval), long);
+
+        let mut late = Watch::default();
+        assert_eq!(late.sample(initial, start), None);
+        assert_eq!(
+            late.sample(initial, start + Duration::from_millis(25)),
+            long
+        );
     }
 
     #[test]

@@ -30,7 +30,10 @@ chacun peut obtenir 40 % du débit le plus faible, dans la limite de 256 MiB/s.
 Les 20 % restants laissent de la marge aux autres usages du support lorsque
 le débit observé est représentatif. Les compteurs du loop et du support
 restent nécessaires. Une saturation détectée entre deux décisions peut
-suspendre les prêts dès le contrôle court, toutes les 4 ms sous concurrence.
+suspendre les prêts après deux contrôles courts espacés de 4 ms environ.
+Une seule fenêtre peut inclure un retard d’ordonnancement. La réaction
+reste immédiate en cas de pression avec au moins quatre requêtes en vol,
+ou si l’intervalle entre deux mesures atteint 25 ms.
 
 Une écriture dans `io.max` peut relancer les deux fenêtres du noyau, même
 si elle ne change qu’un sens. Au partage maximal, les réapplications du

@@ -436,7 +436,9 @@ améliore leur part. Sans historique, chaque service garde au plus 128 MiB/s
 pendant ce partage. La limite collective reste à 256 MiB/s par sens.
 
 Pendant le partage, un contrôle de pression toutes les 4 ms environ permet
-de réagir avant la prochaine décision de répartition. Au débit maximal,
+de réagir avant la prochaine décision de répartition. Le contrôleur confirme
+la pression sur deux mesures consécutives, sauf si la file atteint déjà
+quatre requêtes ou que la mesure a pris au moins 25 ms. Au débit maximal,
 le contrôleur réapplique la limite du sens actif pour lisser les rafales.
 Une slice systemd propre à chaque exécution maintient la protection du sens
 opposé pour le service et tous ses conteneurs. Elle se situe sous la slice
