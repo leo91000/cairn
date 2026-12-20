@@ -450,6 +450,21 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
     let mut changed = input.clone();
     changed["execution"]["text"] = "changed".into();
     assert!(run(&s, changed).await.0.is_err());
+
+    let receipt_path = root.path().join("result.opencode-receipt.json");
+    let original = std::fs::read(&receipt_path).unwrap();
+    let mut conflicting: Value = serde_json::from_slice(&original).unwrap();
+    conflicting["submissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["followup", queued["id"]]));
+    std::fs::write(&receipt_path, conflicting.to_string()).unwrap();
+    assert!(run(&s, input.clone()).await.0.is_err());
+    let unchanged: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(unchanged[key]["pending"], *queued);
+    assert_eq!(unchanged[key]["messages"], before[key]["messages"]);
+    std::fs::write(receipt_path, original).unwrap();
+
     run(&s, input).await.0.unwrap();
 
     let after: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();

@@ -1626,11 +1626,21 @@ async fn execute(
         let uncertain =
             || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
         let receipt = saved.as_ref().ok_or_else(uncertain)?;
-        let mut keys = receipt.submissions.iter().filter(|(id, _)| id == initial);
-        let (_, wire) = keys.next().ok_or_else(uncertain)?;
-        if keys.next().is_some()
-            || !valid_id(wire, "msg_")
-            || receipt.session_id.is_none()
+        // Each side of the mapping must be unique before replaying a
+        // completion, changing the inbox or waking a pending submission.
+        let mut inputs = HashMap::new();
+        let mut keys = HashSet::new();
+        for (id, wire) in &receipt.submissions {
+            if id.is_empty()
+                || !valid_id(wire, "msg_")
+                || !keys.insert(wire)
+                || inputs.insert(id.as_str(), wire.as_str()).is_some()
+            {
+                return Err(uncertain());
+            }
+        }
+        let wire = inputs.get(initial).copied().ok_or_else(uncertain)?;
+        if receipt.session_id.is_none()
             || receipt.session_id.as_deref() != plan["sessionId"].as_str()
             || receipt.fingerprints.get(wire) != Some(&fingerprint(&plan["execution"]))
         {
