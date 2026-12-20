@@ -123,6 +123,72 @@ async fn fixture_with_urls(
 }
 
 #[tokio::test]
+async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slots() {
+    let (_root, service, queued, _, _) = fixture().await;
+    let parent = text(&service.chat_create(json!({})).await.unwrap(), "id").to_owned();
+    let mut siblings = Vec::new();
+    for _ in 0..crate::delegation::MAX_ACTIVE {
+        let chat = service.chat_create(json!({})).await.unwrap();
+        siblings.push(text(&chat, "id").to_owned());
+    }
+    let mut tasks = siblings.clone();
+    tasks.push(queued.clone());
+    service
+        .store
+        .transaction(move |db| {
+            for id in tasks {
+                db.save_lineage(
+                    &id,
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: parent.clone(),
+                        request_id: None,
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let worker = &service.worker;
+    let state = service.store.run_state(&queued).await.unwrap();
+    report_capacity_wait(&service, &state, "Native node is measuring disk capacity.")
+        .await
+        .unwrap();
+    for id in &siblings {
+        worker
+            .active
+            .lock()
+            .await
+            .insert(id.clone(), CancellationToken::new());
+    }
+    let run = service.store.run(&queued).await.unwrap();
+    let state = service.store.run_state(&queued).await.unwrap();
+    worker
+        .try_launch(&service, run, state, &mut HashSet::new())
+        .await
+        .unwrap();
+
+    let waiting = service.store.run_state(&queued).await.unwrap();
+    assert_eq!(waiting.status, RunStatus::Queued);
+    assert_eq!(
+        waiting.account_wait_reason.as_deref(),
+        Some(
+            "Waiting for capacity. The concurrent task limit for this delegation tree has been reached."
+        )
+    );
+    assert!(!worker.active.lock().await.contains_key(&queued));
+    worker.active.lock().await.remove(&siblings[0]);
+    let active = worker.active.lock().await.keys().cloned().collect();
+    assert!(
+        worker
+            .has_capacity(&service, &queued, active)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn retained_and_fresh_turns_share_a_tree_slot_even_across_a_parked_parent() {
     let (_root, service, root, _, _) = fixture().await;
     let child = text(&service.chat_create(json!({})).await.unwrap(), "id").to_owned();

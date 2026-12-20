@@ -341,8 +341,8 @@ impl Capacity {
         }
     }
 
-    /// Wake native telemetry when a focused scan has new proofs to collect.
-    pub(super) fn reclamation_report_ready(&self) -> Arc<Notify> {
+    /// Wake native telemetry after negotiation or when a focused scan has new proofs.
+    pub(super) fn telemetry_wakeup(&self) -> Arc<Notify> {
         self.reclamation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

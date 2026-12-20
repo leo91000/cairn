@@ -247,7 +247,13 @@ impl Worker {
                 .has_capacity(s, &run_id, active.keys().cloned().collect())
                 .await?
             {
-                return Ok(());
+                drop(active);
+                return report_capacity_wait(
+                    s,
+                    &current,
+                    "The concurrent task limit for this delegation tree has been reached.",
+                )
+                .await;
             }
         }
         // Serialize only the preparation window, until placement has reserved
