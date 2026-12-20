@@ -2006,6 +2006,7 @@ internal fun ChatPage(
                                                                                     model,
                                                                                     savedAgent
                                                                                         .model,
+                                                                                    chosenProvider,
                                                                                 )
                                                                             val selectedModelChanged =
                                                                                 model
@@ -2091,6 +2092,15 @@ internal fun ChatPage(
                                                                             selection = selection,
                                                                         )
                                                                     )
+                                                                    Analytics.track(
+                                                                        "conversation_run_retried",
+                                                                        mapOf(
+                                                                            "switch_engine" to
+                                                                                false,
+                                                                            "coding_agent" to
+                                                                                chosenProvider,
+                                                                        ),
+                                                                    )
                                                                 }
                                                                 api.request(
                                                                     "POST",
@@ -2098,15 +2108,6 @@ internal fun ChatPage(
                                                                     buildJsonObject {
                                                                         put("paused", false)
                                                                     },
-                                                                )
-                                                                Analytics.track(
-                                                                    "conversation_run_retried",
-                                                                    mapOf(
-                                                                        "switch_engine" to
-                                                                            false,
-                                                                        "coding_agent" to
-                                                                            chosenProvider,
-                                                                    ),
                                                                 )
                                                             }
                                                         }

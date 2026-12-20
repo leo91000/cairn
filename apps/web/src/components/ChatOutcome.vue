@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { TaskOutcome } from '../../../../packages/contracts/contracts'
-import { ref, useId } from 'vue'
+import { computed, ref, useId } from 'vue'
 import {
   ChevronDown,
   CircleAlert,
@@ -17,6 +17,17 @@ import MotionCollapse from './MotionCollapse.vue'
 const props = defineProps<{ outcome: TaskOutcome, agent: string, timeContext: string }>()
 
 const expanded = ref(false)
+// The evidence renders inside its collapse, which only updates for what it reads: reading the time
+// context here reformats the reported time when the zone or locale changes.
+const reported = computed(() => {
+  void props.timeContext
+  const time = new Date(props.outcome.reportedAt)
+  return {
+    iso: time.toISOString(),
+    full: time.toLocaleString(),
+    short: time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  }
+})
 const evidenceId = useId()
 // A card that appears while the conversation is open marks its warning once; one it opens with is
 // already there, and a card moving next to the message that reported it does not mark it again.
@@ -66,7 +77,7 @@ const appearing = firstMark(outcomeKey) && useLiveMoments()()
         </ul>
         <p class="mt-3 flex flex-wrap items-center gap-1.5 text-3xs text-muted">
           <Icon :name="Info" :size="12" />Reported by {{ agent }}
-          <time :datetime="new Date(outcome.reportedAt).toISOString()" :title="new Date(outcome.reportedAt).toLocaleString()">at {{ new Date(outcome.reportedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }}</time>
+          <time :datetime="reported.iso" :title="reported.full">at {{ reported.short }}</time>
         </p>
       </div>
     </MotionCollapse>
