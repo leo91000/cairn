@@ -153,6 +153,28 @@ describe('accessible chart and graph geometry', () => {
     expect(points.map(m => m[1]).sort()).toEqual([0, 1, 2, 3])
     expect(points.every(mark => mark.slice(1).every(Number.isFinite))).toBe(true)
   })
+  it('draws guides with tone 7, apart from the seven series tones and the danger tone', () => {
+    const series = Array.from({ length: 7 }, (_, i) => col(`s${i}`))
+    const wide = {
+      ...chart('line'),
+      targetLine: 5,
+      columns: [col('x', 'string'), ...series],
+      rows: rows([['A', ...series.map((_, i) => i)], ['B', ...series.map((_, i) => i + 1)]]),
+    }
+    const lines = run([wide]).nodes[0].scene.marks.filter(mark => mark[0] === 'l')
+    // The zero axis, one line per series (tones 0–6) and the target in the danger tone 3.
+    expect(lines.map(mark => mark[2])).toEqual([7, 0, 1, 2, 3, 4, 5, 6, 3])
+    const panels = run([{ ...wide, plot: 'multiples', targetLine: undefined }]).nodes[0].scene.marks.filter(mark => mark[0] === 'l')
+    expect(panels.filter(mark => mark[2] === 7)).toHaveLength(7)
+    expect(panels.filter(mark => mark[2] !== 7).map(mark => mark[2])).toEqual([0, 1, 2, 3, 4, 5, 6])
+    // Sequence lifelines and links outside the selection are guides too.
+    const sequence = { ...chart('sequence'), edges: [['r0', 'r1']] }
+    const lifelines = run([sequence]).nodes[0].scene.marks.filter(mark => mark[0] === 'l' && mark.length === 8)
+    expect(lifelines.map(mark => mark[2])).toEqual([7, 7, 7, 7])
+    const graph = { ...chart('graph'), edges: [['r0', 'r1'], ['r2', 'r3']] }
+    const links = run([graph], { jobs: { selected: ['r0'] } }).nodes[0].scene.marks.filter(mark => mark[0] === 'l')
+    expect(links.map(mark => mark[2])).toEqual([0, 7])
+  })
   it('fills between bounds, draws targets and keeps at least one series visible', () => {
     const band = {
       ...chart('band'),

@@ -49,6 +49,11 @@
   by a rule of another current account (owner or member), or of any account outside
   such a conversation
   ([ADR-0075](docs/adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
+  In an interactive reply workspace, a shared decision, a reviewed artifact write
+  and the workspace policy need a person in the apps, and only the owner (in the
+  apps or with their public grant) moderates other people's shared views (a view's
+  author may still resolve comments on it): both tools list the operations and
+  return an explicit refusal, since agent output is never consent.
 - Separate logical steps with blank lines. Give complex expressions descriptive
   intermediate names when that makes the flow easier to follow. Avoid arbitrary
   function-size limits or extracting helpers solely to reduce line counts.

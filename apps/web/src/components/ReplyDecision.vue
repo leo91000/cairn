@@ -16,7 +16,6 @@ import {
 } from '../reply-decision'
 import { exclusiveSuspensionLabel, isExclusivelySuspended } from '../run-status'
 import ChatQuestions from './ChatQuestions.vue'
-import UiButton from './UiButton.vue'
 
 const props = defineProps<{ questionId?: string, questionField?: string, payload?: string }>()
 const context = inject(decisionChat, undefined)
@@ -80,12 +79,19 @@ watch([destination, () => chat.value?.id, () => chat.value?.agentId, () => props
 
 <template>
   <div v-if="chat" class="space-y-2 border-t border-line pt-3 text-xs text-muted">
-    <p>Cairn · {{ replyDestination(chat, composer.provider) }} · Composer · {{ replyRoute(chat, composer.resumes, composer.steers) }}</p>
-    <UiButton v-if="fork && source?.() !== undefined && payload" size="small" @click="proposeFork">
-      Draft in a fork
-    </UiButton>
+    <p class="flex gap-1.5">
+      <span aria-hidden="true">🧭</span><span>Cairn · {{ replyDestination(chat, composer.provider) }} · Composer · {{ replyRoute(chat, composer.resumes, composer.steers) }}</span>
+    </p>
+    <button
+      v-if="fork && source?.() !== undefined && payload"
+      type="button"
+      class="reply-btn"
+      @click="proposeFork"
+    >
+      <span aria-hidden="true">🍴</span> Draft in a fork
+    </button>
     <template v-if="questionId">
-      <p role="status">
+      <p role="status" class="reply-pill reply-tone-sky">
         Question · {{ status }} {{ question?.messageId }}
       </p>
       <template v-if="question?.status === 'pending' && !receipt">
@@ -96,9 +102,9 @@ watch([destination, () => chat.value?.id, () => chat.value?.agentId, () => props
           <p dir="auto">
             {{ field.title }}
           </p>
-          <UiButton size="small" @click="review = true">
-            Review as question answer
-          </UiButton>
+          <button type="button" class="reply-btn reply-btn-primary" @click="review = true">
+            <span aria-hidden="true">💬</span> Review as question answer
+          </button>
           <ChatQuestions
             v-if="review"
             :questions="[question]"

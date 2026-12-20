@@ -1359,6 +1359,7 @@ defineExpose({
                       :resolve-artifact="resolveArtifact"
                       :can-draft="canDraftResults"
                       :fork-source="forkSources?.get(entry.id)"
+                      :entry-id="entry.id"
                       @draft="draftResults"
                     />
                     <MessageActions

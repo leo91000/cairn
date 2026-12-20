@@ -1,6 +1,8 @@
 //! Evaluate the same static interpreter as both native clients. Documents and
 //! sample edits cross into its fresh, host-free context as one string argument.
 mod bindings;
+pub(crate) mod notebook;
+pub(crate) mod operations;
 
 pub(crate) use bindings::Access;
 

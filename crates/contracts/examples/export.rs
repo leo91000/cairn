@@ -268,6 +268,7 @@ fn main() {
         AskQuestionsInput,
         ChatQuestionInput,
         AnswerChatQuestionInput,
+        ReplyWorkspaceInput,
         ListChatQuestionsOutput,
         ChatSideQuestion,
         SideQuestionInput,
@@ -365,6 +366,8 @@ fn main() {
         GET "/chats/{chatId}/share" => getChatShare(ChatInput) -> ChatShare;
         PUT "/chats/{chatId}/share" => setChatShare(SetChatShareInput) -> ChatShare;
         DELETE "/chats/{chatId}/share" => revokeChatShare(ChatInput) -> ChatShare;
+        POST "/chats/{chatId}/reply-workspace/read" => readReplyWorkspace(ReplyWorkspaceInput) -> ReplyWorkspaceOutput, {"bodyField": "args"};
+        POST "/chats/{chatId}/reply-workspace/manage" => manageReplyWorkspace(ReplyWorkspaceInput) -> ReplyWorkspaceOutput, {"bodyField": "args"};
         POST "/chats/{chatId}/questions/{questionId}/answer" => answerChatQuestion(AnswerChatQuestionInput) -> ChatQuestion, {"bodyField": "answer"};
         POST "/chats/{chatId}/questions/{questionId}/cancel" => cancelChatQuestion(ChatQuestionInput) -> ChatQuestion;
         POST "/chats/{chatId}/side-questions" => askChatSideQuestion(AskChatSideQuestionInput) -> ChatSideQuestion, {"bodyField": "question"};
@@ -432,6 +435,7 @@ fn main() {
     export!(Deserialize, ReadChatTimelineInput);
     export!(Deserialize, PreviewInteractiveReplyInput);
     export!(Serialize, PreviewInteractiveReplyOutput);
+    export!(Serialize, ReplyWorkspaceOutput);
     export!(
         Serialize,
         ChatTimelineOutput,

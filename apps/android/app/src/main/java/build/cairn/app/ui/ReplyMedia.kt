@@ -37,7 +37,7 @@ private const val inspectionLimit = 64L * 1024 * 1024
 internal fun ReplyMedia(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val files = LocalMessageFiles.current
     if (files == null) {
-        Text("Fichiers indisponibles dans cet aperçu.")
+        ReplyCallout("Fichiers indisponibles dans cet aperçu.", replyPalette().lilac, icon = "📁")
         return
     }
     val view = node.getValue("inspect").jsonObject
@@ -67,16 +67,27 @@ internal fun ReplyMedia(node: JsonObject, state: ReplyState, enabled: Boolean) {
                 file.kind in listOf("video", "audio") && file.mediaType.startsWith(file.kind + "/")
         }
     if (file == null || !valid) {
-        Text("Fichier indisponible, format non pris en charge ou taille supérieure à 64 Mo.")
+        ReplyCallout(
+            "Fichier indisponible, format non pris en charge ou taille supérieure à 64 Mo.",
+            replyPalette().sun,
+            icon = "⚠️",
+        )
         return
     }
     val api = files.vm.api
     key(api, files.chatId, file.id, before?.id) {
         var opened by remember { mutableStateOf(false) }
-        Text(listOfNotNull(file, before).joinToString(" / ") { it.name + " · v" + it.version })
-        TextButton({ opened = !opened }, enabled = enabled) {
-            Text(if (opened) "Fermer l’aperçu" else "Charger l’aperçu")
-        }
+        ReplyPill(
+            listOfNotNull(file, before).joinToString(" / ") { it.name + " · v" + it.version },
+            replyPalette().sky,
+            icon = "📎",
+        )
+        ReplyButton(
+            if (opened) "Fermer l’aperçu" else "Charger l’aperçu",
+            { opened = !opened },
+            icon = if (opened) "✖" else "👁",
+            enabled = enabled,
+        )
         if (opened) {
             var local by remember { mutableStateOf<File?>(null) }
             var images by remember { mutableStateOf(emptyList<Bitmap>()) }
@@ -101,7 +112,12 @@ internal fun ReplyMedia(node: JsonObject, state: ReplyState, enabled: Boolean) {
             }
             val content = local
             when {
-                failed -> Text("Aperçu indisponible. Fermez puis réessayez.")
+                failed ->
+                    ReplyCallout(
+                        "Aperçu indisponible. Fermez puis réessayez.",
+                        replyPalette().peach,
+                        icon = "⛔",
+                    )
                 images.isNotEmpty() -> InspectionImages(view, images, file.title, before?.title)
                 content == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                 else ->
@@ -260,21 +276,31 @@ private fun InspectionUpload(
             pending?.let { storage.discard(listOf(it)) }
         }
     }
-    TextButton({ picker.launch(arrayOf("*/*")) }, enabled = enabled && attach != null) {
-        Text("Choisir un fichier ou une photo")
-    }
+    ReplyButton(
+        "Choisir un fichier ou une photo",
+        { picker.launch(arrayOf("*/*")) },
+        icon = "📷",
+        enabled = enabled && attach != null,
+    )
     if (picked != null && staged == null && notice.isEmpty())
         LinearProgressIndicator(Modifier.fillMaxWidth())
-    if (notice.isNotEmpty()) Text(notice)
+    if (notice.isNotEmpty()) ReplyCallout(notice, replyPalette().sun, icon = "ℹ️")
     staged?.let { selected ->
         val item = selected.attachment
-        Text(item.name + " · " + fileSize(item.size.toLong()) + " · " + item.mediaType)
+        ReplyPill(
+            item.name + " · " + fileSize(item.size.toLong()) + " · " + item.mediaType,
+            replyPalette().sky,
+            icon = "📎",
+        )
         preview?.let { InspectionImages(view, listOf(it), item.name, null) }
         Text(
             "L’agent recevra le fichier original entier après l’envoi. Ajoutez la note séparément pour citer la zone " +
-                view.string("selection")
+                view.string("selection"),
+            style = MaterialTheme.typography.bodySmall,
+            color = replyPalette().muted,
         )
-        TextButton(
+        ReplyButton(
+            "Joindre l’original au brouillon",
             {
                 if (attach?.invoke(selected) == true) {
                     staged = null
@@ -283,18 +309,26 @@ private fun InspectionUpload(
                         "Fichier ajouté au brouillon. Vérifiez ou retirez la pièce jointe avant l’envoi."
                 } else notice = "Ajout impossible. Vérifiez le brouillon puis réessayez."
             },
+            style = ReplyButtonStyle.Primary,
+            icon = "📎",
             enabled = enabled && attach != null,
-        ) {
-            Text("Joindre l’original au brouillon")
-        }
-        TextButton(
+        )
+        ReplyButton(
+            "Ajouter la note de zone",
             {
                 state.ask(node.string("label") + " · " + item.name + " " + view.string("selection"))
             },
+            style = ReplyButtonStyle.Quiet,
+            icon = "📝",
             enabled = enabled,
-        ) {
-            Text("Ajouter la note de zone")
-        }
+        )
     }
-    if (picked != null) TextButton({ clear() }, enabled = enabled) { Text("Retirer") }
+    if (picked != null)
+        ReplyButton(
+            "Retirer",
+            { clear() },
+            style = ReplyButtonStyle.Danger,
+            icon = "✖",
+            enabled = enabled,
+        )
 }

@@ -66,11 +66,12 @@ async function copy(value: string) {
 </script>
 
 <template>
-  <fieldset class="inspection min-w-0 space-y-2 rounded-xl border border-line p-3" :disabled="node.disabled">
-    <legend class="px-1 font-semibold">
+  <fieldset class="inspection min-w-0 space-y-2 rounded-[16px] border border-line bg-inset p-3.5 shadow-soft" :disabled="node.disabled">
+    <legend class="rounded-full bg-surface px-2 font-heading font-extrabold text-ink">
+      <span aria-hidden="true">🔍 </span>
       {{ node.label }}
     </legend>
-    <div v-if="view.tree" class="max-h-48 overflow-auto rounded-lg bg-inset">
+    <div v-if="view.tree" class="max-h-48 overflow-auto rounded-xl bg-surface p-1">
       <template v-for="(file, i) of view.tree" :key="file.path">
         <template v-for="(part, j) of file.parts" :key="j">
           <button
@@ -106,11 +107,11 @@ async function copy(value: string) {
           <input
             v-if="['visual', 'upload'].includes(node.kind)"
             type="range"
-            class="h-6"
             :aria-label="inspectionLabels[c.field]"
             :value="c.value"
             :min="c.min"
             :max="c.max"
+            :style="{ '--fill': c.max > c.min! ? `${((Number(c.value) - c.min!) / (c.max - c.min!)) * 100}%` : '0%' }"
             @input="edit(c.field, Number(($event.target as HTMLInputElement).value))"
           >
         </template>
@@ -145,12 +146,12 @@ async function copy(value: string) {
       :node="node"
       :actions="actions"
     />
-    <div ref="panel" class="max-h-96 overflow-auto font-mono text-sm">
+    <div ref="panel" class="max-h-96 overflow-auto rounded-xl border border-line bg-surface font-mono text-sm">
       <div
         v-for="item of view.entries"
         :key="item.id"
-        class="border-b border-line p-1"
-        :class="{ 'bg-soft': item.inRange || node.value.focus === item.id }"
+        class="border-b border-line p-1 last:border-b-0"
+        :class="{ 'bg-sky': item.inRange || node.value.focus === item.id }"
         :style="{ paddingInlineStart: `${item.depth ?? 0}em` }"
       >
         <button
@@ -171,7 +172,7 @@ async function copy(value: string) {
         <button v-if="source(item.source)" type="button" @click="opening = item.source">
           Open source
         </button>
-        <details v-if="item.evidence">
+        <details v-if="item.evidence" class="reply-details my-1 font-sans">
           <summary>Evidence</summary><code class="whitespace-pre-wrap">{{ item.evidence }}</code>
         </details>
         <button v-if="item.copy" type="button" @click="copy(item.copy)">
@@ -187,8 +188,8 @@ async function copy(value: string) {
         </template>
         <template v-if="node.kind === 'diff'">
           <div class="whitespace-pre-wrap" :class="{ 'grid grid-cols-2 gap-2': item.mode === 'split' }">
-            <del class="bg-warning/10" :class="{ block: item.mode === 'unified' }">− {{ item.before }}</del>
-            <ins class="bg-accent/10">+ {{ item.after }}</ins>
+            <del class="reply-mono reply-mono-removed" :class="{ block: item.mode === 'unified' }">− {{ item.before }}</del>
+            <ins class="reply-mono reply-mono-added block no-underline">+ {{ item.after }}</ins>
           </div>
           <template v-if="node.value.focus === item.id">
             <button
@@ -213,8 +214,8 @@ async function copy(value: string) {
       <button type="button" @click="edit('review', !node.value.review)">
         {{ node.value.review ? 'Exclude from draft' : 'Review patch for draft' }}
       </button>
-      <p class="text-sm text-muted">
-        Local decisions only. No patch will be applied.
+      <p class="flex gap-1.5 text-sm text-muted">
+        <span aria-hidden="true">🔒</span>Local decisions only. No patch will be applied.
       </p>
       <p v-if="node.value.review" class="whitespace-pre-wrap">
         {{ view.review || 'Select a hunk and add a decision or note.' }}
@@ -238,8 +239,13 @@ async function copy(value: string) {
 </template>
 
 <style scoped>
-.inspection button { min-height: 2.75rem; padding: 0.4rem; color: var(--color-accent); text-decoration: underline; }
-.inspection button[aria-pressed=true] { font-weight: bold; background: var(--color-hover); }
+.inspection button { min-height: 2.75rem; padding: 0.4rem 0.75rem; border-radius: 999px; color: var(--color-accent); font-weight: 600; transition: background-color 0.18s ease-out; }
+.inspection button:enabled:hover { background: var(--color-soft); }
+.inspection button[aria-pressed=true] { font-weight: 800; background: var(--color-sun); color: var(--color-sun-ink); }
+.inspection .reply-details > summary { min-height: 2.75rem; }
 .inspection :is(select,input) { width: 100%; min-width: 0; display: block; }
-.inspection :is(select,input:not([type=range])) { min-height: 2.75rem; padding-inline: .5rem; border: 1px solid var(--color-control); border-radius: .5rem; }
+.inspection :is(select,input:not([type=range])) { min-height: 2.75rem; padding-inline: .75rem; border: 1px solid var(--color-control); border-radius: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .inspection button { transition: none; }
+}
 </style>

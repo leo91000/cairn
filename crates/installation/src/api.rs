@@ -530,6 +530,14 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
+        ("POST", ["chats", id, "reply-workspace", action @ ("read" | "manage")]) => {
+            let name = if *action == "read" {
+                "read_reply_workspace"
+            } else {
+                "manage_reply_workspace"
+            };
+            chat_command(s, input, name, json!({"chatId":id, "args":input.body})).await?
+        }
         ("POST", ["chats", id, "questions", question, "cancel"]) => {
             chat_command(
                 s,

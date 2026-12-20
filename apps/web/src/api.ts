@@ -37,6 +37,7 @@ import {
 } from './document-lifetime'
 import { clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
+import { clearReplyWorkspaces } from './reply-workspace'
 import { observeTransport } from './transport-observation'
 import { forgetAccountDrafts, forgetUnauthenticatedWorkspaceDrafts, rotateDraftGeneration } from './workspace-drafts'
 
@@ -74,9 +75,13 @@ watch(connectionScope, () => {
   state.protocolError = ''
 }, { flush: 'sync' })
 watch(() => state.signingOut || (state.ready && !state.authenticated), (clear) => {
-  if (!clear)
-    return
-  void clearHistoryCache()
+  if (clear)
+    void clearHistoryCache()
+}, { flush: 'sync' })
+// Workspace sessions go once the sign-out completes: mounted panels keep working when it fails.
+watch(() => state.ready && !state.authenticated, (signedOut) => {
+  if (signedOut)
+    clearReplyWorkspaces()
 }, { flush: 'sync' })
 export const installationTransport = new InstallationTransport(state, authenticationFailed)
 watch(() => [state.ready, state.authenticated, state.installationId, state.signingOut, state.redirecting, state.installationOnline, documentLifetime.value.signal.aborted], () => {

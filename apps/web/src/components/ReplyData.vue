@@ -90,8 +90,8 @@ async function copy(row: DataRow) {
 
 <template>
   <div class="space-y-3">
-    <h3 class="font-semibold">
-      {{ node.label }}
+    <h3 class="font-heading text-base font-extrabold tracking-tight">
+      <span aria-hidden="true" class="me-1.5">{{ node.plot ? '📈' : '🗂' }}</span>{{ node.label }}
     </h3>
     <p class="text-xs text-muted">
       {{ node.source }}
@@ -102,32 +102,32 @@ async function copy(row: DataRow) {
       @update="update"
       @select="select"
     />
-    <div v-if="selected.length" class="rounded-lg bg-inset p-2 text-sm">
+    <div v-if="selected.length" class="reply-card space-y-1 bg-sky text-sm text-ink">
       <p v-for="row of chosen.slice(0, 3)" :key="row.id">
         {{ summary(row) }}
       </p>
       <p v-if="selected.length > Math.min(3, chosen.length)">
         + {{ selected.length - Math.min(3, chosen.length) }} selected
       </p>
-      <div class="flex flex-wrap gap-x-3">
+      <div class="flex flex-wrap gap-1">
         <button
           type="button"
           :disabled="locked"
-          class="min-h-11 text-accent"
+          class="reply-btn"
           @click="select([])"
         >
-          Deselect
+          <span aria-hidden="true">✖</span> Deselect
         </button>
         <button
           type="button"
           :disabled="node.disabled"
-          class="min-h-11 text-accent"
+          class="reply-btn"
           @click="update({ drill: !state.drill })"
         >
-          {{ state.drill ? 'Show all rows' : 'Drill into selection' }}
+          <span aria-hidden="true">🔎</span> {{ state.drill ? 'Show all rows' : 'Drill into selection' }}
         </button>
-        <button type="button" class="min-h-11 text-accent" @click="actions.ask(`${node.label} · ${selected.join(', ')}\n${chosen.slice(0, 3).map(summary).join('\n')}`)">
-          Ask about selection
+        <button type="button" class="reply-btn" @click="actions.ask(`${node.label} · ${selected.join(', ')}\n${chosen.slice(0, 3).map(summary).join('\n')}`)">
+          <span aria-hidden="true">❓</span> Ask about selection
         </button>
       </div>
     </div>
@@ -170,46 +170,46 @@ async function copy(row: DataRow) {
         @input="filter(state.filter.column, read($event))"
       >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 text-sm text-muted">
-        <span role="status">{{ node.rows.length }} / {{ node.total }} · {{ selected.length }} selected</span>
-        <button type="button" class="min-h-11 text-accent underline" @click="resetView">
-          {{ node.selectionId ? 'Reset view' : 'Clear filters and selection' }}
+        <span role="status" class="reply-pill reply-tone-sky">{{ node.rows.length }} / {{ node.total }} · {{ selected.length }} selected</span>
+        <button type="button" class="reply-btn reply-btn-quiet" @click="resetView">
+          <span aria-hidden="true">↺</span> {{ node.selectionId ? 'Reset view' : 'Clear filters and selection' }}
         </button>
       </div>
     </fieldset>
     <ReplyAnalysis :node="node" @apply="update({ aggregate: $event })" />
     <fieldset v-if="editable.length" class="space-y-2 text-sm" :disabled="node.disabled">
-      <details>
-        <summary class="min-h-11 cursor-pointer text-accent">
+      <details class="reply-details space-y-2">
+        <summary>
           Paste or fill editable cells
         </summary>
         <label>Tab-separated {{ editable.map(columnTitle).join(', ') }} · {{ selected.length ? 'selected visible' : 'visible' }} rows in order
           <textarea v-model="paste" maxlength="8000" autocomplete="off" />
         </label>
-        <button type="button" class="me-3 min-h-11 text-accent" @click="bulk(false)">
-          Paste rows
+        <button type="button" class="reply-btn me-1" @click="bulk(false)">
+          <span aria-hidden="true">📋</span> Paste rows
         </button>
-        <button type="button" class="min-h-11 text-accent" @click="bulk(true)">
-          Fill down
+        <button type="button" class="reply-btn" @click="bulk(true)">
+          <span aria-hidden="true">⬇</span> Fill down
         </button>
       </details>
-      <div v-if="pending.length" class="rounded-lg border border-line p-2">
-        <strong>Review edits · calculations use committed values</strong>
+      <div v-if="pending.length" class="reply-card space-y-1">
+        <strong class="font-heading font-extrabold"><span aria-hidden="true">✏️ </span>Review edits · calculations use committed values</strong>
         <ul class="max-h-40 overflow-auto">
           <li v-for="change of node.review" :key="`${change.row}.${change.column}`">
             {{ change.row }} · {{ change.column }} · {{ displayValue(change.before) }} → {{ change.value }}
-            <span v-if="!change.valid" class="text-danger">Invalid</span>
+            <span v-if="!change.valid" class="reply-pill reply-tone-danger">Invalid</span>
           </li>
         </ul>
         <button
           type="button"
-          class="me-3 min-h-11 text-accent"
+          class="reply-btn reply-btn-primary me-1"
           :disabled="node.review.some(c => !c.valid)"
           @click="update({ pending: undefined, committed: combine(state.committed ?? [], pending) })"
         >
-          Commit locally
+          <span aria-hidden="true">✅</span> Commit locally
         </button>
-        <button type="button" class="min-h-11 text-accent" @click="update({ pending: undefined })">
-          Discard edits
+        <button type="button" class="reply-btn reply-btn-danger" @click="update({ pending: undefined })">
+          <span aria-hidden="true">🗑</span> Discard edits
         </button>
       </div>
     </fieldset>
@@ -217,7 +217,7 @@ async function copy(row: DataRow) {
       tabindex="0"
       role="region"
       :aria-label="node.label"
-      class="max-h-96 overflow-auto rounded-lg border border-line"
+      class="reply-table max-h-96 overflow-auto"
     >
       <table class="text-start">
         <caption class="sr-only">
@@ -225,19 +225,19 @@ async function copy(row: DataRow) {
         </caption>
         <thead class="sticky top-0">
           <tr>
-            <th scope="col" class="bg-inset p-2">
+            <th scope="col" class="p-2">
               Select
             </th>
             <th
               v-for="col in node.columns"
               :key="col.id"
               scope="col"
-              class="bg-inset p-0"
+              class="p-0"
               :aria-sort="state.sort !== col.id ? 'none' : state.descending ? 'descending' : 'ascending'"
             >
               <button
                 type="button"
-                class="min-h-11 px-3 text-accent"
+                class="min-h-11 px-3 font-semibold"
                 :disabled="node.disabled"
                 @click="sort(col.id)"
               >
@@ -253,8 +253,8 @@ async function copy(row: DataRow) {
               No rows match these filters.
             </td>
           </tr>
-          <template v-for="row in node.rows" :key="row.id">
-            <tr :class="{ 'bg-soft': selected.includes(row.id) || node.related?.includes(row.id) }">
+          <template v-for="(row, index) in node.rows" :key="row.id">
+            <tr :class="selected.includes(row.id) || node.related?.includes(row.id) ? 'bg-soft' : { 'reply-stripe': index % 2 === 1 }">
               <td class="p-0">
                 <label class="min-h-11 cursor-pointer items-center justify-center">
                   <input
@@ -290,7 +290,7 @@ async function copy(row: DataRow) {
                 <button
                   v-if="!i"
                   type="button"
-                  class="min-h-11 text-accent underline"
+                  class="min-h-11 font-semibold text-accent underline decoration-dotted underline-offset-4"
                   :aria-expanded="expanded.includes(row.id)"
                   @click="expanded = toggleOption(expanded, row.id)"
                 >
@@ -309,7 +309,7 @@ async function copy(row: DataRow) {
                       <button
                         v-if="String(row.cells[i]).length <= 200"
                         type="button"
-                        class="block min-h-11 text-start text-accent underline"
+                        class="reply-btn reply-chip"
                         :aria-label="`Filter by ${columnTitle(col)}`"
                         :disabled="node.disabled"
                         @click="filter(col.id, row.cells[i] === null ? null : String(row.cells[i]))"
@@ -319,8 +319,8 @@ async function copy(row: DataRow) {
                     </dd>
                   </div>
                 </dl>
-                <button type="button" class="min-h-11 text-accent underline" @click="copy(row)">
-                  Copy row
+                <button type="button" class="reply-btn mt-1" @click="copy(row)">
+                  <span aria-hidden="true">📋</span> Copy row
                 </button>
               </td>
             </tr>
