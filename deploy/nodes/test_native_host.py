@@ -156,7 +156,8 @@ class NativeHostTests(unittest.TestCase):
 
     def test_release_names_one_binary_and_one_tool_bundle(self):
         self.assertEqual(release(), host.validate_release(release()))
-        self.assertEqual('a' * 64 + '-' + 'b' * 64, host.version_name(release()))
+        self.assertEqual('a' * 64 + '-' + 'b' * 64, host.artifact_name(release()))
+        self.assertNotEqual(host.version_name(release()), host.version_name(release(runtimeId='next')))
         partial = [release() for _ in range(3)]
         for value, field in zip(partial, ('toolsSha256', 'toolsSize', 'toolsPath')):
             value.pop(field)
@@ -183,30 +184,123 @@ class NativeHostTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Installed native'):
                 host.verify_installed(root, metadata)
 
+    def install_bundle(self):
+        root = host.INSTALL
+        stage = root / 'stage'
+        stage.mkdir()
+        binary = b'#!/bin/sh\nexit 0\n'
+        write_bundle(stage / 'tools.zip', {**{name: b'tool' for name in TOOLS}, 'agy': b'antigravity'})
+        payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes()}
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        metadata = release(sha256=digest(binary), size=len(binary),
+                         toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']))
+        requested = []
+
+        def request(_manager, endpoint, _payload=None, _token=None):
+            requested.append(endpoint)
+            return io.BytesIO(payloads[endpoint])
+
+        with patch.object(host, 'request', side_effect=request):
+            directory = host.prepare('https://manager.test', metadata, token='synthetic')
+        self.assertEqual(list(payloads), requested)
+        return directory, metadata
+
     def test_prepare_installs_the_tool_bundle_named_by_the_release(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            stage = root / 'stage'
-            stage.mkdir()
-            binary = b'#!/bin/sh\nexit 0\n'
-            write_bundle(stage / 'tools.zip', {**{name: b'tool' for name in TOOLS}, 'agy': b'antigravity'})
-            payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes()}
-            digest = lambda data: hashlib.sha256(data).hexdigest()
-            metadata = release(sha256=digest(binary), size=len(binary),
-                             toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']))
-            requested = []
-
-            def request(_manager, endpoint, _payload=None, _token=None):
-                requested.append(endpoint)
-                return io.BytesIO(payloads[endpoint])
-
-            with patch.object(host, 'INSTALL', root / 'install'), patch.object(host, 'request', side_effect=request):
-                directory = host.prepare('https://manager.test', metadata, token='synthetic')
+        with tempfile.TemporaryDirectory() as temporary, patch.object(host, 'INSTALL', Path(temporary)):
+            directory, metadata = self.install_bundle()
             self.assertEqual(host.version_name(metadata), directory.name)
-            self.assertEqual(list(payloads), requested)
             self.assertEqual(b'antigravity', (directory / 'tools/bin/agy').read_bytes())
             self.assertFalse((directory / 'tools.zip').exists())
             host.verify_installed(directory, metadata)
+
+    def test_runtime_only_update_drains_and_restarts_from_verified_local_files(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.multiple(
+                host, INSTALL=Path(temporary), ROOT=Path(temporary) / 'state', STOP=False,
+                require_storage=Mock(), require_docker_host=Mock(), prepare_docker_tools=Mock(),
+                configure_docker_apparmor=Mock(), verify_workload_tools=Mock(), health=Mock(return_value=True)):
+            directory, metadata = self.install_bundle()
+            # Start with a protocol 3 installation from before runtime-specific directories.
+            previous = directory.rename(directory.with_name(metadata['sha256'] + '-' + metadata['toolsSha256']))
+            host.select(previous)
+            self.assertTrue(host.installed_matches(previous, metadata))
+            host.atomic_json(host.ROOT / 'data/node/identity.json', {'token': 'synthetic'})
+            host.atomic_json(host.ROOT / 'settings.json', {'manager': 'https://manager.test'})
+            approved = dict(metadata, runtimeId='next-runtime')
+            events = []
+
+            def request(_manager, path, body, token):
+                if path.endswith('/native-release'):
+                    return approved
+                events.append(body['action'])
+                if body['action'] == 'status':
+                    self.assertEqual(previous, (host.INSTALL / 'current').resolve())
+                    self.assertEqual(metadata['runtimeId'], host.environment(previous)['APP_RUNTIME_ID'])
+                    return {'maintenance': 'ready-to-update'}
+                if body['action'] == 'complete':
+                    self.assertIsNone(body['error'])
+                    host.STOP = True
+
+            def spawn(args, env):
+                events.append(env['APP_RUNTIME_ID'])
+                return Mock(poll=Mock(return_value=None))
+
+            with patch.object(host, 'json_request', side_effect=request), patch.object(host, 'download') as download, \
+                    patch.object(host.subprocess, 'run'), patch.object(host.subprocess, 'Popen', side_effect=spawn), \
+                    patch.object(host.time, 'sleep', side_effect=AssertionError('Update did not complete')):
+                host.run()
+                current = (host.INSTALL / 'current').resolve()
+                self.assertEqual([metadata['runtimeId'], 'drain', 'status', 'next-runtime', 'complete'], events)
+                self.assertTrue(host.installed_matches(current, approved))
+                self.assertFalse((host.ROOT / 'update-pending.json').exists())
+                for path in ('cairn', 'tools/bin/agy'):
+                    self.assertTrue((previous / path).samefile(current / path))
+
+                host.collect_versions(current)
+                self.assertFalse(previous.exists())
+                following = dict(metadata, runtimeId='another-runtime')
+                candidate = host.prepare('https://manager.test', following)
+                self.assertTrue(host.installed_matches(candidate, following))
+                self.assertEqual(candidate, host.prepare('https://manager.test', following))
+                download.assert_not_called()
+
+    def test_runtime_only_update_rejects_changed_metadata_and_corrupt_files(self):
+        for path in ('cairn', 'tools/bin/codex'):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(host, 'INSTALL', Path(temporary)):
+                directory, metadata = self.install_bundle()
+                approved = dict(metadata, runtimeId='next-runtime')
+                with self.assertRaisesRegex(ValueError, 'metadata changed'):
+                    host.prepare('https://manager.test', dict(approved, toolsSize=1))
+                payload = directory / path
+                payload.chmod(0o700)
+                payload.write_bytes(b'x' * payload.stat().st_size)
+                with self.assertRaisesRegex(ValueError, 'integrity check failed'):
+                    host.prepare('https://manager.test', approved)
+                self.assertEqual([directory], list(directory.parent.iterdir()))
+                self.assertTrue(host.installed_matches(directory, metadata))
+
+    def test_invalid_cached_manifest_postpones_update_without_stopping_the_daemon(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.multiple(
+                host, INSTALL=Path(temporary), ROOT=Path(temporary) / 'state', STOP=False,
+                require_storage=Mock(), require_docker_host=Mock(), prepare_docker_tools=Mock(),
+                configure_docker_apparmor=Mock(), health=Mock(return_value=True), terminate=Mock(),
+                start_node=Mock(return_value=Mock(poll=Mock(return_value=None)))):
+            current, metadata = self.install_bundle()
+            host.select(current)
+            host.atomic_json(host.ROOT / 'data/node/identity.json', {'token': 'synthetic'})
+            host.atomic_json(host.ROOT / 'settings.json', {'manager': 'https://manager.test'})
+            host.atomic_json(current / 'tools/manifest.json', None)
+
+            def stop_after_postponement(_seconds):
+                host.terminate.assert_not_called()
+                host.STOP = True
+
+            approved = dict(metadata, runtimeId='next-runtime')
+            with patch.object(host, 'json_request', return_value=approved) as request, \
+                    patch.object(host.time, 'sleep', side_effect=stop_after_postponement):
+                host.run()
+            request.assert_called_once()
+            self.assertEqual(current, (host.INSTALL / 'current').resolve())
 
     def test_installed_version_matches_every_release_digest(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -215,6 +309,7 @@ class NativeHostTests(unittest.TestCase):
             current.mkdir()
             (current / 'release.json').write_text(json.dumps(metadata))
             self.assertTrue(host.installed_matches(current, metadata))
+            self.assertFalse(host.installed_matches(current, release(runtimeId='next-runtime')))
             for field in ('sha256', 'toolsSha256'):
                 with self.subTest(field=field):
                     self.assertFalse(host.installed_matches(current, release(**{field: 'd' * 64})))
@@ -235,6 +330,8 @@ class NativeHostTests(unittest.TestCase):
     def test_inventory_rejects_unlisted_companions_and_duplicate_entries(self):
         files = [{'path': 'bin/' + name} for name in TOOLS]
         manifest = dict(version=1, os='linux', arch='x86_64', files=files)
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            host.tool_inventory(dict(manifest, files=[None]))
         for extra in ('bin/unapproved-host', 'bin/codex', 'bin/agy'):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'inventory'):
                 host.tool_inventory(dict(manifest, files=files + [{'path': extra}]))
@@ -1466,10 +1563,10 @@ class PoolMigrationTests(unittest.TestCase):
         entrypoint = ast.parse(source).body[-1]
         code = compile(ast.Module(body=[entrypoint], type_ignores=[]), SPEC.origin, 'exec')
         scope = dict(vars(host), __name__='__main__', require_installed_supervisor=Mock(),
-                     settle_pool_jobs=Mock(), migrate_pool=Mock(side_effect=host.MigrationError('Stop the native node first')))
+                     migrate_pool=Mock(side_effect=host.MigrationError('Stop the native node first')))
         output = io.StringIO()
         with patch.object(host.os, 'geteuid', return_value=0), patch.object(host.signal, 'signal'), \
-                patch.object(host, 'require_stopped'), \
+                patch.object(host, 'require_stopped'), patch.object(host, 'settle_pool_jobs'), \
                 patch.object(host.sys, 'argv', ['native-host.py', 'migrate-pool', '--device', '/dev/x']), \
                 contextlib.redirect_stderr(output), self.assertRaises(SystemExit):
             exec(code, scope)
