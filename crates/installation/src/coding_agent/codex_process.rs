@@ -20,8 +20,11 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+mod receipts;
 pub mod resident;
 mod streamed_text;
+
+pub(crate) use receipts::Receipts;
 
 use streamed_text::StreamedText;
 
@@ -269,6 +272,7 @@ struct Chat<'a> {
     completed: Option<Value>,
     last_message: String,
     seen: HashSet<String>,
+    receipt_turns: Option<Vec<String>>,
     attempted: HashSet<String>,
     turn_submitted: bool,
     texts: HashMap<String, StreamedText>,
@@ -973,7 +977,8 @@ impl Chat<'_> {
     }
 
     /// Every turn of a paginated thread, newest first, without its items.
-    async fn list_turns(&mut self) -> Result<Vec<Value>> {
+    async fn list_turns(&mut self, revision: &Value) -> Result<(Vec<Value>, bool)> {
+        let mut unchanged = revision.is_string();
         let mut turns = Vec::new();
         let mut cursor = Value::Null;
         let mut cursors = Cursors::new(1000);
@@ -988,13 +993,14 @@ impl Chat<'_> {
                 params["cursor"] = cursor;
             }
             let page = self.request("thread/turns/list", params).await?;
+            unchanged &= page["itemsRevision"] == *revision;
             let data = page["data"].as_array().cloned().ok_or_else(|| {
                 Error::bad_gateway("Codex returned invalid conversation history.")
             })?;
             turns.extend(data);
             cursor = page["nextCursor"].clone();
             if cursor.is_null() {
-                return Ok(turns);
+                return Ok((turns, unchanged));
             }
             if !cursors.fresh(&cursor) {
                 return Err(Error::bad_gateway(
@@ -1073,15 +1079,45 @@ impl Chat<'_> {
     }
 
     /// The turns of the thread, with the items needed to settle the request.
-    async fn history(&mut self, result: &Value, resume: bool) -> Result<(Vec<Value>, bool)> {
+    async fn history(
+        &mut self,
+        result: &Value,
+        plan: &Value,
+        resume: bool,
+    ) -> Result<(Vec<Value>, bool)> {
         let turns = result["thread"]["turns"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         let paginated = result["thread"]["historyMode"] == "paginated";
+        let track = paginated
+            && plan["runId"].is_string()
+            && plan["execution"]["recovery"] == false
+            && plan["codexRequireSavedInput"] != true;
+
+        if track
+            && !resume
+            && result["thread"]["turns"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            self.receipt_turns = Some(Vec::new());
+        }
+
         if resume && paginated {
-            let mut turns = self.list_turns().await?;
+            let (mut turns, unchanged) = self.list_turns(&result["itemsRevision"]).await?;
+            if track && unchanged && self.restore_receipts(plan, result, &turns)? {
+                return Ok((Vec::new(), true));
+            }
+
             self.load_items(&mut turns).await?;
+            if track
+                && unchanged
+                && plan["codexReceipts"].is_null()
+                && plan["sessionId"] == self.thread
+            {
+                self.seed_receipts(&result["itemsRevision"], &turns).await;
+            }
             return Ok((turns, true));
         }
         if resume && turns.is_empty() {
@@ -1109,7 +1145,8 @@ impl Chat<'_> {
         if compacting(plan) {
             return self.compact(plan).await;
         }
-        let (turns, paginated) = self.history(&result, resume).await?;
+
+        let (turns, paginated) = self.history(&result, plan, resume).await?;
         let mut chronological: Vec<_> = turns.iter().collect();
         if paginated {
             chronological.reverse();
@@ -1597,6 +1634,12 @@ impl Chat<'_> {
                 .await?;
             return Err(Error::bad_gateway(message));
         }
+        if turn["id"] == self.turn
+            && let Some(mut turns) = self.receipt_turns.take()
+        {
+            turns.push(self.turn.clone());
+            self.offer_receipts(&turns).await?;
+        }
         self.finish(plan).await
     }
 
@@ -1662,6 +1705,8 @@ impl Chat<'_> {
                 "input": input,
             });
             if self.request("turn/steer", params).await.is_err() {
+                // A failed reply cannot prove that the steer was never persisted.
+                self.receipt_turns = None;
                 break;
             }
             self.acknowledge(&client_id).await?;
@@ -1768,6 +1813,7 @@ async fn run_session(
         completed: None,
         last_message: String::new(),
         seen: HashSet::new(),
+        receipt_turns: None,
         attempted: HashSet::new(),
         turn_submitted: false,
         texts: HashMap::new(),

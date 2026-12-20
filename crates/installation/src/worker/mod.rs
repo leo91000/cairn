@@ -42,6 +42,7 @@ pub(crate) struct ResumeSelectionContext {
 #[derive(Default)]
 pub struct Worker {
     pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    codex_receipts: Mutex<HashMap<String, crate::chat_process::Receipts>>,
     held: Mutex<std::collections::HashSet<String>>,
     // A held owner can reserve a new provider slot before it hands off the checkpoint.
     resuming: Mutex<std::collections::HashSet<String>>,
@@ -69,6 +70,38 @@ struct Admission {
 }
 
 impl Worker {
+    /// Consume once, even if admission later fails. An unavailable cache or
+    /// delivery lookup must leave the normal provider history scan intact.
+    async fn take_codex_receipts(
+        &self,
+        store: &Store,
+        id: &str,
+        chat: &Value,
+        plan: &(impl serde::Serialize + Sync),
+    ) -> Option<Value> {
+        let prior = self.codex_receipts.lock().await.remove(id)?;
+        if chat["provider"] != "codex"
+            || chat["codexRequireSavedInput"] == true
+            || chat["execution"]["recovery"] != false
+            || chat["sessionId"] != prior.thread_id
+        {
+            return None;
+        }
+
+        let run_id = id.to_owned();
+        let receipts = store
+            .read(move |db| prior.confirm(db, &run_id))
+            .await
+            .ok()??;
+
+        // Leave room under the 2 MB environment limit for the wire envelope
+        // and native admission fields. Count the entire outgoing plan.
+        let bytes = crate::validation::encoded_size(plan).ok()?
+            + r#","codexReceipts":"#.len()
+            + crate::validation::encoded_size(&receipts).ok()?;
+        (bytes <= 1_900_000).then_some(receipts)
+    }
+
     /// The relay owner commits the last frames and stop proof before maintenance
     /// deletes the environment. A missing or stalled owner still needs the fence.
     pub(crate) async fn pause_native_turn(

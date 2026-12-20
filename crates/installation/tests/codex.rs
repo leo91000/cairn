@@ -152,6 +152,10 @@ async fn chat_binary_correlates_native_rpc_and_activity_without_changing_stdout_
             if correlated {
                 plan["runId"] = FIRST_RUN.into();
                 plan["attemptId"] = SECOND_RUN.into();
+                if provider == "codex" {
+                    plan["execution"]["recovery"] = false.into();
+                    std::fs::write(home.join("fixture-receipt-timeout"), "").unwrap();
+                }
             }
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
                 .args(["chat", &common::fixture(&format!("{provider}.mjs"))])
@@ -181,6 +185,20 @@ async fn chat_binary_correlates_native_rpc_and_activity_without_changing_stdout_
             if provider == "codex" {
                 assert!(stderr.contains("codex_rpc"));
                 assert!(stderr.contains("initialize"));
+                if correlated {
+                    assert_eq!(
+                        std::fs::read_to_string(home.join("fixture-receipt-timeout")).unwrap(),
+                        "requested"
+                    );
+                    let receipt: Value = stderr
+                        .lines()
+                        .find_map(|line| line.split_once(" termination="))
+                        .map(|(_, encoded)| serde_json::from_str(encoded).unwrap())
+                        .unwrap();
+                    assert_eq!(receipt["startup_rpc"]["method"], "initialize");
+                    assert_eq!(receipt["startup_rpc"]["disposition"], "succeeded");
+                    assert!(!stderr.contains("thread/turns/list"));
+                }
             } else {
                 assert!(stderr.contains("thread_initialized"));
             }
