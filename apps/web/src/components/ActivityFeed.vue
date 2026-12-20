@@ -1377,8 +1377,8 @@ defineExpose({
                   >
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
-                    <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
-                      <p class="whitespace-pre-wrap text-lg leading-normal">
+                    <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3' : 'contents'">
+                      <p v-if="entry.text" class="whitespace-pre-wrap text-lg leading-normal">
                         <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
                           <span
                             v-if="segment.skill"
@@ -1388,7 +1388,7 @@ defineExpose({
                           /><span v-else v-text="segment.text" />
                         </template>
                       </p>
-                      <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
+                      <p class="flex justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
                         <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                         <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
                         <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
@@ -1399,12 +1399,6 @@ defineExpose({
                         </span>
                       </p>
                     </div>
-                    <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
-                      <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
-                      <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
-                      <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
-                      <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                    </p>
                     <MessageActions
                       v-if="chat && !entry.delivery"
                       :text="entry.text"

@@ -1059,8 +1059,10 @@ test('an attachment-only Plan request keeps its badge after server history reloa
   expect((await request).postDataJSON()).toMatchObject({ text: '', plan: true })
   const message = page.locator('.activity-message').filter({ has: page.locator('span.sr-only', { hasText: 'You' }) }).filter({ hasText: 'design-plan.txt' })
   await expect(message.getByText('Plan', { exact: true })).toBeVisible()
+  await expect(message.getByTestId('message-delivered')).toBeVisible()
   await page.reload()
   await expect(message.getByText('Plan', { exact: true })).toBeVisible()
+  await expect(message.getByTestId('message-delivered')).toBeVisible()
 })
 
 for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {

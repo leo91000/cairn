@@ -92,6 +92,7 @@ abstract class PlanTurnCases {
                 }
                 compose.onNodeWithText("design.txt").assertExists()
                 compose.onNodeWithText("Plan · ", substring = true).assertExists()
+                compose.onNodeWithContentDescription("Message remis").assertIsDisplayed()
                 capture("attachment-only-plan")
             } finally {
                 vm.api.closeStreams()

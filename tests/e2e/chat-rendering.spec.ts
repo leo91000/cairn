@@ -2494,6 +2494,15 @@ test('interactive replies label disclosures around required fields', async ({ pa
   await expect(page.getByRole('textbox', { name: /Comment/ })).toBeVisible()
 })
 
+test('an inactive agent’s last unfinished call is stopped in the page and the detail sheet', async ({ page }) => {
+  await page.evaluate(() => window.chatRendering.showSteps([{ id: 'check', status: 'running' }], false))
+  await page.getByTestId('agent-actions').getByRole('button').first().click()
+  const step = page.getByTestId('agent-step')
+  await expect(step).toHaveAccessibleName(/Run check, stopped/)
+  await step.click()
+  await expect(page.getByTestId('agent-step-sheet')).toContainText('Stopped · step 1 of 1')
+})
+
 /** The CSS animations and transitions running two frames later, by name and the step they move. */
 async function runningMotion() {
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))

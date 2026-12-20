@@ -259,6 +259,9 @@ function duration(step: (typeof steps.value)[number]) {
   return item.durationMs < 1000 ? '<1s' : liveElapsed(1, item.durationMs + 1)
 }
 
+// The final subagent poll may still contain a start without a completion.
+const unfinishedState = computed(() => !props.active ? 'Stopped' : props.suspended ? 'Suspended' : 'Running')
+
 function status(step: (typeof steps.value)[number]) {
   const unfold = unfolding.value.get(step.id)
   if (unfold !== undefined)
@@ -268,7 +271,7 @@ function status(step: (typeof steps.value)[number]) {
     return code === undefined ? 'Failed' : `Exit ${code}`
   }
 
-  return step.running ? props.active && props.suspended ? 'suspended' : 'running' : ''
+  return step.running ? unfinishedState.value.toLowerCase() : ''
 }
 
 // The sheet names the step's state, including an expected outcome such as "No matches".
@@ -276,7 +279,7 @@ function stepState(step: (typeof steps.value)[number]) {
   if (step.failed)
     return 'Failed'
   if (step.running)
-    return props.active && props.suspended ? 'Suspended' : 'Running'
+    return unfinishedState.value
   const [only] = step.items
   return step.items.length === 1 ? only!.statusLabel ?? 'Completed' : 'Completed'
 }
@@ -354,7 +357,7 @@ function stepState(step: (typeof steps.value)[number]) {
                 <span class="flex shrink-0 flex-col items-center self-stretch">
                   <span
                     class="grid size-6.5 shrink-0 place-items-center rounded-full"
-                    :class="[step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-soft text-accent', { 'step-shake': shaking.has(step.id), 'step-pop': popping.has(step.id) }]"
+                    :class="[step.failed ? 'bg-coral-soft text-coral' : step.running && active ? 'bg-accent text-surface' : 'bg-soft text-accent', { 'step-shake': shaking.has(step.id), 'step-pop': popping.has(step.id) }]"
                     data-testid="agent-step-mark"
                   ><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
                   <span v-if="index < visible.length - 1" class="w-0.5 flex-1 bg-line" :class="{ 'step-connector-draw': arriving.has(visible[index + 1]!.id) }" />
@@ -414,8 +417,8 @@ function stepState(step: (typeof steps.value)[number]) {
   >
     <div class="grid gap-3 px-5 pt-4 pb-6 phone:px-4" :class="{ 'restoring-motion': restoringMotion }" data-testid="agent-step-sheet">
       <div class="flex items-center gap-3">
-        <span class="grid size-10 shrink-0 place-items-center rounded-xl" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
-        <p class="m-0! text-xs" :class="openedStep.failed ? 'text-coral' : openedStep.running ? 'text-accent' : 'text-muted'">
+        <span class="grid size-10 shrink-0 place-items-center rounded-xl" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running && active ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
+        <p class="m-0! text-xs" :class="openedStep.failed ? 'text-coral' : openedStep.running && active ? 'text-accent' : 'text-muted'">
           {{ [stepState(openedStep), openedStep.failed ? status(openedStep).replace('Failed', '') : '', `step ${openedIndex + 1} of ${steps.length}`].filter(Boolean).join(' · ') }}
         </p>
       </div>

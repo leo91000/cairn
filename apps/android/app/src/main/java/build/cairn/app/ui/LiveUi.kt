@@ -608,39 +608,47 @@ fun MessageRow(
                                     else Markdown(content, streaming, reply = true)
                                 }
                             if (user)
-                                Row(
+                                MessageCaption(
+                                    caption,
+                                    planRequest,
+                                    replyKey != null,
                                     Modifier.align(Alignment.End),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        caption,
-                                        Modifier.weight(1f, fill = false),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color =
-                                            if (planRequest) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (replyKey != null)
-                                        Icon(
-                                            CairnIcons.Check,
-                                            "Message remis",
-                                            Modifier.size(15.dp),
-                                            tint = MaterialTheme.colorScheme.primary,
-                                        )
-                                }
+                                )
                         }
                     }
-                else
-                    Text(
-                        caption,
-                        style = MaterialTheme.typography.labelSmall,
-                        color =
-                            if (planRequest) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                else MessageCaption(caption, planRequest, replyKey != null)
             }
         }
+    }
+}
+
+@Composable
+private fun MessageCaption(
+    caption: String,
+    planRequest: Boolean,
+    delivered: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            caption,
+            Modifier.weight(1f, fill = false),
+            style = MaterialTheme.typography.labelSmall,
+            color =
+                if (planRequest) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (delivered)
+            Icon(
+                CairnIcons.Check,
+                "Message remis",
+                Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
     }
 }
 
