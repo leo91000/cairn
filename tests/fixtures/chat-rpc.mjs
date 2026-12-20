@@ -63,7 +63,11 @@ export function chatFixture() {
   const itemsRevision = () => {
     if (thread.fixtureMissingRevision)
       return null
-    revision ??= createHash('sha256').update(JSON.stringify(thread.turns.map(turn => turn.items))).digest('hex')
+    // Round trips through serde_json can reorder object keys without changing any item.
+    const ordered = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value
+    revision ??= createHash('sha256').update(JSON.stringify(thread.turns.map(turn => turn.items), ordered)).digest('hex')
     return revision
   }
 
