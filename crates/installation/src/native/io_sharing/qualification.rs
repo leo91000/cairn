@@ -26,6 +26,11 @@ impl Drop for Fixture<'_> {
             if let Ok(entries) = self.slice.read_dir() {
                 for entry in entries.flatten() {
                     if entry.path().is_dir() {
+                        if let Ok(children) = entry.path().read_dir() {
+                            for child in children.flatten().filter(|c| c.path().is_dir()) {
+                                let _ = fs::remove_dir(child.path());
+                            }
+                        }
                         let _ = fs::remove_dir(entry.path());
                     }
                 }
@@ -60,9 +65,14 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     };
     fs::write(slice.join("cgroup.subtree_control"), "+io +memory").unwrap();
     let service = |digit| {
-        let path = slice.join(format!(
-            "cairn-native-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}.service"
+        let attempt = format!("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}");
+        let group = slice.join(format!(
+            "cairn-io-qualification-{}.slice",
+            attempt.replace('-', "")
         ));
+        fs::create_dir(&group).unwrap();
+        fs::write(group.join("cgroup.subtree_control"), "+io +memory").unwrap();
+        let path = group.join(format!("cairn-native-{attempt}.service"));
         fs::create_dir(&path).unwrap();
         set(&path, &id, [0; 2], [ATTEMPT; 2]).unwrap();
         path

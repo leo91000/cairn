@@ -546,7 +546,7 @@ impl Controller {
             .await?
             .ok_or_else(|| Error::forbidden("Environment process exited."))?;
         let membership = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup")).await?;
-        let expected_group = format!("{}/{}", systemd::workload_cgroup()?, systemd::unit(id)?);
+        let expected_group = systemd::attempt_cgroup(id)?;
         if !membership.lines().any(|line| {
             line.strip_prefix("0::").is_some_and(|group| {
                 group == expected_group || group.starts_with(&format!("{expected_group}/"))

@@ -1,0 +1,376 @@
+//! Opposite-direction transfers can use distinct portions of the existing
+//! read and write budgets. Never increase the workload slice for this.
+use super::*;
+
+const FRESH: Duration = Duration::from_secs(10);
+pub(super) const WATCH: Duration = Duration::from_millis(4);
+
+#[derive(Default)]
+pub(super) struct Capacity {
+    samples: [[u64; 3]; 2],
+    seen: [Option<(Instant, u64)>; 2],
+    calm: u8,
+}
+
+impl Capacity {
+    pub(super) fn observe(
+        &mut self,
+        busy: &[ActiveAttempt],
+        progress: u64,
+        elapsed: Duration,
+        now: Instant,
+    ) {
+        if busy.len() != 2 {
+            self.calm = 0;
+        }
+        let [solo] = busy else {
+            self.samples = Default::default();
+            return;
+        };
+        // Require three consecutive fast samples in one direction. Use
+        // their median so a partial last window doesn't dominate the next loan.
+        for (i, samples) in self.samples.iter_mut().enumerate() {
+            samples.rotate_left(1);
+            samples[2] = if solo.delta[1 - i] < MIB {
+                (solo.delta[i].min(progress) as f64 / elapsed.as_secs_f64()) as u64
+            } else {
+                0
+            };
+            let mut sorted = *samples;
+            sorted.sort_unstable();
+            if sorted[0] > SLICE {
+                self.seen[i] = Some((now, sorted[1].min(MAX)));
+            }
+        }
+    }
+
+    pub(super) fn share(
+        &mut self,
+        busy: &[ActiveAttempt],
+        current: Option<&Loans>,
+        calm: bool,
+        now: Instant,
+    ) -> u64 {
+        let baseline = SLICE / busy.len() as u64;
+        let opposite =
+            busy.len() == 2 && (0..2).all(|i| busy.iter().filter(|a| a.sustained[i]).count() == 1);
+        let steady = opposite
+            && current.is_some_and(|loans| {
+                loans.len() == 2
+                    && busy.iter().all(|a| {
+                        loans.get(&a.path).is_some_and(|rates| {
+                            (0..2).all(|i| (rates[i] > ATTEMPT) == a.sustained[i])
+                        })
+                    })
+            });
+        // Reconfirm spare capacity at the ordinary share before borrowing.
+        // Once running, the short pressure watch guards the higher rate.
+        if !steady || (!calm && self.calm < 2) {
+            self.calm = 0;
+        } else if calm {
+            self.calm = (self.calm + 1).min(2);
+        }
+        if self.calm < 2 {
+            return baseline;
+        }
+
+        // Reserve 20% of the slower observed throughput. Each direction
+        // remains bounded by the kernel's unmodified collective ceiling.
+        self.seen
+            .iter()
+            .map(|sample| {
+                sample
+                    .filter(|(at, _)| now.duration_since(*at) < FRESH)
+                    .map_or(baseline, |(_, rate)| {
+                        (rate * 40 / 100).clamp(baseline, SLICE)
+                    })
+            })
+            .min()
+            .unwrap_or(baseline)
+    }
+}
+
+pub(super) fn calm(current: Stats, old: Stats, elapsed: Duration) -> bool {
+    let duty = Duration::from_millis(current.busy.saturating_sub(old.busy));
+    duty < elapsed.mul_f64(0.45)
+        && current.pending <= 2
+        && current.millis.saturating_sub(old.millis)
+            <= current
+                .operations
+                .saturating_sub(old.operations)
+                .saturating_mul(2)
+}
+
+fn pressure(current: Stats, old: Stats, elapsed: Duration) -> bool {
+    let busy = Duration::from_millis(current.busy.saturating_sub(old.busy));
+    let bytes = current.bytes.saturating_sub(old.bytes);
+    let slow =
+        busy >= elapsed.mul_f64(0.7) && (bytes as f64) < (320 * MIB) as f64 * elapsed.as_secs_f64();
+    let stalled = current.pending >= 4
+        && old.pending >= 4
+        && current.millis.saturating_sub(old.millis)
+            > current
+                .operations
+                .saturating_sub(old.operations)
+                .saturating_mul(3);
+    slow || stalled
+}
+
+const UNLIMITED: Pair = [u64::MAX; 2];
+
+// Each write to io.max restarts both throttle windows, including the
+// unmodified direction. Protect that direction independently above the
+// entire service (runner and all Docker descendants) before pacing.
+fn guards(loans: &Loans) -> Loans {
+    if loans.len() != 2
+        || !(0..2).all(|i| loans.values().any(|r| r[i] == SLICE && r[1 - i] == ATTEMPT))
+    {
+        return Loans::new();
+    }
+    loans
+        .iter()
+        .map(|(path, rates)| {
+            let guard = path.parent().expect("service has a slice");
+            (
+                guard.to_owned(),
+                rates.map(|rate| if rate == ATTEMPT { ATTEMPT } else { u64::MAX }),
+            )
+        })
+        .collect()
+}
+
+fn check_limits(path: &Path, id: &str, expected: Pair) -> Result<()> {
+    let file = path.join("io.max");
+    if counters(&file, id, BANDWIDTH)?.unwrap_or(UNLIMITED) != expected
+        || counters(&file, id, ["riops", "wiops"])?.unwrap_or(UNLIMITED) != UNLIMITED
+    {
+        return Err(Error::other("native IO policy changed"));
+    }
+    Ok(())
+}
+
+impl Governor {
+    pub(super) fn protect(&mut self, next: &Loans) -> Result<()> {
+        let wanted = guards(next);
+        if self.guards != wanted {
+            self.release_guards()?;
+            for (path, rates) in wanted {
+                check_limits(&path, &self.pool.id, UNLIMITED)?;
+                set(&path, &self.pool.id, UNLIMITED, rates)?;
+                self.guards.insert(path, rates);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_guards(&mut self) -> Result<()> {
+        let mut result: Result<()> = Ok(());
+        for (path, guard) in &self.guards {
+            let release = || {
+                if path.try_exists()?
+                    && let Some(rates) = counters(&path.join("io.max"), &self.pool.id, BANDWIDTH)?
+                {
+                    let restored = std::array::from_fn(|i| {
+                        if guard[i] == rates[i] {
+                            u64::MAX
+                        } else {
+                            rates[i]
+                        }
+                    });
+                    set(path, &self.pool.id, rates, restored)?;
+                }
+                Ok(())
+            };
+            result = result.and(release());
+        }
+        result?;
+        self.guards.clear();
+        Ok(())
+    }
+
+    fn pace(&self) -> Result<()> {
+        if self.guards.is_empty() {
+            return Ok(());
+        }
+        check_limits(&self.slice, &self.pool.id, [SLICE; 2])?;
+        for (path, guard) in &self.guards {
+            check_limits(path, &self.pool.id, *guard)?;
+        }
+        for (path, rates) in &self.loans {
+            check_limits(path, &self.pool.id, *rates)?;
+            // Only refresh a direction already independently bounded by
+            // the workload slice. Queued IO retains its elapsed credit.
+            let name = if rates[0] == SLICE { "rbps" } else { "wbps" };
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path.join("io.max"))?
+                .write_all(format!("{} {name}={SLICE}", self.pool.id).as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Watch {
+    last: Option<Instant>,
+    previous: Option<([Stats; 2], Instant)>,
+}
+
+impl Watch {
+    pub(super) fn wait(&self, governor: &Governor) -> Duration {
+        let remaining = self
+            .last
+            .map_or(SAMPLE, |last| SAMPLE.saturating_sub(last.elapsed()));
+        if governor.loans.len() > 1 {
+            remaining.min(WATCH)
+        } else {
+            remaining
+        }
+    }
+
+    pub(super) fn poll(&mut self, governor: &mut Governor, policy: &mut Policy) -> Result<()> {
+        let now = Instant::now();
+        if governor.loans.len() > 1 {
+            let stats = governor.pool.stats()?;
+            if let Some((old, then)) = self.previous.replace((stats, now)) {
+                let elapsed = now.duration_since(then);
+                if elapsed >= Duration::from_millis(25)
+                    || elapsed >= Duration::from_millis(3)
+                        && stats
+                            .into_iter()
+                            .zip(old)
+                            .any(|(s, p)| pressure(s, p, elapsed))
+                {
+                    policy.retry = policy.retry.max(Some(now + Duration::from_secs(30)));
+                    policy.discard_samples();
+                    self.previous = None;
+                    return governor.restore();
+                }
+            }
+        } else {
+            self.previous = None;
+        }
+
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < SAMPLE)
+        {
+            return governor.pace();
+        }
+        self.last = Some(now);
+        governor.tick(policy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_is_detected_before_the_long_observation() {
+        let previous = Stats {
+            pending: 6,
+            ..Stats::default()
+        };
+        let fast = Stats {
+            bytes: 3 * MIB,
+            busy: 4,
+            operations: 3,
+            millis: 3,
+            ..previous
+        };
+        assert!(!pressure(fast, previous, WATCH));
+        assert!(pressure(Stats { bytes: MIB, ..fast }, previous, WATCH));
+        assert!(pressure(Stats { millis: 12, ..fast }, previous, WATCH));
+    }
+
+    #[test]
+    fn pacing_checks_each_limit_and_releases_only_the_guards_it_owns() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let path = root.path().join(name).join("attempt.service");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.parent().unwrap().join("io.max"), "").unwrap();
+            path
+        };
+        let reader = make("reader");
+        let writer = make("writer");
+        let id = "7:1";
+        let record = |path: &Path, read: &str, write: &str| {
+            fs::write(
+                path.join("io.max"),
+                format!("{id} rbps={read} wbps={write} riops=max wiops=max"),
+            )
+            .unwrap();
+        };
+        let mut governor = Governor {
+            pool: Pool {
+                id: id.into(),
+                block: PathBuf::new(),
+                disk: PathBuf::new(),
+                ratio: 1,
+            },
+            slice: root.path().to_owned(),
+            parent: [SLICE; 2],
+            loans: Loans::new(),
+            guards: Loans::new(),
+        };
+        let pair = Loans::from([
+            (reader.clone(), [SLICE, ATTEMPT]),
+            (writer.clone(), [ATTEMPT, SLICE]),
+        ]);
+        let limit = SLICE.to_string();
+        let base = ATTEMPT.to_string();
+        let r = reader.parent().unwrap();
+        let w = writer.parent().unwrap();
+        record(r, "max", "123");
+        assert!(governor.protect(&pair).is_err());
+        assert!(
+            fs::read_to_string(r.join("io.max"))
+                .unwrap()
+                .contains("wbps=123")
+        );
+        // Model kernel readback of a possibly successful first write.
+        record(w, &base, "max");
+        governor.release_guards().unwrap();
+        for group in [r, w] {
+            fs::write(group.join("io.max"), "").unwrap();
+        }
+        governor.protect(&pair).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.join("io.max")).unwrap(),
+            format!("{id} wbps={base}")
+        );
+        assert_eq!(
+            fs::read_to_string(w.join("io.max")).unwrap(),
+            format!("{id} rbps={base}")
+        );
+        record(r, "max", &base);
+        record(w, &base, "max");
+        record(root.path(), &limit, &limit);
+        record(&reader, &limit, &base);
+        record(&writer, &base, &limit);
+        governor.loans = pair;
+        governor.pace().unwrap();
+        assert!(
+            fs::read_to_string(reader.join("io.max"))
+                .unwrap()
+                .starts_with(&format!("{id} rbps={limit}"))
+        );
+        record(&reader, &limit, &base);
+        record(&writer, &base, &limit);
+        record(w, "123", "max");
+        assert!(governor.pace().is_err());
+        governor.restore().unwrap();
+        assert!(
+            fs::read_to_string(w.join("io.max"))
+                .unwrap()
+                .contains("rbps=123")
+        );
+        assert!(
+            fs::read_to_string(r.join("io.max"))
+                .unwrap()
+                .starts_with(&format!("{id} wbps=max"))
+        );
+    }
+}

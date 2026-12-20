@@ -201,12 +201,28 @@ def fixture_pool_pressure(state, api, run, *, timeout=60):
             api('/node-budget', budget)
 
 
+def attempt_group(namespace, supervisor, attempt):
+    """Check all levels before using the shared slice for fault injection."""
+    stem = supervisor.removesuffix('.service') + '-workloads'
+    expected = (stem + '.slice', f'{stem}-{uuid.UUID(attempt).hex}.slice',
+                f'cairn-native-{attempt}.service')
+    assert namespace.startswith('/') and Path(namespace).parts[-3:] == expected, namespace
+    return Path('/sys/fs/cgroup') / namespace.lstrip('/')
+
+
 def default_io_caps(group, device, mib):
+    expected = 'max' if mib is None else str(mib * 1024**2)
     for line in (group / 'io.max').read_text().splitlines():
         if line.startswith(f'{os.major(device)}:{os.minor(device)} '):
             caps = dict(field.split('=') for field in line.split()[1:])
-            return caps.get('rbps') == caps.get('wbps') == str(mib * 1024**2)
-    return False
+            return caps.get('rbps') == caps.get('wbps') == expected
+    return mib is None
+
+
+def idle_io_caps(group, device):
+    return (default_io_caps(group, device, 64) and
+            default_io_caps(group.parent, device, None) and
+            default_io_caps(group.parent.parent, device, 256))
 
 
 class FixturePool:
@@ -468,6 +484,7 @@ def main():
     supervisor = 'cairn-native-smoke-' + identifier + '.service'
     token = 'synthetic-controller-credential'
     attempts, runs, reserved_users = [], [], []
+    attempt_slices = {}
     mcp_servers = {}
     metrics = dict(host=dict(kernel=platform.release(), machine=platform.machine(), cpuCount=os.cpu_count(),
                             cpu=Path('/proc/cpuinfo').read_text().split('model name')[1].splitlines()[0],
@@ -478,7 +495,7 @@ def main():
                    workload='Seeded random42 8MiB asset +128 fsynced 4KiB text writes, per-process wall/CPU milliseconds.',
                    resources=dict(nativeCpu=1, nativeMemoryMiB=512, nativeDiskMiB=256,
                                   reference='Host root process without workload cgroup limits',
-                                  native='Unprivileged systemd workload, retained directories on dedicated ext4 project quotas; per-attempt IO 64MiB/s',
+                                  native='Unprivileged systemd workload, retained directories on dedicated ext4 project quotas; per-attempt IO fallback 64MiB/s',
                                   build='Cargo development profile, debug info disabled'))
 
     def progress(phase):
@@ -1009,27 +1026,23 @@ time.sleep(60)
             started_runs.add(run)
             if long:
                 if not connector_reference:
-                    namespace = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
-                    group = Path('/sys/fs/cgroup') / namespace.lstrip('/')
+                    group = attempt_group(namespace, supervisor, attempt)
+                    attempt_slices[attempt] = group.parent
                     device = (state / 'native-data').stat().st_dev
                     # Even a transient service must expose the aggregate writeback
                     # counter used before the first charged IO reaches io.stat.
                     memory_stats = dict(row.split() for row in (group / 'memory.stat').read_text().splitlines())
                     assert int(memory_stats['file_writeback']) >= 0
-                    # Check the actual kernel settings at both levels. After
-                    # startup IO subsides, even a direct loop must relinquish a burst.
-                    eventually(lambda: default_io_caps(group, device, 64) and
-                               default_io_caps(group.parent, device, 256), timeout=5)
-                    # The candidate controller bounds the pool's dirty pages so a
-                    # whole-pool syncfs never waits for gigabytes of other attempts'
-                    # writes. The connector reference runs the reference binary.
-                    if not connector_reference:
-                        bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
-                        bound = {name: (bdi / name).read_text().strip() for name in ('strict_limit', 'max_ratio_fine', 'max_bytes')}
-                        metrics.setdefault('poolWritebackBound', []).append(bound)
-                        assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
-                        assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
-                        assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
+                    # The temporary limit on the per-attempt slice must also
+                    # disappear once startup IO subsides on a direct loop.
+                    eventually(lambda: idle_io_caps(group, device), timeout=5)
+                    # The pool's independent dirty-page bound protects syncfs.
+                    bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
+                    bound = {name: (bdi / name).read_text().strip() for name in ('strict_limit', 'max_ratio_fine', 'max_bytes')}
+                    metrics.setdefault('poolWritebackBound', []).append(bound)
+                    assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
+                    assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
+                    assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']
@@ -1083,8 +1096,25 @@ fi
             namespace_pid = int((managed(run) / 'job-pid').read_text())
             group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
             pid = owned_namespace_pid(group, namespace_pid)
+            service = attempt_group(group, supervisor, attempt)
+            attempt_slices[attempt] = service.parent
             assert not (state / (attempt + '.exit')).exists()
             assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['jobs'] is True
+            device = (state / 'native-data').stat().st_dev
+            block = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}'
+            if not administrator and (block / 'loop/dio').read_text().strip() == '0':
+                # Direct writes by a service on a buffered loop must still use
+                # the fallback throughout the transfer, even when it runs alone.
+                probe = api(control, dict(operation='start_job', requestId='io-fallback', name='io-fallback',
+                    command='dd if=/dev/zero of=.io-fallback bs=1M count=48 oflag=direct status=none && rm .io-fallback'))
+
+                def fallback_finished():
+                    assert idle_io_caps(service, device), 'Buffered loop lent bandwidth.'
+                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=probe['jobId']))
+                    return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
+
+                assert eventually(fallback_finished)['exitCode'] == 0
+                metrics['bufferedLoopFallback'] = True
             docker_job = None
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
                 docker_job = api(control, dict(operation='start_job', requestId='docker', name='container',
@@ -1147,7 +1177,8 @@ fi
             daemon = int((managed(run) / 'administrator-docker-pid').read_text())
             group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service',
                 '--property=ControlGroup', '--value').stdout.strip()
-            assert Path('/proc', str(daemon), 'cgroup').read_text().startswith('0::' + group + '/')
+            attempt_slices[attempt] = attempt_group(group, supervisor, attempt).parent
+            assert '0::' + group + '/runner' in Path('/proc', str(daemon), 'cgroup').read_text().splitlines()
             turn = resume_turn(attempt, plan)
             second = eventually(lambda: receipt(turn))
             assert second['code'] == 0 and second['generation'] == first['generation']
@@ -1238,6 +1269,8 @@ fi
                 raise AssertionError('Native active marker survived wait: ' + exit_file.read_text())
             active = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ActiveState', '--value').stdout.strip()
             assert active not in ('active', 'activating'), 'Descendant escaped cgroup fencing.'
+            if attempt in attempt_slices:
+                eventually(lambda: not attempt_slices[attempt].exists(), timeout=5)
             assert (state / 'native-data' / run / 'data/workspaces').is_dir(), 'Run stop erased retained work.'
             if expect_flush_failure:
                 require_local_disk_available(api, run)
@@ -1589,10 +1622,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', 'cairn-native-guardian-' + guardian + '.service')
             fenced(run, guardian)
             crashed = start(run)
-            group = command('systemctl', 'show', f'cairn-native-{crashed}.service',
-                            '--property=ControlGroup', '--value').stdout.strip()
-            assert group.endswith(f'/cairn-native-{crashed}.service')
-            slice_group = (Path('/sys/fs/cgroup') / group.lstrip('/')).parent
+            slice_group = attempt_slices[crashed].parent
             device = (state / 'native-data').stat().st_dev
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', supervisor)
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=ActiveState', '--value').stdout.strip() not in ('active', 'activating'))
@@ -1861,7 +1891,9 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 managed_pid = managed_container['pid']
                 membership = Path('/proc', str(managed_pid), 'cgroup').read_text()
                 owned_group = command('systemctl', 'show', 'cairn-native-' + administrator_docker + '.service', '--property=ControlGroup', '--value').stdout.strip()
+                assert attempt_group(owned_group, supervisor, administrator_docker).parent == attempt_slices[administrator_docker]
                 assert membership.startswith('0::' + owned_group + '/'), membership
+                assert not membership.startswith('0::' + owned_group + '/runner'), membership
                 # A second administrator daemon must not reuse the first's
                 # default bridge or disturb its published localhost service.
                 administrator_parallel = start(docker_other, lease=300000, docker_script=administrator_script)

@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod mixed;
+
 const MIB: u64 = 1 << 20;
 pub(super) const ATTEMPT: u64 = 64 * MIB;
 pub(super) const SLICE: u64 = 256 * MIB;
@@ -214,7 +216,7 @@ fn counters(path: &Path, id: &str, names: [&str; 2]) -> Result<Option<Pair>> {
                 .filter_map(|s| s.split_once('='))
                 .find(|(key, _)| *key == name)
                 .and_then(|(_, n)| {
-                    if n == "max" && names == BANDWIDTH {
+                    if n == "max" && (names == BANDWIDTH || names == ["riops", "wiops"]) {
                         Some(u64::MAX)
                     } else {
                         n.parse().ok()
@@ -237,7 +239,11 @@ fn set(path: &Path, id: &str, previous: Pair, next: Pair) -> Result<()> {
     let mut command = id.to_owned();
     for (i, name) in BANDWIDTH.iter().enumerate() {
         if previous[i] != next[i] {
-            command.push_str(&format!(" {name}={}", next[i]));
+            if next[i] == u64::MAX {
+                command.push_str(&format!(" {name}=max"));
+            } else {
+                command.push_str(&format!(" {name}={}", next[i]));
+            }
         }
     }
     fs::OpenOptions::new()
@@ -300,8 +306,49 @@ impl Demand {
     }
 }
 
+// A transient slice can be empty during activation or collection. Only
+// account the matching service root, never traverse delegated descendants.
+fn service_path(slice: &Path, group: &Path) -> Result<Option<PathBuf>> {
+    let invalid = || Error::other("unexpected native workload group");
+    let name = slice
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(invalid)?;
+    let prefix = name.strip_suffix(".slice").unwrap_or(name);
+    let key = group
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(prefix))
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_suffix(".slice"))
+        .ok_or_else(invalid)?;
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let mut found = None;
+    for entry in group.read_dir()? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let unit = entry.file_name();
+        let attempt = unit
+            .to_str()
+            .and_then(|s| s.strip_prefix("cairn-native-"))
+            .and_then(|s| s.strip_suffix(".service"))
+            .ok_or_else(invalid)?;
+        super::systemd::unit(attempt).map_err(|_| invalid())?;
+        if !key.eq_ignore_ascii_case(&attempt.replace('-', "")) || found.is_some() {
+            return Err(invalid());
+        }
+        found = Some(entry.path());
+    }
+    Ok(found)
+}
+
 #[derive(Default)]
 struct Policy {
+    capacity: mixed::Capacity,
     attempts: HashMap<PathBuf, Demand>,
     previous: Option<([Stats; 2], Instant)>,
     retry: Option<Instant>,
@@ -311,6 +358,7 @@ impl Policy {
     fn discard_samples(&mut self) {
         // A disappearing service invalidates deltas, not the disk cooldown.
         self.previous = None;
+        self.capacity = mixed::Capacity::default();
         self.attempts.clear();
     }
 
@@ -339,6 +387,7 @@ impl Policy {
             let elapsed = now.duration_since(time);
             for (current, old) in stats.iter().zip(prev) {
                 if let Some(delay) = current.cooldown(old, elapsed) {
+                    self.capacity = mixed::Capacity::default();
                     self.retry = self.retry.max(Some(now + delay));
                 }
             }
@@ -359,15 +408,9 @@ impl Policy {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let name = entry.file_name();
-            let attempt = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("cairn-native-"))
-                .and_then(|s| s.strip_suffix(".service"))
-                .ok_or_else(|| Error::other("unexpected native workload group"))?;
-            super::systemd::unit(attempt).map_err(|_| Error::other("invalid attempt group"))?;
-
-            let path = entry.path();
+            let Some(path) = service_path(slice, &entry.path())? else {
+                continue;
+            };
             let bytes =
                 counters(&path.join("io.stat"), id, ["rbytes", "wbytes"])?.unwrap_or_default();
             let mut demand = self.attempts.remove(&path).unwrap_or_default();
@@ -412,15 +455,17 @@ impl Policy {
         }
         self.attempts = attempts;
         let Some(((prev, _), elapsed)) = previous.zip(interval) else {
+            self.capacity = mixed::Capacity::default();
             return Ok(None);
         };
         let quiet = stats[0]
             .quiet_bytes(prev[0])
             .zip(stats[1].quiet_bytes(prev[1]));
-        if busy.is_empty() || self.retry.is_some_and(|t| t > now) {
+        if self.retry.is_some_and(|t| t > now) {
             return Ok(None);
         }
         let Some((pool_bytes, disk_bytes)) = quiet else {
+            self.capacity = mixed::Capacity::default();
             self.retry = Some(now + Duration::from_secs(1));
             return Ok(None);
         };
@@ -434,20 +479,29 @@ impl Policy {
             || pool_bytes > used.saturating_add(4 * MIB)
             || (used > 0 && (pool_bytes == 0 || disk_bytes == 0))
         {
+            self.capacity = mixed::Capacity::default();
             return Ok(None);
         }
 
+        self.capacity
+            .observe(&busy, pool_bytes.min(disk_bytes), elapsed, now);
+        if busy.is_empty() {
+            return Ok(None);
+        }
         if busy.len() > 1 {
-            // Never raise the parent with a peer. Only active bulk users
-            // that sustained demand over two samples can share spare room.
-            let share = SLICE / busy.len() as u64;
-            if share <= ATTEMPT
+            // Never raise the parent with a peer.
+            if SLICE / busy.len() as u64 <= ATTEMPT
                 || busy
                     .iter()
                     .any(|attempt| !attempt.sustained.contains(&true))
             {
                 return Ok(None);
             }
+            let calm = stats
+                .into_iter()
+                .zip(prev)
+                .all(|(s, p)| mixed::calm(s, p, elapsed));
+            let share = self.capacity.share(&busy, current, calm, now);
             let loans = busy
                 .into_iter()
                 .map(|attempt| {
@@ -498,6 +552,7 @@ impl Policy {
 }
 
 struct Governor {
+    guards: Loans,
     pool: Pool,
     slice: PathBuf,
     loans: Loans,
@@ -531,6 +586,7 @@ impl Governor {
             result = result.and(reset(path, *rates, ATTEMPT));
         }
         result?;
+        self.release_guards()?;
         self.parent = [SLICE; 2];
         self.loans.clear();
         Ok(())
@@ -541,6 +597,7 @@ impl Governor {
         {
             self.restore()?;
         }
+        self.protect(&next)?;
         let id = &self.pool.id;
         let mut parent = [SLICE; 2];
         for (path, rates) in next {
@@ -587,6 +644,7 @@ impl Drop for Monitor {
 
 pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {
     let mut governor = Governor {
+        guards: Loans::new(),
         pool: Pool::open(mount, ratio)?,
         slice,
         loans: Loans::new(),
@@ -597,8 +655,12 @@ pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Moni
         .name("native-io".into())
         .spawn(move || {
             let mut policy = Policy::default();
-            while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(SAMPLE) {
-                if let Err(error) = governor.tick(&mut policy) {
+            let mut watch = mixed::Watch::default();
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                receiver.recv_timeout(watch.wait(&governor))
+            {
+                if let Err(error) = watch.poll(&mut governor, &mut policy) {
+                    watch = mixed::Watch::default();
                     tracing::warn!(%error, "Using conservative native IO caps");
                     // Retry a failed restore before allowing another increase.
                     // Back off even after successful cleanup on persistent errors.
@@ -631,10 +693,12 @@ mod tests {
     const ID: &str = "7:1";
 
     fn service(slice: &Path, digit: char) -> PathBuf {
-        let path = slice.join(format!(
-            "cairn-native-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}.service"
-        ));
-        fs::create_dir(&path).unwrap();
+        let attempt = format!("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}");
+        let prefix = slice.file_name().unwrap().to_str().unwrap();
+        let path = slice
+            .join(format!("{prefix}-{}.slice", attempt.replace('-', "")))
+            .join(format!("cairn-native-{attempt}.service"));
+        fs::create_dir_all(&path).unwrap();
         fs::write(path.join("memory.stat"), "file_writeback 0\n").unwrap();
         fs::write(
             path.join("io.stat"),
@@ -866,6 +930,7 @@ mod tests {
         let first = service(root.path(), 'a');
         let other = service(root.path(), 'b');
         let mut governor = Governor {
+            guards: Loans::new(),
             pool: Pool {
                 id: ID.into(),
                 block: PathBuf::new(),
@@ -1111,6 +1176,7 @@ mod tests {
         };
         let old = 512 * MIB;
         let mut governor = Governor {
+            guards: Loans::new(),
             pool,
             slice: slice.to_owned(),
             loans: Loans::from([(path.clone(), [old, ATTEMPT])]),
@@ -1160,6 +1226,102 @@ mod tests {
         assert_eq!(
             counters(&path.join("io.max"), ID, BANDWIDTH).unwrap(),
             Some([ATTEMPT / 2, ATTEMPT])
+        );
+    }
+
+    #[test]
+    fn mixed_loans_need_recent_solo_progress_and_two_calm_shared_samples() {
+        let root = tempfile::tempdir().unwrap();
+        let reader = service(root.path(), 'a');
+        let writer = service(root.path(), 'b');
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut totals = [0u64; 2];
+        let mut loans = None;
+        for tick in 0..=115 {
+            let delta = match tick {
+                0 => [0, 0],
+                1..=4 => [75, 0],
+                5..=7 => [0, 0],
+                8..=11 => [0, 75],
+                12..=14 => [0, 0],
+                _ => [12, 12],
+            };
+            for i in 0..2 {
+                totals[i] += delta[i] * MIB;
+            }
+            fs::write(
+                reader.join("io.stat"),
+                format!("{ID} rbytes={} wbytes=0", totals[0]),
+            )
+            .unwrap();
+            fs::write(
+                writer.join("io.stat"),
+                format!("{ID} rbytes=0 wbytes={}", totals[1]),
+            )
+            .unwrap();
+            let stats = Stats {
+                bytes: totals.iter().sum(),
+                ..Stats::default()
+            };
+            loans = policy
+                .decide(
+                    root.path(),
+                    ID,
+                    loans.as_ref(),
+                    [stats; 2],
+                    start + SAMPLE * tick,
+                )
+                .unwrap();
+            if tick >= 16 {
+                let raised = (18..104).contains(&tick);
+                let rate = if raised { SLICE } else { SLICE / 2 };
+                let current = loans.as_ref().unwrap();
+                assert_eq!(current[&reader], [rate, ATTEMPT], "tick {tick}");
+                assert_eq!(current[&writer], [ATTEMPT, rate]);
+            }
+        }
+        policy.discard_samples();
+        for tick in 116..=120 {
+            let bytes = u64::from(tick) * 10 * MIB;
+            fs::write(
+                reader.join("io.stat"),
+                format!("{ID} rbytes={bytes} wbytes=0"),
+            )
+            .unwrap();
+            fs::write(
+                writer.join("io.stat"),
+                format!("{ID} rbytes=0 wbytes={bytes}"),
+            )
+            .unwrap();
+            let stats = Stats {
+                bytes: bytes * 2,
+                ..Stats::default()
+            };
+            loans = policy
+                .decide(
+                    root.path(),
+                    ID,
+                    loans.as_ref(),
+                    [stats; 2],
+                    start + SAMPLE * tick,
+                )
+                .unwrap();
+        }
+        assert_eq!(loans.unwrap()[&reader][0], SLICE / 2);
+    }
+
+    #[test]
+    fn attempt_slice_must_own_the_exact_service() {
+        let root = tempfile::tempdir().unwrap();
+        let a = service(root.path(), 'a');
+        let b = service(root.path(), 'b');
+        let group = a.parent().unwrap();
+        fs::rename(&a, group.join(b.file_name().unwrap())).unwrap();
+        assert!(service_path(root.path(), group).is_err());
+        assert_eq!(
+            service_path(root.path(), b.parent().unwrap()).unwrap(),
+            Some(b)
         );
     }
 }

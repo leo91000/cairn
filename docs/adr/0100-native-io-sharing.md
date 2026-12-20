@@ -19,6 +19,31 @@ sur deux intervalles consécutifs. La part dépend du nombre de services,
 indépendamment du nombre de processus et de sous-groupes. À partir de quatre
 exécutions, cette part ne dépasse plus la protection individuelle.
 
+### Lectures et écritures simultanées
+
+Les plafonds de lecture et d’écriture sont indépendants. Si un service lit
+et que l’autre écrit, ils peuvent emprunter davantage dans leur sens actif.
+Le contrôleur apprend la capacité sans lancer de test. Il retient pendant dix
+secondes la médiane de trois intervalles consécutifs au-dessus de 256 MiB/s
+pour chaque sens en solo. Après deux observations calmes du même partage,
+chacun peut obtenir 40 % du débit le plus faible, dans la limite de 256 MiB/s.
+Les 20 % restants laissent de la marge aux autres usages du support lorsque
+le débit observé est représentatif. Les compteurs du loop et du support
+restent nécessaires. Une saturation détectée entre deux décisions peut
+suspendre les prêts dès le contrôle court, toutes les 4 ms sous concurrence.
+
+Une écriture dans `io.max` peut relancer les deux fenêtres du noyau, même
+si elle ne change qu’un sens. Au partage maximal, les réapplications du
+plafond actif répartissent les requêtes en attente. La slice commune borne
+toujours le sens actif. Une slice par exécution, au-dessus du service, borne
+séparément le sens opposé à 64 MiB/s avant toute réapplication. La branche
+`runner` seule ne couvre pas les conteneurs Docker qui lui sont frères.
+Le nom de la slice reprend l’UUID sans tirets pour créer un seul niveau
+systemd. Le contrôleur retire les limites temporaires encore à leur valeur
+attendue en fin de partage et lors du retour aux protections. L’arrêt ou
+la récupération du service retire la slice vide. Les unités antérieures
+restent identifiables par leur nom de service inchangé.
+
 Un lot d’écriture tamponnée peut attendre derrière la limite avant même
 que `io.stat` signale sa progression. Le passage de `file_writeback` à
 16 MiB ou plus permet à une exécution seule d’emprunter le premier palier
