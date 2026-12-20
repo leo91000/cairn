@@ -273,8 +273,23 @@ the lock, so the gap between `mount` and `release_base` can include this work.
 The native supervisor checks the authenticated release manifest at startup
 and 15 seconds after each successful check or update. The runtime handles
 heartbeats separately. A 409 on heartbeat does not trigger a download.
-Only a validated manifest with changed artifact digests starts preparation.
-The supervisor still verifies the artifacts and drains work before switching.
+A validated manifest with changed artifact digests or a new `runtimeId`
+starts preparation. When only the ID changes, the supervisor checks the
+binary and each extracted tool against the installed manifest and approved
+release, then hard-links the executables into a new version directory.
+Each version keeps its own `release.json`. The running daemon keeps its
+original identity through drain. The supervisor switches versions, starts
+the daemon with the new `APP_RUNTIME_ID` and checks health before completing
+maintenance.
+
+Older protocol 3 supervisors can keep receiving heartbeat 409 responses
+without logging an update when only the ID changed. Deploying a release
+with a new binary digest (including the release embedding this supervisor
+fix) lets those nodes update normally. To handle future ID-only changes,
+or to recover if the digests still match, refresh the supervisor once
+using steps 1 and 2 below after the manager serves the fix. Check that the
+runtime ID matches the manager and the node becomes ready. Do not edit
+`release.json` or remove the node identity.
 
 After a transport failure or HTTP 408, 429 or 5xx, the supervisor retries after
 3, 6, 12 and then at most 15 seconds between attempts. Other failures, including
