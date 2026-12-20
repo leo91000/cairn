@@ -37,7 +37,7 @@ const appearing = ref(firstAppearance)
 </script>
 
 <template>
-  <section class="chat-outcome mt-4 min-w-0 rounded-xl border border-warning/30 bg-warning-surface p-4 text-xs" aria-label="Task outcome" :data-settled-row="firstAppearance ? undefined : ''">
+  <section class="chat-outcome mt-4 min-w-0 rounded-card border border-warning/30 bg-warning-surface p-4 text-xs" aria-label="Task outcome" :data-settled-row="firstAppearance ? undefined : ''">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span class="inline-flex items-center gap-1.5 font-medium text-warning">
         <span

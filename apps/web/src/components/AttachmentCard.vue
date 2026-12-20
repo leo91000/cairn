@@ -24,7 +24,7 @@ const actions = 'absolute top-1.5 right-1.5 grid size-7 place-items-center round
 </script>
 
 <template>
-  <li v-if="document" class="group relative w-28 shrink-0 overflow-hidden rounded-[14px] border border-line bg-surface">
+  <li v-if="document" class="group relative w-28 shrink-0 overflow-hidden rounded-card border border-line bg-surface">
     <button
       type="button"
       class="block w-full text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
@@ -60,7 +60,7 @@ const actions = 'absolute top-1.5 right-1.5 grid size-7 place-items-center round
   <li v-else class="group relative w-55 max-w-full shrink-0">
     <button
       type="button"
-      class="flex h-14.5 w-full items-center gap-2.5 rounded-xl border border-line bg-surface px-2.5 pr-9 text-left hover:bg-hover/60 focus-visible:outline-2 focus-visible:outline-accent"
+      class="flex h-14.5 w-full items-center gap-2.5 rounded-card border border-line bg-surface px-2.5 pr-9 text-left hover:bg-hover/60 focus-visible:outline-2 focus-visible:outline-accent"
       :aria-label="`Preview ${attachment.name}`"
       :title="attachment.name"
       @click="$emit('open')"

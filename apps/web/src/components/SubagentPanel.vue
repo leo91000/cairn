@@ -164,7 +164,7 @@ function tabKey(event: KeyboardEvent, index: number) {
       <p class="mt-2! mb-0! text-2xs tabular-nums text-muted">
         {{ meta }}
       </p>
-      <div v-if="subagent.prompt" class="mt-3 rounded-xl border border-line bg-inset px-3 py-2 text-xs text-muted">
+      <div v-if="subagent.prompt" class="mt-3 rounded-card border border-line bg-inset px-3 py-2 text-xs text-muted">
         <p class="m-0! whitespace-pre-wrap" :class="promptOpen ? '' : 'line-clamp-3'">
           <span class="font-semibold text-ink">Prompt · </span>{{ subagent.prompt }}
         </p>
@@ -212,7 +212,7 @@ function tabKey(event: KeyboardEvent, index: number) {
           Retry
         </button>
       </p>
-      <div v-if="subagent.result || subagent.message" class="mt-4 rounded-xl border border-line px-3 py-2">
+      <div v-if="subagent.result || subagent.message" class="mt-4 rounded-card border border-line px-3 py-2">
         <p class="m-0! text-2xs font-semibold text-muted">
           {{ subagent.result ? 'Report' : 'Latest message' }}
         </p>

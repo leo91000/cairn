@@ -2103,6 +2103,8 @@ test('interactive inspection keeps source and test evidence inert and decisions 
   })
   await page.evaluate(text => window.setReply(text), `\`\`\`cairn-ui\n${source}\n\`\`\``)
   const code = page.locator('[data-reply-node="code"]')
+  const reply = page.getByRole('region', { name: 'Interactive reply' })
+  await expect(code.locator('fieldset')).toHaveCSS('border-radius', await reply.evaluate(el => getComputedStyle(el).borderRadius))
   await code.getByRole('button', { name: 'Toggle 5' }).click()
   await expect(code.getByText('return 1')).toHaveCount(0)
   await code.getByRole('button', { name: '5 · f' }).click()

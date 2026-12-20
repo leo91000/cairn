@@ -9,7 +9,7 @@ const agent = useArtifactDetail(() => props.agent, () => true).artifact
 </script>
 
 <template>
-  <div v-if="agent.subagent!.result || agent.subagent!.message" class="rounded-xl border border-line bg-surface px-3 py-2" data-testid="subagent-report">
+  <div v-if="agent.subagent!.result || agent.subagent!.message" class="rounded-card border border-line bg-surface px-3 py-2" data-testid="subagent-report">
     <p class="m-0! text-2xs font-semibold text-muted">
       {{ agent.subagent!.result ? 'Report' : 'Latest message' }}
     </p>

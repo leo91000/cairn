@@ -52,7 +52,7 @@ function label(attachment: ChatAttachment) {
       >
         <button
           type="button"
-          class="relative block overflow-hidden rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          class="relative block overflow-hidden rounded-card text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           :class="square(attachment)
             ? 'size-16 bg-variant'
             : ['flex h-16 w-42 items-center gap-2.25 border px-2.5', problem(attachment) ? 'border-danger/45 bg-danger-surface' : 'border-line bg-surface']"
@@ -68,7 +68,7 @@ function label(attachment: ChatAttachment) {
             decorative
           />
           <template v-else>
-            <span v-if="isImage(attachment) && previews?.[attachment.id]" class="block h-11 w-9.5 shrink-0 overflow-hidden rounded-[7px]">
+            <span v-if="isImage(attachment) && previews?.[attachment.id]" class="block h-11 w-9.5 shrink-0 overflow-hidden rounded-lg">
               <AttachmentThumb :attachment="attachment" :local="previews[attachment.id]" decorative />
             </span>
             <FileBadge v-else :attachment="attachment" />
@@ -83,7 +83,7 @@ function label(attachment: ChatAttachment) {
           </template>
           <span
             v-if="state(attachment)?.status === 'uploading'"
-            class="absolute inset-0 grid place-items-center rounded-xl bg-[#14141e73]"
+            class="absolute inset-0 grid place-items-center rounded-card bg-[#14141e73]"
             role="progressbar"
             :aria-label="`Uploading ${attachment.name}`"
             aria-valuemin="0"

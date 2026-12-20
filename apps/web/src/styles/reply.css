@@ -33,7 +33,7 @@
     display: flex;
     align-items: flex-start;
     gap: 0.5rem;
-    border-radius: 12px;
+    border-radius: var(--radius-card);
     padding: 0.625rem 0.75rem;
     font-size: 13px;
     font-weight: 600;
@@ -44,7 +44,7 @@
   .reply-card {
     min-width: 0;
     border: 1px solid var(--color-line);
-    border-radius: 16px;
+    border-radius: var(--radius-card);
     background: var(--color-inset);
     padding: 12px 14px;
     box-shadow: var(--shadow-soft);
@@ -145,7 +145,7 @@
     flex-wrap: wrap;
     gap: 0.25rem;
     border: 1px solid var(--color-line);
-    border-radius: 14px;
+    border-radius: var(--radius-card);
     background: var(--color-inset);
     padding: 4px;
   }
@@ -180,7 +180,7 @@
   /* Disclosures as soft rounded cards with a rotating chevron. */
   .reply-details {
     border: 1px solid var(--color-line);
-    border-radius: 16px;
+    border-radius: var(--radius-card);
     background: var(--color-inset);
     padding-inline: 14px;
   }
@@ -251,7 +251,8 @@
     min-width: 0;
     max-width: min(100%, 36rem);
     border: 1px solid transparent;
-    border-radius: 4px 16px 16px 16px;
+    border-radius: var(--radius-card);
+    border-top-left-radius: var(--radius-sm);
     background-color: var(--color-surface);
     padding: 0.55rem 0.8rem;
   }
@@ -274,7 +275,7 @@
   .reply-mono-removed { background-color: var(--color-peach); color: var(--color-peach-ink); }
 
   /* Tables: rounded container, tinted header, zebra rows, sky hover. */
-  .reply-table { border: 1px solid var(--color-line); border-radius: 14px; }
+  .reply-table { border: 1px solid var(--color-line); border-radius: var(--radius-card); }
   .reply-table thead th { background-color: var(--color-sky); color: var(--color-sky-ink); border-bottom-color: var(--color-line); }
   /* Zebra by data row, so an expanded detail row keeps the striping in step. */
   .reply-table tbody tr.reply-stripe { background-color: var(--color-inset); }
@@ -368,7 +369,7 @@
     align-items: center;
     gap: 0.4rem;
     border: 2px solid var(--color-line);
-    border-radius: 16px;
+    border-radius: var(--radius-card);
     background-color: var(--color-surface);
     padding: 0.55rem 0.9rem;
     font-family: var(--font-heading);

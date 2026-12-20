@@ -14,7 +14,7 @@ defineProps<{ change: PlanChange, progress: PlanProgress }>()
 </script>
 
 <template>
-  <p class="plan-update my-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[14px] border border-dashed border-line bg-inset px-3 py-1.5 text-xs" data-testid="plan-update">
+  <p class="plan-update my-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-card border border-dashed border-line bg-inset px-3 py-1.5 text-xs" data-testid="plan-update">
     <span class="sr-only">{{ planChangeLabel(change) }}, {{ progress.done }} of {{ progress.total }} done</span>
     <span class="text-3xs font-bold tracking-wider text-muted uppercase" aria-hidden="true">Plan</span>
     <span

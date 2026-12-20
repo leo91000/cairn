@@ -104,15 +104,16 @@ pub(super) fn calm(current: Stats, old: Stats, elapsed: Duration) -> bool {
 fn pressure(current: Stats, old: Stats, elapsed: Duration) -> bool {
     let busy = Duration::from_millis(current.busy.saturating_sub(old.busy));
     let bytes = current.bytes.saturating_sub(old.bytes);
-    let slow =
-        busy >= elapsed.mul_f64(0.7) && (bytes as f64) < (320 * MIB) as f64 * elapsed.as_secs_f64();
+    let millis = current.millis.saturating_sub(old.millis);
+    let operations = current.operations.saturating_sub(old.operations);
+    // On a 250 Hz kernel a single fast request can account for a whole
+    // 4 ms tick of busy time. Require backlog or measured service time too.
+    let slow = (current.pending > 0 || millis >= 2)
+        && busy >= elapsed.mul_f64(0.7)
+        && (bytes as f64) < (320 * MIB) as f64 * elapsed.as_secs_f64();
     let stalled = current.pending >= 4
         && old.pending >= 4
-        && current.millis.saturating_sub(old.millis)
-            > current
-                .operations
-                .saturating_sub(old.operations)
-                .saturating_mul(3);
+        && (operations == 0 || millis > operations.saturating_mul(3));
     slow || stalled
 }
 
@@ -299,6 +300,42 @@ mod tests {
                 Some(Duration::from_secs(30))
             );
         }
+    }
+
+    #[test]
+    fn one_accounting_tick_does_not_suspend_fast_transfers() {
+        let old = [Stats::default(); 2];
+        let drained = Stats {
+            busy: 4,
+            operations: 1,
+            bytes: MIB,
+            ..Stats::default()
+        };
+        for millis in [0, 1] {
+            let quick = Stats { millis, ..drained };
+            assert_eq!(watch_delay([quick; 2], old, WATCH), None);
+        }
+
+        for slow in [
+            Stats {
+                pending: 4,
+                ..drained
+            },
+            Stats {
+                millis: 4,
+                ..drained
+            },
+        ] {
+            assert_eq!(
+                watch_delay([drained, slow], old, WATCH),
+                Some(Duration::from_secs(30))
+            );
+        }
+        let stuck = Stats {
+            pending: 4,
+            ..Stats::default()
+        };
+        assert!(pressure(stuck, stuck, WATCH));
     }
 
     #[test]

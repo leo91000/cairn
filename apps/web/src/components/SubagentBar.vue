@@ -213,13 +213,13 @@ function openFromClick(id: string, event: MouseEvent) {
 </script>
 
 <template>
-  <section class="subagent-bar mb-2 flex min-w-0 items-center gap-2 rounded-2xl border border-line bg-surface px-2.5 py-1.5" aria-label="Subagents at work" data-testid="subagent-bar">
+  <section class="subagent-bar mb-2 flex min-w-0 items-center gap-2 rounded-card border border-line bg-surface px-2.5 py-1.5" aria-label="Subagents at work" data-testid="subagent-bar">
     <span class="shrink-0 pl-1 font-heading text-xs font-semibold text-ink phone:hidden">Subagents</span>
     <div class="flex min-w-0 flex-1 gap-1.5 overflow-x-auto [scrollbar-width:none] phone:hidden" @scroll="rowScrolled">
       <button
         v-for="agent in agents"
         :key="agent.id"
-        class="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-[10px] border py-1 pr-2 pl-1 text-xs hover:bg-hover"
+        class="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-xs hover:bg-hover"
         :class="selected === agent.id ? 'border-accent bg-soft' : 'border-line bg-inset'"
         :aria-label="`${agent.title}, ${subagentLabels[state(agent)]}. Open its activity`"
         :aria-pressed="selected === agent.id"
