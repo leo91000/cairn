@@ -1026,6 +1026,20 @@ async fn reasoning_before_text_keeps_one_message_per_block() {
     assert_eq!(texts.len(), 1, "{events:#?}");
     assert_eq!(reasoning.len(), 1, "{events:#?}");
     assert!(texts.is_disjoint(&reasoning));
+    let thoughts: Vec<_> = events
+        .iter()
+        .filter(|e| e["item"]["type"] == "reasoning")
+        .map(|e| (text(e, "type"), text(&e["item"], "text")))
+        .collect();
+    assert_eq!(
+        thoughts,
+        [
+            ("item.started", ""),
+            ("item.updated", "Fixture"),
+            ("item.updated", "Fixture reasoning"),
+            ("item.completed", "Fixture reasoning"),
+        ]
+    );
     assert!(events.iter().any(|e| e["type"] == "item.completed"
         && e["item"]["type"] == "agent_message"
         && e["item"]["text"] == "Claude fixture completed"));
@@ -2264,6 +2278,155 @@ async fn stopped_children_release_only_their_own_unprojected_tools() {
             .iter()
             .any(|event| event["item"]["activity"] == "Late nested progress")
     );
+}
+
+#[tokio::test]
+async fn fine_stream_previews_bound_repeated_bytes_and_keep_the_final_answer() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:preview-interleaved")).await;
+    let notices: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "engine.notice")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(events[notices[0] - 1]["item"]["text"], "🌱🌱");
+
+    let answer = "🌱".repeat(6000);
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "item.updated")
+        .collect();
+    assert_eq!(updates[0]["item"]["text"], "🌱");
+    assert_eq!(updates.last().unwrap()["item"]["text"], answer);
+
+    let mut previous = 0;
+    let mut bytes = 0;
+    for event in updates {
+        let item = &event["item"];
+        let preview = text(item, "text");
+        assert_eq!(item["id"], "preview-0");
+        assert_eq!(item["type"], "agent_message");
+        assert!(answer.starts_with(preview));
+        assert!(preview.len() > previous && preview.len() - previous <= 96);
+        previous = preview.len();
+        bytes += serde_json::to_vec(event).unwrap().len();
+    }
+    assert!(bytes < 6_000_000, "{bytes} bytes of previews");
+
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "item.completed")
+        .unwrap();
+    assert_eq!(completed["item"]["id"], "preview-0");
+    assert_eq!(completed["item"]["text"], answer);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        answer
+    );
+}
+
+#[tokio::test]
+async fn steady_deltas_reset_the_idle_deadline_across_inbox_ticks() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:preview-steady")).await;
+    let sizes: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "item.updated")
+        .map(|event| text(&event["item"], "text").len())
+        .collect();
+    // Four-byte deltas at 50 ms intervals span several 250 ms inbox ticks.
+    // Allow an extra idle flush if the fixture is briefly descheduled.
+    assert_eq!(sizes.first(), Some(&4));
+    assert_eq!(sizes.last(), Some(&96));
+    assert!(sizes.len() <= 5, "{sizes:?}");
+}
+
+#[tokio::test]
+async fn identical_streamed_blocks_flush_before_each_completion() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:preview-identical")).await;
+    let replies: Vec<_> = events
+        .iter()
+        .filter(|event| event["item"]["text"] == "Same reply")
+        .map(|event| (text(event, "type"), text(&event["item"], "id")))
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            ("item.updated", "preview-0"),
+            ("item.completed", "preview-0"),
+            ("item.updated", "preview-1"),
+            ("item.completed", "preview-1"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn disconnect_flushes_the_partial_answer_without_completing() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let (result, events) = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_to_end(&c, plan(&root, "fixture:preview-disconnect")),
+    )
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().message.contains("disconnected"));
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "item.updated")
+        .map(|event| text(&event["item"], "text"))
+        .collect();
+    assert_eq!(updates, ["First", "First 🌱"]);
+    assert!(!completes(&events));
+}
+
+#[tokio::test]
+async fn quiet_and_replayed_tails_are_visible_before_interruption() {
+    for replay in [false, true] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let prompt = if replay {
+            "fixture:preview-replay"
+        } else {
+            "fixture:preview-interrupt"
+        };
+        let mut p = plan(&root, prompt);
+        p["backend"] = "native".into();
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(async move { claude_process::run(&c, p, tx, stop).await });
+        let mut previews = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = rx.recv().await {
+                assert_ne!(event["type"], "turn.completed");
+                if event["type"] == "item.updated" {
+                    previews.push(text(&event["item"], "text").to_owned());
+                    if !replay && previews.len() == 2 {
+                        cancel.cancel();
+                    }
+                }
+                if event["type"] == "chat.unprojected_tools" && event["active"] == true {
+                    assert_eq!(previews, ["First", "First 🌱", "First 🌱!"]);
+                    cancel.cancel();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert!(cancel.is_cancelled());
+        if !replay {
+            assert_eq!(previews, ["First", "First 🌱"]);
+        }
+        assert!(!root.path().join("result.md").exists());
+    }
 }
 
 #[tokio::test]
@@ -3513,6 +3676,41 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
     task.await.unwrap().unwrap();
     assert!(closed);
     assert!(completes(&events));
+}
+
+#[tokio::test]
+async fn native_stop_during_the_final_context_wait_flushes_before_completion() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    run_to_end(&c, plan(&root, "Inspect the workspace"))
+        .await
+        .0
+        .unwrap();
+    for marker in ["fixture-context-unanswered", "fixture-late-preview"] {
+        std::fs::write(c.home.join(".claude").join(marker), "").unwrap();
+    }
+
+    let mut p = compaction_plan(&root);
+    p["backend"] = "native".into();
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { claude_process::run(&c, p, tx, stop).await });
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        if event["item"]["text"] == "Late" {
+            cancel.cancel();
+        }
+        events.push(event);
+    }
+    task.await.unwrap().unwrap();
+    assert!(cancel.is_cancelled());
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "item.updated" && e["item"]["text"] == "Late tail")
+    );
+    assert_eq!(events.last().unwrap()["type"], "turn.completed");
 }
 
 #[tokio::test]
