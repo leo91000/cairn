@@ -89,6 +89,46 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     let boosted = || limits(slice)[0] > SLICE && limits(&reader)[0] > SLICE;
     assert!(defaults());
 
+    // Check both independent guards with the real kernel parser. Reapplying
+    // the reader limit must never lift the writer limit on its ancestor.
+    let mut mixed = Governor {
+        pool: Pool::open(&mount, ratio).unwrap(),
+        slice: slice.to_owned(),
+        parent: [SLICE; 2],
+        loans: Loans::new(),
+        guards: Loans::new(),
+    };
+    mixed
+        .apply(Loans::from([
+            (reader.clone(), [SLICE, ATTEMPT]),
+            (peer.clone(), [ATTEMPT, SLICE]),
+        ]))
+        .unwrap();
+    let reader_slice = reader.parent().unwrap();
+    let writer_slice = peer.parent().unwrap();
+    mixed.pace().unwrap();
+    assert_eq!(limits(reader_slice), [u64::MAX, ATTEMPT]);
+    assert_eq!(limits(writer_slice), [ATTEMPT, u64::MAX]);
+    assert_eq!(limits(slice), [SLICE; 2]);
+    set(
+        writer_slice,
+        &id,
+        limits(writer_slice),
+        [ATTEMPT / 2, u64::MAX],
+    )
+    .unwrap();
+    assert!(mixed.pace().is_err());
+    drop(mixed);
+    assert!(defaults());
+    assert_eq!(limits(writer_slice), [ATTEMPT / 2, u64::MAX]);
+    set(writer_slice, &id, limits(writer_slice), [u64::MAX; 2]).unwrap();
+    assert_eq!(
+        counters(&reader_slice.join("io.max"), &id, BANDWIDTH)
+            .unwrap()
+            .unwrap_or([u64::MAX; 2]),
+        [u64::MAX; 2]
+    );
+
     let mut file = tempfile::NamedTempFile::new_in("/pool").unwrap();
     file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
     file.as_file().sync_all().unwrap();

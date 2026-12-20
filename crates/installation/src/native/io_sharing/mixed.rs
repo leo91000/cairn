@@ -116,6 +116,24 @@ fn pressure(current: Stats, old: Stats, elapsed: Duration) -> bool {
     slow || stalled
 }
 
+fn watch_delay(stats: [Stats; 2], old: [Stats; 2], elapsed: Duration) -> Option<Duration> {
+    if elapsed >= Duration::from_millis(25) {
+        return Some(Duration::from_secs(30));
+    }
+    if elapsed < Duration::from_millis(3) {
+        return None;
+    }
+    stats
+        .into_iter()
+        .zip(old)
+        .filter(|&(s, p)| pressure(s, p, elapsed))
+        .map(|(s, p)| {
+            s.pressure_delay(p, elapsed)
+                .unwrap_or(Duration::from_secs(30))
+        })
+        .max()
+}
+
 const UNLIMITED: Pair = [u64::MAX; 2];
 
 // Each write to io.max restarts both throttle windows, including the
@@ -188,7 +206,7 @@ impl Governor {
         Ok(())
     }
 
-    fn pace(&self) -> Result<()> {
+    pub(super) fn pace(&self) -> Result<()> {
         if self.guards.is_empty() {
             return Ok(());
         }
@@ -234,14 +252,8 @@ impl Watch {
             let stats = governor.pool.stats()?;
             if let Some((old, then)) = self.previous.replace((stats, now)) {
                 let elapsed = now.duration_since(then);
-                if elapsed >= Duration::from_millis(25)
-                    || elapsed >= Duration::from_millis(3)
-                        && stats
-                            .into_iter()
-                            .zip(old)
-                            .any(|(s, p)| pressure(s, p, elapsed))
-                {
-                    policy.retry = policy.retry.max(Some(now + Duration::from_secs(30)));
+                if let Some(delay) = watch_delay(stats, old, elapsed) {
+                    policy.retry = policy.retry.max(Some(now + delay));
                     policy.discard_samples();
                     self.previous = None;
                     return governor.restore();
@@ -265,6 +277,29 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_watch_preserves_small_io_recovery_unless_either_layer_is_slow() {
+        let old = [Stats::default(); 2];
+        let small = Stats {
+            busy: 4,
+            operations: 128,
+            bytes: 128 * 4096,
+            millis: 4,
+            pending: 1,
+        };
+        let slow = Stats {
+            operations: 1,
+            ..small
+        };
+        assert_eq!(watch_delay([small; 2], old, WATCH), Some(ACTIVE));
+        for layers in [[small, slow], [slow, small]] {
+            assert_eq!(
+                watch_delay(layers, old, WATCH),
+                Some(Duration::from_secs(30))
+            );
+        }
+    }
 
     #[test]
     fn pressure_is_detected_before_the_long_observation() {

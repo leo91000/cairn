@@ -181,6 +181,10 @@ impl Stats {
         if !self.saturated(previous, elapsed) {
             return None;
         }
+        self.pressure_delay(previous, elapsed)
+    }
+
+    fn pressure_delay(self, previous: Self, elapsed: Duration) -> Option<Duration> {
         // A stream of fast small requests can keep the disk busy at low
         // bandwidth. Yield immediately, but don't infer slow bulk transfers.
         let ops = self.operations.checked_sub(previous.operations)?;
