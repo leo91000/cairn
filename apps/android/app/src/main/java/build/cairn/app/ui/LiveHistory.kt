@@ -188,14 +188,35 @@ private fun StatusPill(
 internal class TimelineKeys {
     private var history: String? = null
     private var owners = mapOf<Long, String>()
-    private var fullPositions = mapOf<Long, Int>()
     private var teamKeys = SubagentTeamKeys()
+
+    private enum class Focus {
+        NONE,
+        PAGE,
+        SHEET,
+    }
+
+    private data class Anchor(val event: Long, val focus: Focus)
+
+    private data class Match(
+        val index: Int,
+        val owner: String,
+        var focus: Focus = Focus.NONE,
+        var count: Int = 0,
+    )
+
+    private val anchors = mutableMapOf<String, Anchor>()
+
+    fun anchor(key: String, event: Long?, sheet: Boolean = false) {
+        if (event == null) anchors.remove(key)
+        else anchors[key] = Anchor(event, if (sheet) Focus.SHEET else Focus.PAGE)
+    }
 
     fun stabilize(history: String?, input: List<TimelineEntry>): List<TimelineEntry> {
         if (history != this.history) {
             this.history = history
             owners = emptyMap()
-            fullPositions = emptyMap()
+            anchors.clear()
             teamKeys = SubagentTeamKeys()
         }
         val identities =
@@ -210,19 +231,25 @@ internal class TimelineKeys {
         val used =
             entries.filter { !it.key.startsWith("activity:") }.mapTo(mutableSetOf()) { it.key }
         val keys = arrayOfNulls<String>(entries.size)
-        // Match any persisted event folded into the activity, including older starts.
+        // A prepend can move a call across a message. Preserve the open sheet
+        // before any page anchor, then prefer the largest overlap in calls.
+        val matches = mutableListOf<Match>()
         entries.forEachIndexed { index, entry ->
-            if (entry.key.startsWith("activity:"))
-                entry.events
-                    .firstNotNullOfOrNull { event ->
-                        entry.sources(event).firstNotNullOfOrNull {
-                            owners[it]?.takeIf { key -> key !in used }
-                        }
-                    }
-                    ?.let {
-                        keys[index] = it
-                        used.add(it)
-                    }
+            if (!entry.key.startsWith("activity:")) return@forEachIndexed
+            val byOwner = mutableMapOf<String, Match>()
+            for (event in entry.events) {
+                val sources = entry.sources(event)
+                val owner = sources.firstNotNullOfOrNull(owners::get) ?: continue
+                val match = byOwner.getOrPut(owner) { Match(index, owner) }
+                val anchor = anchors[owner]
+                if (anchor != null && anchor.event in sources) match.focus = anchor.focus
+                match.count++
+            }
+            matches.addAll(byOwner.values)
+        }
+        matches.sortWith(compareByDescending<Match> { it.focus }.thenByDescending { it.count })
+        for ((index, owner) in matches) {
+            if (keys[index] == null && used.add(owner)) keys[index] = owner
         }
         val result = entries.mapIndexed { index, entry ->
             val key =
@@ -232,6 +259,7 @@ internal class TimelineKeys {
             used.add(key)
             if (key == entry.key) entry else entry.copy(key = key)
         }
+        anchors.keys.retainAll(used)
         owners = buildMap {
             for (entry in result) if (entry.key.startsWith("activity:"))
                 for (event in entry.events) {
@@ -241,64 +269,23 @@ internal class TimelineKeys {
         return result
     }
 
-    /** Keep full visible groups intact when older pages arrive or new tools append. */
-    private fun regroup(entries: List<TimelineEntry>): List<TimelineEntry> {
-        val result = mutableListOf<TimelineEntry>()
-        val nextPositions = mutableMapOf<Long, Int>()
-        val activity = mutableListOf<ChatEvent>()
-        val sources = mutableMapOf<Long, List<Long>>()
-        val notices = mutableMapOf<Long, build.cairn.app.data.TimelineNotice>()
-        fun identities(event: ChatEvent) = sources[event.id] ?: listOf(event.id)
-        fun previous(event: ChatEvent) = identities(event).firstNotNullOfOrNull(fullPositions::get)
-        fun flush() {
-            if (activity.isEmpty()) return
-            // Older starts may move the oldest tool around a notice; anchor from the end.
-            val anchor = activity.indexOfLast { previous(it) != null }
-            val offset = if (anchor < 0) 0 else checkNotNull(previous(activity[anchor])) - anchor
-            var group = mutableListOf<ChatEvent>()
-            var previousWindow: Int? = null
-            fun append() {
-                if (group.isEmpty()) return
-                result.add(
-                    TimelineEntry(
-                        "activity:${group.first().id}",
-                        group.toList(),
-                        false,
-                        sourceIds = group.associate { it.id to identities(it) },
-                        notices =
-                            group.mapNotNull { e -> notices[e.id]?.let { e.id to it } }.toMap(),
-                    )
-                )
-                if (group.size == MAX_ACTIVITY_GROUP_SIZE) {
-                    for ((position, event) in group.withIndex()) {
-                        for (id in identities(event)) nextPositions[id] = position
-                    }
-                }
-                group = mutableListOf()
-            }
-            for ((index, event) in activity.withIndex()) {
-                val window = Math.floorDiv(offset + index, MAX_ACTIVITY_GROUP_SIZE)
-                if (previousWindow != null && previousWindow != window) append()
-                group.add(event)
-                previousWindow = window
-            }
-            append()
-            activity.clear()
-        }
+    /** Moving a scheduled wait can leave adjacent runs of tools. */
+    private fun regroup(entries: List<TimelineEntry>): List<TimelineEntry> = buildList {
         for (entry in entries) {
-            if (entry.key.startsWith("activity:")) {
-                activity.addAll(entry.events)
-                sources.putAll(entry.sourceIds)
-                notices.putAll(entry.notices)
-            } else {
-                flush()
-                result.add(entry)
-            }
+            val previous = lastOrNull()
+            if (
+                entry.key.startsWith("activity:") && previous?.key?.startsWith("activity:") == true
+            ) {
+                set(
+                    lastIndex,
+                    previous.copy(
+                        events = previous.events + entry.events,
+                        sourceIds = previous.sourceIds + entry.sourceIds,
+                        notices = previous.notices + entry.notices,
+                    ),
+                )
+            } else add(entry)
         }
-        flush()
-        // Retain only anchors in the loaded timeline. Partial edge groups can still grow.
-        fullPositions = nextPositions
-        return result
     }
 
     private fun TimelineEntry.sources(event: ChatEvent): List<Long> =

@@ -482,20 +482,14 @@ test('verbose tool calls keep their action steps with abbreviated details', asyn
     await expect(folded).not.toHaveCount(remaining)
   }
 
-  // The fixture also searches once: all 61 actions remain available in bounded groups.
-  await expect.poll(() => actions.count()).toBeGreaterThanOrEqual(3)
-  await expandAll()
-  const count = await actions.count()
-  for (let index = 0; index < count; index++) {
-    const size = await actions.nth(index).getByTestId('agent-step').count()
-    expect(size).toBeGreaterThan(0)
-    expect(size).toBeLessThanOrEqual(30)
-  }
-
-  await expect(page.getByTestId('agent-step')).toHaveCount(61)
-
-  const steps = page.getByTestId('agent-step').filter({ hasText: 'fixture verbose output' })
-  await expect(steps).toHaveCount(60)
+  // The fixture also searches once. Navigate the full run without mounting all its details.
+  await expect(actions).toHaveCount(1)
+  await expect(actions).toContainText(/ran 60 commands/i)
+  const steps = actions.getByTestId('agent-step').filter({ hasText: 'fixture verbose output' })
+  await expect(steps).toHaveCount(30)
+  await actions.getByText('Previous steps').click()
+  await expect(steps).toHaveCount(30)
+  await actions.getByText('Newer steps (30)').click()
   await steps.last().click()
   const sheet = page.getByTestId('agent-step-sheet')
   await expect(sheet).toContainText('Completed')

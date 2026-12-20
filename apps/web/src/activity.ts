@@ -15,7 +15,6 @@ import { compactionEnd } from './context-usage'
 import { noticeArtifact } from './notices'
 import { questionAnswerText } from './question-answer'
 
-export const MAX_ACTIVITY_GROUP_SIZE = 30
 /** The event standing for a run of finished calls in an opening window or an older page. */
 export const FOLDED_ACTIVITY = 'activity.folded'
 
@@ -77,6 +76,8 @@ export interface ActivityArtifact {
   id: string
   /** Persisted events folded into this activity, independent of loaded turn boundaries. */
   sourceIds?: string[]
+  /** Latest persisted snapshot, independent of the call's display position. */
+  eventId?: number
   time: number
   title: string
   subtitle: string
@@ -206,6 +207,12 @@ function text(value: unknown) {
 
 function pretty(value: unknown) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? ''
+}
+
+/** A wait or delegation has its own card. Only its failure is a tool step. */
+export function hiddenWorkspaceCall(event: ChatEvent, item: Record<string, unknown>, status?: ActivityArtifact['status']) {
+  return item.type === 'mcp_tool_call' && (isDelegateTool(item) || isWaitTool(item))
+    && (status ?? describeItem(event).status) !== 'error'
 }
 
 function activityPayload(event: ChatEvent) {
@@ -981,6 +988,11 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     const startedAt = typeof item.started_at === 'number' ? item.started_at : undefined
     const artifact = groups.describe(event, type, artifacts.get(id)?.subagent)
     artifact.id = id
+    artifact.eventId = event.id
+    // A subagent poll supplies only the latest snapshot. Its parent and item
+    // identify the same step across polls, while detail reads use the event.
+    if (steps && itemId)
+      artifact.sourceIds = [JSON.stringify([event.chatId, text(item.parent_id), itemId])]
     artifact.time = startedAt ?? event.createdAt
     if (startedAt !== undefined && !running && artifact.kind !== 'subagent')
       artifact.durationMs = Math.max(0, event.createdAt - startedAt)
@@ -999,13 +1011,8 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         artifact.detail = previous.detail
     }
 
-    if (type === 'mcp_tool_call' && isDelegateTool(item) && artifact.status !== 'error')
+    if (hiddenWorkspaceCall(event, item, artifact.status))
       continue
-
-    // A scheduled wait shows as its own card; only a call that failed stays among the tools.
-    if (type === 'mcp_tool_call' && isWaitTool(item) && artifact.status !== 'error') {
-      continue
-    }
 
     // A subagent's steps load when it is opened: the conversation shows its latest one only.
     const previous = artifacts.get(id)
@@ -1092,9 +1099,17 @@ function foldedArtifact(event: ChatEvent): ActivityArtifact {
   }
 }
 
-/** Preserve full visible groups across pagination, without counting hidden events or global IDs. */
+/** Keep the same component and its open page when earlier calls join a group. */
 export class ActivityGroups {
-  private fullPositions = new Map<string, { position: number, group: string }>()
+  private owners = new Map<string, string>()
+  private anchors = new Map<string, { event: string, sheet: boolean }>()
+
+  anchor(key: string, event: string | null, sheet = false) {
+    if (event === null)
+      this.anchors.delete(key)
+    else
+      this.anchors.set(key, { event, sheet })
+  }
 
   // LiveTimeline publishes immutable events. Cache only the event-local part:
   // a prepend can change turn IDs, start times, parents and group boundaries.
@@ -1133,34 +1148,51 @@ export class ActivityGroups {
 
   entries(entries: ActivityEntry[]): ActivityEntry[] {
     const result: ActivityEntry[] = []
-    const nextPositions = new Map<string, { position: number, group: string }>()
-    const identities = (artifact: ActivityArtifact) => artifact.sourceIds ?? [artifact.id]
-    const previous = (artifact: ActivityArtifact) => identities(artifact).map(id => this.fullPositions.get(id)).find(Boolean)
-    const appendTools = (artifacts: ActivityArtifact[]) => {
-      // Folding an older start can reorder the oldest activity around a notice.
-      // Anchor from the newest full group so that boundary cannot shift newer groups.
-      const anchor = artifacts.findLastIndex(item => previous(item))
-      const offset = anchor < 0 ? 0 : previous(artifacts[anchor]!)!.position - anchor
-      let group: Extract<ActivityEntry, { kind: 'group' }> | undefined
-      let previousWindow: number | undefined
-      for (const [index, artifact] of artifacts.entries()) {
-        const window = Math.floor((offset + index) / MAX_ACTIVITY_GROUP_SIZE)
-        if (!group || window !== previousWindow) {
-          const saved = previous(artifact)
-          const id = saved?.position === 0 ? saved.group : `group:${identities(artifact)[0]}`
-          group = { kind: 'group', id, artifacts: [] }
-          result.push(group)
-          previousWindow = window
-        }
 
-        group.artifacts.push(artifact)
-        if (group.artifacts.length === MAX_ACTIVITY_GROUP_SIZE) {
-          for (const [position, item] of group.artifacts.entries()) {
-            for (const id of identities(item))
-              nextPositions.set(id, { position, group: group.id })
+    type Group = Extract<ActivityEntry, { kind: 'group' }>
+
+    const used = new Set<string>()
+
+    interface Match {
+      group: Group
+      owner: string
+      focus: number
+      count: number
+    }
+
+    const matches: Match[] = []
+    const appendTools = (artifacts: ActivityArtifact[]) => {
+      if (!artifacts.length)
+        return
+      const group: Group = { kind: 'group', id: '', artifacts }
+      result.push(group)
+
+      // A prepend can move a call across a message. Preserve the open sheet
+      // before any page anchor, then prefer the largest overlap in calls.
+      const byOwner = new Map<string, Match>()
+      for (const item of artifacts) {
+        const sources = item.sourceIds ?? [item.id]
+        for (const source of sources) {
+          const owner = this.owners.get(source)
+          if (!owner)
+            continue
+          const match = byOwner.get(owner) ?? {
+            group,
+            owner,
+            focus: 0,
+            count: 0,
           }
+          const anchor = this.anchors.get(owner)
+          if (anchor && sources.includes(anchor.event))
+            match.focus = anchor.sheet ? 2 : 1
+          match.count++
+          byOwner.set(owner, match)
+          break
         }
       }
+
+      for (const match of byOwner.values())
+        matches.push(match)
     }
 
     for (const entry of entries) {
@@ -1191,20 +1223,45 @@ export class ActivityGroups {
       appendTools(tools)
     }
 
-    // Bound the cache to the currently loaded timeline. Partial edge groups may still grow.
+    for (const { group, owner } of matches.sort((a, b) => b.focus - a.focus || b.count - a.count)) {
+      if (!group.id && !used.has(owner)) {
+        group.id = owner
+        used.add(owner)
+      }
+    }
+
+    const nextOwners = new Map<string, string>()
+    // Bound the cache to the currently loaded timeline.
     // Unchanged folded groups need no new Vue props or step summaries.
     const nextGroups = new Map<string, ActivityArtifact[]>()
     for (const entry of result) {
       if (entry.kind !== 'group')
         continue
+      if (!entry.id) {
+        const first = entry.artifacts[0]!
+        const key = `group:${first.sourceIds?.[0] ?? first.id}`
+        entry.id = used.has(key) ? `${key}:${nextGroups.size}` : key
+        used.add(entry.id)
+      }
+
+      for (const item of entry.artifacts) {
+        for (const source of item.sourceIds ?? [item.id])
+          nextOwners.set(source, entry.id)
+      }
+
       const previous = this.previousGroups.get(entry.id)
       if (previous?.length === entry.artifacts.length && previous.every((item, index) => item === entry.artifacts[index]))
         entry.artifacts = previous
       nextGroups.set(entry.id, entry.artifacts)
     }
 
+    for (const key of this.anchors.keys()) {
+      if (!nextGroups.has(key))
+        this.anchors.delete(key)
+    }
+
     this.previousGroups = nextGroups
-    this.fullPositions = nextPositions
+    this.owners = nextOwners
     return result
   }
 }

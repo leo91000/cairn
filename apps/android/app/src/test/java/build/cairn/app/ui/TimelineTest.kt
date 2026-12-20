@@ -103,19 +103,19 @@ class TimelineTest {
                 )
             }
         val groups = fixtureEntries(events, chat = true)
-        assertEquals(listOf(30, 30, 5), groups.map { it.events.size })
+        assertEquals(listOf(65), groups.map { it.events.size })
         assertEquals(65, groups.flatMap { it.events }.size)
     }
 
     @Test
-    fun `newer tool groups keep their membership when older pages arrive or tools append`() {
+    fun `a group keeps its key when older pages arrive or tools append`() {
         val events = (1L..191L).map { event(it, "item.completed", "tool$it") }
         for (chat in listOf(false, true)) {
             val keys = TimelineKeys()
             val loaded = keys.stabilize("h", fixtureEntries(events.subList(100, 160), chat))
             val extended = keys.stabilize("h", fixtureEntries(events, chat))
-            val group = loaded[1]
-            assertEquals(group, extended.find { it.key == group.key })
+            assertEquals(loaded.single().key, extended.single().key)
+            assertEquals(events, extended.single().events)
         }
     }
 
@@ -140,7 +140,7 @@ class TimelineTest {
         val first = keys.stabilize("h", fixtureEntries(loaded, chat = true))
         val extended = keys.stabilize("h", fixtureEntries(older + loaded, chat = true))
         assertEquals(first.map { it.key }, extended.map { it.key })
-        assertEquals(listOf(30, 30), extended.map { it.events.size })
+        assertEquals(listOf(60), extended.map { it.events.size })
         assertEquals(
             first.map { entry -> entry.events.map { it.item().string("id") } },
             extended.map { entry -> entry.events.map { it.item().string("id") } },
@@ -148,30 +148,83 @@ class TimelineTest {
     }
 
     @Test
-    fun `an older start moving before a notice preserves newer full groups`() {
+    fun `a moved tool keeps the group key and every other call`() {
         val tools = (0L..89L).map { event(it + 3, "item.completed", "tool$it") }
         val notice = event(2, "diagnostic")
         val start = event(1, "item.started", "tool0")
         val keys = TimelineKeys()
         val first = keys.stabilize("h", fixtureEntries(listOf(notice) + tools))
         val extended = keys.stabilize("h", fixtureEntries(listOf(start, notice) + tools))
-        for (group in first.subList(1, 3)) assertEquals(
-            group,
-            extended.find { it.key == group.key },
-        )
+        assertEquals(first.map { it.key }, extended.map { it.key })
+        assertEquals(tools.drop(1), extended.flatMap { it.events }.filter { it.id > 3 })
         assertEquals(extended.size, extended.map { it.key }.distinct().size)
     }
 
     @Test
-    fun `a thousand tools split into groups of at most thirty after folding updates`() {
+    fun `the largest part keeps its row when a call moves across a message`() {
+        val keys = TimelineKeys()
+        val window =
+            listOf(event(2, "chat.user")) + (3L..67L).map { event(it, "item.completed", "tool$it") }
+        val original = keys.stabilize("h", fixtureEntries(window, chat = true))
+        val earlier = listOf(event(1, "item.started", "tool3")) + window
+        val extended = keys.stabilize("h", fixtureEntries(earlier, chat = true))
+        assertEquals(64, extended.last().events.size)
+        assertEquals(original.last().key, extended.last().key)
+        assertNotEquals(extended.first().key, extended.last().key)
+
+        val focused = TimelineKeys()
+        val open = focused.stabilize("h", fixtureEntries(window, chat = true)).last().key
+        focused.anchor(open, 3L)
+        val split = focused.stabilize("h", fixtureEntries(earlier, chat = true))
+        assertEquals(open, split.first().key)
+        assertNotEquals(open, split.last().key)
+    }
+
+    @Test
+    fun `a selected call wins when two open groups compete for one row`() {
+        val keys = TimelineKeys()
+        val events =
+            listOf(
+                event(2, "item.completed", "a"),
+                event(3, "item.completed", "b"),
+                event(4, "chat.user"),
+                event(5, "item.completed", "c"),
+                event(6, "item.completed", "d"),
+            )
+        val before = keys.stabilize("h", fixtureEntries(events, chat = true))
+        keys.anchor(before.first().key, 2, sheet = true)
+        keys.anchor(before.last().key, 6)
+
+        val start = event(1, "item.started", "d")
+        val after = keys.stabilize("h", fixtureEntries(listOf(start) + events, chat = true))
+        assertEquals(listOf(1L, 2L, 3L), after.first().events.map { it.id })
+        assertEquals(before.map { it.key }, after.map { it.key })
+    }
+
+    @Test
+    fun `a thousand tools share one summary after folding updates`() {
         val events = (1L..1001L).map { event(it, "item.completed", "tool$it") }
         for (chat in listOf(false, true)) {
             val rows = fixtureEntries(events, chat)
-            assertEquals(34, rows.size)
-            assertTrue(rows.all { it.events.size <= 30 })
+            assertEquals(1, rows.size)
             assertEquals(events.map { it.id }, rows.flatMap { it.events }.map { it.id })
             assertEquals(rows.size, rows.map { it.key }.distinct().size)
         }
+    }
+
+    @Test
+    fun `cached calls refresh their status and detail source without rebuilding the other calls`() {
+        val cache = ActivityPresentationCache()
+        val events = listOf(event(1, "item.started", "first"), event(2, "item.started", "second"))
+        fun show(items: List<ChatEvent>) =
+            cache.present(timelineEntries(items, chat = true).single())
+        val initial = show(events)
+        val changed = show(events + event(3, "item.completed", "first", status = "completed"))
+        assertSame(initial[1], changed[1])
+        assertNotSame(initial[0], changed[0])
+        assertEquals(3L, changed[0].eventId)
+        assertEquals(listOf(1L, 3L), changed[0].sourceIds)
+        assertFalse(changed[0].isRunning())
     }
 
     private fun event(

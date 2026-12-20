@@ -1,13 +1,30 @@
 <script setup lang="ts">
 import type { ActivityArtifact } from '../activity'
+import type { AgentStep } from '../agent-steps'
 import {
   computed,
   inject,
   ref,
+  shallowRef,
   useId,
+  watch,
 } from 'vue'
 import { expandFoldedKey } from '../activity-details'
-import { actionSentence, agentSteps, stepCounts } from '../agent-steps'
+import {
+  actionSentence,
+  agentSteps,
+  captureOrder,
+  eventAnchor,
+  pageMembers,
+  pageRange,
+  pendingCalls,
+  readingOrder,
+  sheetStep,
+  STEP_PAGE_SIZE,
+  stepCounts,
+  stepIndex,
+  updatePageEnd,
+} from '../agent-steps'
 import {
   Check,
   ChevronDown,
@@ -35,12 +52,26 @@ import Modal from './Modal.vue'
 // is left to the working indicator below. A folded run of finished calls is one step until it
 // opens: the calls it stands for are then read and take its place.
 const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, suspended?: boolean }>()
-const expanded = ref(false)
-const opened = ref<number | null>(null)
+const emit = defineEmits<{ anchor: [anchor: { event: string | null, sheet: boolean }] }>()
+const pageAnchor = ref<string | null>(null)
+const expanded = computed(() => pageAnchor.value !== null)
+const opened = shallowRef<AgentStep | null>(null)
+const openedAnchor = computed(() => opened.value ? eventAnchor(opened.value.items[0]!) : null)
+watch([openedAnchor, pageAnchor], ([detail, page]) => emit('anchor', { event: detail ?? page, sheet: detail !== null }), { flush: 'sync' })
 const timelineId = useId()
 const running = (artifact: ActivityArtifact) => artifact.status === 'running' && props.active && !props.suspended
-const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
-const steps = computed(() => agentSteps(shown.value))
+const order = shallowRef(captureOrder([]))
+const ordered = computed(() => readingOrder(props.artifacts, order.value))
+const shown = computed(() => ordered.value.filter(artifact => !running(artifact)))
+// A parallel call may finish on this page or an earlier one.
+const pending = ref(new Set<string>())
+const seenThrough = ref(0)
+const listed = computed(() => pending.value.size
+  ? shown.value.filter(item => !(item.sourceIds ?? [item.id]).some(id => pending.value.has(id)))
+  : shown.value)
+const updates = computed(() => shown.value.length - listed.value.length)
+const members = ref(new Map<string, number | null>())
+const steps = computed(() => agentSteps(listed.value, members.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
@@ -69,7 +100,66 @@ const glyphs = {
   subagent: GitFork,
   folded: Layers,
 }
-const openedStep = computed(() => opened.value === null ? undefined : steps.value[opened.value])
+const range = computed(() => pageRange(steps.value, members.value))
+const start = computed(() => range.value.start)
+const end = computed(() => range.value.end)
+const visible = computed(() => steps.value.slice(start.value, end.value))
+const newer = computed(() => steps.value.length - end.value)
+const openedIndex = computed(() => stepIndex(steps.value, openedAnchor.value))
+const openedStep = computed(() => {
+  if (!opened.value)
+    return undefined
+  const current = steps.value[openedIndex.value]
+  return current ? sheetStep(opened.value, current, listed.value) : undefined
+})
+
+function showThrough(limit: number, source = steps.value) {
+  const end = Math.min(limit, source.length)
+  if (!end) {
+    pending.value.clear()
+    pageAnchor.value = null
+    return
+  }
+
+  const page = source.slice(Math.max(0, end - STEP_PAGE_SIZE), end)
+  const last = page.at(-1)!.items.at(-1)!
+  if (!expanded.value)
+    seenThrough.value = props.artifacts.reduce((latest, item) => Math.max(latest, item.eventId ?? item.folded?.eventId ?? 0), 0)
+  for (const step of page) {
+    for (const item of step.items)
+      seenThrough.value = Math.max(seenThrough.value, item.eventId ?? 0)
+  }
+
+  order.value = captureOrder(ordered.value)
+  members.value = pageMembers(page)
+  pageAnchor.value = eventAnchor(last)
+}
+
+// Observe order and membership together after a page change, before rendering.
+watch([ordered, members, () => props.active, () => props.suspended], ([items, page, active, suspended]) => {
+  for (const id of pendingCalls(items, page, active && !suspended, seenThrough.value))
+    pending.value.add(id)
+})
+
+function showUpdates() {
+  const refreshed = agentSteps(shown.value, members.value)
+  const limit = updatePageEnd(refreshed, members.value, pending.value)
+  pending.value.clear()
+  showThrough(limit, refreshed)
+}
+
+function toggle() {
+  if (expanded.value) {
+    pageAnchor.value = null
+    pending.value.clear()
+    members.value.clear()
+    order.value = captureOrder([])
+  }
+  else {
+    showThrough(steps.value.length)
+  }
+}
+
 const expandFolded = inject(expandFoldedKey, null)
 // Folded runs being read, or the error that stopped them, by step.
 const unfolding = ref(new Map<string, string>())
@@ -78,7 +168,8 @@ async function openStep(index: number) {
   const step = steps.value[index]!
   const folded = step.items[0]!.folded
   if (!folded) {
-    opened.value = index
+    members.value = pageMembers(visible.value)
+    opened.value = step
     return
   }
 
@@ -130,7 +221,7 @@ function stepState(step: (typeof steps.value)[number]) {
       class="flex min-h-12 w-full items-center gap-2.5 px-3 py-2.5 text-left"
       :aria-expanded="expanded"
       :aria-controls="timelineId"
-      @click="expanded = !expanded"
+      @click="toggle"
     >
       <span v-if="!expanded" class="flex shrink-0 -space-x-2" aria-hidden="true">
         <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
@@ -151,21 +242,34 @@ function stepState(step: (typeof steps.value)[number]) {
         :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
     </button>
+    <!-- Keep one line for paging so incoming controls never shift the steps below. -->
+    <div v-if="expanded" class="flex min-h-11 items-center justify-between gap-1 px-3 text-xs">
+      <button v-if="start" class="min-h-11 truncate text-accent" @click="showThrough(start)">
+        Previous steps
+      </button>
+      <button v-if="updates" class="min-h-11 shrink-0 text-accent" @click="showUpdates">
+        Show updates ({{ updates }})
+      </button>
+      <span v-else class="shrink-0 text-muted">{{ steps.length === 1 ? '1 step' : `${start + 1}–${end} of ${steps.length}` }}</span>
+      <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(end + STEP_PAGE_SIZE)">
+        Newer steps ({{ newer }})
+      </button>
+    </div>
     <ol v-if="expanded" :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
-      <li v-for="(step, index) in steps" :key="step.id">
+      <li v-for="(step, index) in visible" :key="step.id">
         <button
           class="flex w-full rounded-xl text-left hover:bg-hover/60"
           data-testid="agent-step"
           :aria-label="[step.title, status(step), step.detail].filter(Boolean).join(', ')"
           :aria-expanded="step.items[0]!.folded ? false : undefined"
           :aria-busy="unfolding.get(step.id) === '' ? true : undefined"
-          @click="openStep(index)"
+          @click="openStep(start + index)"
         >
           <span class="flex shrink-0 flex-col items-center self-stretch">
             <span class="grid size-6.5 shrink-0 place-items-center rounded-full" :class="step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-variant text-muted'"><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
-            <span v-if="index < steps.length - 1" class="w-0.5 flex-1 bg-line" />
+            <span v-if="index < visible.length - 1" class="w-0.5 flex-1 bg-line" />
           </span>
-          <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < steps.length - 1 ? 'pb-3' : 'pb-0.5'">
+          <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < visible.length - 1 ? 'pb-3' : 'pb-0.5'">
             <span class="flex items-center gap-2">
               <span class="min-w-0 flex-1 truncate text-base font-semibold text-ink">{{ step.title }}</span>
               <Icon
@@ -194,6 +298,18 @@ function stepState(step: (typeof steps.value)[number]) {
         </button>
       </li>
     </ol>
+    <!-- The header scrolls out of view when following the last steps. -->
+    <div v-if="expanded && visible.length > 1" class="flex min-h-11 items-center justify-center gap-3 border-t border-line px-3 text-xs">
+      <button v-if="updates" class="min-h-11 truncate text-accent" @click="showUpdates">
+        Refresh steps ({{ updates }})
+      </button>
+      <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(steps.length)">
+        Jump to latest ({{ newer }})
+      </button>
+      <button v-if="!updates && !newer" class="min-h-11 text-muted" @click="toggle">
+        Collapse steps
+      </button>
+    </div>
   </section>
   <Modal
     v-if="openedStep"
@@ -206,12 +322,12 @@ function stepState(step: (typeof steps.value)[number]) {
       <div class="flex items-center gap-3">
         <span class="grid size-10 shrink-0 place-items-center rounded-xl" :class="openedStep.failed ? 'bg-coral-soft text-coral' : openedStep.running ? 'bg-soft text-accent' : 'bg-variant text-muted'"><Icon :name="glyphs[openedStep.items[0]!.kind]" :size="20" /></span>
         <p class="m-0! text-xs" :class="openedStep.failed ? 'text-coral' : openedStep.running ? 'text-accent' : 'text-muted'">
-          {{ [stepState(openedStep), openedStep.failed ? status(openedStep).replace('Failed', '') : '', `step ${opened! + 1} of ${steps.length}`].filter(Boolean).join(' · ') }}
+          {{ [stepState(openedStep), openedStep.failed ? status(openedStep).replace('Failed', '') : '', `step ${openedIndex + 1} of ${steps.length}`].filter(Boolean).join(' · ') }}
         </p>
       </div>
       <section
         v-for="(artifact, index) in openedStep.items"
-        :key="artifact.id"
+        :key="eventAnchor(opened?.items[index] ?? artifact)"
         class="grid gap-3"
         :class="index ? 'border-t border-line pt-3' : ''"
         :aria-label="artifact.title"

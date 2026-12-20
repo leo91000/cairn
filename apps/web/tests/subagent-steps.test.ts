@@ -229,3 +229,26 @@ it('keeps reading a working subagent after a failed poll, less often', async () 
   await vi.waitFor(() => expect(steps.of(worker)).toMatchObject({ error: '', steps: [{ status: 'done' }] }))
   stop()
 })
+
+it.each(['wait_for', 'delegate_task'])('places a failed %s after calls completed while it was hidden', async (tool) => {
+  const wait = {
+    id: 'hidden',
+    parent_id: 'agent',
+    type: 'mcp_tool_call',
+    server: 'cairn_workspace',
+    tool,
+  }
+  pages({
+    events: [step(1, 'first', 'completed', 'cat a'), event(2, { ...wait, status: 'in_progress' }, 'item.started'), step(3, 'second', 'completed', 'cat b')],
+    nextAfter: 3,
+    hasMore: false,
+  })
+  const worker = agent('in_progress')
+  const { steps, stop } = mount(() => [worker], () => true)
+  await vi.waitFor(() => expect(steps.of(worker)?.loaded).toBe(true))
+  expect(steps.of(worker)!.steps.map(item => item.kind)).toEqual(['read', 'read'])
+  pages({ events: [event(4, { ...wait, status: 'failed' })], nextAfter: 4, hasMore: false })
+  await vi.advanceTimersByTimeAsync(STEPS_POLL)
+  expect(steps.of(worker)!.steps).toMatchObject([{ command: 'cat a' }, { command: 'cat b' }, { status: 'error', time: 2000, durationMs: 2000 }])
+  stop()
+})

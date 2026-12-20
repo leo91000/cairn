@@ -3,11 +3,20 @@ import { describe, expect, it } from 'vitest'
 import {
   activityEntries,
   foldedKinds,
-  MAX_ACTIVITY_GROUP_SIZE,
   stepArtifacts,
+  teamEntries,
   withDetails,
 } from '../src/activity'
-import { actionSentence, agentSteps } from '../src/agent-steps'
+import {
+  actionSentence,
+  agentSteps,
+  captureOrder,
+  pageMembers,
+  pageRange,
+  pendingCalls,
+  readingOrder,
+  stepIndex,
+} from '../src/agent-steps'
 import { LiveTimeline, unfoldEvents } from '../src/live-timeline'
 
 function event(id: number, item: Record<string, unknown>, type = 'item.completed', createdAt = id * 1000): ChatEvent {
@@ -330,8 +339,8 @@ describe('folded runs', () => {
     expect(foldedKinds({ web_search: 1, reasoning: 2, other_kind: 1 })).toBe('2 thoughts · 1 web search · 1 other kind')
   })
 
-  it('counts a folded run as one row toward the group limit', () => {
-    const calls = Array.from({ length: MAX_ACTIVITY_GROUP_SIZE - 1 }, (_, index) => event(index + 1, {
+  it('keeps a folded run with the preceding calls across a page boundary', () => {
+    const calls = Array.from({ length: 60 }, (_, index) => event(index + 1, {
       id: `c${index}`,
       type: 'command_execution',
       command: 'ls',
@@ -339,7 +348,7 @@ describe('folded runs', () => {
       exit_code: 0,
     }))
     const entries = activityEntries([...calls, folded(200, 100, { command_execution: 40 })])
-    expect(entries.filter(entry => entry.kind === 'group').map(entry => entry.kind === 'group' && entry.artifacts.length)).toEqual([MAX_ACTIVITY_GROUP_SIZE])
+    expect(entries.filter(entry => entry.kind === 'group').map(entry => entry.kind === 'group' && entry.artifacts.length)).toEqual([61])
   })
 
   it('keeps a folded run delivered after the steps beside it, then replaces it by its calls', () => {
@@ -382,4 +391,78 @@ describe('folded runs', () => {
     // The shown history splices the same way while the stream completes its copy.
     expect(unfoldEvents([event(1, {}), folded(6, 2, { command_execution: 2 }), step], 6, calls).map(item => item.id)).toEqual([1, 2, 4, 6, 7])
   })
+})
+
+it('preserves the inline group key when a subagent poll replaces its first call', () => {
+  const item = {
+    id: 'tool',
+    parent_id: 'agent',
+    type: 'command_execution',
+    command: 'echo hello',
+  }
+  const group = (call: ChatEvent) => teamEntries([{ kind: 'group', id: 'agent', artifacts: stepArtifacts([call]) }])[0]!
+  expect(group(event(1, item, 'item.started')).id).toBe(group(event(32, { ...item, exit_code: 0 })).id)
+})
+
+it('resolves the first visible call across a prepend before and after unfolding', () => {
+  const cmd = (id: number, exit = 0) => event(id, {
+    id: `item${id}`,
+    type: 'command_execution',
+    command: `echo ${id}`,
+    exit_code: exit,
+  })
+  const earlier = Array.from({ length: 30 }, (_, i) => cmd(i + 1))
+  const run = folded(103, 100, { command_execution: 3 })
+  run.payload = { ...run.payload, first: 101 }
+  const index = (events: ChatEvent[]) => stepIndex(agentSteps(artifacts([...earlier, ...events, cmd(104, 1)])), 'chat:101')
+  expect(index([run])).toBe(30)
+  expect(index([cmd(101), cmd(102), cmd(103)])).toBe(30)
+})
+
+it('uses folded endpoints as anchors without splitting consecutive reads', () => {
+  const page = agentSteps(artifacts([folded(6, 2, { command_execution: 3 })]))
+  const members = pageMembers(page)
+  const calls = [2, 4, 6].map(id => event(id, {
+    id: `r${id}`,
+    type: 'command_execution',
+    command: `cat file${id}`,
+    exit_code: 0,
+  }))
+  expect(pendingCalls(artifacts(calls), members, false)).toEqual([])
+  expect(agentSteps(artifacts(calls), members).map(step => step.items.length)).toEqual([3])
+  const extended = artifacts([
+    event(1, {
+      id: 'earlier',
+      type: 'command_execution',
+      command: 'cat before',
+      exit_code: 0,
+    }),
+    ...calls,
+    event(7, {
+      id: 'later',
+      type: 'command_execution',
+      command: 'cat after',
+      exit_code: 0,
+    }),
+  ])
+  const steps = agentSteps(extended, members)
+  expect(steps.map(step => step.items.length)).toEqual([1, 3, 1])
+  expect(pageRange(steps, members)).toEqual({ start: 1, end: 2 })
+})
+
+it('restores a whole unfolded run when a parallel command moves before it', () => {
+  const parallel = { id: 'parallel', type: 'command_execution', command: 'echo done' }
+  const done = event(9, { ...parallel, exit_code: 0 })
+  const run = folded(8, 4, { command_execution: 3 })
+  const order = captureOrder(artifacts([run, done]))
+  const reads = [4, 6, 8].map(id => event(id, {
+    id: `r${id}`,
+    type: 'command_execution',
+    command: `cat file${id}`,
+    exit_code: 0,
+  }))
+  const loaded = artifacts([event(1, parallel, 'item.started'), ...reads, done])
+  const restored = readingOrder(loaded, order)
+  expect(restored.map(call => call.command)).toEqual(['cat file4', 'cat file6', 'cat file8', 'echo done'])
+  expect(agentSteps(restored).map(step => step.items.length)).toEqual([3, 1])
 })

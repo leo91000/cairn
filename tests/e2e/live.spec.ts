@@ -78,12 +78,27 @@ test('chat groups visible calls despite diagnostics, updates and global event ID
   await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const groups = page.getByTestId('agent-actions')
-  await expect(groups).toHaveCount(3)
-  expect(await groups.allTextContents()).toEqual([
-    expect.stringContaining('Ran 30 commands'),
-    expect.stringContaining('Ran 30 commands'),
-    expect.stringContaining('Ran 5 commands'),
-  ])
+  await expect(groups).toHaveCount(1)
+  await expect(groups).toContainText('Ran 65 commands')
+  await groups.locator(':scope > button').click()
+  const steps = groups.getByTestId('agent-step')
+  await expect(steps).toHaveCount(30)
+  await expect(steps.first()).toContainText('grouping-35')
+  await groups.getByText('Previous steps').click()
+  await expect(steps.first()).toContainText('grouping-5')
+  await groups.getByText('Previous steps').click()
+  await expect(steps).toHaveCount(5)
+  await expect(steps.first()).toContainText('grouping-0')
+  await groups.getByText('Newer steps (60)').click()
+  await expect(steps.last()).toContainText('grouping-34')
+  const latest = groups.getByText('Jump to latest (30)')
+  await latest.scrollIntoViewIfNeeded()
+  await expect(latest).toBeInViewport()
+  await latest.click()
+  await expect(steps.last()).toContainText('grouping-64')
+  await groups.getByText('Previous steps').click()
+  await steps.first().click()
+  await expect(page.getByTestId('agent-step-sheet')).toContainText('step 6 of 65')
 })
 
 test('markdown tables wrap prose and keep wide columns reachable within the conversation', async ({ page, workspace }) => {
@@ -171,7 +186,7 @@ for (const viewport of ['phone', 'desktop'] as const) {
       return { type: 'item.completed', text, payload: { item: { id: `buffer-${i}`, type: 'agent_message', text } } }
     })
 
-    // Reads fold into bounded groups; a window of short rows still prefetches older pages.
+    // Reads fold into a single summary; a window of short rows still prefetches older pages.
     const reads = Array.from({ length: 600 }, (_, i) => ({
       type: 'item.completed',
       text: 'Checked a file',
@@ -203,8 +218,7 @@ for (const viewport of ['phone', 'desktop'] as const) {
     expect(new Set(requests).size).toBe(requests.length)
     const summaries = await page.getByTestId('agent-actions').allTextContents()
     const readCounts = summaries.flatMap(text => [...text.matchAll(/Read (\d+) files/g)].map(match => Number(match[1])))
-    expect(readCounts.length).toBeGreaterThan(1)
-    expect(readCounts.every(count => count <= 30)).toBe(true)
+    expect(readCounts).toEqual([600])
     // Loading older pages must keep following the latest output.
     const scroller = page.getByRole('region', { name: 'Activity output' })
     await expect.poll(() => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2)
@@ -245,12 +259,11 @@ test('an older page preserves expanded newer tools and their open detail sheet',
     await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
     await authenticateWorkspace(page)
     const groups = page.getByTestId('agent-actions')
-    await expect(groups.nth(1)).toBeVisible()
-    const group = groups.nth(1)
+    await expect(groups).toHaveCount(1)
+    const group = groups.first()
     await group.locator(':scope > button').click()
     const step = group.getByTestId('agent-step').first()
     const label = (await step.textContent())!.match(/echo inspect-\d+/)![0]
-    const groupCount = await groups.count()
     const stepCount = await group.getByTestId('agent-step').count()
     await step.click()
     const sheet = page.getByTestId('agent-step-sheet')
@@ -258,10 +271,66 @@ test('an older page preserves expanded newer tools and their open detail sheet',
     // A pending automatic page can finish while the reader inspects a tool.
     await expect.poll(() => requested).toBe(true)
     release()
-    await expect.poll(() => groups.count()).toBeGreaterThan(groupCount)
+    await expect(group).toContainText('Ran 420 commands')
     await expect(sheet).toBeVisible()
     await expect(sheet).toContainText(label)
     await expect(page.getByTestId('agent-step')).toHaveCount(stepCount)
+  }
+  finally {
+    release()
+    await page.unrouteAll({ behavior: 'wait' })
+  }
+})
+
+test('one refresh reveals a failure interleaved by reordered history', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const { chat } = await timelineChat(workspace, 'Parallel history')
+  const call = (index: number, started: boolean) => ({
+    type: started ? 'item.started' : 'item.completed',
+    text: '',
+    payload: {
+      item: {
+        id: `task-${index}`,
+        type: 'command_execution',
+        command: `echo task-${index}`,
+        status: started ? 'in_progress' : index < 0 ? 'failed' : 'completed',
+        ...(!started && { exit_code: index < 0 ? 1 : 0 }),
+      },
+    },
+  })
+  // The opening window contains only completions. The earlier page moves
+  // the last command forward and inserts a failure inside the visible page.
+  workspace.service.store.seedEvents(chat.id, [
+    ...Array.from({ length: 269 }, (_, i) => call(i, true)),
+    call(299, true),
+    call(270, true),
+    call(-1, false),
+    ...Array.from({ length: 300 }, (_, i) => call(i, false)),
+  ])
+
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/history?**', async (route) => {
+    await gate
+    await route.continue()
+  })
+  try {
+    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const group = page.getByTestId('agent-actions')
+    await group.locator(':scope > button').click()
+    const steps = group.getByTestId('agent-step')
+    await expect(steps.first()).toContainText('task-270')
+    release()
+    const refresh = group.getByText('Show updates (1)')
+    await expect(refresh).toBeVisible()
+    await expect(steps.first()).toContainText('task-270')
+    await refresh.click()
+    await expect(refresh).toHaveCount(0)
+    await expect(steps).toHaveCount(30)
+    await expect(steps.first()).toContainText('Exit 1')
   }
   finally {
     release()
@@ -316,12 +385,12 @@ test('automatic history pauses on errors and resumes only after retry', async ({
   await expect.poll(() => requests).toBeGreaterThanOrEqual(3)
   await expectFollowing(page)
 
-  // All summaries here fit on one line. Distant rows must reserve the
-  // same space as the visible ones while following through a resize.
-  const summaries = page.getByTestId('agent-actions')
-  await expect(summaries).toHaveCount(Math.ceil(events.length / 30))
-  const heights = await summaries.evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height))
-  expect(new Set(heights).size).toBe(1)
+  const summary = page.getByTestId('agent-actions')
+  await expect(summary).toHaveCount(1)
+  await expect(summary).toContainText(/Read 1,?400 files/)
+  await summary.locator(':scope > button').click()
+  await expect(summary.getByTestId('agent-step')).toHaveCount(30)
+  await expect(summary).toContainText('18–47 of 47')
 })
 
 test('signing out closes live subscriptions before the session is revoked', async ({ page, workspace }) => {
