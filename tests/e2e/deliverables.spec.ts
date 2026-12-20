@@ -725,7 +725,10 @@ test('inline artifact loads and failures leave the following text in place', asy
 
   try {
     await expect(frames.locator('[role=status]')).toHaveCount(3)
+    // A keyboard play request during buffering must leave the viewer available.
+    await videoFrame.locator('video').dispatchEvent('play')
     await expect(openVideo).toBeVisible()
+    expect(await openVideo.evaluate(link => link.getAnimations().length)).toBe(0)
     const before = await layout()
     expect(before[0]!.height / before[0]!.width).toBeCloseTo(9 / 16)
     expect(before[2]!.height / before[2]!.width).toBeCloseTo(4 / 3)
@@ -739,7 +742,7 @@ test('inline artifact loads and failures leave the following text in place', asy
     await expect(openVideo).toBeVisible()
     expect(await layout()).toEqual(before)
     const player = videoFrame.locator('video')
-    await player.dispatchEvent('play')
+    await player.dispatchEvent('playing')
     await expect(openVideo).toBeHidden()
     await player.dispatchEvent('pause')
     await expect(openVideo).toBeVisible()
@@ -785,7 +788,7 @@ test('expanding a reply table during loading keeps artifact previews interactive
   await expect(dialog.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
   const player = dialog.locator('video')
   const open = dialog.getByRole('link', { name: 'Open video · Movie' })
-  await player.dispatchEvent('play')
+  await player.dispatchEvent('playing')
   await expect(open).toBeHidden()
   await player.dispatchEvent('pause')
   await expect(open).toBeVisible()

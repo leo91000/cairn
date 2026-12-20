@@ -137,7 +137,7 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
     // Fade the action without changing DOM attributes. Streamed Markdown
     // compares nodes for equality to preserve the playing video.
     let fade: Animation | undefined
-    media.addEventListener('play', () => {
+    media.addEventListener('playing', () => {
       fade?.cancel()
       fade = link.animate(
         [{ opacity: 1, visibility: 'visible' }, { opacity: 0, visibility: 'hidden' }],
