@@ -200,7 +200,14 @@ internal fun ActivityDetails(
             kotlinx.coroutines.delay(LIVE_DETAILS_INTERVAL_MILLIS)
         }
     }
-    val visible = full ?: shown
+    // The full event carries recorded output. Its turn can have ended since
+    // that snapshot, including while a previous detail remains on screen.
+    val visible =
+        (full ?: shown)?.let { detail ->
+            if (detail.isRunning() && p.state == SubagentState.STOPPED.label)
+                detail.copy(state = p.state)
+            else detail
+        }
     // A failed read says so, even beside the details an earlier snapshot showed.
     val failure: @Composable (Opened.Failed) -> Unit = { failed ->
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
