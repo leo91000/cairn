@@ -11,7 +11,7 @@ import {
   expectSingleScroll,
   initializeRepository,
   openChatDetails,
-  test,
+  isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
