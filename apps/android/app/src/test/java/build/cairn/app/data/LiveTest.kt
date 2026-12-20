@@ -639,13 +639,16 @@ class LiveTest {
         }
 
     @Test
-    fun `conversations that leave the list are named for their saved copies to be forgotten`() {
+    fun `conversations that leave the list name the saved copies to forget`() {
         // One list stream only moves forward: even the newest conversation is gone once unlisted.
         val list = listOf(Chat(id = "a"), Chat(id = "b c"), Chat(id = "newest"))
-        assertEquals(listOf("b c", "newest"), leftChats(list, listOf(Chat(id = "a"))))
-        assertEquals(emptyList<String>(), leftChats(null, list))
-        assertEquals(emptyList<String>(), leftChats(list, null))
-        assertEquals("/chats/b%20c/stream", savedChatPath("b c"))
+        assertEquals(
+            listOf("/chats/b%20c/stream", "/chats/newest/stream"),
+            leftChatPaths(list, listOf(Chat(id = "a"))),
+        )
+        assertEquals(emptyList<String>(), leftChatPaths(null, list))
+        assertEquals(emptyList<String>(), leftChatPaths(list, null))
+        assertEquals("/chats/a/stream", savedChatPath("a"))
     }
 
     @Test

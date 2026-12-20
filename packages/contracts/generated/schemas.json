@@ -5400,12 +5400,6 @@
       ],
       "type": "object"
     },
-    "InteractiveReplyData": {
-      "additionalProperties": true,
-      "description": "JSON object whose keys and value types depend on the interactive reply schema.",
-      "type": "object",
-      "x-cairn-json-object": true
-    },
     "LargeTimelineReference": {
       "description": "Metadata for an oversized card. Its source-backed fields are fetched from\nthe immutable source event before the client applies this snapshot.",
       "properties": {
@@ -7978,30 +7972,6 @@
       "type": "object",
       "x-cairn-json-object": true
     },
-    "PreviewInteractiveReplyInput": {
-      "additionalProperties": false,
-      "properties": {
-        "source": {
-          "description": "JSON document without Markdown fences. Omit for the authoring guide.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "values": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/InteractiveReplyData"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional simulated edits by component ID. Never included in the Markdown."
-        }
-      },
-      "type": "object"
-    },
     "ProbeMcpInput": {
       "additionalProperties": false,
       "description": "An endpoint to inspect before it is saved as a connection.",
@@ -8905,23 +8875,6 @@
         "projectId",
         "revision",
         "settings"
-      ],
-      "type": "object"
-    },
-    "ReplyWorkspaceInput": {
-      "additionalProperties": false,
-      "description": "Bounded workspace commands. See the notebook and operation catalogues.",
-      "properties": {
-        "args": {
-          "$ref": "#/definitions/InteractiveReplyData"
-        },
-        "chatId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "chatId",
-        "args"
       ],
       "type": "object"
     },
@@ -12326,8 +12279,6 @@
     "PluginProjectPage": "deserialize",
     "PluginSetup": "serialize",
     "PluginWaitData": "deserialize",
-    "PreviewInteractiveReplyInput": "deserialize",
-    "PreviewInteractiveReplyOutput": "serialize",
     "ProbeMcpInput": "deserialize",
     "ProbeMcpOutput": "serialize",
     "ProgramRelease": "serialize",
@@ -12360,8 +12311,6 @@
     "ReplaceAgentPluginGrantsInput": "deserialize",
     "ReplaceHookRuleInput": "deserialize",
     "ReplaceProjectInput": "deserialize",
-    "ReplyWorkspaceInput": "deserialize",
-    "ReplyWorkspaceOutput": "serialize",
     "ResolveChatDeliveryInput": "deserialize",
     "ResolvePluginResourceInput": "deserialize",
     "ResolvePluginResourceOutput": "serialize",
@@ -15861,12 +15810,6 @@
       ],
       "type": "object"
     },
-    "InteractiveReplyData": {
-      "additionalProperties": true,
-      "description": "JSON object whose keys and value types depend on the interactive reply schema.",
-      "type": "object",
-      "x-cairn-json-object": true
-    },
     "LargeTimelineReference": {
       "description": "Metadata for an oversized card. Its source-backed fields are fetched from\nthe immutable source event before the client applies this snapshot.",
       "properties": {
@@ -19118,37 +19061,6 @@
       "type": "object",
       "x-cairn-json-object": true
     },
-    "PreviewInteractiveReplyOutput": {
-      "additionalProperties": false,
-      "properties": {
-        "guide": {
-          "description": "Supported document version, components, functions, actions and limits.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "markdown": {
-          "description": "Ready-to-embed block using the authored defaults. Absent for document errors.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "preview": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/InteractiveReplyData"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Computed view and draft, field errors or a document diagnostic."
-        }
-      },
-      "type": "object"
-    },
     "ProbeMcpOutput": {
       "description": "What an endpoint answered without credentials.",
       "properties": {
@@ -19524,18 +19436,6 @@
         "message",
         "resetsAt",
         "current"
-      ],
-      "type": "object"
-    },
-    "ReplyWorkspaceOutput": {
-      "additionalProperties": false,
-      "properties": {
-        "data": {
-          "$ref": "#/definitions/InteractiveReplyData"
-        }
-      },
-      "required": [
-        "data"
       ],
       "type": "object"
     },

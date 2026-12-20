@@ -193,6 +193,9 @@ async fn workspace_returns_copyable_media_references_for_the_published_version()
         ("/tmp/preview.png", Some("Image")),
         ("/tmp/movie.mp4", Some("Video")),
         ("/tmp/report.md", None),
+        ("/tmp/demo.HTML", Some("HTML")),
+        ("/tmp/demo.htm", Some("HTML")),
+        ("/tmp/demo.html.txt", None),
     ] {
         let call = json!({
             "name": "publish_artifact",

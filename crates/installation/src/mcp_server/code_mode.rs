@@ -240,25 +240,20 @@ impl CodeMode {
                                 // actor refusal (owner-only in the apps) cannot be granted.
                                 if let Authorization::Public(granted, _) = auth
                                     && matches!(error.status, 401 | 403)
-                                    && !error.unliftable_by_scope
                                 {
-                                    let missing = operations()
+                                    let required = operations()
                                         .iter()
                                         .find(|op| op["name"] == name)
                                         .and_then(|op| {
-                                            op["_meta"]["securitySchemes"][0]["scopes"].as_array()
-                                        })
-                                        .map(|scopes| {
-                                            scopes
-                                                .iter()
-                                                .filter_map(Value::as_str)
-                                                .filter(|scope| !granted.iter().any(|g| g == scope))
-                                                .collect::<Vec<_>>()
-                                                .join(" ")
-                                        })
-                                        .filter(|scopes| !scopes.is_empty());
-                                    if missing.is_some() {
-                                        *denied_scope = missing;
+                                            op["_meta"]["securitySchemes"][0]["scopes"][0]
+                                                .as_str()
+                                                .map(str::to_owned)
+                                        });
+                                    if required
+                                        .as_ref()
+                                        .is_some_and(|scope| !granted.contains(scope))
+                                    {
+                                        *denied_scope = required;
                                     }
                                 }
                                 Frame::Denied {

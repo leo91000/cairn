@@ -50,8 +50,8 @@ internal class HistoryFollowGesture(
         emitFollow(value)
     }
 
-    /** Cancel queued tail work before a field's IME or changed preview resizes the list. */
-    fun pauseForReply() = changeFollow(false)
+    /** Keep an active HTML page in view when the keyboard opens or the reply grows. */
+    fun pauseForPage() = changeFollow(false)
 
     var touching by mutableStateOf(false)
         private set
