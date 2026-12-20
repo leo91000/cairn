@@ -330,6 +330,22 @@ class NativeHostTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 host.validate_release(release(**change))
 
+    def test_sized_http_reads_detect_transport_loss_before_accepting_payloads(self):
+        def truncated(body):
+            connection = Mock()
+            connection.makefile.return_value = io.BytesIO(
+                b'HTTP/1.1 200 OK\r\nContent-Length: 120\r\n\r\n' + body)
+            response = host.http.client.HTTPResponse(connection)
+            response.begin()
+            return response
+
+        with patch.object(host, 'request', return_value=truncated(b'{}')), self.assertRaises(ConnectionError):
+            host.json_request('https://manager.test', '/internal/nodes/native-release')
+
+        with tempfile.TemporaryDirectory() as root, patch.object(host, 'request', return_value=truncated(b'abc')):
+            with self.assertRaises(ConnectionError):
+                host.download('https://manager.test', release(size=120), Path(root))
+
     def test_partial_or_corrupt_download_cannot_replace_an_installed_binary(self):
         payload = b'approved bytes'
         metadata = release(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
@@ -499,6 +515,33 @@ class NativeHostTests(unittest.TestCase):
                 host.prepare.assert_not_called()
 
             self.assertEqual(delays, [delay for _, delay in outcomes])
+
+    def test_drain_status_retries_keep_the_original_deadline(self):
+        for recovers in [True, False]:
+            with self.subTest(recovers=recovers):
+                elapsed = 0
+                checks = []
+
+                def sleep(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def status(manager, path, body, token):
+                    self.assertEqual(body, {'action': 'status'})
+                    checks.append(elapsed)
+                    if recovers and elapsed >= 9:
+                        return {'maintenance': 'ready-to-update' if elapsed >= 10 else 'draining'}
+                    raise TimeoutError()
+
+                with patch.object(host, 'json_request', status), patch.object(host.time, 'sleep', sleep), \
+                        patch.object(host.time, 'monotonic', lambda: elapsed):
+                    if recovers:
+                        host.wait_for_drain('https://manager.example.test', 'synthetic-node-token')
+                        self.assertEqual(checks, [0, 3, 9, 10])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'drain did not finish'):
+                            host.wait_for_drain('https://manager.example.test', 'synthetic-node-token')
+                        self.assertEqual(elapsed, 280)
 
     def test_restarted_healthy_candidate_completes_maintenance_even_after_a_lost_reply(self):
         for lost_reply in [False, True]:
