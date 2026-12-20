@@ -3,7 +3,7 @@ use crate::{
     config::now,
     error::{Error, Result, required},
     service::Service,
-    skills::{atomic_write, private_dir},
+    skills::private_dir,
     store::Db,
     validation::{text, uuid},
 };
@@ -432,32 +432,32 @@ impl Service {
             if serde_json::to_value(&stored.metadata)? != *attachment {
                 return Err(Error::bad("Attachment metadata changed."));
             }
-            let target = self
-                .config
-                .data_dir
-                .join("runs")
-                .join(run_id)
+            let run = self.config.data_dir.join("runs").join(run_id);
+            let target = run
                 .join("chat-input/attachments")
                 .join(id)
                 .join(filename(text(attachment, "name")));
             // Always restore a private copy from the immutable upload on restart.
+            let path = stored.path(&self.config.data_dir);
             let source = tokio::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(stored.path(&self.config.data_dir))
-                .await?;
+                .open(&path)
+                .await
+                .map_err(Error::io_at("open chat attachment", &path))?;
             let mut bytes = Vec::new();
             source
                 .take(MAX_FILE as u64 + 1)
                 .read_to_end(&mut bytes)
-                .await?;
+                .await
+                .map_err(Error::io_at("read chat attachment", &path))?;
             if bytes.len() > MAX_FILE
                 || hex::encode(Sha256::digest(&bytes)) != text(attachment, "digest")
             {
                 return Err(Error::bad("Attachment integrity check failed."));
             }
             private_dir(target.parent().unwrap()).await?;
-            atomic_write(&target, &bytes).await?;
+            crate::chat_inbox::publish(&run, &target, bytes).await?;
         }
         Ok(())
     }
