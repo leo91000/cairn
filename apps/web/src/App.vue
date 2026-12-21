@@ -872,12 +872,7 @@ function submitSnooze() {
               class="press grid size-8 place-items-center rounded-[9px]"
               aria-label="Cairn home"
             >
-              <img
-                src="/brand/cairn-app-dark.svg"
-                alt=""
-                width="32"
-                height="32"
-              >
+              <span class="cairn-app-tile size-8" aria-hidden="true" />
             </RouterLink>
           </div>
           <nav class="flex shrink-0 flex-col gap-px px-2.5" aria-label="Workspace navigation">

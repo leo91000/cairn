@@ -5982,3 +5982,139 @@ async fn history_recovery_keeps_quota_rotation_bound_to_the_original_input() {
         service.shutdown.cancel();
     }
 }
+
+#[tokio::test]
+async fn host_capacity_tracks_reservations_and_replaced_snapshots_within_one_tick() {
+    let (_root, service, local, _, _) = fixture().await;
+    let mut capacity = HostCapacity::default();
+    let managed = text(&service.chat_create(json!({})).await.unwrap(), "id").to_owned();
+    let id = managed.clone();
+    service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(&json!({
+                "chatId": id,
+                "status": RunStatus::Queued,
+                "snapshot": { "agent": { "access": { "backend": "native" } } }
+            }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Pin these observations to one reader so a connection change cannot
+    // disguise a stale cache hit.
+    let reader = rusqlite::Connection::open(service.config.data_dir.join("manager.db")).unwrap();
+    let mut count = |id: &str| {
+        Db(&reader)
+            .snapshot(|db| capacity.count(db, &service, HashSet::from([id.to_owned()])))
+            .unwrap()
+    };
+    assert_eq!(count(&local), 1);
+    assert_eq!(count(&managed), 0);
+    assert_eq!(count(&managed), 0);
+
+    let id = managed.clone();
+    service
+        .store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(
+                &id,
+                &json!({
+                    "snapshot": { "agent": { "access": { "backend": "firecracker" } } }
+                }),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(count(&managed), 1);
+}
+
+#[tokio::test]
+async fn tick_keeps_project_locks_but_rechecks_host_slots_after_a_managed_candidate() {
+    let root = tempfile::tempdir().unwrap();
+    let service = Service::new(crate::config::Config::for_test(root.path()))
+        .await
+        .unwrap();
+    let worker = &service.worker;
+    worker.initialize(&service).await.unwrap();
+    let ids = (0..5)
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect::<Vec<_>>();
+    let runs = ids.clone();
+    service
+        .store
+        .transaction(move |db| {
+            for (index, chat) in runs.iter().enumerate() {
+                let backend = if index == 2 { "native" } else { "firecracker" };
+                let projects = if matches!(index, 0 | 2 | 3) {
+                    json!([{ "id": "shared" }])
+                } else {
+                    json!([])
+                };
+
+                db.add_run_fixture(&json!({
+                    "chatId": chat,
+                    "createdAt": index,
+                    "status": if index == 0 { "running" } else { "queued" },
+                    "snapshot": {
+                        "agent": { "access": { "backend": backend } },
+                        "projects": projects
+                    }
+                }))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    worker
+        .active
+        .lock()
+        .await
+        .insert(ids[0].clone(), CancellationToken::new());
+    let _busy_node = worker.preparation.lock().await;
+    let _first_host = worker
+        .run_preparation_lock(&ids[1])
+        .await
+        .lock_owned()
+        .await;
+    let managed = worker
+        .run_preparation_lock(&ids[2])
+        .await
+        .lock_owned()
+        .await;
+    let _shared = worker
+        .run_preparation_lock(&ids[3])
+        .await
+        .lock_owned()
+        .await;
+    let last = worker
+        .run_preparation_lock(&ids[4])
+        .await
+        .lock_owned()
+        .await;
+    let mut tick = std::pin::pin!(worker.tick(&service));
+
+    // The host is full. Only the managed run can prepare. Free the host
+    // while it prepares. The shared checkout stays locked for the whole tick,
+    // so the last host should be next in line.
+    for gate in [managed, last] {
+        let mutex = tokio::sync::OwnedMutexGuard::mutex(&gate);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(tick.as_mut().poll(cx).is_pending());
+                if Arc::strong_count(mutex) > 1 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        worker.active.lock().await.remove(&ids[0]);
+    }
+}
