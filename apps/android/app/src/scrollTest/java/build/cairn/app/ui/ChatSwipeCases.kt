@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
@@ -203,15 +204,23 @@ abstract class ChatSwipeCases {
     fun edgeSwipesOpenOppositeDrawersWithoutMovingTheConversation() = withChats {
         open("Chat récent")
         val screenWidth = compose.onRoot().getUnclippedBoundsInRoot().right
+        val surface = compose.onNodeWithTag("conversation-surface")
         val initial =
             history.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
         history.performTouchInput { swipeLeft(startX = width * .75f, endX = width * .25f) }
         compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
-        history.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
+        if (
+            history.getUnclippedBoundsInRoot().left >
+                surface.getUnclippedBoundsInRoot().left + 32.dp
+        ) {
+            history.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
+            compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+        }
+        surface.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
         val drawer = compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
         Assert.assertTrue(drawer.getUnclippedBoundsInRoot().right < screenWidth)
         compose.onNodeWithContentDescription("Fermer les conversations").performClick()
-        history.performTouchInput { swipeLeft(startX = right - 2f, endX = centerX) }
+        surface.performTouchInput { swipeLeft(startX = right - 2f, endX = centerX) }
         val panel = compose.onNodeWithTag("conversation-tools-drawer").assertIsDisplayed()
         Assert.assertTrue(panel.getUnclippedBoundsInRoot().left.value > 0)
         panel.performTouchInput { swipeRight() }

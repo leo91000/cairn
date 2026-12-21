@@ -7,6 +7,7 @@ import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import org.junit.After
 import org.junit.Before
+import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -23,6 +24,11 @@ class ChatSwipeTest : ChatSwipeCases() {
             Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
         )
     }
+
+    @Test
+    @Config(qualifiers = "w1200dp-h840dp-mdpi")
+    fun tabletEdgesOpenDrawersOutsideCenteredHistory() =
+        edgeSwipesOpenOppositeDrawersWithoutMovingTheConversation()
 
     @After
     fun cleanup() {

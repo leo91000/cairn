@@ -1,3 +1,6 @@
+import type { Ref } from 'vue'
+import { watchEffect } from 'vue'
+
 /**
  * Only claim a horizontal, single-finger gesture. Keep text selection,
  * native scrolling and the composer independent of the two drawers.
@@ -57,4 +60,30 @@ export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, edge
         onSwipe(direction)
     },
   }
+}
+
+// A virtual keyboard can shrink and pan the visual viewport without resizing
+// the layout viewport. Keep the dialog inside it, leaving pinch zoom to the browser.
+export function useDrawerViewport(dialog: Ref<HTMLDialogElement | undefined>, enabled: () => boolean = () => true) {
+  watchEffect((cleanup) => {
+    const element = dialog.value
+    const viewport = window.visualViewport
+    if (!enabled() || !element || !viewport)
+      return
+
+    const resize = () => {
+      const zoomed = viewport.scale !== 1
+      element.classList.toggle('short-drawer', !zoomed && viewport.height <= 480)
+      element.style.setProperty('--visible-top', zoomed ? '0px' : `${viewport.offsetTop}px`)
+      element.style.setProperty('--visible-height', zoomed ? '100dvh' : `${viewport.height}px`)
+    }
+
+    resize()
+    viewport.addEventListener('resize', resize)
+    viewport.addEventListener('scroll', resize)
+    cleanup(() => {
+      viewport.removeEventListener('resize', resize)
+      viewport.removeEventListener('scroll', resize)
+    })
+  })
 }

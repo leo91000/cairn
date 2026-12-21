@@ -37,7 +37,12 @@ import kotlinx.coroutines.launch
 
 /** Reserve only the middle of each edge, leaving the rest for Android's Back gesture. */
 @Composable
-internal fun Modifier.conversationEdges(openLeft: () -> Unit, openRight: () -> Unit): Modifier {
+internal fun Modifier.conversationEdges(
+    openLeft: () -> Unit,
+    openRight: () -> Unit,
+    historyBounds: () -> IntRange,
+): Modifier {
+    val bounds by rememberUpdatedState(historyBounds)
     val left by rememberUpdatedState(openLeft)
     val right by rememberUpdatedState(openRight)
     val edge = with(LocalDensity.current) { 32.dp.toPx() }
@@ -57,6 +62,7 @@ internal fun Modifier.conversationEdges(openLeft: () -> Unit, openRight: () -> U
             awaitEachGesture {
                 val start =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (start.position.y.toInt() !in bounds()) return@awaitEachGesture
                 val direction =
                     when {
                         start.position.x <= edge -> 1

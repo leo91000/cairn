@@ -4,7 +4,7 @@ import { instrument, junitXml, parseInstrumentation } from './android-device-tes
 
 export const stabilityTests = [
   'build.cairn.app.ui.SkillMentionDeviceTest#emptySkillsExplainsTheMissingSuggestionsAndCanBeDismissed',
-  'build.cairn.app.ui.ChatSwipeDeviceTest#notificationReopensItsRequestedChatAfterSwipingAwayFromIt',
+  'build.cairn.app.ui.ChatSwipeDeviceTest#notificationReopensItsRequestedChatAfterSwitching',
   'build.cairn.app.ui.HistoryFollowDeviceTest#compactConversationAndKeyboard',
 ]
 

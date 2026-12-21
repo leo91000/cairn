@@ -152,16 +152,32 @@ test('phone edge gestures open drawers without moving the current conversation',
     }, [from, to] as const)
   }
 
+  // The keyboard may pan and shrink only the visual viewport.
+  await page.evaluate(() => {
+    const viewport = window.visualViewport!
+    Object.defineProperty(viewport, 'height', { configurable: true, value: 420 })
+    Object.defineProperty(viewport, 'offsetTop', { configurable: true, value: 32 })
+    viewport.dispatchEvent(new Event('resize'))
+  })
   await swipe('.chat-page', 230, 60)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await swipe('.chat-page', 12, 210)
   const navigation = page.getByRole('dialog', { name: /Conversations/ })
   await expect(navigation).toBeVisible()
+  await expect.poll(async () => (await navigation.boundingBox())!.height).toBe(420)
+  const fil = navigation.getByRole('link', { name: 'Back to the Fil' })
+  await fil.scrollIntoViewIfNeeded()
+  await expect.poll(async () => {
+    const rect = (await fil.boundingBox())!
+    return rect.y + rect.height
+  }).toBeLessThanOrEqual(452)
   await swipe('.switcher-content', 210, 14)
   await expect(navigation).toHaveCount(0)
   await swipe('.chat-page', 380, 140)
   const tools = page.getByRole('dialog', { name: 'Conversation panel' })
   await expect(tools).toBeVisible()
+  await expect.poll(async () => (await tools.boundingBox())!.height).toBe(420)
+  await expect.poll(async () => (await tools.boundingBox())!.y).toBe(32)
   await swipe('.conversation-tools', 110, 340)
   await expect(tools).toHaveCount(0)
   await expect(draft).toHaveValue('Keep this draft')

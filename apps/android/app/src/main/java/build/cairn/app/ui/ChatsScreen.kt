@@ -1187,7 +1187,20 @@ internal fun ChatPage(
             var headerTop by remember { mutableIntStateOf(0) }
             var headerHeight by remember { mutableIntStateOf(0) }
             var historyTop by remember { mutableIntStateOf(0) }
-            Column(Modifier.fillMaxSize().padding(bottom = bottomInset)) {
+            var historyHeight by remember { mutableIntStateOf(0) }
+            val edges =
+                if (!fullscreen)
+                    Modifier.conversationEdges(::openNavigation, ::openPanel) {
+                        val top = historyTop - headerTop
+                        top until (top + historyHeight)
+                    }
+                else Modifier
+            Column(
+                Modifier.fillMaxSize()
+                    .padding(bottom = bottomInset)
+                    .testTag("conversation-surface")
+                    .then(edges)
+            ) {
                 val headerProject =
                     chat?.projectName ?: state.projects.find { it.id == project }?.name
                 val conversationTitle =
@@ -1817,12 +1830,10 @@ internal fun ChatPage(
                         Box(
                             Modifier.weight(1f)
                                 .fillMaxWidth()
-                                .then(
-                                    if (!fullscreen)
-                                        Modifier.conversationEdges(::openNavigation, ::openPanel)
-                                    else Modifier
-                                )
-                                .onGloballyPositioned { historyTop = it.positionInRoot().y.toInt() }
+                                .onGloballyPositioned {
+                                    historyTop = it.positionInRoot().y.toInt()
+                                    historyHeight = it.size.height
+                                }
                                 .onPlaced { history ->
                                     val parent = history.parentLayoutCoordinates ?: return@onPlaced
                                     footerHeight =

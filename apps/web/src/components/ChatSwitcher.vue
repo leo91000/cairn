@@ -10,7 +10,7 @@ import {
 import { canUseAgent } from '../agent-use'
 import { state } from '../api'
 import { waitTarget } from '../chat-wait'
-import { drawerSwipe } from '../conversation-drawers'
+import { drawerSwipe, useDrawerViewport } from '../conversation-drawers'
 import {
   Clock,
   Hourglass,
@@ -47,6 +47,7 @@ const groups = computed(() => {
   ].map(group => ({ ...group, chats: group.chats.toSorted((a, b) => b.updatedAt - a.updatedAt) })).filter(group => group.chats.length)
 })
 
+useDrawerViewport(dialog)
 const swipe = drawerSwipe((direction) => {
   if (direction === 'left' && !confirmation.value)
     emit('close')
@@ -156,12 +157,12 @@ function time(timestamp: number) {
 <style scoped>
 .chat-switcher {
   position: fixed;
-  inset: 0 auto 0 0;
+  inset: var(--visible-top, 0px) auto auto 0;
   margin: 0;
   padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
   width: min(390px, 86vw);
   max-width: none;
-  height: 100dvh;
+  height: var(--visible-height, 100dvh);
   max-height: none;
   border: none;
   border-radius: 0 28px 28px 0;
@@ -177,14 +178,12 @@ function time(timestamp: number) {
   @keyframes navigation-in { from { transform: translateX(-100%); } }
 }
 /* Short windows need the search field and results in the same scroll area. */
-@media (max-height: 480px) {
-  .switcher-content {
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-  .switcher-content nav {
-    flex: none;
-    overflow: visible;
-  }
+.short-drawer .switcher-content {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.short-drawer .switcher-content nav {
+  flex: none;
+  overflow: visible;
 }
 </style>

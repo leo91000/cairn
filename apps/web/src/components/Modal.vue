@@ -8,9 +8,9 @@ import {
   ref,
   useId,
   watch,
-  watchEffect,
 } from 'vue'
 import { state } from '../api'
+import { useDrawerViewport } from '../conversation-drawers'
 import { X } from '../icons'
 import { restoreDialogOpener } from '../navigation-focus'
 import { iconButton } from '../ui'
@@ -70,28 +70,7 @@ watch(() => props.open, (open) => {
     show()
   }
 }, { flush: 'post' })
-// A virtual keyboard can shrink and pan the visual viewport without resizing
-// the layout viewport. Keep the dialog inside it, leaving pinch zoom to the browser.
-watchEffect((cleanup) => {
-  const element = dialog.value
-  const viewport = window.visualViewport
-  if (!props.mobileFullscreen || !element || !viewport)
-    return
-
-  const resize = () => {
-    const zoomed = viewport.scale !== 1
-    element.style.setProperty('--visible-top', zoomed ? '0px' : `${viewport.offsetTop}px`)
-    element.style.setProperty('--visible-height', zoomed ? '100dvh' : `${viewport.height}px`)
-  }
-
-  resize()
-  viewport.addEventListener('resize', resize)
-  viewport.addEventListener('scroll', resize)
-  cleanup(() => {
-    viewport.removeEventListener('resize', resize)
-    viewport.removeEventListener('scroll', resize)
-  })
-})
+useDrawerViewport(dialog, () => !!(props.mobileFullscreen || props.lateral))
 
 onBeforeUnmount(close)
 </script>
@@ -251,12 +230,12 @@ onBeforeUnmount(close)
 }
 
 .drawer.lateral {
-  inset: 0 0 0 auto;
+  inset: var(--visible-top, 0px) 0 auto auto;
   margin: 0;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0;
   width: min(410px, 87vw);
   max-width: none;
-  height: 100dvh;
+  height: var(--visible-height, 100dvh);
   max-height: none;
   border: none;
   border-radius: 28px 0 0 28px;
