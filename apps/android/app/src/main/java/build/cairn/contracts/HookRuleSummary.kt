@@ -15,6 +15,8 @@ data class HookRuleSummary(
     val name: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val nextRun: Long? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val repeatedOverlap: HookRuleOverlap? = null,
     val revision: String,
     val startedAgentIds: List<String>,
     val toolInstanceIds: List<String>,

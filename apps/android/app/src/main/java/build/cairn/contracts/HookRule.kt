@@ -17,6 +17,8 @@ data class HookRule(
     val nativeAuthority: Boolean,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val nextRun: Long? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val repeatedOverlap: HookRuleOverlap? = null,
     val revision: String,
     val source: String,
     val updatedAt: Long,

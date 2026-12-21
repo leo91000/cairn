@@ -9578,7 +9578,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A conversation started by this rule has a turn queued, running or waiting for a wakeup.\nAn unanswered question alone does not count.",
+          "description": "A conversation started by this rule has runnable input, a queued or active\nexecution, a wakeup or a pending continuation. Held input, an unanswered\nquestion and standalone context compaction alone do not count.",
           "properties": {
             "type": {
               "const": "ruleConversationWorking",
@@ -12262,6 +12262,7 @@
     "HookRule": "serialize",
     "HookRuleCatalog": "serialize",
     "HookRuleInput": "deserialize",
+    "HookRuleOverlap": "serialize",
     "HookRuleSummary": "serialize",
     "HookRuleTriggering": "serialize",
     "HookRuleTriggeringInput": "deserialize",
@@ -15042,6 +15043,17 @@
             "null"
           ]
         },
+        "repeatedOverlap": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleOverlap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The same conversation still works after three consecutive overlaps. Scheduling continues."
+        },
         "revision": {
           "description": "Changes with every write, including state changes.",
           "type": "string"
@@ -15311,6 +15323,20 @@
       ],
       "type": "object"
     },
+    "HookRuleOverlap": {
+      "additionalProperties": false,
+      "description": "A conversation started by this rule was working. The reference is present\nonly for viewers who can read the triggering details and the conversation.",
+      "properties": {
+        "conversationId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "HookRuleProblem": {
       "additionalProperties": false,
       "description": "A problem that prevents saving, located by a JSON Pointer into the definition.",
@@ -15423,6 +15449,17 @@
             "integer",
             "null"
           ]
+        },
+        "repeatedOverlap": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleOverlap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The same conversation still works after three consecutive overlaps. Scheduling continues."
         },
         "revision": {
           "type": "string"
@@ -15638,6 +15675,17 @@
         "id": {
           "format": "uuid",
           "type": "string"
+        },
+        "overlap": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleOverlap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Last launch skipped because a rule conversation was working, or a\npositive working check followed by completion without an action."
         },
         "resumesAt": {
           "description": "When a waiting or retrying triggering resumes.",
@@ -16026,7 +16074,7 @@
           "type": "array"
         },
         "withoutEffect": {
-          "description": "Triggerings that ended without any action in the last 24 hours. They are not\nkept and do not count against the hourly caps.",
+          "description": "Quiet events without an action or a recorded overlap in the last 24 hours.\nThese are counted only by hour and consume no hourly budget.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -20388,7 +20436,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A conversation started by this rule has a turn queued, running or waiting for a wakeup.\nAn unanswered question alone does not count.",
+          "description": "A conversation started by this rule has runnable input, a queued or active\nexecution, a wakeup or a pending continuation. Held input, an unanswered\nquestion and standalone context compaction alone do not count.",
           "properties": {
             "type": {
               "const": "ruleConversationWorking",

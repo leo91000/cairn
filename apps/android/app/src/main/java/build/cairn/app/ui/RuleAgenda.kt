@@ -241,6 +241,12 @@ private fun RuleText(
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
         )
+        if (rule.obj("repeatedOverlap") != null)
+            Text(
+                "Chevauchements répétés",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
         Text(
             subtitle,
             style = MaterialTheme.typography.bodySmall,

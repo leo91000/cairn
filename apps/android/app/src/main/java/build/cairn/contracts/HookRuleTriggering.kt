@@ -17,6 +17,8 @@ data class HookRuleTriggering(
     val finishedAt: Long? = null,
     val id: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val overlap: HookRuleOverlap? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val resumesAt: Long? = null,
     val ruleId: String,
     val status: String,

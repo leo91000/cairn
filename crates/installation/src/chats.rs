@@ -1548,6 +1548,31 @@ fn held_answers(db: &Db<'_>, id: &str, paused: bool) -> Result<HashSet<String>> 
     Ok(HashSet::new())
 }
 
+/// A fresh answer may start a turn during an ordinary queue pause. The
+/// scheduler holds even answers after a failed turn unless a wait preserves
+/// the queue. Explicit Stop also holds the answers it found in flight.
+pub(crate) fn paused_answer_runnable(db: &Db<'_>, id: &str) -> Result<bool> {
+    let chat = conversation(db, id)?;
+    if let Some(run) = db.run(id)?
+        && !run_is_active(&run)
+        && needs_attention(&chat, Some(&run))
+        && !continuation::preserves_queue(db, &chat, &run)?
+    {
+        return Ok(false);
+    }
+
+    let held = held_answers(db, id, chat.paused)?;
+    let mut statement = db.0.prepare_cached(
+        "SELECT id FROM chat_messages WHERE chat_id=? AND status IN ('queued','sending') AND question_id IS NOT NULL",
+    )?;
+    for answer in statement.query_map([id], |row| row.get::<_, String>(0))? {
+        if !held.contains(&answer?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     let mut chat = conversation(db, id)?;
     require_live(&chat)?;
