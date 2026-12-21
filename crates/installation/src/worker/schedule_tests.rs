@@ -135,7 +135,11 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
     );
     let checking =
         format!("{prefix}\nVega is measuring disk capacity;\nTitan is measuring disk capacity");
-    for detail in [&measured, &checking] {
+    let decorated = "No authorized node can take this work while Titan measures disk space in inactive environments. Selected node: Titan.";
+    let pending = format!(
+        "{prefix}\nTitan is awaiting a fresh capacity measurement after refusing preparation. The existing environment is preserved."
+    );
+    for detail in [measured.as_str(), &checking, decorated, &pending] {
         let state = service.store.run_state(&id).await.unwrap();
         report_capacity_wait(&service, &state, detail)
             .await
@@ -167,6 +171,20 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
     }).await.unwrap();
 }
 
+#[test]
+fn disk_wait_does_not_replace_a_slot_or_workspace_refusal_with_a_disk_check() {
+    use crate::nodes::disk_capacity::{NATIVE_SLOT_OCCUPIED, NATIVE_WORKSPACE_BUSY_MESSAGE};
+    let pending = "No authorized node has a free execution slot and enough shared headroom.\nTitan is awaiting a fresh capacity measurement after refusing preparation. The existing environment is preserved.";
+    for cause in [NATIVE_SLOT_OCCUPIED, NATIVE_WORKSPACE_BUSY_MESSAGE] {
+        let previous = format!(
+            "{CAPACITY_WAIT_REASON} No authorized node can accept this execution right now. {cause} Selected node: Titan."
+        );
+        let reason = super::super::disk_wait::capacity_reason(Some(&previous), pending);
+        assert_eq!(reason, previous);
+        assert!(super::super::disk_wait(&reason).is_none());
+    }
+}
+
 #[tokio::test]
 async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
     use crate::node_fixture::DbNodeFixture;
@@ -178,7 +196,7 @@ async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
         let mut saved = RunCheckpoint::fresh(None);
         saved.node_id = Some(Some(node.clone()));
         saved.native_preparation_refused_at = Some(refused);
-        saved.capacity_retry_at = Some(now() + 30_000);
+        saved.capacity_retry_at = Some(refused + super::super::execution::CONTROLLER_CAPACITY_RETRY_MS);
         saved.store_in(db, &id)?;
         let reason = format!("{CAPACITY_WAIT_REASON} No authorized node can take this work while Titan measures disk space in inactive environments.");
         db.change_run(&id, crate::runs::RunChanges {
@@ -201,6 +219,15 @@ async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
             }))?;
             assert_eq!(eligible_run(db, &id)?, captured > refused);
         }
+
+        let first = saved.capacity_retry_at;
+        for delay in [super::super::execution::CONTROLLER_CAPACITY_RETRY_MS, super::super::execution::MEASUREMENT_RETRY_MS] {
+            saved.capacity_retry_at = Some(now() + delay);
+            saved.store_in(db, &id)?;
+            assert!(!eligible_run(db, &id)?);
+        }
+        saved.capacity_retry_at = first;
+        saved.store_in(db, &id)?;
 
         db.change_run(&id, crate::runs::RunChanges {
             account_wait_reason: Some(Some("Waiting for capacity. All slots occupied.".into())),

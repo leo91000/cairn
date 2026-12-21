@@ -510,13 +510,16 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
     {
         return Ok(false);
     }
+    let at = now();
     if let Some(saved) = checkpoint
-        && saved
-            .capacity_retry_at
-            .is_some_and(|deadline| deadline > now())
+        && let Some(deadline) = saved.capacity_retry_at.filter(|deadline| *deadline > at)
     {
-        // A newer report from the refusing controller can wake disk admission
-        // early. Placement still checks the full request and reserves the space.
+        // Only the longer controller delay can be shortened. Never spend the
+        // same report again if a second preparation fails before runner binding.
+        if deadline - at <= super::execution::MEASUREMENT_RETRY_MS {
+            return Ok(false);
+        }
+        let wait_started = deadline - super::execution::CONTROLLER_CAPACITY_RETRY_MS;
         let Some(refused) = saved.native_preparation_refused_at else {
             return Ok(false);
         };
@@ -532,7 +535,9 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
             || !db
                 .node(node)?
                 .and_then(|node| node.disk_capacity)
-                .is_some_and(|sample| sample.captured_at > refused && sample.captured_at <= now())
+                .is_some_and(|sample| {
+                    sample.captured_at > refused.max(wait_started) && sample.captured_at <= at
+                })
         {
             return Ok(false);
         }

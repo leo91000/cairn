@@ -25,7 +25,7 @@ pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
 pub(super) const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
-const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
+pub(super) const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
 
 /// Executes a run, records how it ended and releases what it held once its
 /// process is confirmed stopped.

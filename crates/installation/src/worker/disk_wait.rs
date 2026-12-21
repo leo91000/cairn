@@ -7,6 +7,8 @@ use crate::nodes::{
 };
 use cairn_contracts::DiskWait;
 
+const FRESH_SAMPLE: &str = " is awaiting a fresh capacity measurement after refusing preparation";
+
 pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
     disk_wait_for(reason, None)
 }
@@ -15,6 +17,24 @@ pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
 /// supersedes the last shortage for this node.
 pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
     let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+    // A native slot or workspace refusal also requires a fresh sample.
+    // Keep that controller's original reason until it reports again.
+    if let Some(previous) = previous
+        && previous.starts_with(CAPACITY_WAIT_REASON)
+        && let Some((_, selected)) = previous.split_once(" Selected node: ")
+        && let Some(name) = selected.strip_suffix('.')
+        && let Some(nodes) = detail
+            .strip_prefix(NO_CAPACITY)
+            .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
+        && nodes
+            .trim_start()
+            .strip_prefix(name)
+            .and_then(|s| s.strip_prefix(FRESH_SAMPLE))
+            == Some(". The existing environment is preserved.")
+    {
+        return previous.to_owned();
+    }
+
     if let Some(previous) = previous
         && let Some(last) = disk_wait(previous)
         && !last.checking
@@ -56,9 +76,8 @@ fn disk_wait_for(reason: &str, preferred: Option<&str>) -> Option<DiskWait> {
                 .or_else(|| node.rsplit_once(" could not measure disk preparation"))
                 .or_else(|| node.rsplit_once(" is measuring its staging reserve"))
                 .or_else(|| {
-                    node.rsplit_once(
-                        " is awaiting a fresh capacity measurement after refusing preparation",
-                    )
+                    node.rsplit_once(FRESH_SAMPLE)
+                        .filter(|(name, _)| Some(*name) == preferred)
                 })
                 .or_else(|| {
                     node.rsplit_once(
@@ -77,8 +96,8 @@ fn disk_wait_for(reason: &str, preferred: Option<&str>) -> Option<DiskWait> {
         }
         wait.node_name = Some(checking?);
     } else if let Some(activity) = detail.strip_prefix(" can take this work while ") {
-        let name = activity.strip_suffix(" measures disk space in inactive environments.")
-            .or_else(|| activity.strip_suffix(" awaits confirmation of background disk retirement or a fresh capacity report."))?;
+        let (name, _) = activity.rsplit_once(" measures disk space in inactive environments.")
+            .or_else(|| activity.rsplit_once(" awaits confirmation of background disk retirement or a fresh capacity report."))?;
         wait.node_name = Some(name.to_owned());
     } else if detail.contains(disk_capacity::NATIVE_PREPARATION_HEADROOM)
         || detail.contains(disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET)
