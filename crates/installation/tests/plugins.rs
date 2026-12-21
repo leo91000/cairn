@@ -3253,12 +3253,20 @@ async fn installed_packages_need_approval_and_reach_only_declared_hosts() {
     // Editing an approved package on disk withdraws it until it is approved again.
     let source = root.path().join("data/plugins/pinger/1.0.0/main.luau");
     let original = std::fs::read_to_string(&source).unwrap();
+    let has_pinger = |packages: &[registry::Package]| {
+        packages
+            .iter()
+            .any(|package| package.manifest.id == "pinger")
+    };
+    assert!(has_pinger(&registry::all_active(&s).await.unwrap()));
     std::fs::write(&source, "return { start = function() end }").unwrap();
+    assert!(!has_pinger(&registry::all_active(&s).await.unwrap()));
     assert_eq!(
         registry::active(&s, "pinger").await.err().unwrap().status,
         403
     );
     std::fs::write(&source, &original).unwrap();
+    assert!(has_pinger(&registry::all_active(&s).await.unwrap()));
     assert!(registry::active(&s, "pinger").await.is_ok());
 
     // A new version waits for approval; the owner can roll back afterwards.
