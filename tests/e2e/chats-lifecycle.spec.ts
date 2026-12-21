@@ -668,9 +668,9 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await composer.fill(first)
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   try {
-    // Sending is silent: the agent is shown thinking from the moment the message leaves.
+    // The bubble shows delivery independently of the working indicator.
     await expect(page.locator('.agent-working')).toContainText('is thinking')
-    await expect(userMessages.filter({ hasText: first }).getByRole('status')).toHaveCount(0)
+    await expect(userMessages.filter({ hasText: first }).getByRole('status')).toHaveText('Pending')
     await expect(page.getByTestId('conversation-queue')).toHaveCount(0)
     await expectSingleScroll(page)
     await page.screenshot({ path: test.info().outputPath('normal-send-mobile.png'), animations: 'disabled' })
@@ -681,10 +681,11 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await expect(page.locator('.agent-working')).toContainText('is thinking')
   await page.reload()
   await expect(page.locator('.agent-working')).toContainText('is thinking')
-  await expect(userMessages.filter({ hasText: first }).getByRole('status')).toHaveCount(0)
   await expect(page.getByTestId('conversation-queue')).toHaveCount(0)
   await page.screenshot({ path: test.info().outputPath('agent-starting-mobile.png'), animations: 'disabled' })
-  // Delivery is silent now; wait for the message to leave the dispatch queue.
+  const firstRow = userMessages.filter({ hasText: first })
+  await expect(firstRow.getByTestId('message-delivered')).toBeVisible({ timeout: 15000 })
+  await expect(firstRow.getByRole('status')).toHaveCount(0)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).messages.some((message: { text: string, status: string }) => message.text === first && ['queued', 'sending'].includes(message.status)), { timeout: 15000 }).toBe(false)
   await expect(userMessages.filter({ hasText: first })).toHaveCount(1)
   await composer.fill('A follow-up for the next reply')
@@ -696,6 +697,7 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await page.getByRole('button', { name: 'Send now', exact: true }).click()
   await expect(userMessages.filter({ hasText: steer })).toHaveCount(1)
   await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Waiting for Codex')
+  await expect(userMessages.filter({ hasText: steer }).locator('.pending-hand')).toBeVisible()
   await expect(page.getByTestId('queued-message')).toHaveCount(1)
   await page.screenshot({ path: test.info().outputPath('steer-and-real-queue-mobile.png'), animations: 'disabled' })
   await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Received by Codex', { timeout: 15000 })

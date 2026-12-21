@@ -13,6 +13,7 @@ import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpRect
 import androidx.core.app.ActivityOptionsCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
@@ -512,6 +514,46 @@ class AttachmentViewsTest {
         compose.onNodeWithContentDescription("Retirer demo.mov").performClick()
         assertEquals(listOf("export.csv"), removed)
         assertEquals(listOf("video"), dismissed)
+    }
+
+    @Test
+    fun shortTextUnderAnAttachmentKeepsItsPositionAndColorOnDelivery() {
+        val vm = viewModel()
+        val files = listOf(file("notes.txt"))
+        var delivered by mutableStateOf(false)
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CairnTheme("light") {
+                MessageRow(
+                    vm,
+                    user = true,
+                    content = "OK",
+                    attachments = files,
+                    createdAt = 1,
+                    delivered = delivered,
+                    pendingLabel = if (delivered) null else "En attente",
+                    justDelivered = delivered,
+                )
+            }
+        }
+
+        fun appearance(): Pair<DpRect, Color> {
+            val text = compose.onNodeWithText("OK")
+            val layouts = mutableListOf<TextLayoutResult>()
+            text.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action ->
+                assertTrue(action(layouts))
+            }
+            return text.getBoundsInRoot() to layouts.single().layoutInput.style.color
+        }
+
+        compose.mainClock.advanceTimeByFrame()
+        val before = appearance()
+        compose.runOnIdle { delivered = true }
+        compose.mainClock.advanceTimeBy(120)
+        assertEquals(before, appearance())
+        compose.mainClock.advanceTimeBy(DELIVERY_MS.toLong())
+        assertEquals(before, appearance())
+        compose.onNodeWithContentDescription("Message remis").assertIsDisplayed()
     }
 
     @Test
