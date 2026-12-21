@@ -481,6 +481,7 @@ impl Service {
             .agent_skills(&agent)
             .await?
             .into_iter()
+            .filter(|s| s["valid"] == true)
             .filter(|s| {
                 s["scope"] == "global"
                     || projects
@@ -488,24 +489,13 @@ impl Service {
                         .any(|p| Some(p.id.to_string().as_str()) == s["scope"].as_str())
             })
             .collect::<Vec<_>>();
-        let keys: Vec<Value> = available
+        let paths = available
             .iter()
-            .filter(|s| s["valid"] == true)
-            .map(|s| skill_key(s).into())
-            .collect();
-        let access = policy(&agent);
-        let mut skills = Vec::new();
-        for key in keys {
-            let key = key.as_str().unwrap_or("");
-            if !allowed(&access["skills"], key) {
-                return Err(Error::bad(format!("Skill outside agent access: {key}")));
-            }
-            let skill = available
-                .iter()
-                .find(|s| skill_key(s) == key && s["valid"] == true)
-                .ok_or_else(|| Error::bad(format!("Skill unavailable or invalid: {key}")))?;
-            // Freezing keeps queued and restarted runs on the files they were created with.
-            let (bundle, content) = self.skills.freeze(Path::new(text(skill, "path"))).await?;
+            .map(|skill| Path::new(text(skill, "path")))
+            .collect::<Vec<_>>();
+        let frozen = self.skills.freeze_selected(&paths).await?;
+        let mut skills = Vec::with_capacity(available.len());
+        for (skill, (bundle, content)) in available.iter().zip(frozen) {
             let frozen_metadata = crate::skills::parse(&content)?;
             skills.push(cairn_contracts::ConversationSkill {
                 name: text(skill, "name").to_owned(),
@@ -515,6 +505,7 @@ impl Service {
                 bundle: Some(bundle),
             });
         }
+
         let chat_id = chat["id"].clone();
         let project_id = project.as_ref().map(|p| p.id);
         let snapshot = cairn_contracts::ConversationSnapshot {
