@@ -185,7 +185,26 @@ fn disk_wait_keeps_the_same_candidate_across_heartbeat_reordering() {
     let reordered = capacity_reason(Some(&initial), &report(b, a));
     assert_eq!(initial, reordered);
     let checking = report("Titan is measuring disk capacity", "Vega has 0 free slots");
-    assert_eq!(capacity_reason(Some(&reordered), &checking), initial);
+    let partial = capacity_reason(
+        Some(&reordered),
+        &report("Titan is measuring disk capacity", b),
+    );
+    let rechecked = capacity_reason(Some(&partial), &checking);
+    assert_eq!(
+        disk_wait(&rechecked).unwrap().shortfall_gb.as_deref(),
+        Some("2.15")
+    );
+    assert!(rechecked.contains("Vega has 0 free slots"));
+    assert!(!rechecked.contains("1.50 GB"));
+    let other = capacity_reason(
+        Some(&partial),
+        &report("Titan has 0 free slots", "Vega is measuring disk capacity"),
+    );
+    assert_eq!(
+        disk_wait(&other).unwrap().shortfall_gb.as_deref(),
+        Some("1.50")
+    );
+    assert!(!other.contains("2.15 GB"));
 
     let updated = report(b, "Titan needs 1.25 GB more disk space (staging reserve)");
     let reason = capacity_reason(Some(&initial), &updated);

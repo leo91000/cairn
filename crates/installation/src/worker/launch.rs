@@ -549,7 +549,7 @@ impl Execution<'_> {
         self.cancel.is_cancelled() || self.s.shutdown.is_cancelled()
     }
 
-    async fn mark_running(&self) -> Result<()> {
+    async fn mark_running(&mut self) -> Result<()> {
         let s = self.s;
         // A queue or direct resume can win the race with failure settlement
         // and reuse the first message ID. Clear the old inbox before Running
@@ -579,6 +579,14 @@ impl Execution<'_> {
             }
             None => Value::Null,
         };
+        // Recovery can return a node between scheduling and launch. The
+        // earlier snapshot deliberately hid diskWait while the node was down.
+        let current = s.store.run_state(&self.id).await?;
+        let disk_wait = current
+            .account_wait_reason
+            .as_deref()
+            .and_then(super::disk_wait);
+        self.run["diskWait"] = serde_json::to_value(disk_wait)?;
         let mut patch = crate::runs::RunChanges {
             status: Some(RunStatus::Running),
             started_at: Some(Some(self.run["startedAt"].as_i64().unwrap_or_else(now))),
@@ -606,7 +614,7 @@ impl Execution<'_> {
             })),
             ..Default::default()
         };
-        if let Some(mut retry) = s.store.run_state(&self.id).await?.retry {
+        if let Some(mut retry) = current.retry {
             if self.provider != Provider::Antigravity || retry.cause.startup {
                 retry.next_attempt_at = None;
             }

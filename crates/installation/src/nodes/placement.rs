@@ -1350,7 +1350,9 @@ impl Pressure {
         // shortfall on another. Only use the current authorized selection.
         // The pressure state still controls retry timing.
         let message = match selection {
-            Err(error) if error.message.contains(" GB more disk space (") => error.message,
+            Err(error) if crate::worker::disk_wait_detail(&error.message).is_some() => {
+                error.message
+            }
             _ => format!("{NO_CAPACITY} can take this work while {node} {activity}."),
         };
         if matches!(self, Self::Measuring(_)) {
@@ -2735,6 +2737,15 @@ mod tests {
         let retry = measuring.wait(Err(selection()));
         assert_eq!(retry.message, shortage);
         assert_eq!(retry.code.as_deref(), Some(RECLAMATION_MEASUREMENT_PENDING));
+
+        let checking = super::shortage(&[
+            "Titan is measuring disk capacity".into(),
+            "Vega is retiring a disk in the background".into(),
+        ]);
+        assert_eq!(
+            waiting.wait(Err(Error::unavailable(&checking))).message,
+            checking
+        );
 
         // A newly selected destination must not inherit Titan's shortage.
         let moved = waiting.wait(Ok(()));

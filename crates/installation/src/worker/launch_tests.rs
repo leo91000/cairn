@@ -63,7 +63,30 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
         assert_eq!(wait["nodeName"], "Titan");
     }
 
+    let recovering = |pending| crate::runs::RunChanges {
+        recovery_pending: Some(pending),
+        placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
+            node_state: Some(if pending {
+                Some("waiting-for-node".into())
+            } else {
+                None
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    service
+        .store
+        .change_run(&id, recovering(true))
+        .await
+        .unwrap();
     let mut run = service.store.run(&id).await.unwrap();
+    assert!(run["diskWait"].is_null());
+    service
+        .store
+        .change_run(&id, recovering(false))
+        .await
+        .unwrap();
     let directory = service.config.data_dir.join("runs").join(&id);
     let checkpoint = Checkpoint::new(
         service.store.clone(),
@@ -72,7 +95,7 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
     );
     let cancel = CancellationToken::new();
     let sensitive = History::default();
-    let execution = Execution {
+    let mut execution = Execution {
         s: &service,
         id: id.clone(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
@@ -92,9 +115,25 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
         output_probe: None,
     };
     execution.mark_running().await.unwrap();
+    assert_eq!(execution.run["diskWait"]["shortfallGb"], "2.15");
     let preparing = service.store.run(&id).await.unwrap();
     assert_eq!(preparing["status"], "running");
     assert_eq!(preparing["diskWait"]["shortfallGb"], "2.15");
+
+    service
+        .store
+        .change_run(&id, crate::runs::RunChanges::status(RunStatus::Queued))
+        .await
+        .unwrap();
+    let state = service.store.run_state(&id).await.unwrap();
+    report_capacity_wait(&service, &state, measuring)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.store.run(&id).await.unwrap()["diskWait"]["shortfallGb"],
+        "2.15"
+    );
+    execution.mark_running().await.unwrap();
 
     let admitted = output::Output {
         kind: output::OutputKind::Stdout,
@@ -4870,7 +4909,7 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
             .unwrap();
         let retry = Checkpoint::new(service.store.clone(), execution.id.clone(), saved);
         let mut queued = service.store.run(&execution.id).await.unwrap();
-        let retry = Execution {
+        let mut retry = Execution {
             run: &mut queued,
             checkpoint: &retry,
             cancel: &CancellationToken::new(),
