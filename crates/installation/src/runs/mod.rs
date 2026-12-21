@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 mod change;
+#[cfg(test)]
+mod tests;
 
 pub use change::RunChanges;
 
@@ -261,13 +263,16 @@ impl Db<'_> {
     }
 
     pub(crate) fn native_cleanup_recovery_ids(&self) -> Result<Vec<String>> {
+        // CASE keeps SQLite from reading large checkpoint JSON for ineligible executions.
         Ok(self.0.prepare_cached(
             "SELECT e.chat_id FROM conversation_executions e JOIN conversation_checkpoints c ON c.chat_id=e.chat_id
-             WHERE (e.status='succeeded' AND e.recovery_pending=1
-                      AND json_type(c.state,'$.pendingNativeCleanup')='object')
-                OR (json_extract(c.state,'$.pendingNativeCleanup.state')='awaitingRetirement'
-                      AND ((e.status='queued' AND e.recovery_pending=1 AND e.cancel_requested_at IS NULL)
-                           OR e.status IN ('failed','cancelled','interrupted')))
+             WHERE CASE
+                 WHEN e.status='succeeded' AND e.recovery_pending=1
+                     THEN json_type(c.state,'$.pendingNativeCleanup')='object'
+                 WHEN (e.status='queued' AND e.recovery_pending=1 AND e.cancel_requested_at IS NULL)
+                      OR e.status IN ('failed','cancelled','interrupted')
+                     THEN json_extract(c.state,'$.pendingNativeCleanup.state')='awaitingRetirement'
+             END
              ORDER BY e.created_at",
         )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
     }

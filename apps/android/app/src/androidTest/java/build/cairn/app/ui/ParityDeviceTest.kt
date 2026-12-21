@@ -391,8 +391,9 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 compose.onNodeWithText("Détails").performClick()
                 capture("chat-evidence-dark")
                 compose
-                    .onNode(hasContentDescription("Changer de conversation", substring = true))
+                    .onNode(hasContentDescription("Titre de la conversation", substring = true))
                     .performClick()
+                compose.onNodeWithText("Changer de conversation").performClick()
                 compose.waitUntil(15000) {
                     compose
                         .onAllNodesWithText("Préparer la prochaine version")
@@ -451,7 +452,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 compose
                     .onNode(hasSetTextAction() and hasText("Un brouillon sur téléphone"))
                     .assertIsDisplayed()
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Plein écran").performClick()
                 compose.waitUntil(10000) {
                     compose
@@ -472,8 +473,12 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 compose
                     .onNode(hasSetTextAction() and hasText("Un brouillon sur téléphone"))
                     .assertExists()
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
-                compose.onNodeWithText("Détails de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
+                compose
+                    .onNodeWithText("Détails de la conversation")
+                    .performScrollTo()
+                    .performClick()
                 compose.onAllNodesWithText("Agent principal").onLast().assertExists()
                 capture("chat-details-light")
             } finally {

@@ -257,9 +257,10 @@ abstract class ConversationLifecycleCases {
                     messageAction("Forker à partir de ce message").performClick()
                 } else {
                     compose
-                        .onNodeWithContentDescription("Options de la conversation")
+                        .onNodeWithContentDescription("Panneau de la conversation")
                         .performClick()
-                    compose.onNodeWithText("Forker").performClick()
+                    compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
+                    compose.onNodeWithText("Forker").performScrollTo().performClick()
                 }
                 val choice = if (fromReply) "Agent · Une réponse" else "Dernier message"
                 compose.waitUntil(10000) {

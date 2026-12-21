@@ -1062,7 +1062,9 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   // The header stays quiet while the agent works: the avatar's ring says it.
-  await expect(page.locator('.chat-header .avatar-orbit').filter({ visible: true })).toHaveCount(1)
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await expect(page.getByTestId('conversation-panel').locator('.avatar-orbit')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Close conversation panel' }).click()
   await expect(page.getByTestId('agent-actions').filter({ hasText: 'Followed the run' })).toHaveCount(0)
   await expect(page.locator('.activity-message').filter({ hasText: 'Review our component architecture' })).toBeVisible()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Add a regression test for the composer')
@@ -1081,7 +1083,9 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Consider the mobile experience too')
   await page.setViewportSize({ width: 390, height: 844 })
   // Phones show work the same way: the ring on the header's avatar.
-  await expect(page.locator('.chat-header .avatar-orbit').filter({ visible: true })).toHaveCount(1)
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await expect(page.getByTestId('conversation-panel').locator('.avatar-orbit')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Close conversation panel' }).click()
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect(page.getByRole('navigation', { name: 'Workspace navigation' })).toBeHidden()
   await expectSingleScroll(page)

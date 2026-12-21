@@ -41,7 +41,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -259,7 +258,6 @@ internal fun ChatPage(
         panelOpen = true
     }
     var gallery by rememberSaveable(id) { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
     var fullscreen by rememberSaveable(id) { mutableStateOf(false) }
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
@@ -1192,39 +1190,37 @@ internal fun ChatPage(
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
             Column(Modifier.fillMaxSize().padding(bottom = bottomInset)) {
+                val headerProject =
+                    chat?.projectName ?: state.projects.find { it.id == project }?.name
+                val conversationTitle =
+                    chat?.title
+                        ?: conversations.state?.chats?.find { it.id == id }?.title
+                        ?: if (id == null) "Nouvelle conversation" else "Conversation"
+                val conversation =
+                    conversationState(
+                        chat,
+                        agentName,
+                        waitingTasks,
+                        headerProject,
+                        newChat = id == null,
+                    )
+                val notableStatus = conversation.status.takeUnless { conversation.isPlace }
+
+                fun openParent(parent: String) {
+                    panelOpen = false
+                    persistDraft()
+                    openChat(parent)
+                }
                 if (!fullscreen) {
-                    val headerProject =
-                        chat?.projectName ?: state.projects.find { it.id == project }?.name
-                    val conversation =
-                        conversationState(
-                            chat,
-                            agentName,
-                            waitingTasks,
-                            headerProject,
-                            newChat = id == null,
-                        )
                     ConversationHeader(
-                        title =
-                            chat?.title
-                                ?: conversations.state?.chats?.find { it.id == id }?.title
-                                ?: if (id == null) "Nouvelle conversation" else "Conversation",
-                        agent = agentName,
-                        agentKey = chat?.agentId ?: agent,
-                        status = conversation.status,
-                        wakeup = scheduledWakeup(chat),
-                        requester = chat?.requester,
-                        openRequester = {
-                            persistDraft()
-                            openChat(it)
-                        },
-                        working = conversation.working,
+                        title = conversationTitle,
+                        project = headerProject,
+                        status =
+                            if (scheduledWakeup(chat) != null) statusLabel("waiting")
+                            else notableStatus,
                         harness = chat?.provider,
-                        failed = conversation.failed,
-                        route = connectionRoute(state.installation, state.transportRoute),
-                        installation = state.installation?.name,
-                        notable =
-                            conversation.status !=
-                                (headerProject?.takeIf { it.isNotBlank() } ?: agentName),
+                        requester = chat?.requester,
+                        openRequester = ::openParent,
                         back = {
                             persistDraft()
                             back()
@@ -1234,233 +1230,12 @@ internal fun ChatPage(
                             choosing = true
                         },
                     ) {
-                        val files = publishedFiles.size
-                        if (id != null) {
-                            Box {
-                                RoundAction(
-                                    "Panneau de la conversation",
-                                    CairnIcons.PanelRight,
-                                    size = 40.dp,
-                                    onClick = ::openPanel,
-                                )
-                                if (files > 0)
-                                    Box(
-                                        Modifier.align(Alignment.TopEnd)
-                                            .padding(top = 2.dp, end = 2.dp)
-                                            .size(18.dp)
-                                            .clip(androidx.compose.foundation.shape.CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            if (files > 99) "99+" else files.toString(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                        )
-                                    }
-                            }
-                        }
                         Box(Modifier.focusRequester(sideFocusFallback)) {
-                            ActionIcon("Options de la conversation", CairnIcons.More) {
-                                menu = true
-                            }
-                            // Options of this conversation only: new conversations start from the
-                            // list.
-                            DropdownMenu(menu, { menu = false }) {
-                                if (chat?.execution != null) {
-                                    Text(
-                                        "Contexte · ${contextSummary(chat.contextUsage).short}",
-                                        Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                                            .testTag("menu-context"),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    HorizontalDivider()
-                                }
-                                if (chat?.lifecycle == "active" && state.isOwner)
-                                    DropdownMenuItem(
-                                        text = { Text("Sessions Live") },
-                                        onClick = {
-                                            menu = false
-                                            showLive = true
-                                        },
-                                    )
-                                if (chat?.lifecycle == "active" && state.isOwner)
-                                    DropdownMenuItem(
-                                        text = { Text("Partager la conversation") },
-                                        onClick = {
-                                            menu = false
-                                            sharing = true
-                                        },
-                                    )
-                                if (chat?.lifecycle == "active")
-                                    DropdownMenuItem(
-                                        text = { Text("Renommer") },
-                                        leadingIcon = { Icon(Icons.Default.Edit, null) },
-                                        onClick = {
-                                            menu = false
-                                            renaming = true
-                                        },
-                                    )
-                                if (
-                                    chat?.lifecycle == "active" &&
-                                        canUseAgent(state.usableAgents, chat.agentId)
-                                )
-                                    DropdownMenuItem(
-                                        text = { Text("Forker") },
-                                        onClick = {
-                                            menu = false
-                                            point = null
-                                            forking = true
-                                        },
-                                    )
-                                chat
-                                    ?.compaction
-                                    ?.takeIf {
-                                        it.supported && chat.lifecycle == "active" && !readOnly
-                                    }
-                                    ?.let { compaction ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Column {
-                                                    Text(
-                                                        if (compaction.running)
-                                                            "Compaction du contexte…"
-                                                        else "Compacter le contexte"
-                                                    )
-                                                    // Why it waits, as web shows under the item.
-                                                    compaction.reason
-                                                        ?.takeIf { !compaction.running }
-                                                        ?.let {
-                                                            Text(
-                                                                it,
-                                                                style =
-                                                                    MaterialTheme.typography
-                                                                        .bodySmall,
-                                                                color =
-                                                                    MaterialTheme.colorScheme
-                                                                        .onSurfaceVariant,
-                                                            )
-                                                        }
-                                                }
-                                            },
-                                            leadingIcon = { Icon(CairnIcons.Layers, null) },
-                                            enabled = compaction.available,
-                                            onClick = {
-                                                menu = false
-                                                compacting = true
-                                            },
-                                        )
-                                    }
-                                if (chat != null)
-                                    DropdownMenuItem(
-                                        text = { Text("Détails de la conversation") },
-                                        leadingIcon = { Icon(Icons.Default.Info, null) },
-                                        onClick = {
-                                            menu = false
-                                            details = true
-                                        },
-                                    )
-                                DropdownMenuItem(
-                                    text = { Text("Plein écran") },
-                                    leadingIcon = { Icon(CairnIcons.Expand, null) },
-                                    onClick = {
-                                        menu = false
-                                        fullscreen = true
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Suivre les réponses") },
-                                    leadingIcon = { Icon(CairnIcons.Bottom, null) },
-                                    trailingIcon = { if (follow) Icon(CairnIcons.Check, "Activé") },
-                                    onClick = {
-                                        menu = false
-                                        follow = !follow
-                                    },
-                                )
-                                chat?.let { current ->
-                                    // Resuming needs access; reading and stopping do not. After
-                                    // a Stop or failure with nothing waiting, the next message
-                                    // resumes the conversation, as on the web.
-                                    if (!(readOnly && current.paused) && !resumesOnSend)
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    if (current.paused) "Reprendre"
-                                                    else "Mettre en pause"
-                                                )
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    if (current.paused) Icons.Default.PlayArrow
-                                                    else CairnIcons.Pause,
-                                                    null,
-                                                )
-                                            },
-                                            enabled = !state.busy,
-                                            onClick = {
-                                                menu = false
-                                                togglePause(current)
-                                            },
-                                        )
-                                }
-                                Text(
-                                    "Avancé",
-                                    Modifier.padding(
-                                            start = 16.dp,
-                                            end = 16.dp,
-                                            top = 12.dp,
-                                            bottom = 4.dp,
-                                        )
-                                        .semantics { heading() },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Connexion") },
-                                    leadingIcon = {
-                                        ConnectionDot(
-                                            connectionRoute(
-                                                state.installation,
-                                                state.transportRoute,
-                                            ),
-                                            description = null,
-                                        )
-                                    },
-                                    onClick = {
-                                        menu = false
-                                        connection = true
-                                    },
-                                )
-                                chat?.let { current ->
-                                    if (
-                                        current.execution?.stoppable == true ||
-                                            current.wakeup != null
-                                    ) {
-                                        HorizontalDivider()
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    "Arrêter l’agent",
-                                                    color = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    CairnIcons.Stop,
-                                                    null,
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
-                                            enabled = !state.busy,
-                                            onClick = {
-                                                menu = false
-                                                stopping = true
-                                            },
-                                        )
-                                    }
-                                }
-                            }
+                            RoundAction(
+                                "Panneau de la conversation",
+                                CairnIcons.PanelRight,
+                                onClick = ::openPanel,
+                            )
                         }
                     }
                 }
@@ -1637,9 +1412,220 @@ internal fun ChatPage(
                         },
                         live = isLive(),
                     )
-                if (selected && panelOpen && !side.open && id != null) {
+                if (selected && panelOpen && !side.open) {
                     ConversationPanel(
-                        project = chat?.projectName,
+                        project = headerProject,
+                        delegated = chat?.requester != null,
+                        summary = {
+                            Text(conversationTitle, style = MaterialTheme.typography.titleMedium)
+                            if (id != null && chat == null) {
+                                Text(
+                                    "Chargement de la conversation…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                val wakeup = scheduledWakeup(chat)
+                                val status =
+                                    when {
+                                        wakeup != null -> waitStatus(wakeup, rememberNow(wakeup.id))
+                                        notableStatus != null -> notableStatus
+                                        conversation.working -> "Au travail"
+                                        else -> "Prêt"
+                                    }
+                                PanelStatus(
+                                    agent = agentName,
+                                    status = status,
+                                    failed = conversation.failed,
+                                    route =
+                                        connectionRoute(state.installation, state.transportRoute),
+                                    installation = state.installation?.name,
+                                    context =
+                                        if (chat?.execution != null)
+                                            contextSummary(chat.contextUsage).short
+                                        else null,
+                                )
+                            }
+                            chat?.requester?.let { RequesterLink(it, ::openParent) }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (chat?.lifecycle == "active" && state.isOwner)
+                                    PanelShortcut("Partager", Icons.Default.Share) {
+                                        panelOpen = false
+                                        sharing = true
+                                    }
+                                if (chat?.lifecycle == "active")
+                                    PanelShortcut("Renommer", Icons.Default.Edit) {
+                                        panelOpen = false
+                                        renaming = true
+                                    }
+                                if (!fullscreen)
+                                    PanelShortcut("Plein écran", CairnIcons.Expand) {
+                                        panelOpen = false
+                                        fullscreen = true
+                                    }
+                            }
+                        },
+                        management = {
+                            if (chat?.lifecycle == "active" && state.isOwner)
+                                DropdownMenuItem(
+                                    text = { Text("Sessions Live") },
+                                    onClick = {
+                                        panelOpen = false
+                                        showLive = true
+                                    },
+                                )
+                            if (
+                                chat?.lifecycle == "active" &&
+                                    canUseAgent(state.usableAgents, chat.agentId)
+                            )
+                                DropdownMenuItem(
+                                    text = { Text("Forker") },
+                                    onClick = {
+                                        panelOpen = false
+                                        point = null
+                                        forking = true
+                                    },
+                                )
+                            chat
+                                ?.compaction
+                                ?.takeIf {
+                                    it.supported && chat.lifecycle == "active" && !readOnly
+                                }
+                                ?.let { compaction ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    if (compaction.running)
+                                                        "Compaction du contexte…"
+                                                    else "Compacter le contexte"
+                                                )
+                                                // Why it waits, as web shows under the item.
+                                                compaction.reason
+                                                    ?.takeIf { !compaction.running }
+                                                    ?.let {
+                                                        Text(
+                                                            it,
+                                                            style =
+                                                                MaterialTheme.typography.bodySmall,
+                                                            color =
+                                                                MaterialTheme.colorScheme
+                                                                    .onSurfaceVariant,
+                                                        )
+                                                    }
+                                            }
+                                        },
+                                        leadingIcon = { Icon(CairnIcons.Layers, null) },
+                                        enabled = compaction.available,
+                                        onClick = {
+                                            panelOpen = false
+                                            compacting = true
+                                        },
+                                    )
+                                }
+                            if (chat != null)
+                                DropdownMenuItem(
+                                    text = { Text("Détails de la conversation") },
+                                    leadingIcon = { Icon(Icons.Default.Info, null) },
+                                    onClick = {
+                                        panelOpen = false
+                                        details = true
+                                    },
+                                )
+                            DropdownMenuItem(
+                                text = { Text("Suivre les réponses") },
+                                leadingIcon = { Icon(CairnIcons.Bottom, null) },
+                                trailingIcon = { if (follow) Icon(CairnIcons.Check, "Activé") },
+                                onClick = {
+                                    panelOpen = false
+                                    follow = !follow
+                                },
+                            )
+                            chat?.let { current ->
+                                // Resuming needs access; reading and stopping do not. After
+                                // a Stop or failure with nothing waiting, the next message
+                                // resumes the conversation, as on the web.
+                                if (!(readOnly && current.paused) && !resumesOnSend)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (current.paused) "Reprendre"
+                                                else "Mettre en pause"
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                if (current.paused) Icons.Default.PlayArrow
+                                                else CairnIcons.Pause,
+                                                null,
+                                            )
+                                        },
+                                        enabled = !state.busy,
+                                        onClick = {
+                                            panelOpen = false
+                                            togglePause(current)
+                                        },
+                                    )
+                            }
+                            Text(
+                                "Avancé",
+                                Modifier.padding(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 12.dp,
+                                        bottom = 4.dp,
+                                    )
+                                    .semantics { heading() },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Connexion") },
+                                leadingIcon = {
+                                    ConnectionDot(
+                                        connectionRoute(
+                                            state.installation,
+                                            state.transportRoute,
+                                        ),
+                                        description = null,
+                                    )
+                                },
+                                onClick = {
+                                    panelOpen = false
+                                    connection = true
+                                },
+                            )
+                            chat?.let { current ->
+                                if (
+                                    current.execution?.stoppable == true || current.wakeup != null
+                                ) {
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "Arrêter l’agent",
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                CairnIcons.Stop,
+                                                null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                            )
+                                        },
+                                        enabled = !state.busy,
+                                        onClick = {
+                                            panelOpen = false
+                                            stopping = true
+                                        },
+                                    )
+                                }
+                            }
+                        },
                         origin = state.projects.find { it.id == chat?.projectId }?.origin,
                         executionInfo = {
                             if (state.isOwner)

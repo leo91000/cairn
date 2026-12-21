@@ -84,7 +84,7 @@ abstract class ChatSwipeCases {
                     .config[SemanticsProperties.VerticalScrollAxisRange]
                     .value() < tail / 2
             )
-            compose.onNodeWithContentDescription("Options de la conversation").assertIsFocused()
+            compose.onNodeWithContentDescription("Panneau de la conversation").assertIsFocused()
         }
 
     @Test
@@ -110,7 +110,7 @@ abstract class ChatSwipeCases {
     fun savedSideAnswersStayAccessibleInFullscreen() =
         withChats(single = true, sideAnswer = true) {
             open("Chat récent")
-            compose.onNodeWithContentDescription("Options de la conversation").performClick()
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
             compose.onNodeWithText("Plein écran").performClick()
             compose.onNodeWithContentDescription("Quitter le plein écran").assertExists()
             compose.onNodeWithTag("side-question-button").assertDoesNotExist()
@@ -386,12 +386,12 @@ abstract class ChatSwipeCases {
         }
 
     private fun title(name: String) =
-        compose.onNodeWithContentDescription("Changer de conversation : $name")
+        compose.onNodeWithContentDescription("Titre de la conversation : $name")
 
     private fun waitForChat(name: String) {
         compose.waitUntil(10000) {
             compose
-                .onAllNodesWithContentDescription("Changer de conversation : $name")
+                .onAllNodesWithContentDescription("Titre de la conversation : $name")
                 .fetchSemanticsNodes()
                 .isNotEmpty() &&
                 compose
