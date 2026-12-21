@@ -39,6 +39,76 @@ pub(super) fn preserve_recovery_notice(reason: &str) -> bool {
 /// Starts the reason of a run that stays queued until a node has room for it.
 pub(super) const CAPACITY_WAIT_REASON: &str = "Waiting for capacity.";
 
+/// A query-only Store reader owns one connection on its own thread. SQLite's
+/// data_version is comparable only on that same connection and changes on
+/// commits from other connections, even before Store subscribers are notified.
+#[derive(Default)]
+struct HostCapacity {
+    readers: HashMap<std::thread::ThreadId, HostCount>,
+}
+
+struct HostCount {
+    version: i64,
+    active: HashSet<String>,
+    hosts: usize,
+}
+
+impl HostCapacity {
+    fn count(&mut self, db: &Db<'_>, s: &Service, active: HashSet<String>) -> Result<usize> {
+        let reader = std::thread::current().id();
+        let version =
+            db.0.prepare_cached("PRAGMA data_version")?
+                .query_row([], |row| row.get::<_, i64>(0))?;
+        if let Some(previous) = self.readers.get(&reader)
+            && previous.version == version
+            && previous.active == active
+        {
+            return Ok(previous.hosts);
+        }
+
+        let mut hosts = 0;
+        for id in &active {
+            if !execution::uses_vm(&db.active_scheduling_run(id)?, &s.config) {
+                hosts += 1;
+            }
+        }
+        self.readers.insert(
+            reader,
+            HostCount {
+                version,
+                active,
+                hosts,
+            },
+        );
+        Ok(hosts)
+    }
+
+    async fn full(&mut self, worker: &Worker, s: &Arc<Service>) -> Result<bool> {
+        let active = worker
+            .active
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>();
+        if active.len() < s.config.concurrency {
+            return Ok(false);
+        }
+
+        let mut cache = std::mem::take(self);
+        let service = s.clone();
+        let (updated, hosts) = s
+            .store
+            .read_snapshot(move |db| {
+                let hosts = cache.count(db, &service, active)?;
+                Ok((cache, hosts))
+            })
+            .await?;
+        *self = updated;
+        Ok(hosts >= s.config.concurrency)
+    }
+}
+
 impl Worker {
     pub async fn tick(self: &Arc<Self>, s: &Arc<Service>) -> Result<()> {
         let Ok(_tick) = self.tick_lock.try_lock() else {
@@ -83,24 +153,28 @@ impl Worker {
         if s.shutdown.is_cancelled() || s.store.kv("deployment-lease").await?.is_some() {
             return Ok(());
         }
-        let mut projects = HashSet::new();
-        for id in &active {
-            projects.extend(locked_projects(s, &s.store.run(id).await?));
-        }
-        for record in s.store.read(|db| db.queued_run_records()).await? {
-            let state = record.state.clone();
-            let run = record.wire()?;
-            if !execution::uses_vm(&run, &s.config) {
-                let active_ids = self.active.lock().await.keys().cloned().collect::<Vec<_>>();
-                let mut host_runs = 0;
-                for id in active_ids {
-                    if !execution::uses_vm(&s.store.run(&id).await?, &s.config) {
-                        host_runs += 1;
+        let service = s.clone();
+        let (queued, mut projects) = s
+            .store
+            .read_snapshot(move |db| {
+                let queued = db.queued_run_candidates()?;
+                let mut projects = HashSet::new();
+                if queued
+                    .iter()
+                    .any(|(_, run)| !execution::uses_vm(run, &service.config))
+                {
+                    for id in active {
+                        projects.extend(locked_projects(&service, &db.active_scheduling_run(&id)?));
                     }
                 }
-                if host_runs >= s.config.concurrency {
-                    continue;
-                }
+                Ok((queued, projects))
+            })
+            .await?;
+
+        let mut capacity = HostCapacity::default();
+        for (state, run) in queued {
+            if !execution::uses_vm(&run, &s.config) && capacity.full(self, s).await? {
+                continue;
             }
             self.try_launch(s, run, state, &mut projects).await?;
         }
@@ -132,7 +206,7 @@ impl Worker {
         state: ExecutionState,
         projects: &mut HashSet<String>,
     ) -> Result<()> {
-        let run_id = text(&run, "chatId").to_owned();
+        let run_id = state.chat_id.clone();
         if state.status != RunStatus::Queued
             || locked_projects(s, &run).any(|project| projects.contains(&project))
         {
