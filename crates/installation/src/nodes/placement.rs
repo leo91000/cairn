@@ -3450,8 +3450,10 @@ mod tests {
                 report(db, &mut blocked, &fresh)?;
                 db.put_node_fixture(&blocked)?;
                 let mut deadline = None;
-                for _ in 0..2 {
-                    let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
+                for pass in 0..2 {
+                    let (ready, pressure) = check_in(
+                        db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                    )?;
                     assert!(ready.is_err());
                     assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
                     let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
@@ -3459,8 +3461,30 @@ mod tests {
                     assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)));
                     let current = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"].as_i64().unwrap();
                     assert_eq!(current, *deadline.get_or_insert(current));
-                    super::super::disk_capacity::pause_reclamation_measurement_for_account(db, &waiting)?;
+                    if pass == 0 {
+                        super::super::disk_capacity::pause_reclamation_measurement_for_account(db, &waiting)?;
+                    }
                 }
+
+                // Losing the last slot stops disk checks. Both the victim
+                // request and the self hint must yield after their leases.
+                blocked["runtimeSlots"] = 1.into();
+                db.put_node_fixture(&blocked)?;
+                let key = format!("native-capacity-measurements:{node}");
+                let mut hints = db.get("native-capacity-measurements", &key)?.unwrap();
+                for hint in hints["requests"].as_object_mut().unwrap().values_mut() {
+                    hint["refreshedAt"] = 0.into();
+                }
+                db.put("native-capacity-measurements", &hints)?;
+                super::super::disk_capacity::request_headroom_measurement(db, &node, &["background".into()])?;
+                let (ready, _) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_err());
+                assert_eq!(
+                    super::super::disk_capacity::growth_reply_without_grants(db, &node)?["reclaimableMeasurementRuns"],
+                    json!(["background"]),
+                );
                 db.0.execute_batch("ROLLBACK TO fresh_resume; RELEASE fresh_resume")?;
 
                 let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;

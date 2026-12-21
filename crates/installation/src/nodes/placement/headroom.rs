@@ -552,6 +552,32 @@ mod tests {
                 Some(Plan::Expire(victim.clone())),
                 "measured ext4 ownership leaves a 24 GiB margin after expiration",
             );
+            // The active project is charged its entire grant, but XFS can
+            // only prove ~7.5 GiB of independent backing for a 32 GiB target.
+            distinct["limits"]["diskMiB"] = (128 * 1024).into();
+            let mut xfs = report(48, json!(20 * gib));
+            xfs["usedBytes"] = (80 * gib).into();
+            xfs["ownedBytes"] = json!({ (&active): 32 * gib });
+            xfs["preparedWorkAttempts"] = json!([active]);
+            xfs["reflinkPool"] = true.into();
+            xfs["exclusivePoolUsage"] = json!({
+                "unownedPoolBytes": 80 * gib,
+                "outsidePoolBytes": 0,
+                "usablePoolBytes": 128 * gib,
+                "matchedAttempts": [active],
+                "xfsStart": {
+                    "fixedBytes": 72 * gib, "poolBytes": 128 * gib, "inodeBytes": gib,
+                },
+            });
+            for verified in [true, false] {
+                xfs["reflinkPoolVerified"] = verified.into();
+                publish(&mut distinct, xfs.clone())?;
+                assert_eq!(
+                    select(db, &distinct, &db.attempts()?, 32, &excluded)?,
+                    verified.then(|| Plan::Expire(victim.clone())),
+                    "a quota charge alone cannot establish XFS backing",
+                );
+            }
             db.0.execute_batch("ROLLBACK TO distinct_pool; RELEASE distinct_pool")?;
 
             node["runtimeSlots"] = 1.into();
