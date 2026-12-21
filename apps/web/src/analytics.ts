@@ -72,7 +72,7 @@ export type AnalyticsEventName
     | 'conversation_title_opened'
     | 'conversation_disk_wait_opened'
     | 'conversation_prompt_selected'
-    | 'project_editor_opened'
+    | 'project_repository_opened'
     | 'conversation_forked'
     | 'conversation_deleted'
     | 'conversation_run_stopped'

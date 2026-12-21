@@ -42,7 +42,12 @@ class ConversationPanelTest {
                             false,
                             ConnectionRoute.DIRECT,
                             "Maison",
-                            "150 k / 200 k · 75 %",
+                            ContextSummary(
+                                "150 k / 200 k · 75 %",
+                                "150 000 jetons",
+                                listOf("Mesure du modèle"),
+                                75,
+                            ),
                         )
                     }
                 }
@@ -52,17 +57,21 @@ class ConversationPanelTest {
         val context = compose.onNodeWithTag("menu-context").assertIsDisplayed()
         assertTrue(state.fetchSemanticsNode().boundsInRoot.width > 0f)
         assertTrue(context.getBoundsInRoot().top >= state.getBoundsInRoot().bottom)
+        context.performClick()
+        compose.onNodeWithText("150 000 jetons").assertExists()
+        compose.onNodeWithContentDescription("Fermer Contexte").performClick()
+        context.assertIsDisplayed()
     }
 
     @Test
-    fun editorUsesOnlyGitHubRemotes() {
+    fun linkUsesOnlyGitHubRemotes() {
         for (origin in
             listOf(
                 "https://github.com/team/tool.git",
                 "http://github.com/team/tool.git",
                 "github.com:team/tool",
                 "ssh://github.com/team/tool/",
-            )) assertEquals("https://vscode.dev/github/team/tool", projectEditorUrl(origin))
+            )) assertEquals("https://github.com/team/tool", githubRepositoryUrl(origin))
         for (origin in
             listOf(
                 "/workspace/tool",
@@ -70,7 +79,7 @@ class ConversationPanelTest {
                 "https://name@github.com/team/tool",
                 "https://github.com/team/tool?ref=dev",
                 "github.com:team/..",
-            )) assertNull(projectEditorUrl(origin))
+            )) assertNull(githubRepositoryUrl(origin))
     }
 
     private fun prompts() =
@@ -89,7 +98,7 @@ class ConversationPanelTest {
                     content =
                         TimelineContent.A(
                             attachments = emptyList(),
-                            sentAt = 1000,
+                            sentAt = 1000L + i * 60000L,
                             text = text,
                         ),
                 )
@@ -124,8 +133,42 @@ class ConversationPanelTest {
         compose.onNode(hasSetTextAction()).performTextInput("DEMANDE")
         list.performScrollToNode(hasText("Première demande"))
         compose.onNodeWithText("Première demande").assertIsDisplayed()
+        compose.onNodeWithText("Gérer la conversation").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Retour au panneau").performClick()
         list.performScrollToNode(hasText("Gérer la conversation"))
         compose.onNodeWithText("Gérer la conversation").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun searchByDisplayedTimeAndReturnToLatest() {
+        val events = mutableListOf<String>()
+        compose.setContent {
+            MaterialTheme {
+                ConversationPanel(
+                    "Projet",
+                    null,
+                    emptyList(),
+                    prompts(),
+                    more = false,
+                    loading = false,
+                    failed = false,
+                    load = {},
+                    close = { events += "close" },
+                    openFiles = {},
+                    jump = {},
+                    latest = { events += "latest" },
+                )
+            }
+        }
+        compose.onNodeWithText("GitHub ↗").assertDoesNotExist()
+        compose.onNodeWithText("Aller à un message").performClick()
+        val time = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
+        compose.onNode(hasSetTextAction()).performTextInput(time.format(Instant.ofEpochMilli(1000)))
+        compose.onNodeWithText("Première demande").assertExists()
+        compose.onNodeWithText("Dernier message").assertDoesNotExist()
+        compose.onNodeWithText("Revenir en bas du fil").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("close", "latest"), events)
     }
 
     @Test
@@ -148,7 +191,7 @@ class ConversationPanelTest {
                 )
             }
         }
-        compose.onNodeWithText("VS Code Web ↗").assertExists()
+        compose.onNodeWithText("GitHub ↗").assertExists()
         compose.onNodeWithText("Dernier message").assertDoesNotExist()
         compose.onNodeWithText("Aller à un message").performClick()
         // The queued messages arrived a day later. Group them by the day they were sent.
