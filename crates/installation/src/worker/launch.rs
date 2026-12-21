@@ -593,9 +593,7 @@ impl Execution<'_> {
             finished_at: Some(None),
             // Preparing a workspace can still fail disk admission. The controller
             // confirms startup separately, after reservation and staging.
-            account_wait_reason: (self.run["diskWait"].is_null()
-                || !execution::uses_vm(self.run, &s.config))
-            .then_some(None),
+            account_wait_reason: self.run["diskWait"].is_null().then_some(None),
             account_required: Some(None),
             account_id: Some(
                 self.account
@@ -832,7 +830,11 @@ impl Execution<'_> {
             Some(staged) => staged,
             None => self.stage_workspace(existing, false).await?,
         };
+        // The live node grant may have changed since queuing. A shared
+        // development workspace has no controller to acknowledge admission.
+        let shared_start = prepared["isolated"] == false && self.run["diskWait"].is_object();
         let patch = crate::runs::RunChanges {
+            account_wait_reason: shared_start.then_some(None),
             workspace: Some(serde_json::from_value(prepared["cwd"].clone())?),
             placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
                 execution_backend: Some(serde_json::from_value(serde_json::json!(

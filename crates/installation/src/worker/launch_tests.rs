@@ -161,6 +161,83 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
 }
 
 #[tokio::test]
+async fn disk_wait_clears_when_live_access_selects_a_shared_workspace() {
+    use crate::agent_fixture::StoreAgentFixture;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, initial) = preparation_fixture(root.path()).await;
+    let mut service = (*service).clone();
+    service.config.runner_url.clear();
+    let service = Arc::new(service);
+    let id = text(&initial, "chatId").to_owned();
+    let mut snapshot = initial["snapshot"].clone();
+    let access = &mut snapshot["agent"]["access"];
+    access["sandbox"] = "yolo".into();
+    access["projects"] = Value::Null;
+    access["skills"] = Value::Null;
+    access["mcps"] = Value::Null;
+    access["mcpTools"] = json!({});
+    access["backend"] = "firecracker".into();
+    access["nodes"] = json!([crate::config::id(), nodes::LOCAL_NODE_ID]);
+
+    let mut live = snapshot["agent"].clone();
+    live["access"]["nodes"] = json!([nodes::LOCAL_NODE_ID]);
+    service.store.put_agent_fixture(live).await.unwrap();
+    let reason = "Waiting for capacity. No authorized node can take this work while Titan measures disk space in inactive environments.";
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Queued),
+                account_wait_reason: Some(Some(reason.into())),
+                ..crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot).unwrap())
+            },
+        )
+        .await
+        .unwrap();
+    let mut run = service.store.run(&id).await.unwrap();
+    assert!(execution::uses_vm(&run, &service.config));
+    let directory = service.config.data_dir.join("runs").join(&id);
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory,
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution.mark_running().await.unwrap();
+    assert!(execution.run["diskWait"].is_object());
+    let workspace = execution
+        .prepare_workspace(false, &mut Operation::new("agent_prepare", &id, "access"))
+        .await
+        .unwrap();
+    assert!(!workspace.isolated());
+    let running = service.store.run(&id).await.unwrap();
+    assert!(running["diskWait"].is_null());
+    assert!(running["accountWaitReason"].is_null());
+}
+
+#[tokio::test]
 async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_backend() {
     use crate::agent_fixture::StoreAgentFixture;
 
