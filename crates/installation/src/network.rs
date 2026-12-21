@@ -245,9 +245,10 @@ pub(crate) async fn fetch_with_response_limit(
                 private_network,
             });
         }
-        let event_stream = is_event_stream(&headers);
+        let sse_id = request_id.filter(|_| is_event_stream(&headers));
         let read_body = async {
             let mut bytes = Vec::new();
+            let mut detector = crate::mcp_client::SseReplyDetector::default();
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk =
@@ -266,10 +267,9 @@ pub(crate) async fn fetch_with_response_limit(
                     return Err(Error::bad_gateway("MCP response exceeds 8 MB."));
                 }
                 bytes.extend_from_slice(&chunk);
-                if event_stream
-                    && request_id
-                        .as_ref()
-                        .is_some_and(|id| crate::mcp_client::sse_result(&bytes, id).is_ok())
+                if sse_id
+                    .as_ref()
+                    .is_some_and(|id| detector.has_reply(&bytes, id))
                 {
                     break;
                 }
