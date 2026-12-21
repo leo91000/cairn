@@ -924,7 +924,10 @@ test('withdraws an obsolete question without sending an answer on desktop and mo
   await workspace.restart()
   for (const width of [1440, 390]) {
     const chat = await workspace.api('/api/chats', 'POST', {})
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:cairn-question' })
+    // The question outlives its turn. Open the chat once the turn ends
+    // so the composer cannot fold and move Answer mid-click.
+    await sendMessageAndWaitForSuccess(workspace, chat.id, 'fixture:cairn-question')
+
     await page.setViewportSize({ width, height: 844 })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
