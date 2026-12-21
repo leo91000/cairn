@@ -295,6 +295,28 @@ abstract class UnifiedHeaderCases {
         }
     }
 
+    @Test
+    fun diskWaitLeavesTheTitleTouchable() {
+        compose.setContent {
+            CairnTheme {
+                ConversationHeader(
+                    chat.title,
+                    "Cairn",
+                    null,
+                    choose = {},
+                    diskWait = build.cairn.contracts.DiskWait(false, "Titan", "2.15"),
+                ) {
+                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                }
+            }
+        }
+        compose.onNodeWithText(chat.title, useUnmergedTree = true).performTouchInput {
+            click(center)
+        }
+        compose.onNodeWithText("Changer de conversation").assertIsDisplayed()
+        compose.onNodeWithText("Il manque 2,15 Go").assertDoesNotExist()
+    }
+
     @Test fun diskAdmissionShowsJustTheNodeAndShortfall() = diskAdmission(checking = false)
 
     @Test fun diskMeasurementShowsAShortStatus() = diskAdmission(checking = true)
@@ -341,7 +363,9 @@ abstract class UnifiedHeaderCases {
                 compose.onNodeWithText("Conversation en attente").assertDoesNotExist()
                 compose.onNodeWithText("Waiting for capacity.").assertDoesNotExist()
                 capture(if (checking) "disk-checking" else "disk-wait")
-                compose.onNodeWithText(label).performClick()
+                compose.onNodeWithText(label, useUnmergedTree = true).performTouchInput {
+                    click(center)
+                }
                 val inPopup = hasAnyAncestor(isPopup())
                 compose.onNode(hasText("Titan") and inPopup).assertIsDisplayed()
                 val amount = if (checking) "Calcul en cours…" else "Il manque 2,15 Go"

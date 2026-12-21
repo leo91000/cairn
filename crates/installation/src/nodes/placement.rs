@@ -528,9 +528,9 @@ async fn reserve_with_preparation(
             .store
             .transaction(move |db| {
                 authorization.check(db)?;
-                let (_, pressure) = check_in(db, &request, configured, &skipped, proof)?;
+                let (selection, pressure) = check_in(db, &request, configured, &skipped, proof)?;
                 if let Some(pressure) = pressure {
-                    return Ok(Reservation::Pressure(pressure));
+                    return Ok(Reservation::Pressure(pressure, selection));
                 }
                 match reserve_in(db, &request, &attempt_id, configured, proof) {
                     Ok(placement) => Ok(Reservation::Ready(Ok(placement))),
@@ -539,7 +539,7 @@ async fn reserve_with_preparation(
                 }
             })
             .await?;
-        let pressure = match outcome {
+        let (pressure, selection) = match outcome {
             Reservation::Ready(result) => {
                 return result
                     .map(|mut placement| {
@@ -552,7 +552,7 @@ async fn reserve_with_preparation(
                     })
                     .map_err(|error| invalid_seed.unwrap_or(error));
             }
-            Reservation::Pressure(Pressure::InspectPreparation) => {
+            Reservation::Pressure(Pressure::InspectPreparation, _) => {
                 let Some((directory, workspace)) = prepared_paths else {
                     return Ok(None);
                 };
@@ -565,10 +565,10 @@ async fn reserve_with_preparation(
                 }
                 continue;
             }
-            Reservation::Pressure(pressure) => pressure,
+            Reservation::Pressure(pressure, selection) => (pressure, selection),
         };
         let Pressure::Reclaim { node, victim, .. } = &pressure else {
-            return Err(pressure.wait());
+            return Err(pressure.wait(selection));
         };
         let victim_lock = s.worker.run_preparation_lock(victim).await;
         let Ok(_preparation) = victim_lock.try_lock_owned() else {
@@ -607,9 +607,9 @@ async fn reserve_with_preparation(
             .store
             .transaction(move |db| {
                 authorization.check(db)?;
-                let (_, pressure) = check_in(db, &request, configured, &skipped, proof)?;
-                if pressure != Some(expected) {
-                    return Ok(false);
+                let (selection, pressure) = check_in(db, &request, configured, &skipped, proof)?;
+                if pressure.as_ref() != Some(&expected) {
+                    return Ok(None);
                 }
                 let current =
                     crate::error::required(db.run(text(&request, "chatId"))?, "Run not found")?;
@@ -638,13 +638,13 @@ async fn reserve_with_preparation(
                         } }),
                     )?;
                 }
-                Ok(true)
+                Ok(Some(expected.wait(selection)))
             })
             .await?;
         drop(active);
-        if claimed {
+        if let Some(wait) = claimed {
             s.worker.notify_retirement();
-            return Err(pressure.wait());
+            return Err(wait);
         }
     }
 }
@@ -1283,7 +1283,7 @@ fn reserve_in(
 
 enum Reservation {
     Ready(Result<Value>),
-    Pressure(Pressure),
+    Pressure(Pressure, Result<()>),
 }
 
 struct PreparationCapacity {
@@ -1331,7 +1331,7 @@ enum Pressure {
 }
 
 impl Pressure {
-    fn wait(&self) -> Error {
+    fn wait(&self, selection: Result<()>) -> Error {
         let (node, activity) = match self {
             Self::Inventory(name) | Self::Measuring(name) => {
                 (name, "measures disk space in inactive environments")
@@ -1346,7 +1346,13 @@ impl Pressure {
                 ));
             }
         };
-        let message = format!("{NO_CAPACITY} can take this work while {node} {activity}.");
+        // Retirement or inventory on one candidate must not hide a measured
+        // shortfall on another. Only use the current authorized selection.
+        // The pressure state still controls retry timing.
+        let message = match selection {
+            Err(error) if error.message.contains(" GB more disk space (") => error.message,
+            _ => format!("{NO_CAPACITY} can take this work while {node} {activity}."),
+        };
         if matches!(self, Self::Measuring(_)) {
             Error::coded(503, RECLAMATION_MEASUREMENT_PENDING, message)
         } else {
@@ -2015,7 +2021,7 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
         .await?;
     match pressure {
         Some(wait @ (Pressure::Waiting(_) | Pressure::Inventory(_) | Pressure::Measuring(_))) => {
-            Err(wait.wait())
+            Err(wait.wait(ready))
         }
         Some(Pressure::Reclaim { .. } | Pressure::InspectPreparation) => Ok(()),
         None => ready,
@@ -2711,6 +2717,29 @@ mod tests {
         assert_eq!(size(0, 20_001), 8192);
         assert_eq!(size(6, 10), 16384);
         assert_eq!(size(20, 10), 32768);
+    }
+
+    #[test]
+    fn disk_wait_shows_a_current_shortfall_while_another_node_retires_disks() {
+        let selection = || {
+            Error::unavailable(shortage(&[
+                disk_wait("Titan", 2_150_000_000, "staging reserve"),
+                "Vega is retiring a disk in the background".into(),
+            ]))
+        };
+        let waiting = Pressure::Waiting("Vega".into());
+        let measuring = Pressure::Measuring("Vega".into());
+
+        let shortage = selection().message;
+        assert_eq!(waiting.wait(Err(selection())).message, shortage);
+        let retry = measuring.wait(Err(selection()));
+        assert_eq!(retry.message, shortage);
+        assert_eq!(retry.code.as_deref(), Some(RECLAMATION_MEASUREMENT_PENDING));
+
+        // A newly selected destination must not inherit Titan's shortage.
+        let moved = waiting.wait(Ok(()));
+        assert!(moved.message.contains("while Vega"));
+        assert!(!moved.message.contains("Titan"));
     }
 
     #[test]

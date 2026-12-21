@@ -172,6 +172,50 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
 }
 
 #[test]
+fn disk_wait_keeps_the_refusing_node_while_other_candidates_are_busy() {
+    use super::super::disk_wait::capacity_reason;
+    use crate::nodes::disk_capacity::{
+        NATIVE_DISK_RETIRING_MESSAGE, NATIVE_SLOT_OCCUPIED, NATIVE_WORKSPACE_BUSY_MESSAGE,
+    };
+
+    let pending = "Titan is awaiting a fresh capacity measurement after refusing preparation";
+    let busy = "Vega has 0 free slots";
+    let prefix = "No authorized node has a free execution slot and enough shared headroom.";
+    for cause in [
+        NATIVE_DISK_RETIRING_MESSAGE,
+        NATIVE_SLOT_OCCUPIED,
+        NATIVE_WORKSPACE_BUSY_MESSAGE,
+    ] {
+        let previous = format!(
+            "{CAPACITY_WAIT_REASON} No authorized node can accept this execution right now. {cause} Selected node: Titan."
+        );
+        for nodes in [[pending, busy], [busy, pending]] {
+            let detail = format!(
+                "{prefix}\n{}. The existing environment is preserved.",
+                nodes.join(";\n")
+            );
+            let reason = capacity_reason(Some(&previous), &detail);
+            assert_eq!(reason, previous);
+            assert_eq!(
+                super::super::disk_wait(&reason).is_some(),
+                cause == NATIVE_DISK_RETIRING_MESSAGE
+            );
+        }
+        let measured = format!(
+            "{prefix}\n{pending};\nVega needs 1.50 GB more disk space (pool quota). The existing environment is preserved."
+        );
+        let updated = capacity_reason(Some(&previous), &measured);
+        assert_eq!(
+            super::super::disk_wait(&updated)
+                .unwrap()
+                .node_name
+                .as_deref(),
+            Some("Vega")
+        );
+    }
+}
+
+#[test]
 fn disk_wait_does_not_replace_a_slot_or_workspace_refusal_with_a_disk_check() {
     use crate::nodes::disk_capacity::{NATIVE_SLOT_OCCUPIED, NATIVE_WORKSPACE_BUSY_MESSAGE};
     let pending = "No authorized node has a free execution slot and enough shared headroom.\nTitan is awaiting a fresh capacity measurement after refusing preparation. The existing environment is preserved.";

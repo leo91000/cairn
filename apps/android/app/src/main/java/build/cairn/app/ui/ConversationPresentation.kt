@@ -444,83 +444,88 @@ internal fun ConversationHeader(
         )
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             Surface(
-                onClick = {
-                    preview = true
-                    Analytics.track("conversation_title_opened")
-                },
-                modifier =
-                    Modifier.widthIn(max = 540.dp).semantics {
-                        contentDescription =
-                            listOfNotNull(
-                                    "Titre de la conversation : $title",
-                                    harness?.let { "Dernier harness : ${providerLabel(it)}" },
-                                )
-                                .joinToString(" · ")
-                        if (diskWait != null) stateDescription = diskWait.label
-                        else if (!status.isNullOrBlank()) stateDescription = status
-                    },
+                modifier = Modifier.widthIn(max = 540.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
                 shape = RoundedCornerShape(24.dp),
                 shadowElevation = 2.dp,
-                border =
-                    androidx.compose.foundation.BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant,
-                    ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                Row(
-                    Modifier.heightIn(min = 44.dp)
-                        .padding(
-                            horizontal = 14.dp,
-                            vertical = if (diskWait == null) 6.dp else 3.dp,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (requester != null)
-                        Text(
-                            "↳",
-                            color = signal.answer,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    else if (!project.isNullOrBlank())
-                        Icon(
-                            CairnIcons.Folder,
-                            "Projet : $project",
-                            Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    Column(Modifier.weight(1f, fill = false)) {
+                // Sibling targets let Compose resolve touch expansion independently
+                // for the title and the status below it.
+                Column(Modifier.width(IntrinsicSize.Max)) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = if (diskWait == null) 48.dp else 24.dp)
+                            .clickable {
+                                preview = true
+                                Analytics.track("conversation_title_opened")
+                            }
+                            .semantics {
+                                contentDescription =
+                                    listOfNotNull(
+                                            "Titre de la conversation : $title",
+                                            harness?.let {
+                                                "Dernier harness : ${providerLabel(it)}"
+                                            },
+                                        )
+                                        .joinToString(" · ")
+                                if (diskWait != null) stateDescription = diskWait.label
+                                else if (!status.isNullOrBlank()) stateDescription = status
+                            }
+                            .padding(horizontal = 14.dp)
+                            .padding(top = 5.dp, bottom = if (diskWait == null) 5.dp else 0.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    ) {
+                        if (requester != null)
+                            Text(
+                                "↳",
+                                color = signal.answer,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        else if (!project.isNullOrBlank())
+                            Icon(
+                                CairnIcons.Folder,
+                                "Projet : $project",
+                                Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
                         Text(
                             title,
+                            Modifier.weight(1f, fill = false),
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = if (diskWait == null) 2 else 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (diskWait != null) {
-                            Row(
-                                Modifier.clickable(onClickLabel = "Espace disque requis") {
+                    }
+                    if (diskWait != null) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .heightIn(min = 24.dp)
+                                .clickable(onClickLabel = "Espace disque requis") {
                                     diskOpen = true
                                     Analytics.track("conversation_disk_wait_opened")
-                                },
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    diskWait.label,
-                                    Modifier.weight(1f, fill = false),
-                                    color = signal.warning,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Icon(
-                                    CairnIcons.Down,
-                                    null,
-                                    Modifier.size(14.dp).rotate(if (diskOpen) 180f else 0f),
-                                    tint = signal.warning,
-                                )
-                            }
+                                }
+                                .padding(start = 14.dp, end = 14.dp, bottom = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Text(
+                                diskWait.label,
+                                Modifier.weight(1f, fill = false),
+                                color = signal.warning,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                CairnIcons.Down,
+                                null,
+                                Modifier.size(14.dp).rotate(if (diskOpen) 180f else 0f),
+                                tint = signal.warning,
+                            )
                         }
                     }
                 }

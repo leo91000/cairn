@@ -26,18 +26,14 @@ pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
         && let Some(nodes) = detail
             .strip_prefix(NO_CAPACITY)
             .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
-        && nodes
-            .trim_start()
-            .strip_prefix(name)
-            .and_then(|s| s.strip_prefix(FRESH_SAMPLE))
-            == Some(". The existing environment is preserved.")
+        && candidates(nodes).any(|node| node.strip_suffix(FRESH_SAMPLE) == Some(name))
+        && disk_wait(&reason).is_none()
     {
         return previous.to_owned();
     }
 
     if let Some(previous) = previous
         && let Some(last) = disk_wait(previous)
-        && !last.checking
         && let Some(next) = disk_wait_for(&reason, last.node_name.as_deref())
         && next.checking
         && (next.node_name.is_none() || next.node_name == last.node_name)
@@ -46,6 +42,16 @@ pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
     }
 
     reason
+}
+
+fn candidates(nodes: &str) -> impl Iterator<Item = &str> {
+    // Older messages separated candidates with a space after the semicolon.
+    let separator = if nodes.starts_with('\n') { ";\n" } else { "; " };
+    nodes
+        .strip_suffix(". The existing environment is preserved.")
+        .unwrap_or(nodes)
+        .trim_start()
+        .split(separator)
 }
 
 fn disk_wait_for(reason: &str, preferred: Option<&str>) -> Option<DiskWait> {
@@ -59,10 +65,8 @@ fn disk_wait_for(reason: &str, preferred: Option<&str>) -> Option<DiskWait> {
         shortfall_gb: None,
     };
     if let Some(nodes) = detail.strip_prefix(CAPACITY_DETAILS) {
-        // Older messages separated candidates with a space after the semicolon.
-        let separator = if nodes.starts_with('\n') { ";\n" } else { "; " };
         let mut checking = None;
-        for node in nodes.trim_start().split(separator) {
+        for node in candidates(nodes) {
             if let Some((name, deficit)) = node.rsplit_once(" needs ")
                 && let Some(shortfall) = shortfall_gb(deficit)
             {
