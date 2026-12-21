@@ -403,6 +403,15 @@ pub(crate) async fn read_runner_plan(path: &Path) -> Result<Value> {
 }
 
 async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
+    authorize_workspace(s, node, attempt, None).await
+}
+
+async fn authorize_workspace(
+    s: &Service,
+    node: &str,
+    attempt: &str,
+    token_key: Option<String>,
+) -> Result<AuthorizedWorkspace> {
     crate::validation::uuid(attempt)?;
     let plan = read_runner_plan(&runner_plan_path(s, attempt)).await?;
     let (run_id, node, attempt) = (
@@ -417,7 +426,13 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedW
                 db.0,
                 rusqlite::TransactionBehavior::Deferred,
             )?;
-            let run = authorize_attempt(&Db(&tx), &run_id, &node, &attempt)?;
+            let snapshot = Db(&tx);
+            if let Some(key) = token_key
+                && super::transport::authenticate_in(&snapshot, &key)? != node
+            {
+                return Err(Error::unauthorized("Invalid node identity."));
+            }
+            let run = authorize_attempt(&snapshot, &run_id, &node, &attempt)?;
             tx.commit()?;
             Ok(run)
         })
@@ -512,6 +527,98 @@ async fn describe_plan(
     Ok(descriptor)
 }
 
+// The seed opens its own snapshot. Don't acknowledge A if the file changed
+// to B during transfer and then back to A before the next observation.
+async fn verify_inbox_seed(target: &Path, expected: &Value) -> Result<()> {
+    use crate::chat_inbox::{TRANSPORT_LIMIT, message_revision};
+    // Verify only the received file. A link or read failure cannot prove
+    // absence and must not be followed outside the temporary tree.
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target.join("messages.json"))
+        .await;
+    let actual = match file {
+        Ok(file) => match crate::process::read_bounded(file, TRANSPORT_LIMIT).await {
+            Ok(bytes) => message_revision(Some(&bytes)),
+            Err(error) if error.status == 502 => "oversized".into(),
+            Err(error) => return Err(error),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => message_revision(None),
+        Err(error) => return Err(error.into()),
+    };
+    if *expected != actual {
+        return Err(Error::conflict("Inbox changed during seed."));
+    }
+    Ok(())
+}
+
+async fn inbox_revision(directory: &Path) -> Result<Value> {
+    use crate::chat_inbox::{TRANSPORT_LIMIT, message_revision, messages, with_notices};
+    let original = match messages(directory, TRANSPORT_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.status == 400 => return Ok(json!({ "file": "oversized" })),
+        Err(error) => return Err(error),
+    };
+    let file = message_revision(original.as_deref());
+    let attempt = std::env::var(crate::run_output::NATIVE_ATTEMPT_ENV).ok();
+    let effective = with_notices(
+        directory,
+        TRANSPORT_LIMIT,
+        attempt.as_deref(),
+        original.as_deref(),
+    )
+    .await?;
+    if let Some(bytes) = effective.as_ref().or(original.as_ref()) {
+        // Preserve the legacy detector's rejection of malformed messages.
+        serde_json::from_slice::<Value>(bytes)?;
+    }
+    Ok(json!({
+        "file": file,
+        "notices": effective.as_deref().map(|bytes| message_revision(Some(bytes))),
+    }))
+}
+
+async fn observe_inbox(
+    s: &Service,
+    node: &str,
+    attempt: &str,
+    token_key: String,
+    root: &Path,
+    after: &Value,
+    observer: crate::chat_inbox::Observer,
+) -> Result<Response> {
+    let directory = root.join("chat-input");
+    let revision = inbox_revision(&directory).await?;
+    if revision != *after {
+        return Ok(Json(json!({ "inboxRevision": revision })).into_response());
+    }
+
+    let changed = tokio::time::timeout(
+        Duration::from_secs(1),
+        observer.changed(text(&revision, "file")),
+    )
+    .await
+    .is_ok();
+
+    // A token, plan or grant may have changed while the request was parked.
+    let current = authorize_workspace(s, node, attempt, Some(token_key)).await?;
+    let current_root = s
+        .config
+        .data_dir
+        .join("runs")
+        .join(text(&current.run, "chatId"));
+    if current_root != root {
+        return Err(Error::forbidden("Remote execution scope expired."));
+    }
+    if !changed {
+        // The next request performs the periodic scan. Don't scan twice per tick.
+        return Ok(Json(json!({ "inboxTimeout": true })).into_response());
+    }
+    let revision = inbox_revision(&current_root.join("chat-input")).await?;
+    Ok(Json(json!({ "inboxRevision": revision })).into_response())
+}
+
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
     let started = Instant::now();
     let input = Input::read(request).await?;
@@ -557,6 +664,33 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .into_response()),
         "inbox" => {
+            drop((run, plan));
+            if input.body["observeInbox"] == true {
+                let directory = root.join("chat-input");
+                if input.body["pollOnly"] != true
+                    && let Some(observer) = crate::chat_inbox::Observer::register(&directory)
+                {
+                    return observe_inbox(
+                        s,
+                        &node,
+                        attempt,
+                        super::transport::node_token_key(&input.headers)?,
+                        &root,
+                        &input.body["after"],
+                        observer,
+                    )
+                    .await;
+                }
+
+                // Keep seed verification even when the channel budget is full.
+                let revision = inbox_revision(&directory).await?;
+                return Ok(Json(json!({
+                    "inboxRevision": revision,
+                    "pollOnly": true,
+                }))
+                .into_response());
+            }
+
             let bytes = crate::chat_inbox::read(
                 &root.join("chat-input"),
                 crate::chat_inbox::TRANSPORT_LIMIT,
@@ -1056,6 +1190,11 @@ pub(super) async fn seed_with_stop(
     if native_initial && selection.get(skill_cache::NEGOTIATE).is_none() {
         selection[skill_cache::NEGOTIATE] = json!(skill_cache::offered(&cache));
     }
+    // Only the local observer supplies this precondition. Keep the seed
+    // request and stream identical for every generation of manager.
+    let expected_inbox_file = selection
+        .as_object_mut()
+        .and_then(|fields| fields.remove("expectedInboxFile"));
     timing.next("response_headers");
     let mut response = await_preparation(
         stop,
@@ -1434,6 +1573,9 @@ pub(super) async fn seed_with_stop(
         prepare_native_inbox(&temp.path().join("chat-input")).await?;
         timing.next("writeback");
         crate::native::directory::sync_opened(barrier).await?;
+    }
+    if let Some(expected) = expected_inbox_file {
+        verify_inbox_seed(temp.path(), &expected).await?;
     }
     timing.next("publish");
     let _publish = match publication {
