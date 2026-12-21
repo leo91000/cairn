@@ -87,6 +87,8 @@ internal fun proposedPlanApproval(
     return "${proposal.chatId}:${proposal.id}"
 }
 
+internal data class EnvironmentExpiration(val at: Long?, val current: Boolean)
+
 internal data class TimelineEntry(
     val key: String,
     val events: List<ChatEvent>,
@@ -117,6 +119,7 @@ internal data class TimelineEntry(
     val planUpdate: PlanUpdate? = null,
     /** The coding agent compacted its context; the history above stays as it was. */
     val compaction: ContextCompaction? = null,
+    val expiration: EnvironmentExpiration? = null,
 )
 
 /**
@@ -129,6 +132,9 @@ internal fun timelineEntries(
     chat: Boolean = false,
     pendingWakeup: ChatWakeup? = null,
     cards: List<TimelineCard> = emptyList(),
+    environmentExpired: Boolean = false,
+    environmentExpiredAt: Long? = null,
+    hasOlder: Boolean = false,
 ): List<TimelineEntry> =
     Performance.measure(PerfOperation.TIMELINE) {
         val folded = mutableListOf<ChatEvent>()
@@ -290,6 +296,17 @@ internal fun timelineEntries(
         var planIndex: Int? = null
         // By run and item: a compaction's start and end update one divider.
         val compactions = mutableMapOf<String, Int>()
+        // A live interruption and the subsequent cleanup report the same expiration.
+        val expirations = mutableSetOf<Long>()
+        fun expirationEntry(at: Long?) =
+            TimelineEntry(
+                "expiration:$at",
+                emptyList(),
+                false,
+                expiration =
+                    EnvironmentExpiration(at, environmentExpired && at == environmentExpiredAt),
+            )
+
         // The wait still pending, by its wakeup ID, so that its result and resumption complete it.
         val waits = mutableMapOf<String, Int>()
         var openWait: Int? = null
@@ -309,6 +326,16 @@ internal fun timelineEntries(
         }
         for ((eventIndex, event) in folded.withIndex()) {
             placeCards(event.id)
+            if (chat && event.type == "status") {
+                val at = (event.payload?.get("environmentExpiredAt") as? JsonPrimitive)?.longOrNull
+                if (at != null) {
+                    if (expirations.add(at)) {
+                        flushActivity()
+                        result.add(expirationEntry(at))
+                    }
+                    continue
+                }
+            }
             // A compaction still running when its turn or run ends did not complete.
             compactionEnd(event.type, event.text)?.let { end ->
                 for ((key, index) in compactions) {
@@ -655,15 +682,41 @@ internal fun timelineEntries(
             else {
                 // Each moved card goes before the entry at its target, in one pass.
                 val arriving = moves.entries.groupBy({ it.value }, { it.key })
-                buildList(result.size) {
+                ArrayList<TimelineEntry>(result.size).apply {
                     for (index in 0..result.size) {
                         arriving[index]?.sorted()?.forEach { add(result[it]) }
                         if (index < result.size && index !in moves) add(result[index])
                     }
                 }
             }
+        if (chat && environmentExpiredAt !in expirations) {
+            if (environmentExpired && (environmentExpiredAt != null || expirations.isEmpty()))
+                placed.add(expirationEntry(environmentExpiredAt))
+            else if (environmentExpiredAt != null)
+                placed.expirationIndex(environmentExpiredAt, hasOlder)?.let { index ->
+                    placed.add(index, expirationEntry(environmentExpiredAt))
+                }
+        }
         placed
     }
+
+private fun TimelineEntry.messageTime(): Long? {
+    if (!message || card == null) return null
+    return (card.content as? TimelineContent.A)?.sentAt ?: card.createdAt
+}
+
+// A fork may expire before its first run, leaving only the chat timestamp.
+// Restore the divider after resumption once its part of the history is loaded.
+private fun List<TimelineEntry>.expirationIndex(at: Long, hasOlder: Boolean): Int? {
+    var inWindow = !hasOlder
+    for ((index, entry) in withIndex()) {
+        val time = entry.messageTime() ?: entry.card?.createdAt ?: continue
+        if (time > at) return index.takeIf { inWindow }
+        inWindow = true
+    }
+    // Pending sends follow this history until the agent acknowledges them.
+    return size.takeIf { inWindow }
+}
 
 // Where a scheduled wait's card is placed: its turn ended, or a message or another wait event came.
 private val WAIT_BOUNDARIES =
@@ -709,11 +762,14 @@ internal fun deliveryTimeline(
     for (file in latest) {
         var position = entries.lastIndex
         for ((index, entry) in entries.withIndex()) {
-            val card = entry.card?.takeIf { entry.message } ?: continue
-            val sent = card.content as? TimelineContent.A
-            val time = sent?.sentAt ?: card.createdAt
+            val expiredAt = entry.expiration?.at
+            if (expiredAt != null && expiredAt >= file.createdAt) {
+                position = index - 1
+                break
+            }
+            val time = entry.messageTime() ?: continue
             if (time < file.createdAt) continue
-            position = if (sent != null) index - 1 else index
+            position = if (entry.card?.content is TimelineContent.A) index - 1 else index
             break
         }
         groups.getOrPut(position) { mutableListOf() }.add(file)

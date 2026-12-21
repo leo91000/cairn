@@ -17,30 +17,26 @@ abstract class ConversationRetentionCases {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun expiredEnvironmentExplainsWhatSurvivesAndHowToResume() {
+    fun expiredEnvironmentExplainsWhatSurvivesOnlyUntilResumption() {
+        val expiration =
+            androidx.compose.runtime.mutableStateOf(EnvironmentExpiration(1, current = true))
         compose.setContent {
-            MaterialTheme { EnvironmentExpirationNotice(null) }
+            MaterialTheme { EnvironmentExpirationRow(expiration.value) }
         }
-        compose.onNodeWithText("Environnement expiré.", substring = true).assertExists()
-        compose
-            .onNodeWithText("Votre prochain message en crée un nouveau.", substring = true)
-            .assertExists()
-        compose
-            .onNodeWithText(
-                "L’historique est conservé, mais les modifications non poussées sont perdues.",
-                substring = true,
-            )
-            .assertExists()
+        val divider = compose.onNodeWithTag("environment-expiration", useUnmergedTree = true)
+        divider.assertContentDescriptionEquals(
+            "Environnement expiré. Reprise au prochain message avec l’historique. Modifications non poussées perdues."
+        )
+
+        compose.runOnIdle { expiration.value = EnvironmentExpiration(1, current = false) }
+        divider.assertContentDescriptionEquals("Environnement expiré")
     }
 
     @Test
-    fun interruptedCleanupStillExplainsHowToResume() {
+    fun interruptedCleanupStillReportsTheRetry() {
         compose.setContent {
-            MaterialTheme { EnvironmentExpirationNotice("Node indisponible") }
+            MaterialTheme { EnvironmentCleanupError("Node indisponible") }
         }
-        compose
-            .onNodeWithText("Votre prochain message en crée un nouveau.", substring = true)
-            .assertExists()
         compose.onNodeWithText("Le nettoyage réessaiera : Node indisponible").assertExists()
     }
 
