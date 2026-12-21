@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -297,8 +298,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
   workspace.service.store.put('agents', { ...agent, access: { ...agent.access, delegation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after the dependency' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Finish after the dependency')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.set('deployment-lease', 'condition-wait-fixture', Date.now() + 120000)
   try {
