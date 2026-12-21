@@ -3,8 +3,9 @@ use crate::{error::Result, store::Db, validation::text};
 use cairn_contracts::EnvironmentExpirationCause;
 #[cfg(test)]
 use cairn_contracts::EventKind;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, types::ValueRef};
 use serde_json::Value;
+use std::collections::HashSet;
 
 const HISTORY_CHARS: usize = 100_000;
 const HISTORY_ENTRIES: usize = 200;
@@ -26,7 +27,9 @@ SELECT e.type,
       'text',substr(json_extract(e.payload,'$.item.text'),-100001)
     ),
     'attachments',json_extract(e.payload,'$.attachments')
-  )
+  ),
+  CASE WHEN e.type='item.completed' AND json_extract(e.payload,'$.item.type')='proposed_plan'
+    THEN json_extract(e.payload,'$.item.id') END
 FROM events e
 WHERE e.chat_id=? AND (
   e.type='chat.user' OR (
@@ -42,16 +45,36 @@ WHERE e.chat_id=? AND (
     e.type='item.completed'
     AND json_extract(e.payload,'$.item.type')='proposed_plan'
     AND COALESCE(json_extract(e.payload,'$.item.parent_id'),'')=''
-    AND NOT EXISTS (
-      SELECT 1 FROM events n
-      WHERE n.chat_id=e.chat_id AND n.id>e.id
-        AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='proposed_plan'
-        AND COALESCE(json_extract(n.payload,'$.item.parent_id'),'')=''
-        AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
-    )
   )
 )
-ORDER BY e.id DESC LIMIT 201";
+ORDER BY e.id DESC";
+
+#[derive(Eq, Hash, PartialEq)]
+enum PlanId {
+    Text(Vec<u8>),
+    Integer(i64),
+    Real(u64),
+}
+
+// Match SQLite equality on json_extract results. NULL never supersedes another
+// NULL. Integral reals compare equal to integers, but rounding an integer to a
+// double here could collapse distinct IDs above 2^53.
+fn plan_id(value: ValueRef<'_>) -> Option<PlanId> {
+    match value {
+        ValueRef::Null => None,
+        ValueRef::Text(bytes) => Some(PlanId::Text(bytes.to_vec())),
+        ValueRef::Integer(id) => Some(PlanId::Integer(id)),
+        ValueRef::Real(id) => {
+            if id.fract() == 0.0
+                && let Ok(integer) = i64::try_from(id as i128)
+            {
+                return Some(PlanId::Integer(integer));
+            }
+            Some(PlanId::Real(id.to_bits()))
+        }
+        ValueRef::Blob(_) => unreachable!("json_extract returns SQL scalars or JSON text"),
+    }
+}
 
 fn transcript_entry(kind: &str, visible: String, payload: &Value) -> String {
     if kind != "chat.user" {
@@ -93,15 +116,29 @@ fn first_user_request(db: &Db<'_>, run: &str) -> Result<String> {
 // provider's context before it receives the user's next request.
 pub(crate) fn handoff_context(db: &Db<'_>, run: &str) -> Result<String> {
     let mut statement = db.0.prepare_cached(TRANSCRIPT)?;
-    let entries = statement
-        .query_map([run], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut rows = statement.query([run])?;
+    let mut plans = HashSet::new();
+    let mut entries = Vec::new();
+
+    // Agent messages have an item ID index. For plans, keep the newest row
+    // here instead of scanning newer events again for each proposal. Apply
+    // the original 201-row limit after deduplication, before empty bodies drop.
+    while entries.len() <= HISTORY_ENTRIES {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        if let Some(id) = plan_id(row.get_ref(3)?)
+            && !plans.insert(id)
+        {
+            continue;
+        }
+        entries.push((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ));
+    }
+
     let mut remaining = HISTORY_CHARS;
     let mut parts = Vec::new();
     let mut truncated = false;
@@ -406,6 +443,82 @@ mod tests {
             .unwrap();
         let implement = history.find("Implement the plan you proposed.").unwrap();
         assert!(request < proposed && proposed < implement, "{history}");
+    }
+
+    #[test]
+    fn only_a_newer_plan_with_a_matching_sqlite_id_supersedes_a_plan() {
+        let connection = transcript_fixture();
+        let db = Db(&connection);
+        for (id, body) in [
+            (Value::Null, "first anonymous"),
+            (Value::Null, "second anonymous"),
+            (json!(1), "draft"),
+            (json!("1"), "text ID"),
+            (json!(1.0), "numeric ID"),
+            (json!(9_007_199_254_740_993_i64), "large integer"),
+            (json!(9_007_199_254_740_992.0), "large real"),
+        ] {
+            let plan = json!({
+                "item": { "id": id, "type": "proposed_plan", "text": body }
+            });
+            db.event("run", &EventKind::ItemCompleted, "", Some(&plan))
+                .unwrap();
+        }
+
+        let anonymous = json!({ "item": { "type": "proposed_plan", "text": "missing ID" } });
+        db.event("run", &EventKind::ItemCompleted, "", Some(&anonymous))
+            .unwrap();
+        db.event(
+            "run",
+            &EventKind::ItemCompleted,
+            "",
+            Some(&agent_message("1", "message")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            handoff_context(&db, "run").unwrap(),
+            [
+                "Assistant (proposed plan):\nfirst anonymous",
+                "Assistant (proposed plan):\nsecond anonymous",
+                "Assistant (proposed plan):\ntext ID",
+                "Assistant (proposed plan):\nnumeric ID",
+                "Assistant (proposed plan):\nlarge integer",
+                "Assistant (proposed plan):\nlarge real",
+                "Assistant (proposed plan):\nmissing ID",
+                "Assistant:\nmessage",
+            ]
+            .join("\n\n")
+        );
+    }
+
+    #[test]
+    fn transcript_limits_rows_after_duplicate_plans_but_before_empty_bodies() {
+        let connection = transcript_fixture();
+        let db = Db(&connection);
+        for text in ["outside", "inside"] {
+            db.event("run", &EventKind::ChatUser, text, None).unwrap();
+        }
+
+        // The newest proposal and 199 empty rows leave room for one older row.
+        for n in 1..HISTORY_ENTRIES {
+            let empty = agent_message(&n.to_string(), "");
+            db.event("run", &EventKind::ItemCompleted, "", Some(&empty))
+                .unwrap();
+        }
+
+        for body in ["draft", "final"] {
+            let plan = json!({
+                "item": { "type": "proposed_plan", "id": "p", "text": body }
+            });
+            db.event("run", &EventKind::ItemCompleted, "", Some(&plan))
+                .unwrap();
+        }
+
+        assert_eq!(
+            handoff_context(&db, "run").unwrap(),
+            "User:\ninside\n\nAssistant (proposed plan):\nfinal"
+        );
     }
 
     #[test]
