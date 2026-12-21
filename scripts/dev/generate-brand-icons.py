@@ -45,8 +45,47 @@ def png(source, path, width):
     cairosvg.svg2png(bytestring=source.encode(), write_to=str(path), output_width=width)
 
 
+# The two pools of light sit behind the stones, leaving the artwork untouched.
+GLOW = """<defs>
+  <radialGradient id="blue" cx="48%" cy="56%" r="44%">
+    <stop stop-color="#426CB3"/>
+    <stop offset=".33" stop-color="#2D5288"/>
+    <stop offset=".66" stop-color="#294D80" stop-opacity=".36"/>
+    <stop offset="1" stop-color="#294D80" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="amber" cx="53%" cy="34%" r="26%">
+    <stop stop-color="#FFBD60" stop-opacity=".27"/>
+    <stop offset="1" stop-color="#FFBD60" stop-opacity="0"/>
+  </radialGradient>
+</defs>"""
+
+
+def glow(radius):
+    return (
+        GLOW
+        + f'<rect width="24" height="24" rx="{radius}" fill="url(#blue)"/>'
+        + f'<rect width="24" height="24" rx="{radius}" fill="url(#amber)"/>'
+    )
+
+
 def wordmark(color, pixels):
     return f'{stone_image(pixels, 0, 24)}\n<path fill="{color}" d="{LETTERS}"/>'
+
+
+def dark_tile(pixels, *, android=False):
+    radius = 6 if android else 5.6
+    size = 12 if android else 20
+    content = f"""<defs>
+  <linearGradient id="night" x1="20%" x2="80%" y1="0%" y2="100%">
+    <stop stop-color="#172E4F"/>
+    <stop offset=".85" stop-color="#0A162B"/>
+  </linearGradient>
+</defs>
+<rect width="24" height="24" rx="{radius}" fill="url(#night)"/>
+{glow(radius)}
+<rect x=".3" y=".3" width="23.4" height="23.4" rx="{radius - 0.3:.1f}" fill="none" stroke="#2F4D70" stroke-width=".6"/>
+{stone_image(pixels, (24 - size) / 2, size)}"""
+    return svg("24 24", content)
 
 
 def tile(pixels, *, outline=False, maskable=False):
@@ -59,9 +98,13 @@ def tile(pixels, *, outline=False, maskable=False):
 
 
 for suffix, color in [("", "#16151D"), ("-dark", "#F3F2F7")]:
-    (BRAND / f"cairn-symbol{suffix}.svg").write_text(svg("24 24", stone_image(96, 0, 24)))
-    (BRAND / f"cairn-app{suffix}.svg").write_text(tile(112, outline=bool(suffix)))
-    (BRAND / f"cairn-wordmark{suffix}.svg").write_text(svg("98 24", wordmark(color, 128)))
+    halo = glow(12) if suffix else ""
+    (BRAND / f"cairn-symbol{suffix}.svg").write_text(svg("24 24", halo + stone_image(96, 0, 24)))
+    (BRAND / f"cairn-wordmark{suffix}.svg").write_text(svg("98 24", halo + wordmark(color, 128)))
+
+
+(BRAND / "cairn-app.svg").write_text(tile(112, outline=True))
+(BRAND / "cairn-app-dark.svg").write_text(dark_tile(112))
 
 (BRAND / "cairn-symbol-small.svg").write_text(svg("24 24", stone_image(48, 0, 24)))
 (BRAND / "cairn-app-small.svg").write_text(tile(48))
@@ -84,6 +127,21 @@ png(svg("98 24", wordmark("#16151D", 128)), BRAND / "cairn-wordmark.png", 312)
 foreground = RES / "drawable-xxxhdpi/ic_cairn.png"
 foreground.parent.mkdir(exist_ok=True)
 png(svg("108 108", stone_image(256, 27, 54)), foreground, 432)
+
+# The system picks the splash and launcher before the app preference is available.
+night = RES / "drawable-night-xxxhdpi/ic_cairn.png"
+night.parent.mkdir(exist_ok=True)
+night_glow = f'<g transform="translate(21 21) scale(2.75)">{glow(12)}</g>'
+png(svg("108 108", night_glow + stone_image(256, 27, 54)), night, 432)
+
+# Compose can be light while the device is dark, or vice versa.
+png(dark_tile(96, android=True), RES / "drawable-xxxhdpi/cairn_tile_dark.png", 160)
+light_tile = (
+    f'<rect x=".3" y=".3" width="23.4" height="23.4" rx="5.7" fill="{PAPER}" '
+    'stroke="#346AA3" stroke-width=".6"/>'
+    + stone_image(96, 6, 12)
+)
+png(svg("24 24", light_tile), RES / "drawable-xxxhdpi/cairn_tile_light.png", 160)
 
 # Tinted launchers and notification badges need gaps between the stones.
 paths = ElementTree.parse(ROOT / "crates/beacon/src/ember.svg").findall("{*}path")

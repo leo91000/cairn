@@ -18,6 +18,12 @@ indique uniquement l’assistant et le contexte d’ouverture.
 
 Les deux applications affichent les trois pierres sculptées de Cairn. Android
 utilise une icône adaptative et conserve le texte natif à côté du symbole.
+Dans l’en-tête, le fond du logo suit le thème de Cairn, même si le système
+utilise l’autre thème. Il passe du papier au bleu nuit avec un halo discret.
+Sur Android, le démarrage et l’icône adaptative suivent le thème du téléphone.
+Sur le web, l’icône de l’onglet suit le thème de Cairn. Les icônes installées
+de la PWA restent sur fond papier.
+
 Le web utilise le lettrage vectoriel. Les petites icônes de notification et
 le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
 

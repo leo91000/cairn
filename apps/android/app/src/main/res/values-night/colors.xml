@@ -1,3 +1,5 @@
 <resources>
+    <bool name="cairn_light_status_bar">false</bool>
+    <color name="cairn_brand">#091426</color>
     <color name="cairn_window">#0D0D12</color>
 </resources>
