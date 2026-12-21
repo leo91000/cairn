@@ -226,6 +226,10 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
         }
         writer.pragma_update(None, "foreign_keys", true)?;
 
+        // Older readers can still use the same schema. Include existing v47
+        // databases as well as fresh and upgraded stores.
+        crate::worker::jobs::ensure_unsettled_index(&writer)?;
+
         // total_changes also counts rows undone by a transition savepoint. Keep
         // their count on this writer connection so committed work alone wakes readers.
         let discarded_changes = Arc::new(AtomicU64::new(0));
