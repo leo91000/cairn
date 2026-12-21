@@ -1919,11 +1919,11 @@ function key(event: KeyboardEvent) {
         <RouterLink v-slot="{ href, navigate }" to="/" custom>
           <a :href="href" aria-label="Back to the Fil" @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"><Icon :name="Layers" :size="18" />Fil</a>
         </RouterLink>
-        <RouterLink to="/rules">
-          <Icon :name="Zap" :size="18" />Rules
+        <RouterLink v-slot="{ href, navigate }" to="/rules" custom>
+          <a :href="href" @click="workspaceActions ? workspaceActions.followWorkspacePage($event, navigate, '/rules') : navigate($event)"><Icon :name="Zap" :size="18" />Rules</a>
         </RouterLink>
-        <RouterLink to="/settings">
-          <Icon :name="Settings" :size="18" />Settings
+        <RouterLink v-slot="{ href, navigate }" to="/settings" custom>
+          <a :href="href" @click="workspaceActions ? workspaceActions.followSettings($event, navigate) : navigate($event)"><Icon :name="Settings" :size="18" />Settings</a>
         </RouterLink>
       </ChatSwitcher>
       <header class="chat-header">

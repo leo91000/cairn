@@ -139,11 +139,7 @@ internal fun ConversationPanel(
             tag = "conversation-panel",
             modifier = Modifier.padding(horizontal = 16.dp),
             footer = {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .heightIn(max = 170.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
+                Column(Modifier.fillMaxWidth()) {
                     HorizontalDivider()
                     node()
                     if (management != null)

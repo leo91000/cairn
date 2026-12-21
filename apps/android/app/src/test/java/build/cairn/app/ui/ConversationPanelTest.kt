@@ -125,7 +125,7 @@ class ConversationPanelTest {
         list.performScrollToNode(hasText("Première demande"))
         compose.onNodeWithText("Première demande").assertIsDisplayed()
         list.performScrollToNode(hasText("Gérer la conversation"))
-        compose.onNodeWithText("Gérer la conversation").assertIsDisplayed()
+        compose.onNodeWithText("Gérer la conversation").performScrollTo().assertIsDisplayed()
     }
 
     @Test

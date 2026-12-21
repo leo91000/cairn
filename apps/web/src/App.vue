@@ -175,6 +175,8 @@ provide(workspaceActionsKey, {
     connectionOpen.value = true
   },
   followNewConversation,
+  followWorkspacePage,
+  followSettings,
   openPhoneFilConversation,
   returnToPhoneFil,
 })

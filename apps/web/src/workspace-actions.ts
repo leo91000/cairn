@@ -28,6 +28,8 @@ export const workspaceActionsKey: InjectionKey<{
   connectionOpen: Readonly<Ref<boolean>>
   openConnection: (opener: HTMLButtonElement | undefined) => void
   followNewConversation: (event: MouseEvent, query?: LocationQueryRaw) => void
+  followWorkspacePage: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) => Promise<void>
+  followSettings: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) => Promise<void> | undefined
   openPhoneFilConversation: (to: string, origin: FilConversationOrigin, keyboard: boolean) => Promise<void>
   returnToPhoneFil: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) => Promise<void>
 }> = Symbol('workspace actions')

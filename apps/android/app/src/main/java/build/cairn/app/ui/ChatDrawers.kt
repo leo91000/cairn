@@ -12,8 +12,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -237,7 +239,11 @@ internal fun DrawerList(
                 content()
                 if (compact && footer != null) item { footer() }
             }
-            if (!compact) footer?.invoke()
+            if (!compact && footer != null) {
+                Column(Modifier.heightIn(max = 170.dp).verticalScroll(rememberScrollState())) {
+                    footer()
+                }
+            }
         }
     }
 }

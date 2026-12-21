@@ -963,7 +963,6 @@ internal fun ChatPage(
     val returned = returnedMessages(chat, me, restored)
     LaunchedEffect(returned.map { it.id }, readOnly, editing, state.busy) {
         val current = chat ?: return@LaunchedEffect
-        // Only the conversation shown restores: a neighbouring page shows a cached copy.
         if (returned.isEmpty() || readOnly || state.busy || current.lifecycle != "active")
             return@LaunchedEffect
         // The message being edited came back: the edit becomes an ordinary draft, which

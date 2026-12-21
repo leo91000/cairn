@@ -177,6 +177,19 @@ isolatedWorkspaceTest('a focused desktop Fil row hands off to the conversation a
   await expect(phoneRow).toBeFocused()
 })
 
+test('phone drawer hands keyboard focus to Rules and Settings', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await signIn(page)
+
+  for (const name of ['Rules', 'Settings']) {
+    await page.goto(workspacePath(`/chats/${chat.slug}`))
+    await page.getByRole('button', { name: 'Conversations', exact: true }).press('Enter')
+    await page.getByRole('dialog').getByRole('link', { name, exact: true }).press('Enter')
+    await expect(page.getByRole('heading', { name, exact: true, level: 1 })).toBeFocused()
+  }
+})
+
 isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation and restores it on return', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const title = 'Running conversation opened from the phone Fil'

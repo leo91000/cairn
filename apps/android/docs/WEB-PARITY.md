@@ -381,10 +381,9 @@ résultats terminés, en réutilisant les marques de lecture du compte. Une
 conversation déléguée reste sous la conversation qui
 l’a lancée lorsque les deux figurent dans la même section. Le lecteur d’écran
 annonce le demandeur sur les lignes imbriquées sur les deux plateformes. La recherche du Fil
-trouve aussi les conversations des sections repliées. Le balayage entre
-conversations suit l’ordre affiché des sections et du regroupement par demandeur.
-Sur Android, il conserve cet ordre lorsque la lecture d’un résultat le déplace
-dans le Fil. Sur le web, la ligne du Fil qui a le focus reste visible quand la
+trouve aussi les conversations des sections repliées. Sur mobile, on change de
+conversation en sélectionnant une ligne du Fil ou du tiroir gauche. Sur le web,
+la ligne du Fil qui a le focus reste visible quand la
 fenêtre devient moins haute ou quand on active **Back to Cairn** au clavier.
 Au pointeur, ce retour conserve la position de défilement. Le bouton d’ouverture
 annonce le statut de la conversation, y compris le compte à reconnecter, et le
