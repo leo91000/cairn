@@ -76,8 +76,14 @@ pixel-diff baseline or a claim to have tested every possible user-generated valu
 
 ## Cairn · Ember
 
-The three sculpted stones use amber, cobalt and midnight blue. The app tile
-uses paper `#F4F2EC` so the dark base stays visible. The light primary button
+The Ember tile follows Cairn’s resolved theme on both platforms. On dark
+surfaces a soft glow separates the stones from the midnight blue background.
+Light mode keeps the paper tile (`#F4F2EC`). The browser tab follows the app.
+Installed PWA and notification icons keep their static assets. Android selects
+the launcher and splash resources using the phone theme before Compose loads
+the app preference.
+
+The light primary button
 keeps white text on Prussian blue `#14365A` (12.32:1), and the dark theme keeps
 ink `#0F0F14` on `#8DB8E8` (9.24:1). Links use the same primary pair.
 

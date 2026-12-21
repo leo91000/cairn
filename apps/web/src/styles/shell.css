@@ -2,6 +2,14 @@ body:has(dialog[open]) {
   overflow: hidden;
 }
 
+.cairn-app-tile {
+  background: url('/brand/cairn-app.svg') center / contain no-repeat;
+}
+
+:root[data-theme="dark"] .cairn-app-tile {
+  background-image: url('/brand/cairn-app-dark.svg');
+}
+
 .ui-icon {
   flex-shrink: 0;
 }
