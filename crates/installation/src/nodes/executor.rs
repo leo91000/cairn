@@ -84,6 +84,7 @@ pub struct Executor {
     preparation: super::coordination::Coordination,
     pending: Mutex<HashMap<String, Arc<PendingPreparation>>>,
     attempt_gate: super::coordination::Coordination,
+    project_seeds: Arc<tokio::sync::RwLock<()>>,
 }
 
 #[derive(Default)]
@@ -113,6 +114,10 @@ impl Default for Executor {
             preparation: super::coordination::Coordination::default(),
             pending: Mutex::default(),
             attempt_gate: super::coordination::Coordination::default(),
+            project_seeds: Arc::new(tokio::sync::RwLock::with_max_readers(
+                (),
+                super::relay::MAX_CONCURRENT_COMMANDS as u32,
+            )),
         }
     }
 }
@@ -308,6 +313,10 @@ impl Executor {
         for worker in pending {
             worker.cancel_and_drain().await;
         }
+        // Relay commands have been cancelled and joined. Their project owners
+        // may still be draining writes, so wait before the runtime shuts down.
+        let _drained = self.project_seeds.write().await;
+
         let mut attempts = self.attempts.lock().await;
         let ids = attempts.keys().cloned().collect();
         for (_, stop) in attempts.drain() {
@@ -352,7 +361,17 @@ impl Executor {
                 return Err(Error::bad("Invalid project destination."));
             }
             let selection = json!({ "kind": "project", "projectId": project });
-            seed(client, master, token, attempt, selection, &target).await?;
+            let owner = self.project_seeds.clone().read_owned().await;
+            super::workspace::seed_owned(
+                client,
+                master,
+                token,
+                attempt,
+                selection,
+                &target,
+                Some(owner),
+            )
+            .await?;
         }
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()

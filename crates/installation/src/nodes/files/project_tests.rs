@@ -115,8 +115,10 @@ async fn project_child() {
     let body = json!({ "runId": run, "source": target }).to_string();
     for outcome in ["cancel", "sync_error", "success"] {
         let (path, body) = (path.clone(), body.clone());
+        let executor = std::sync::Arc::new(nodes::executor::Executor::default());
+        let receiver = executor.clone();
         let mut request = tokio::spawn(async move {
-            nodes::executor::Executor::default()
+            receiver
                 .before(
                     &reqwest::Client::new(),
                     &format!("http://{address}").parse().unwrap(),
@@ -160,7 +162,13 @@ async fn project_child() {
             );
         }
 
+        let close = executor.close();
+        tokio::pin!(close);
+        if outcome == "cancel" {
+            assert!(futures_util::poll!(&mut close).is_pending());
+        }
         last.send(Ok(())).unwrap();
+        timeout(WAIT, close).await.unwrap();
         if outcome != "cancel" {
             let result = timeout(WAIT, request).await.unwrap().unwrap();
             if outcome == "success" {

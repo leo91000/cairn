@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-const MAX_CONCURRENT_COMMANDS: usize = 64;
+pub(super) const MAX_CONCURRENT_COMMANDS: usize = 64;
 const FRAME_BYTES: usize = 65536;
 const MAX_PAYLOAD_BYTES: usize = 2_000_000;
 const MAX_START_REFUSAL_BYTES: usize = 1024;

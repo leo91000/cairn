@@ -457,6 +457,12 @@ fn swap(staging: &Path, target: &Path, exists: bool) -> Result<()> {
             }
         });
     }
+    replace_directory(staging, target)
+}
+
+/// Replace an existing directory on the same filesystem. Fall back to a
+/// reversible rename when the filesystem does not support exchange.
+pub(crate) fn replace_directory(staging: &Path, target: &Path) -> Result<()> {
     if exchange(staging, target)? {
         std::fs::remove_dir_all(staging)?;
         return Ok(());
