@@ -1466,9 +1466,7 @@ defineExpose({
                     </div>
                     <MessageActions
                       v-if="chat"
-                      :class="{ invisible: entry.delivery }"
-                      :inert="!!entry.delivery"
-                      :reserve-fork="entry.delivery != null && !!forkSources"
+                      :reserve="entry.delivery != null && (entry.text ? !!entry.delivery : !!forkSources)"
                       :text="entry.text"
                       :source="forkSources?.get(entry.id)"
                       @fork="emit('fork', $event)"

@@ -394,6 +394,7 @@ for (const text of ['OK', '']) {
     await scroll.evaluate(el => el.scrollTop = el.scrollHeight)
     await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
     await expect(content).toBeInViewport()
+    await expect(row.locator('.message-actions')).toHaveCSS('visibility', 'hidden')
     const before = await content.boundingBox()
     const height = (await row.boundingBox())!.height
     await page.evaluate(() => window.chatRendering.deliverMessage('Claude Code'))

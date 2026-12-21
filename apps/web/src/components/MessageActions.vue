@@ -4,7 +4,7 @@ import { notify } from '../api'
 import { Check, Copy, GitFork } from '../icons'
 import { iconBase, iconButton } from '../ui'
 
-const props = defineProps<{ text: string, source?: number, reserveFork?: boolean }>()
+const props = defineProps<{ text: string, source?: number, reserve?: boolean }>()
 const emit = defineEmits<{ fork: [source: number] }>()
 const copied = ref(false)
 let timer: ReturnType<typeof setTimeout>
@@ -25,7 +25,10 @@ onBeforeUnmount(() => clearTimeout(timer))
 </script>
 
 <template>
-  <div v-if="text || source || reserveFork" class="message-actions flex items-center gap-0.5 transition-opacity motion-reduce:transition-none">
+  <div v-if="reserve" class="message-actions invisible flex" inert>
+    <span :class="iconButton" />
+  </div>
+  <div v-else-if="text || source" class="message-actions flex items-center gap-0.5 transition-opacity motion-reduce:transition-none">
     <button
       v-if="text"
       type="button"
@@ -36,7 +39,6 @@ onBeforeUnmount(() => clearTimeout(timer))
     >
       <i aria-hidden="true" class="size-[16px]" :class="[iconBase, copied ? Check : Copy]" />
     </button>
-    <span v-if="reserveFork && !text && !source" aria-hidden="true" :class="iconButton" />
     <button
       v-if="source"
       type="button"
