@@ -1023,10 +1023,10 @@ watch(live.snapshot, (value) => {
 function observeTurn() {
   const run = detail.value?.execution
   if (run && live.synced.value && !catchingUp.value && run.chatId === selectedChatId.value)
-    analytics.observeTurn(run, timeline.value)
+    analytics.observeTurn(run, timeline.value, events.value)
 }
 
-watch([detail, timeline, live.synced, catchingUp, selectedChatId], observeTurn)
+watch([detail, timeline, events, live.synced, catchingUp, selectedChatId], observeTurn)
 // The open conversation's finished turns are read while the page is visible.
 useReadWhileOpen(() => {
   const chat = detail.value

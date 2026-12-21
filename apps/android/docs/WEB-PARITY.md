@@ -1833,7 +1833,8 @@ using PostHog's `/batch/` wire protocol.
 Both clients correlate acknowledged composer sends with the matching execution in
 a synchronized conversation. `conversation_first_response_received` records
 `latency_ms` from the server's user message send time to the first nonempty,
-non-echo agent card's creation time, including queueing. `conversation_run_finished`
+non-echo agent card or completed top-level plan for the same request, whichever
+comes first. This includes queueing. `conversation_run_finished`
 records the first terminal status observed for that message (`succeeded`, `failed`,
 `cancelled` or `interrupted`) and whether a reply was observed. Both include
 `coding_agent`. Divide successes by observed terminal events for the share that

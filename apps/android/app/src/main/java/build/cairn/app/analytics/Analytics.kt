@@ -2,6 +2,7 @@ package build.cairn.app.analytics
 
 import android.os.Build
 import build.cairn.app.BuildConfig
+import build.cairn.contracts.ChatEvent
 import build.cairn.contracts.ConversationExecution
 import build.cairn.contracts.TimelineContent
 import build.cairn.contracts.TimelineEntry
@@ -18,7 +19,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -262,7 +265,11 @@ class PostHogClient(
         }
     }
 
-    internal fun observeTurn(run: ConversationExecution, cards: List<TimelineEntry>) {
+    internal fun observeTurn(
+        run: ConversationExecution,
+        cards: List<TimelineEntry>,
+        events: List<ChatEvent> = emptyList(),
+    ) {
         val messageId = run.chatExecution?.messageId ?: return
         if (run.status !in listOf("succeeded", "failed", "cancelled", "interrupted")) return
         synchronized(lock) {
@@ -273,7 +280,7 @@ class PostHogClient(
             // message ID so another acknowledgement cannot double-count this turn.
             turn.finished = true
             val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
-            val latency = firstResponseLatency(cards, run.chatId, messageId)
+            val latency = firstResponseLatency(cards, events, run.chatId, messageId)
             if (latency != null) {
                 track(
                     "conversation_first_response_received",
@@ -293,25 +300,52 @@ class PostHogClient(
 
     private fun firstResponseLatency(
         cards: List<TimelineEntry>,
+        events: List<ChatEvent>,
         chatId: String,
         messageId: String,
     ): Long? {
-        var sentAt = 0L
+        val request =
+            cards.firstOrNull {
+                it.chatId == chatId && (it.content as? TimelineContent.A)?.messageId == messageId
+            } ?: return null
+        val sentAt = (request.content as TimelineContent.A).sentAt
+        if (sentAt <= 0) return null
+
+        var first: Long? = null
         for (card in cards) {
-            if (card.chatId != chatId) continue
-            val content = card.content
-            if (content is TimelineContent.A && content.messageId == messageId)
-                sentAt = content.sentAt
             if (
-                sentAt > 0 &&
-                    content is TimelineContent.B &&
-                    content.echo != true &&
-                    content.text.isNotBlank() &&
-                    card.createdAt >= sentAt
+                card.chatId != chatId ||
+                    card.position <= request.position ||
+                    card.createdAt < sentAt
             )
-                return card.createdAt - sentAt
+                continue
+            val content = card.content
+            if (content is TimelineContent.B && content.echo != true && content.text.isNotBlank()) {
+                first = card.createdAt
+                break
+            }
         }
-        return null
+
+        // A plan can be the entire response. It lives in activity events.
+        for (event in events) {
+            if (
+                event.chatId != chatId ||
+                    event.id <= request.source ||
+                    event.type != "item.completed" ||
+                    event.createdAt < sentAt
+            )
+                continue
+            val item = event.payload?.get("item") as? JsonObject ?: continue
+            fun field(key: String) = (item[key] as? JsonPrimitive)?.contentOrNull
+            if (
+                field("type") == "proposed_plan" &&
+                    field("parent_id").isNullOrEmpty() &&
+                    field("request_id") == messageId &&
+                    !field("text").isNullOrBlank()
+            )
+                first = minOf(first ?: event.createdAt, event.createdAt)
+        }
+        return first?.minus(sentAt)
     }
 
     fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {

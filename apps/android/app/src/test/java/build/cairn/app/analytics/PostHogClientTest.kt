@@ -1,14 +1,18 @@
 package build.cairn.app.analytics
 
+import build.cairn.contracts.ChatEvent
 import build.cairn.contracts.ChatExecution
 import build.cairn.contracts.ConversationExecution
 import build.cairn.contracts.TimelineContent
 import build.cairn.contracts.TimelineEntry
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -95,12 +99,51 @@ class PostHogClientTest {
                 another.copy(status = "failed"),
                 listOf(request, card(2, error.copy(echo = true))),
             )
+
+            val plan =
+                run.copy(status = "succeeded", chatExecution = ChatExecution(messageId = "plan"))
+            val planRequest =
+                card(
+                    1,
+                    TimelineContent.A(
+                        emptyList(),
+                        messageId = "plan",
+                        sentAt = 1000,
+                        text = "private request",
+                    ),
+                )
+            fun proposal(id: Long, requestId: String, child: Boolean = false) =
+                ChatEvent(
+                    chatId = run.chatId,
+                    id = id,
+                    type = "item.completed",
+                    createdAt = 1500 + id * 100,
+                    text = "",
+                    payload =
+                        buildJsonObject {
+                            putJsonObject("item") {
+                                put("type", "proposed_plan")
+                                put("request_id", requestId)
+                                put("text", "private plan")
+                                if (child) put("parent_id", "private-child")
+                            }
+                        },
+                )
+            val proposals =
+                listOf(
+                    proposal(1, "plan"),
+                    proposal(2, "plan", true),
+                    proposal(3, "other"),
+                    proposal(4, "plan"),
+                )
+            client.turnSent(run.chatId, "plan")
+            client.observeTurn(plan, listOf(planRequest), proposals)
             client.flushNow()
 
             val payload = server.takeRequest().body.readUtf8()
             assertFalse(payload.contains("private"))
             val batch = Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray
-            assertEquals(3, batch.size)
+            assertEquals(5, batch.size)
             assertEquals(
                 "conversation_first_response_received",
                 batch[0].jsonObject["event"]!!.jsonPrimitive.content,
@@ -128,6 +171,17 @@ class PostHogClientTest {
 
             assertFalse(
                 batch[2].jsonObject["properties"]!!.jsonObject["responded"]!!.jsonPrimitive.boolean
+            )
+            assertEquals(
+                "900",
+                batch[3]
+                    .jsonObject["properties"]!!
+                    .jsonObject["latency_ms"]!!
+                    .jsonPrimitive
+                    .content,
+            )
+            assertTrue(
+                batch[4].jsonObject["properties"]!!.jsonObject["responded"]!!.jsonPrimitive.boolean
             )
             client.turnSent(run.chatId, "pending")
             client.setEnabled(false, recordChange = false)

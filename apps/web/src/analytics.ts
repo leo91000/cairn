@@ -1,5 +1,6 @@
 import type { PostHog } from 'posthog-js/no-external'
 import type { Router } from 'vue-router'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { ConversationExecution } from '../../../packages/contracts/generated/typescript/ConversationExecution'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { ref } from 'vue'
@@ -392,17 +393,32 @@ export interface AnalyticsRuntimeOptions {
   buildId?: string
 }
 
-function firstResponseLatency(cards: readonly TimelineEntry[], chatId: string, messageId: string) {
-  let sentAt = 0
+function firstResponseLatency(cards: readonly TimelineEntry[], events: readonly ChatEvent[], chatId: string, messageId: string) {
+  const request = cards.find(card => card.chatId === chatId && card.content.kind === 'userMessage' && card.content.messageId === messageId)
+  if (request?.content.kind !== 'userMessage' || request.content.sentAt <= 0)
+    return undefined
+  const sentAt = request.content.sentAt
+  let first: number | undefined
   for (const card of cards) {
-    if (card.chatId !== chatId)
+    if (card.chatId !== chatId || card.position <= request.position || card.createdAt < sentAt)
       continue
     const content = card.content
-    if (content.kind === 'userMessage' && content.messageId === messageId)
-      sentAt = content.sentAt
-    if (sentAt > 0 && content.kind === 'agentMessage' && !content.echo && content.text.trim() && card.createdAt >= sentAt)
-      return card.createdAt - sentAt
+    if (content.kind === 'agentMessage' && !content.echo && content.text.trim()) {
+      first = card.createdAt
+      break
+    }
   }
+
+  // A plan can be the entire response. It lives in activity events, not reply cards.
+  for (const event of events) {
+    if (event.chatId !== chatId || event.id <= request.source || event.type !== 'item.completed' || event.createdAt < sentAt)
+      continue
+    const item = event.payload?.item as Record<string, unknown> | undefined
+    if (item?.type === 'proposed_plan' && !item.parent_id && item.request_id === messageId && typeof item.text === 'string' && item.text.trim())
+      first = Math.min(first ?? event.createdAt, event.createdAt)
+  }
+
+  return first === undefined ? undefined : first - sentAt
 }
 
 export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
@@ -673,7 +689,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     turns.set(messageId, { chatId, finished: false })
   }
 
-  function observeTurn(run: ConversationExecution, cards: readonly TimelineEntry[]) {
+  function observeTurn(run: ConversationExecution, cards: readonly TimelineEntry[], events: readonly ChatEvent[] = []) {
     const messageId = run.chatExecution?.messageId
     if (!messageId)
       return
@@ -688,7 +704,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     turn.finished = true
     const provider = run.provider ?? run.snapshot?.agent?.provider
     const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
-    const latency = firstResponseLatency(cards, run.chatId, messageId)
+    const latency = firstResponseLatency(cards, events, run.chatId, messageId)
     if (latency !== undefined)
       track('conversation_first_response_received', { coding_agent: codingAgent, latency_ms: latency })
     track('conversation_run_finished', { coding_agent: codingAgent, status: run.status, responded: latency !== undefined })

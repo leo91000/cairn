@@ -510,9 +510,25 @@ describe('observed conversation turns', () => {
     status: 'running',
   } as ConversationExecution
   const cards = [
-    { chatId: run.chatId, createdAt: 1500, content: { kind: 'userMessage', messageId: 'private-message', sentAt: 1000 } },
-    { chatId: run.chatId, createdAt: 1600, content: { kind: 'agentMessage', echo: true, text: 'error' } },
-    { chatId: run.chatId, createdAt: 2000, content: { kind: 'agentMessage', text: 'private response' } },
+    {
+      chatId: run.chatId,
+      source: 10,
+      position: 10,
+      createdAt: 1500,
+      content: { kind: 'userMessage', messageId: 'private-message', sentAt: 1000 },
+    },
+    {
+      chatId: run.chatId,
+      position: 11,
+      createdAt: 1600,
+      content: { kind: 'agentMessage', echo: true, text: 'error' },
+    },
+    {
+      chatId: run.chatId,
+      position: 12,
+      createdAt: 2000,
+      content: { kind: 'agentMessage', text: 'private response' },
+    },
   ] as TimelineEntry[]
 
   it('uses server timestamps and emits only once for a locally submitted turn across replay', async () => {
@@ -530,6 +546,41 @@ describe('observed conversation turns', () => {
     await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledTimes(2))
     expect(sdk.capture).toHaveBeenNthCalledWith(1, 'conversation_first_response_received', expect.objectContaining({ coding_agent: 'claude', latency_ms: 1000 }))
     expect(sdk.capture).toHaveBeenNthCalledWith(2, 'conversation_run_finished', expect.objectContaining({ coding_agent: 'claude', status: 'succeeded' }))
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
+  })
+
+  it.each([
+    { withText: false, planAt: 2200, latency: 1200 },
+    { withText: true, planAt: 1800, latency: 800 },
+    { withText: true, planAt: 2200, latency: 1000 },
+  ])('includes completed plans for this request only ($withText, $planAt)', async ({ withText, planAt, latency }) => {
+    const { sdk, runtime } = setup()
+    const plan = (id: number, createdAt: number, changes = {}) => ({
+      id,
+      createdAt,
+      chatId: run.chatId,
+      type: 'item.completed',
+      text: '',
+      payload: {
+        item: {
+          type: 'proposed_plan',
+          request_id: 'private-message',
+          text: 'private plan',
+          ...changes,
+        },
+      },
+    })
+    const events = [
+      plan(9, 1550),
+      plan(11, 1600, { parent_id: 'child' }),
+      plan(12, 1650, { request_id: 'another' }),
+      plan(13, 1700, { text: '' }),
+      plan(14, planAt),
+    ]
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn({ ...run, status: 'succeeded' }, withText ? cards : cards.slice(0, 1), events)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ responded: true })))
+    expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: latency }))
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
   })
 
