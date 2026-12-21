@@ -437,7 +437,7 @@ améliore leur part. Sans historique, chaque service garde au plus 128 MiB/s
 pendant ce partage. La limite collective reste à 256 MiB/s par sens.
 
 Deux exécutions peuvent dépasser ce partage si le contrôleur a vu le pool
-et son support transférer au moins 1 600 MiB/s dans chaque sens demandé
+et son support transférer en solo au moins 1 600 MiB/s dans chaque sens demandé
 pendant deux intervalles consécutifs. La mesure vaut une minute par sens.
 Sur une file calme, les services qui utilisent leur part peuvent la doubler
 par paliers jusqu’à 1 GiB/s chacun, à répartir entre leurs sens soutenus.
@@ -468,8 +468,8 @@ une exécution comme active. Hors du cas rapide à deux, un pair peu actif
 rétablit les limites de protection. Il en va de même avec quatre exécutions
 actives ou plus, du trafic extérieur important, une file chargée ou la perte
 des observations. Une saturation à faible débit suspend les essais pendant 30 s.
-Après une alerte du contrôle court à deux, une mesure rapide de moins de 12 s
-permet de retenter le partage ordinaire après une seconde si le contrôle
+Après une alerte du contrôle court à deux, une estimation de moins de 12 s
+dans chaque sens relevé permet de retenter le partage ordinaire après une seconde si le contrôle
 est arrivé à temps. L’alerte efface les estimations de débit.
 Si le disque traite de nombreuses petites requêtes avec une faible latence,
 le contrôleur réévalue le débit après 300 ms sans raccourcir une pause en cours.

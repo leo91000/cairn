@@ -21,11 +21,19 @@ impl Capacity {
         }
     }
 
-    pub(super) fn recent(&self, now: Instant) -> bool {
-        self.qualified
-            .iter()
-            .flatten()
-            .any(|at| now.duration_since(*at) < Duration::from_secs(12))
+    pub(super) fn recently_qualified(&self, loans: &Loans, now: Instant) -> bool {
+        let mut raised = false;
+        for i in 0..2 {
+            if loans.values().any(|rates| rates[i] > ATTEMPT) {
+                raised = true;
+                if !self.qualified[i]
+                    .is_some_and(|at| now.duration_since(at) < Duration::from_secs(12))
+                {
+                    return false;
+                }
+            }
+        }
+        loans.len() == 2 && raised
     }
 
     // Match direction on both block layers. A fast read cannot qualify a
@@ -37,10 +45,14 @@ impl Capacity {
         elapsed: Duration,
         now: Instant,
     ) {
+        // A pair must renew through share(), which also requires a calm
+        // queue and actual uptake from each borrower in this direction.
+        let [solo] = busy else {
+            self.quick = [false; 2];
+            return;
+        };
         for (i, completed) in progress.into_iter().enumerate() {
-            let demand = busy
-                .iter()
-                .fold(0u64, |sum, a| sum.saturating_add(a.delta[i]));
+            let demand = solo.delta[i];
             let quick = demand.min(completed) as f64 >= FAST as f64 * elapsed.as_secs_f64();
             if quick && self.quick[i] {
                 self.qualified[i] = Some(now);
@@ -265,6 +277,25 @@ mod tests {
             Some(loans)
         );
         assert!(speed.qualified[1].is_none());
+    }
+
+    #[test]
+    fn fast_reads_cannot_shorten_a_write_pressure_pause() {
+        let now = Instant::now();
+        let speed = Capacity {
+            qualified: [Some(now), None],
+            ..Default::default()
+        };
+        let mut loans = Loans::from([
+            ("a".into(), [SLICE, ATTEMPT]),
+            ("b".into(), [SLICE, ATTEMPT]),
+        ]);
+        assert!(speed.recently_qualified(&loans, now));
+        assert!(!speed.recently_qualified(&loans, now + Duration::from_secs(12)));
+        loans.insert("a".into(), [ATTEMPT, SLICE]);
+        assert!(!speed.recently_qualified(&loans, now));
+        loans.insert("b".into(), [ATTEMPT, SLICE]);
+        assert!(!speed.recently_qualified(&loans, now));
     }
 
     #[test]

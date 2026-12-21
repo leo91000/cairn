@@ -291,12 +291,16 @@ impl Watch {
                 // Drop all evidence even on a transient alert. A recently
                 // qualified pair can retry the ordinary split after a second.
                 // A missed deadline or another alert without new evidence keeps the full pause.
-                let delay =
-                    if policy.capacity.pair.recent(now) && governor.loans.len() == 2 && timely {
-                        delay.min(Duration::from_secs(1))
-                    } else {
-                        delay
-                    };
+                let delay = if policy
+                    .capacity
+                    .pair
+                    .recently_qualified(&governor.loans, now)
+                    && timely
+                {
+                    delay.min(Duration::from_secs(1))
+                } else {
+                    delay
+                };
                 policy.retry = policy.retry.max(Some(now + delay));
                 policy.discard_samples();
                 self.previous = None;

@@ -1432,6 +1432,54 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_pair_cannot_refresh_an_expiring_share_by_combining_its_throughput() {
+        let root = tempfile::tempdir().unwrap();
+        let a = service(root.path(), 'a');
+        let b = service(root.path(), 'b');
+        let start = Instant::now();
+        let mut policy = Policy::default();
+        let mut loans = None;
+        let mut stats = Stats::default();
+        let mut totals = [0u64; 2];
+        for tick in 0..=607 {
+            let delta = match tick {
+                0 => [0, 0],
+                1..=2 => [200, 0],
+                // Together 1600 MiB/s, but only 78% of each 1 GiB/s share.
+                _ => [80, 80],
+            };
+            for (i, path) in [&a, &b].into_iter().enumerate() {
+                totals[i] += delta[i] * MIB;
+                fs::write(
+                    path.join("io.stat"),
+                    format!("{ID} rbytes={} wbytes=0", totals[i]),
+                )
+                .unwrap();
+            }
+            stats.bytes = totals.iter().sum();
+            stats.read_bytes = stats.bytes;
+            stats.operations += 160;
+            if tick > 10 {
+                stats.busy += 60;
+                stats.millis += 60;
+            }
+            loans = policy
+                .decide(
+                    root.path(),
+                    ID,
+                    loans.as_ref(),
+                    [stats; 2],
+                    start + SAMPLE * tick,
+                )
+                .unwrap();
+            if tick == 606 {
+                assert_eq!(loans.as_ref().unwrap()[&a][0], 1024 * MIB);
+            }
+        }
+        assert_eq!(loans.unwrap()[&a][0], SLICE / 2);
+    }
+
+    #[test]
     fn attempt_slice_must_own_the_exact_service() {
         let root = tempfile::tempdir().unwrap();
         let a = service(root.path(), 'a');
