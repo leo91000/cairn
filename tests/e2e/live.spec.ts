@@ -863,6 +863,8 @@ test('following the latest output resumes a long backlog on the recent window, w
   await scroller.hover()
   await page.mouse.wheel(0, -160)
   await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toHaveCSS('opacity', '1')
+  // A transient frame can reach the expected gap before deferred rows settle.
+  await expect(scroller.locator('.activity-conversation:not(.defer-layout)')).toBeAttached()
   await expect.poll(async () => Math.abs(await distanceFromEnd() - 160)).toBeLessThan(2)
 
   // Older messages load from the window's boundary.

@@ -111,7 +111,7 @@ test('the first server confirmation of a slow preview is still', async ({ page }
   expect(await running(page, banner)).toBe(1)
 })
 
-test('middle plan and team rows finish their marks before scrolling back', async ({ page }) => {
+test('the recent window and middle plan and team rows stay laid out while following', async ({ page }) => {
   await open(page)
   const visibility = await page.evaluate(() => {
     const conversation = document.createElement('div')
@@ -121,12 +121,14 @@ test('middle plan and team rows finish their marks before scrolling back', async
       row.className = name
       return row
     })
-    const padding = () => Array.from({ length: 10 }, () => document.createElement('div'))
-    conversation.append(...padding(), ...middle, ...padding())
+    const padding = (length: number) => Array.from({ length }, () => document.createElement('div'))
+    const recent = document.createElement('article')
+    recent.className = 'chat-message'
+    conversation.append(...padding(10), ...middle, ...padding(12), recent, ...padding(16))
     document.body.append(conversation)
-    return middle.map(row => getComputedStyle(row).contentVisibility)
+    return [...middle, recent].map(row => getComputedStyle(row).contentVisibility)
   })
-  expect(visibility).toEqual(['visible', 'visible', 'visible', 'auto'])
+  expect(visibility).toEqual(['visible', 'visible', 'visible', 'auto', 'visible'])
 })
 
 test('a question banner opens, crossfades its count and closes once answered', async ({ page }) => {
