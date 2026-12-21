@@ -3,6 +3,8 @@
 //! one card per failure, Cairn's retries, reconnects and the engine's own retries.
 //! State is the minimal checkpoint persisted beside the cards; card text is never
 //! kept here, it stays in the source event.
+mod timing;
+
 use crate::{error::Result, validation::text};
 use cairn_contracts::{
     AccountNotice, EngineRetry, EventKind, FailureOrigin, NoticeCode, QuotaFailure, SpeedNotice,
@@ -11,6 +13,7 @@ use cairn_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
+use timing::TurnClock;
 
 /// A stored event, as the writer records it.
 #[derive(Clone, Copy)]
@@ -174,6 +177,8 @@ pub(crate) struct Failure {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) timing: Option<TurnClock>,
     turn: i64,
     attempt: i64,
     /// The provider of the current attempt's replies, when the engine routes among several.
@@ -479,6 +484,7 @@ pub(crate) fn reduce(state: &mut State, event: Event<'_>, cards: impl Cards) -> 
         event,
     };
     reducer.apply()?;
+    TurnClock::observe(&mut reducer.state.timing, event, &reducer.changed);
     Ok(reducer
         .changed
         .into_iter()

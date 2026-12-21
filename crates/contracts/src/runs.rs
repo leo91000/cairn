@@ -133,6 +133,25 @@ pub struct DiskWait {
     pub shortfall_gb: Option<String>,
 }
 
+/// Server observations for one completed execution of a composer message.
+/// Queue and total start at acceptance. Activity, text and execution start at dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTiming {
+    #[ts(type = "number")]
+    pub queue_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub first_activity_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub first_text_ms: Option<u64>,
+    #[ts(type = "number")]
+    pub execution_ms: u64,
+    #[ts(type = "number")]
+    pub total_ms: u64,
+}
+
 /// Execution detail embedded on a conversation once it has started its first turn.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +162,9 @@ pub struct ConversationExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub disk_wait: Option<DiskWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_timing: Option<TurnTiming>,
     #[serde(default)]
     pub snapshot: Option<ConversationSnapshot>,
     #[serde(default)]

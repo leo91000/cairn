@@ -619,6 +619,7 @@ impl Execution<'_> {
             patch.retry = Some(Some(retry));
         }
         let id = self.id.clone();
+        let turn_message = self.run["chatExecution"]["messageId"].clone();
         let account_message = account_name
             .as_str()
             .map(|name| format!("Using {} account: {name}", self.provider.label()));
@@ -644,7 +645,10 @@ impl Execution<'_> {
                         &id,
                         &EventKind::Status,
                         "Preparing workspace",
-                        Some(&json!({ "attempt": true })),
+                        Some(&json!({
+                            "attempt": true,
+                            "turnMessageId": turn_message,
+                        })),
                     )
                 },
             )

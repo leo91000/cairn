@@ -12,12 +12,14 @@ import type { ExclusiveReservation } from './ExclusiveReservation'
 import type { ExecutionResources } from './ExecutionResources'
 import type { Retry } from './Retry'
 import type { RunStatus } from './RunStatus'
+import type { TurnTiming } from './TurnTiming'
 
 /**
  * Execution detail embedded on a conversation once it has started its first turn.
  */
 export interface ConversationExecution {
   diskWait?: DiskWait
+  turnTiming?: TurnTiming
   snapshot: ConversationSnapshot | null
   isolated: boolean
   /**

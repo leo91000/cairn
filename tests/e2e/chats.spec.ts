@@ -257,6 +257,21 @@ for (const stage of ['creation', 'upload', 'message', 'message error'] as const)
   })
 }
 
+test('a completed turn keeps server timings without a conversation subscriber', async ({ workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = `/api/chats/${chat.id}`
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Measure a turn fixture:activity')
+  const completed = (await workspace.api(path)).execution
+  const timing = completed.turnTiming
+  expect(timing.queueMs).toBeGreaterThanOrEqual(0)
+  expect(timing.firstActivityMs).toBeGreaterThanOrEqual(0)
+  expect(timing.firstTextMs).toBeGreaterThanOrEqual(timing.firstActivityMs)
+  expect(timing.executionMs).toBeGreaterThanOrEqual(timing.firstTextMs)
+  expect(timing.totalMs).toBe(timing.queueMs + timing.executionMs)
+  await workspace.restart()
+  expect((await workspace.api(path)).execution.turnTiming).toEqual(timing)
+})
+
 test('a previous send cannot release a newer conversation submission', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   let releaseOld = () => {}
