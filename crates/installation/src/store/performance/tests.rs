@@ -1025,3 +1025,53 @@ fn reports_wal_frames_without_checkpointing_or_changing_durability() {
         );
     }
 }
+
+#[tokio::test]
+async fn summary_recovery_skips_large_tool_outputs_on_either_side_of_an_answer() {
+    use crate::run_fixture::DbRunFixture;
+    use cairn_contracts::EventKind;
+    use serde_json::json;
+
+    const TOOLS: u64 = 64;
+    for answer_first in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "succeeded", "summary": "Done",
+                }))?;
+                db.event("chat", &EventKind::ChatUser, "Go", None)?;
+                let answer = json!({ "item": { "type": "agent_message", "text": "Done" } });
+                let tool = json!({
+                    "item": { "type": "command_execution", "aggregated_output": "x".repeat(16384) },
+                });
+                if answer_first {
+                    db.event("chat", &EventKind::ItemCompleted, "Done", Some(&answer))?;
+                }
+                for _ in 0..TOOLS {
+                    db.event("chat", &EventKind::ItemCompleted, "ls", Some(&tool))?;
+                }
+                if !answer_first {
+                    db.event("chat", &EventKind::ItemCompleted, "Done", Some(&answer))?;
+                }
+                db.event("chat", &EventKind::TurnCompleted, "", None)?;
+                db.event("chat", &EventKind::Status, "succeeded", None)
+            })
+            .await
+            .unwrap();
+
+        // A new writer has a cold SQLite page cache. Decoding every tool would
+        // cost several overflow pages per event, even with a warm OS cache.
+        let reopened = Store::open(root.path()).unwrap();
+        let cost = reopened
+            .transaction(|db| {
+                let before = Cache::read(db.0).unwrap();
+                db.restore_chat_summaries(None)?;
+                Ok(Cache::read(db.0).unwrap().delta(before).unwrap())
+            })
+            .await
+            .unwrap();
+        assert!(cost.misses < TOOLS, "answer_first={answer_first}: {cost:?}");
+    }
+}
