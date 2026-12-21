@@ -194,6 +194,22 @@ abstract class ChatJourneyCases {
                             )
                         ),
                 )
+            // The first transcript card must acknowledge the submitted message. Otherwise
+            // the pending copy stays in the history and changes the scroll position.
+            fun firstMessage(): ChatEvent? {
+                val request =
+                    calls.firstOrNull { it.first == "POST" && it.second.endsWith("/messages") }
+                        ?: return null
+                val sent = wireJson.parseToJsonElement(request.third).jsonObject
+                return ChatEvent(
+                    id = 9,
+                    createdAt = 1789315189000,
+                    type = "chat.user",
+                    text = sent.getValue("text").jsonPrimitive.content,
+                    payload = buildJsonObject { put("messageId", sent.getValue("id")) },
+                )
+            }
+
             fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
                 val body =
                     "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events,state,false,false))}\n\n"
@@ -355,13 +371,7 @@ abstract class ChatJourneyCases {
                                                 ),
                                         ),
                                         listOfNotNull(
-                                            ChatEvent(
-                                                id = 9,
-                                                createdAt = 1789315189000,
-                                                type = "chat.user",
-                                                text =
-                                                    "Peux-tu examiner le projet et préparer un compte rendu ?",
-                                            ),
+                                            firstMessage(),
                                             ChatEvent(
                                                 id = 10,
                                                 createdAt = 1789315190000,
@@ -612,6 +622,10 @@ abstract class ChatJourneyCases {
                 "Examiner le projet et préparer un compte rendu",
                 sent["text"]?.jsonPrimitive?.content,
             )
+            compose
+                .onAllNodesWithText(sent.getValue("text").jsonPrimitive.content)
+                .assertCountEquals(1)
+            compose.onNodeWithContentDescription("Message remis").assertExists()
             compose.onNodeWithText("Chats").assertDoesNotExist()
             compose.onNodeWithContentDescription("Actualiser l’espace").assertDoesNotExist()
             screenshot("chat")
