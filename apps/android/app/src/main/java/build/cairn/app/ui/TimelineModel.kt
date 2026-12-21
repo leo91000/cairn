@@ -710,11 +710,12 @@ private fun TimelineEntry.messageTime(): Long? {
 private fun List<TimelineEntry>.expirationIndex(at: Long, hasOlder: Boolean): Int? {
     var inWindow = !hasOlder
     for ((index, entry) in withIndex()) {
-        val time = entry.messageTime() ?: continue
+        val time = entry.messageTime() ?: entry.card?.createdAt ?: continue
         if (time > at) return index.takeIf { inWindow }
         inWindow = true
     }
-    return null
+    // Pending sends follow this history until the agent acknowledges them.
+    return size.takeIf { inWindow }
 }
 
 // Where a scheduled wait's card is placed: its turn ended, or a message or another wait event came.

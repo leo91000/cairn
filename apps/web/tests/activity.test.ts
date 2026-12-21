@@ -42,6 +42,9 @@ describe('conversation activity', () => {
       time: 3,
       text: 'Resume',
     }
+    // The first send has started but its message is still awaiting acknowledgement.
+    expect(withChatExpiration([earlier], false, 2, true).map(entry => entry.id))
+      .toEqual(['a', 'expiration:2'])
     expect(withChatExpiration([later], false, 2, true)).toEqual([later])
     expect(withChatExpiration([earlier, later], false, 2, true).map(entry => entry.id))
       .toEqual(['a', 'expiration:2', 'b'])

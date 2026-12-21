@@ -429,14 +429,16 @@ class TimelineTest {
     @Test
     fun `timestamp-only expiration returns with the page containing the previous messages`() {
         val (events, cards) = withTimeline(listOf(event(1, "chat.user"), event(4, "chat.user")))
-        fun history(start: Int) =
+        fun history(start: Int, end: Int = cards.size) =
             timelineEntries(
-                events.drop(start),
+                events.subList(start, end),
                 chat = true,
-                cards = cards.drop(start),
+                cards = cards.subList(start, end),
                 environmentExpiredAt = 3000,
                 hasOlder = true,
             )
+        // A pending send is shown separately until the first message is acknowledged.
+        assertEquals(listOf("user:1", "expiration:3000"), history(0, 1).map { it.key })
         assertEquals(listOf("user:4"), history(1).map { it.key })
         val entries = history(0)
         assertEquals(listOf("user:1", "expiration:3000", "user:4"), entries.map { it.key })

@@ -179,14 +179,16 @@ export function withChatExpiration(entries: ActivityEntry[], expired: boolean, a
 
   let inWindow = !more
   for (const [index, entry] of entries.entries()) {
-    if (entry.kind !== 'message')
+    const time = entry.kind === 'notice' ? entry.artifact.time : entry.kind === 'message' ? entry.time : null
+    if (time == null)
       continue
-    if (entry.time > at)
+    if (time > at)
       return inWindow ? entries.toSpliced(index, 0, divider) : entries
     inWindow = true
   }
 
-  return entries
+  // Pending sends follow this history until the agent acknowledges them.
+  return inWindow ? [...entries, divider] : entries
 }
 
 /** A durable wait the agent scheduled with `sleep` or `wait_for`, then how it ended. */
