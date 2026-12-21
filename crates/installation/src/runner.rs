@@ -10,7 +10,7 @@ mod routes;
 
 pub(crate) use broker::validate as validate_plan;
 pub(crate) use client::{
-    ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult,
+    ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult, DISK_WAIT_ENV,
     MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV, MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV,
     NATIVE_CLEANUP_RETIREMENT_QUERY, NATIVE_START_OBSERVE_UNTIL_ENV, RETAINED_TURN_RELAY_ENV,
     fence_failure, observe_cleanup_retirement, observe_fence_outcome, read_codex_close,

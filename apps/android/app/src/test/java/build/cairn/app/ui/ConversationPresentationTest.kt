@@ -7,6 +7,28 @@ import org.junit.Test
 
 class ConversationPresentationTest {
     @Test
+    fun diskWaitFollowsAdmissionAcrossRetries() {
+        val wait = build.cairn.contracts.DiskWait(false, "Titan", "2.15")
+        val run = execution("queued", null).copy(diskWait = wait)
+        assertEquals(
+            "Vérification du disque…",
+            chatWaitNotice(run.copy(diskWait = wait.copy(checking = true)))?.message,
+        )
+        for (status in listOf("queued", "running", "queued")) {
+            val current = run.copy(status = status)
+            assertEquals("En attente d’espace disque", chatWaitNotice(current)?.message)
+            assertFalse(
+                conversationState(Chat(id = "chat", execution = current), "Agent", null).working
+            )
+        }
+        assertNull(chatWaitNotice(run.copy(status = "running", diskWait = null)))
+        assertNull(chatWaitNotice(run.copy(status = "failed")))
+        assertTrue(
+            chatWaitNotice(run.copy(cancelRequestedAt = 1))!!.message.startsWith("Arrêt demandé")
+        )
+    }
+
+    @Test
     fun `completion is implicit so only a succeeded turn needing attention shows its outcome`() {
         val blocked = TaskOutcome(status = "blocked", reason = "Vérifier la CI")
         assertNull(visibleOutcome(null))

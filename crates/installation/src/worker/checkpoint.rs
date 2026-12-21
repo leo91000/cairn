@@ -2217,6 +2217,7 @@ impl RunCheckpoint {
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::ExecutionState) {
         if self.runner_id() != Some(runner) {
             if self.native_preparation_refused_at.take().is_some() {
+                self.capacity_retry_at = None;
                 self.start_rejected = None;
             }
             self.acknowledged_finalization_failure_attempt = None;

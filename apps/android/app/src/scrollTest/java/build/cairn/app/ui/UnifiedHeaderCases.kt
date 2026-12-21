@@ -80,6 +80,8 @@ abstract class UnifiedHeaderCases {
 
     private fun fixture(
         server: MockWebServer,
+        chat: Chat = this.chat,
+        artifactCount: Int = 4,
         beforeChatResponse: () -> Unit = {},
         beforeAgentsResponse: () -> Unit = {},
     ): CairnViewModel {
@@ -97,7 +99,7 @@ abstract class UnifiedHeaderCases {
                                 LiveState(
                                     chat = chat,
                                     artifacts =
-                                        (1..4).map {
+                                        (1..artifactCount).map {
                                             Deliverable(
                                                 id = "a$it",
                                                 chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -289,6 +291,89 @@ abstract class UnifiedHeaderCases {
             } finally {
                 release.countDown()
                 runCatching { vm.api.closeStreams() }
+            }
+        }
+    }
+
+    @Test
+    fun diskWaitLeavesTheTitleTouchable() {
+        compose.setContent {
+            CairnTheme {
+                ConversationHeader(
+                    chat.title,
+                    "Cairn",
+                    null,
+                    choose = {},
+                    diskWait = build.cairn.contracts.DiskWait(false, "Titan", "2.15"),
+                ) {
+                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                }
+            }
+        }
+        compose.onNodeWithText(chat.title, useUnmergedTree = true).performTouchInput {
+            click(center)
+        }
+        compose.onNodeWithText("Changer de conversation").assertIsDisplayed()
+        compose.onNodeWithText("Il manque 2,15 Go").assertDoesNotExist()
+    }
+
+    @Test fun diskAdmissionShowsJustTheNodeAndShortfall() = diskAdmission(checking = false)
+
+    @Test fun diskMeasurementShowsAShortStatus() = diskAdmission(checking = true)
+
+    private fun diskAdmission(checking: Boolean) {
+        MockWebServer().use { server ->
+            val message =
+                ChatMessage(
+                    id = "request",
+                    chatId = chat.id,
+                    text = "Peux-tu préparer la prochaine version et lancer les tests ?",
+                    createdAt = now,
+                    status = "sending",
+                )
+            val waiting =
+                chat.copy(
+                    title = "Préparer la prochaine version",
+                    messages = listOf(message),
+                    execution =
+                        chat.execution!!.copy(
+                            status = "queued",
+                            accountWaitReason = "Waiting for capacity.",
+                            chatExecution =
+                                build.cairn.contracts.ChatExecution(messageId = message.id),
+                            diskWait =
+                                build.cairn.contracts.DiskWait(
+                                    checking,
+                                    "Titan",
+                                    if (checking) null else "2.15",
+                                ),
+                        ),
+                )
+            val vm = fixture(server, chat = waiting, artifactCount = 0)
+            try {
+                setApp(vm, server, dark = checking)
+                compose.openRecentFilSection()
+                waitText(waiting.title)
+                compose.onNodeWithText(waiting.title).performClick()
+                waitDescription("Panneau de la conversation")
+                val label =
+                    if (checking) "Vérification du disque…" else "En attente d’espace disque"
+                waitText(label)
+                compose.onNodeWithText("Ajouter un message…").assertIsDisplayed()
+                compose.onNodeWithText("Conversation en attente").assertDoesNotExist()
+                compose.onNodeWithText("Waiting for capacity.").assertDoesNotExist()
+                capture(if (checking) "disk-checking" else "disk-wait")
+                compose.onNodeWithText(label, useUnmergedTree = true).performTouchInput {
+                    click(center)
+                }
+                val inPopup = hasAnyAncestor(isPopup())
+                compose.onNode(hasText("Titan") and inPopup).assertIsDisplayed()
+                val amount = if (checking) "Calcul en cours…" else "Il manque 2,15 Go"
+                compose.onNode(hasText(amount) and inPopup).assertIsDisplayed()
+                compose.onNode(hasText(waiting.title) and inPopup).assertDoesNotExist()
+                capture(if (checking) "disk-checking-details" else "disk-details")
+            } finally {
+                vm.api.closeStreams()
             }
         }
     }

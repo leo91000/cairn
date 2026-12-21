@@ -3089,6 +3089,16 @@
           "format": "int64",
           "type": "integer"
         },
+        "diskWait": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DiskWait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "environmentExpirationCause": {
           "default": null,
           "pattern": "^(inactivity|node-change|node-revocation)$",
@@ -4185,6 +4195,31 @@
         "id",
         "chatId",
         "key"
+      ],
+      "type": "object"
+    },
+    "DiskWait": {
+      "description": "Disk admission is still pending, including while a retry prepares the workspace.",
+      "properties": {
+        "checking": {
+          "type": "boolean"
+        },
+        "nodeName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shortfallGb": {
+          "description": "Last measured shortfall in decimal GB, rounded up to two places.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "checking"
       ],
       "type": "object"
     },
@@ -12235,6 +12270,7 @@
     "DeleteSkillOutput": "deserialize",
     "DeleteStaleDisksInput": "deserialize",
     "Deliverable": "deserialize",
+    "DiskWait": "serialize",
     "DuplicateHookRuleInput": "deserialize",
     "EditChatMessageInput": "deserialize",
     "EditCodingAgentConfigurationInput": "deserialize",
@@ -13701,6 +13737,16 @@
           "format": "int64",
           "type": "integer"
         },
+        "diskWait": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DiskWait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "environmentExpirationCause": {
           "default": null,
           "pattern": "^(inactivity|node-change|node-revocation)$",
@@ -14258,6 +14304,33 @@
       },
       "required": [
         "deleted"
+      ],
+      "type": "object"
+    },
+    "DiskWait": {
+      "description": "Disk admission is still pending, including while a retry prepares the workspace.",
+      "properties": {
+        "checking": {
+          "type": "boolean"
+        },
+        "nodeName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shortfallGb": {
+          "description": "Last measured shortfall in decimal GB, rounded up to two places.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "checking",
+        "nodeName",
+        "shortfallGb"
       ],
       "type": "object"
     },

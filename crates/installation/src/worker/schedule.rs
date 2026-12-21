@@ -37,7 +37,7 @@ pub(super) fn preserve_recovery_notice(reason: &str) -> bool {
 }
 
 /// Starts the reason of a run that stays queued until a node has room for it.
-pub(super) const CAPACITY_WAIT_REASON: &str = "Waiting for capacity.";
+pub(crate) const CAPACITY_WAIT_REASON: &str = "Waiting for capacity.";
 
 /// A query-only Store reader owns one connection on its own thread. SQLite's
 /// data_version is comparable only on that same connection and changes on
@@ -326,6 +326,7 @@ impl Worker {
                     s,
                     &current,
                     "The concurrent task limit for this delegation tree has been reached.",
+                    Vec::new(),
                 )
                 .await;
             }
@@ -356,8 +357,13 @@ impl Worker {
                 && error.is_unavailable()
             {
                 // A full, offline or maintained node keeps its environment: it waits.
-                return report_capacity_wait(s, &s.store.run_state(&run_id).await?, &error.message)
-                    .await;
+                return report_capacity_wait(
+                    s,
+                    &s.store.run_state(&run_id).await?,
+                    &error.message,
+                    error.capacity_nodes.map(Vec::from).unwrap_or_default(),
+                )
+                .await;
             }
         }
         let provider = Provider::of_run(&run)?;
@@ -510,11 +516,50 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
     {
         return Ok(false);
     }
-    if checkpoint
-        .and_then(|checkpoint| checkpoint.capacity_retry_at)
-        .is_some_and(|deadline| deadline > now())
+    let at = now();
+    if let Some(saved) = checkpoint
+        && let Some(deadline) = saved.capacity_retry_at.filter(|deadline| *deadline > at)
     {
-        return Ok(false);
+        // Only the longer controller delay can be shortened. Never spend the
+        // same report again if a second preparation fails before runner binding.
+        if deadline - at <= super::execution::MEASUREMENT_RETRY_MS {
+            return Ok(false);
+        }
+        let wait_started = deadline - super::execution::CONTROLLER_CAPACITY_RETRY_MS;
+        let Some(reason) = record
+            .state
+            .account_wait_reason
+            .as_deref()
+            .filter(|s| super::disk_wait(s).is_some())
+        else {
+            return Ok(false);
+        };
+        let observed_after = saved
+            .native_preparation_refused_at
+            .unwrap_or(wait_started)
+            .max(wait_started);
+        let mut nodes = record.capacity_nodes();
+        if nodes.is_empty() && saved.native_preparation_refused_at.is_some() {
+            nodes.extend(saved.node_id.clone().flatten());
+        }
+        let mut refreshed = false;
+        for id in super::disk_wait::disk_candidates(reason, nodes) {
+            if let Some(node) = db.node(&id)? {
+                let captured_at =
+                    if node.capabilities.backend == cairn_contracts::NodeBackend::Native {
+                        node.disk_capacity.map(|sample| sample.captured_at)
+                    } else {
+                        node.last_seen
+                    };
+                if captured_at.is_some_and(|sample| sample > observed_after && sample <= at) {
+                    refreshed = true;
+                    break;
+                }
+            }
+        }
+        if !refreshed {
+            return Ok(false);
+        }
     }
     match crate::conversation_lifecycle::require_active_run(db, id) {
         Ok(()) => Ok(true),
@@ -636,35 +681,47 @@ pub(super) async fn report_capacity_wait(
     s: &Service,
     run: &ExecutionState,
     detail: &str,
+    nodes: Vec<String>,
 ) -> Result<()> {
-    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
-    let previous = run.account_wait_reason.as_deref().unwrap_or_default();
-    if previous == reason {
+    let run_id = run.chat_id.clone();
+    let detail = detail.to_owned();
+    s.store
+        .transaction(move |db| report_capacity_wait_in(db, &run_id, &detail, nodes))
+        .await
+}
+
+pub(super) fn report_capacity_wait_in(
+    db: &Db<'_>,
+    run_id: &str,
+    detail: &str,
+    nodes: Vec<String>,
+) -> Result<()> {
+    let current = db
+        .run_record(run_id)?
+        .ok_or_else(|| Error::not_found("Run not found"))?;
+    if current.state.cancel_requested_at.is_some() || current.state.status != RunStatus::Queued {
         return Ok(());
     }
-    let run_id = &run.chat_id;
-    let patch = crate::runs::RunChanges {
-        account_wait_reason: Some(Some((reason).to_owned())),
-        account_required: Some(None),
-        ..Default::default()
-    };
-    let changed_figures = previous.starts_with(CAPACITY_WAIT_REASON);
-    let run_id = run_id.to_owned();
-    s.store
-        .transaction(move |db| {
-            let current = db
-                .run_state(&run_id)?
-                .ok_or_else(|| Error::not_found("Run not found"))?;
-            if current.cancel_requested_at.is_some() || current.status != RunStatus::Queued {
-                return Ok(());
-            }
-            db.change_run(&run_id, patch)?;
-            if !changed_figures {
-                db.event(&run_id, &EventKind::Status, &reason, None)?;
-            }
-            Ok(())
-        })
-        .await
+    let previous = current.state.account_wait_reason.as_deref();
+    let old = current.capacity_nodes();
+    let (reason, nodes) = super::disk_wait::capacity_update(previous, &old, detail, nodes);
+    if previous == Some(&reason) && old == nodes {
+        return Ok(());
+    }
+    let changed_figures = previous.is_some_and(|s| s.starts_with(CAPACITY_WAIT_REASON));
+    db.change_run(
+        run_id,
+        crate::runs::RunChanges {
+            account_wait_reason: Some(Some(reason.clone())),
+            account_required: Some(None),
+            boundary: Some(json!({ "capacityNodes": nodes })),
+            ..Default::default()
+        },
+    )?;
+    if !changed_figures {
+        db.event(run_id, &EventKind::Status, &reason, None)?;
+    }
+    Ok(())
 }
 
 /// Returns whether a recovering run may launch again now.
@@ -2076,8 +2133,14 @@ fn finish_recovery_in(
             saved
                 .capacity_retry_at
                 .get_or_insert(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
-            let detail = controller_wait_detail(db, &saved, saved.last_error())?;
-            let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+            // record_failure commits the latest placement report together with
+            // its deadline. A fenced checkpoint can still carry an earlier
+            // controller error until a new attempt binds.
+            let reported = checkpoint.capacity_retry_at.is_some()
+                && current
+                    .account_wait_reason
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(CAPACITY_WAIT_REASON));
             saved.store_in(db, id)?;
             db.change_run(
                 id,
@@ -2087,10 +2150,14 @@ fn finish_recovery_in(
                     finished_at: Some(None),
                     error: Some(None),
                     summary: Some(String::new()),
-                    account_wait_reason: Some(Some(reason)),
                     ..Default::default()
                 },
             )?;
+            if !reported {
+                let detail = controller_wait_detail(db, &saved, saved.last_error())?;
+                let nodes = saved.node_id.clone().flatten().into_iter().collect();
+                report_capacity_wait_in(db, id, &detail, nodes)?;
+            }
             return Ok(false);
         }
         if !provider_paid

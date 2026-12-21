@@ -14,10 +14,16 @@ use std::{
     },
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn output_reconnect_does_not_restart_stop_or_repeat_the_attempt() {
+    check_reconnect(false).await;
+    check_reconnect(true).await;
+}
+
+async fn check_reconnect(report_admission: bool) {
     let starts = Arc::new(AtomicUsize::new(0));
     let stops = Arc::new(AtomicUsize::new(0));
     let offsets = Arc::new(Mutex::new(Vec::new()));
@@ -61,9 +67,13 @@ async fn output_reconnect_does_not_restart_stop_or_repeat_the_attempt() {
         axum::serve(listener, app).await.unwrap();
     });
     let root = tempfile::tempdir().unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+    command.env_clear();
+    if report_admission {
+        command.env("CAIRN_REPORT_DISK_ADMISSION", "1");
+    }
+    let output = command
         .args(["runner-client", "00000000-0000-4000-8000-000000000123"])
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", root.path())
         .env("RUNNER_URL", format!("http://{address}"))
@@ -80,8 +90,109 @@ async fn output_reconnect_does_not_restart_stop_or_repeat_the_attempt() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"first\nsecond\n");
+    let expected = if report_admission {
+        "{\"type\":\"runner.disk_admitted\"}\nfirst\nsecond\n"
+    } else {
+        "first\nsecond\n"
+    };
+    assert_eq!(output.stdout, expected.as_bytes());
     assert_eq!(*offsets.lock().unwrap(), [0, 100]);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert_eq!(stops.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn managed_disk_wait_needs_a_confirmed_turn_cursor() {
+    use axum::http::StatusCode;
+
+    for accepted in [false, true] {
+        let attempt = cairn_installation::config::id();
+        let turn = cairn_installation::config::id();
+        let receipt = json!({
+            "attemptId": attempt,
+            "turnId": turn,
+            "generation": "fixture",
+            "logStart": 0,
+            "logEnd": 0,
+            "code": 0,
+        });
+        let pending = CancellationToken::new();
+        let confirm = CancellationToken::new();
+        let app = Router::new()
+            .route("/runs/{id}", post(|| async { Json(json!({})) }))
+            .route(
+                "/runs/{id}/turn/{turn}/start",
+                get({
+                    let pending = pending.clone();
+                    let confirm = confirm.clone();
+                    move || {
+                        let pending = pending.clone();
+                        let confirm = confirm.clone();
+                        async move {
+                            if !pending.is_cancelled() {
+                                pending.cancel();
+                                return StatusCode::ACCEPTED.into_response();
+                            }
+                            confirm.cancelled().await;
+                            if accepted {
+                                Json(json!({ "offset": 0 })).into_response()
+                            } else {
+                                StatusCode::CONFLICT.into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/runs/{id}/turn/{turn}",
+                get(move || async move { Json(receipt) }),
+            )
+            .route(
+                "/runs/{id}/logs",
+                get(|| async {
+                    (
+                        [("content-type", "application/vnd.cairn.log-cursor+ndjson")],
+                        "{\"type\":\"end\",\"offset\":0}\n",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+            .args(["runner-client", &attempt])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("RUNNER_URL", format!("http://{address}"))
+            .env("RUNNER_TOKEN", "synthetic-controller-credential")
+            .env("CAIRN_PROVIDER_TURN", turn)
+            .env("CAIRN_REPORT_DISK_ADMISSION", "1")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pending.cancelled())
+            .await
+            .unwrap();
+        let stdout = child.stdout.as_mut().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stdout.read_u8())
+                .await
+                .is_err()
+        );
+        confirm.cancel();
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        assert_eq!(output.status.success(), accepted);
+        let expected = if accepted {
+            "{\"type\":\"runner.disk_admitted\"}\n"
+        } else {
+            ""
+        };
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
 }

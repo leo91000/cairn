@@ -549,7 +549,7 @@ impl Execution<'_> {
         self.cancel.is_cancelled() || self.s.shutdown.is_cancelled()
     }
 
-    async fn mark_running(&self) -> Result<()> {
+    async fn mark_running(&mut self) -> Result<()> {
         let s = self.s;
         // A queue or direct resume can win the race with failure settlement
         // and reuse the first message ID. Clear the old inbox before Running
@@ -579,11 +579,21 @@ impl Execution<'_> {
             }
             None => Value::Null,
         };
+        // Recovery can return a node between scheduling and launch. The
+        // earlier snapshot deliberately hid diskWait while the node was down.
+        let current = s.store.run_state(&self.id).await?;
+        let disk_wait = current
+            .account_wait_reason
+            .as_deref()
+            .and_then(super::disk_wait);
+        self.run["diskWait"] = serde_json::to_value(disk_wait)?;
         let mut patch = crate::runs::RunChanges {
             status: Some(RunStatus::Running),
             started_at: Some(Some(self.run["startedAt"].as_i64().unwrap_or_else(now))),
             finished_at: Some(None),
-            account_wait_reason: Some(None),
+            // Preparing a workspace can still fail disk admission. The controller
+            // confirms startup separately, after reservation and staging.
+            account_wait_reason: self.run["diskWait"].is_null().then_some(None),
             account_required: Some(None),
             account_id: Some(
                 self.account
@@ -602,7 +612,7 @@ impl Execution<'_> {
             })),
             ..Default::default()
         };
-        if let Some(mut retry) = s.store.run_state(&self.id).await?.retry {
+        if let Some(mut retry) = current.retry {
             if self.provider != Provider::Antigravity || retry.cause.startup {
                 retry.next_attempt_at = None;
             }
@@ -616,7 +626,12 @@ impl Execution<'_> {
             .update_and_publish(
                 |state| {
                     state.paused_native_turn = None;
-                    state.capacity_retry_at = None;
+                    // Until a replacement binds, the checkpoint can still
+                    // describe a settled controller refusal. Preserve its
+                    // reporting marker through a restart during preparation.
+                    if !state.native_recovery_capacity_refused() {
+                        state.capacity_retry_at = None;
+                    }
                     state.provider_failed = None;
                 },
                 move |db| {
@@ -820,7 +835,11 @@ impl Execution<'_> {
             Some(staged) => staged,
             None => self.stage_workspace(existing, false).await?,
         };
+        // The live node grant may have changed since queuing. A shared
+        // development workspace has no controller to acknowledge admission.
+        let shared_start = prepared["isolated"] == false && self.run["diskWait"].is_object();
         let patch = crate::runs::RunChanges {
+            account_wait_reason: shared_start.then_some(None),
             workspace: Some(serde_json::from_value(prepared["cwd"].clone())?),
             placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
                 execution_backend: Some(serde_json::from_value(serde_json::json!(

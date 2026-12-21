@@ -1441,6 +1441,7 @@ impl Execution<'_> {
                 c.recovery_deadline_ms = None;
                 c.codex_close_lease_until = None;
                 c.start_rejected = Some(false);
+                c.capacity_retry_at = None;
                 c.native_preparation_refused_at = None;
                 c.output_interrupted = None;
                 c.provider_failure_attempt = None;
@@ -1575,6 +1576,9 @@ impl Execution<'_> {
         };
         self.authorize_relay(workspace, *phase).await?;
         let mut relay_env = workspace.env.clone();
+        if self.run["diskWait"].is_object() && workspace.isolated() {
+            relay_env.insert(crate::runner::DISK_WAIT_ENV.into(), "1".into());
+        }
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
         relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);

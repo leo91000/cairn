@@ -36,6 +36,261 @@ async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
 }
 
 #[tokio::test]
+async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start() {
+    use super::super::schedule::report_capacity_wait;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, initial) = preparation_fixture(root.path()).await;
+    let id = text(&initial, "chatId").to_owned();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges::status(crate::run_status::RunStatus::Queued),
+        )
+        .await
+        .unwrap();
+    let measuring = "No authorized node can take this work while Titan measures disk space in inactive environments.";
+    let full = "No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.";
+
+    let node = crate::config::id();
+    for (reason, checking) in [(measuring, true), (full, false), (measuring, false)] {
+        let state = service.store.run_state(&id).await.unwrap();
+        report_capacity_wait(&service, &state, reason, vec![node.clone()])
+            .await
+            .unwrap();
+        let wait = &service.store.run(&id).await.unwrap()["diskWait"];
+        assert_eq!(wait["checking"], checking);
+        assert_eq!(wait["nodeName"], "Titan");
+    }
+
+    let recovering = |pending| crate::runs::RunChanges {
+        recovery_pending: Some(pending),
+        placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
+            node_state: Some(if pending {
+                Some("waiting-for-node".into())
+            } else {
+                None
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    service
+        .store
+        .change_run(&id, recovering(true))
+        .await
+        .unwrap();
+    let mut run = service.store.run(&id).await.unwrap();
+    assert!(run["diskWait"].is_null());
+    service
+        .store
+        .change_run(&id, recovering(false))
+        .await
+        .unwrap();
+    let directory = service.config.data_dir.join("runs").join(&id);
+    let mut previous = RunCheckpoint::fresh(None);
+    previous.node_id = Some(Some(node.clone()));
+    previous.start_rejected = Some(true);
+    previous.native_preparation_refused_at = Some(now() - 31_000);
+    previous.capacity_retry_at = Some(now() - 1_000);
+    previous.native_resume = Some(NativeResume::Preparing {
+        deadline: now() + 60_000,
+    });
+    previous.last_error = Some(Some("No authorized node can accept this execution right now. The native execution slot is occupied.".into()));
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), previous);
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory,
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution.mark_running().await.unwrap();
+    assert_eq!(execution.run["diskWait"]["shortfallGb"], "2.15");
+    let preparing = service.store.run(&id).await.unwrap();
+    assert_eq!(preparing["status"], "running");
+    assert_eq!(preparing["diskWait"]["shortfallGb"], "2.15");
+
+    service
+        .store
+        .transaction(super::super::restore_after_restart)
+        .await
+        .unwrap();
+    let state = service.store.run_state(&id).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert_eq!(
+        service
+            .store
+            .run_record(&id)
+            .await
+            .unwrap()
+            .capacity_nodes(),
+        std::slice::from_ref(&node)
+    );
+    let restarted = id.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let saved = RunCheckpoint::load_in(db, &restarted)?.unwrap();
+            assert!(!super::super::schedule::finish_recovery(
+                db,
+                &restarted,
+                Some(&saved)
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let state = service.store.run_state(&id).await.unwrap();
+    assert!(!state.recovery_pending);
+    assert_eq!(
+        service.store.run(&id).await.unwrap()["diskWait"]["shortfallGb"],
+        "2.15"
+    );
+    report_capacity_wait(&service, &state, measuring, vec![node])
+        .await
+        .unwrap();
+    assert_eq!(
+        service.store.run(&id).await.unwrap()["diskWait"]["shortfallGb"],
+        "2.15"
+    );
+    execution.mark_running().await.unwrap();
+
+    let mut interrupted = (*service).clone();
+    interrupted.shutdown = CancellationToken::new();
+    interrupted.shutdown.cancel();
+    super::super::execution::record_failure_fixture(
+        &interrupted,
+        &checkpoint,
+        &cancel,
+        &Error::unavailable("Worker stopped."),
+        &[],
+    )
+    .await
+    .unwrap();
+    let queued = service.store.run(&id).await.unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["diskWait"]["shortfallGb"], "2.15");
+    execution.mark_running().await.unwrap();
+
+    let admitted = output::Output {
+        kind: output::OutputKind::Stdout,
+        raw: r#"{"type":"runner.disk_admitted"}"#.into(),
+        received: tokio::time::Instant::now(),
+    };
+    let mut activity = crate::performance::Activity::new(&id, "fixture", "native", Provider::Codex);
+    output::record(
+        &service,
+        &admitted,
+        &checkpoint,
+        output::Attempt {
+            previously_launched: false,
+            antigravity_adapter: false,
+        },
+        &[],
+        &mut 0,
+        &mut activity,
+    )
+    .await
+    .unwrap();
+    let running = service.store.run(&id).await.unwrap();
+    assert!(running["diskWait"].is_null());
+    assert!(running["accountWaitReason"].is_null());
+}
+
+#[tokio::test]
+async fn disk_wait_clears_when_live_access_selects_a_shared_workspace() {
+    use crate::agent_fixture::StoreAgentFixture;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, initial) = preparation_fixture(root.path()).await;
+    let mut service = (*service).clone();
+    service.config.runner_url.clear();
+    let service = Arc::new(service);
+    let id = text(&initial, "chatId").to_owned();
+    let mut snapshot = initial["snapshot"].clone();
+    let access = &mut snapshot["agent"]["access"];
+    access["sandbox"] = "yolo".into();
+    access["projects"] = Value::Null;
+    access["skills"] = Value::Null;
+    access["mcps"] = Value::Null;
+    access["mcpTools"] = json!({});
+    access["backend"] = "firecracker".into();
+    access["nodes"] = json!([crate::config::id(), nodes::LOCAL_NODE_ID]);
+
+    let mut live = snapshot["agent"].clone();
+    live["access"]["nodes"] = json!([nodes::LOCAL_NODE_ID]);
+    service.store.put_agent_fixture(live).await.unwrap();
+    let reason = "Waiting for capacity. No authorized node can take this work while Titan measures disk space in inactive environments.";
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                status: Some(RunStatus::Queued),
+                account_wait_reason: Some(Some(reason.into())),
+                ..crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot).unwrap())
+            },
+        )
+        .await
+        .unwrap();
+    let mut run = service.store.run(&id).await.unwrap();
+    assert!(execution::uses_vm(&run, &service.config));
+    let directory = service.config.data_dir.join("runs").join(&id);
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory,
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution.mark_running().await.unwrap();
+    assert!(execution.run["diskWait"].is_object());
+    let workspace = execution
+        .prepare_workspace(false, &mut Operation::new("agent_prepare", &id, "access"))
+        .await
+        .unwrap();
+    assert!(!workspace.isolated());
+    let running = service.store.run(&id).await.unwrap();
+    assert!(running["diskWait"].is_null());
+    assert!(running["accountWaitReason"].is_null());
+}
+
+#[tokio::test]
 async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_backend() {
     use crate::agent_fixture::StoreAgentFixture;
 
@@ -4784,7 +5039,7 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
             .unwrap();
         let retry = Checkpoint::new(service.store.clone(), execution.id.clone(), saved);
         let mut queued = service.store.run(&execution.id).await.unwrap();
-        let retry = Execution {
+        let mut retry = Execution {
             run: &mut queued,
             checkpoint: &retry,
             cancel: &CancellationToken::new(),

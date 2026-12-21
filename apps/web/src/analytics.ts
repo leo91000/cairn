@@ -71,6 +71,7 @@ export type AnalyticsEventName
     | 'conversation_panel_opened'
     | 'conversation_drawer_opened'
     | 'conversation_title_opened'
+    | 'conversation_disk_wait_opened'
     | 'conversation_prompt_selected'
     | 'project_editor_opened'
     | 'conversation_forked'

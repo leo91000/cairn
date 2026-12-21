@@ -19,6 +19,14 @@ export function scheduledWakeup(chat: ChatDetail | null | undefined) {
 }
 
 export function chatWaitNotice(run: ConversationExecution | null | undefined) {
+  if (run?.diskWait && (run.status === 'queued' || run.status === 'running') && run.cancelRequestedAt == null && !run.accountRequired) {
+    return {
+      account: null,
+      message: run.diskWait.checking ? 'Checking disk space…' : 'Waiting for disk space',
+      diskWait: run.diskWait,
+    }
+  }
+
   if (run?.status !== 'queued')
     return null
   if (run.cancelRequestedAt != null)
@@ -87,7 +95,7 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
       // redaction) from the server; preserve genuinely waiting answers below.
       if (message.questionId)
         continue
-      const notice = chat?.execution?.status === 'queued' ? chatWaitNotice(chat.execution) : null
+      const notice = chatWaitNotice(chat?.execution)
       const provider = chat?.execution?.provider || message.provider || chat?.provider
       const agent = provider ? providers[provider].label : 'the agent'
       let label = ''

@@ -1017,3 +1017,41 @@ test('recent history loads older pages without moving the reader and survives a 
   await page.waitForTimeout(750)
   expect(repeatedHistoryReads).toBe(0)
 })
+
+test('disk admission stays in the conversation title until startup is confirmed', async ({ page, workspace }) => {
+  test.setTimeout(90000)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Prepare the release. fixture:chat-hang' })
+  await expect.poll(() => workspace.service.store.run(chat.id)?.status, { timeout: 30000 }).toBe('running')
+  const reason = 'Waiting for capacity. No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.'
+  workspace.service.store.updateRun(chat.id, { accountWaitReason: reason })
+  try {
+    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const title = page.locator('.chat-header h1')
+    await expect(title.getByText('Waiting for disk space')).toBeVisible()
+    await expect(page.getByText(reason)).toHaveCount(0)
+    const trigger = title.getByRole('button', { name: 'Waiting for disk space' })
+    await trigger.click()
+    const preview = page.getByRole('dialog', { name: 'Disk space' })
+    await expect(preview.getByText('Titan', { exact: true })).toBeVisible()
+    await expect(preview.getByText('2.15 GB more needed', { exact: true })).toBeVisible()
+    const anchor = (await title.boundingBox())!
+    const bounds = (await preview.boundingBox())!
+    expect(Math.abs(bounds.x + bounds.width / 2 - (anchor.x + anchor.width / 2))).toBeLessThan(2)
+    expect(bounds.y).toBeGreaterThanOrEqual(anchor.y + anchor.height)
+    expect(bounds.y).toBeLessThan(anchor.y + anchor.height + 12)
+    await trigger.click()
+    await expect(preview).toBeHidden()
+    await trigger.click()
+    await expect(preview).toBeVisible()
+    workspace.service.store.updateRun(chat.id, { accountWaitReason: null })
+    await expect(title.getByText('Waiting for disk space')).toHaveCount(0, { timeout: 20000 })
+    await expect(preview).toHaveCount(0)
+    await expect(title).toBeVisible()
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  }
+})

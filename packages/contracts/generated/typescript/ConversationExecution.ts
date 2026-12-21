@@ -6,6 +6,7 @@ import type { ContextUsage } from './ContextUsage'
 import type { ConversationRequester } from './ConversationRequester'
 import type { ConversationSnapshot } from './ConversationSnapshot'
 import type { ConversationWorkspace } from './ConversationWorkspace'
+import type { DiskWait } from './DiskWait'
 import type { EnvironmentExpirationCause } from './EnvironmentExpirationCause'
 import type { ExclusiveReservation } from './ExclusiveReservation'
 import type { ExecutionResources } from './ExecutionResources'
@@ -16,6 +17,7 @@ import type { RunStatus } from './RunStatus'
  * Execution detail embedded on a conversation once it has started its first turn.
  */
 export interface ConversationExecution {
+  diskWait?: DiskWait
   snapshot: ConversationSnapshot | null
   isolated: boolean
   /**

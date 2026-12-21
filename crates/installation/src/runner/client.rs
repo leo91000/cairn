@@ -98,6 +98,19 @@ fn startup_rejection(
     (message, false)
 }
 
+pub(crate) const DISK_WAIT_ENV: &str = "CAIRN_REPORT_DISK_ADMISSION";
+
+async fn report_disk_admission() -> Result<()> {
+    if std::env::var_os(DISK_WAIT_ENV).is_some() {
+        let mut stdout = tokio::io::stdout();
+        stdout
+            .write_all(b"{\"type\":\"runner.disk_admitted\"}\n")
+            .await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
 impl Controller {
     async fn start(&self, mut events: impl tokio::io::AsyncWrite + Unpin) -> Result<()> {
         let unconfirmed = || Error::unavailable("Could not confirm execution startup.");
@@ -211,6 +224,7 @@ impl Controller {
         if let Some(started) = started {
             started.store(true, Ordering::Relaxed);
         }
+        report_disk_admission().await?;
         let output = self.output();
         let (output, status) = collect_completion(output, self.wait()).await;
         if let Err(error) = output {
@@ -450,6 +464,7 @@ impl Controller {
             stdout.flush().await?;
             return Ok(STOPPED);
         };
+        report_disk_admission().await?;
         // Keep collecting output while completion is pending. A provider can
         // remain active arbitrarily long; waiting for its receipt first would
         // hide tool activity and progress from the conversation.
