@@ -12,6 +12,7 @@ import { api } from '../api'
 import { relativeTime, statusTitles, statusTone } from '../hook-rules'
 import { ChevronDown, ChevronRight, Lock } from '../icons'
 import Icon from './Icon.vue'
+import RuleOverlapNotice from './RuleOverlapNotice.vue'
 
 // Every member sees each triggering's state; its event and actions show only to those
 // the installation allows.
@@ -129,7 +130,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
 <template>
   <section class="grid gap-3" aria-label="History">
     <p v-if="withoutEffect" class="m-0! text-xs text-muted">
-      {{ withoutEffect }} {{ withoutEffect === 1 ? 'event' : 'events' }} in the last 24 hours ended without any action. They are not kept and do not count against the limits.
+      {{ withoutEffect }} {{ withoutEffect === 1 ? 'event' : 'events' }} in the last 24 hours had no action or recorded overlap. These events are counted only here and use no hourly budget.
     </p>
     <p v-if="notAdmitted" class="m-0! rounded-xl bg-coral/8 px-3 py-2 text-xs text-coral">
       {{ notAdmitted }} {{ notAdmitted === 1 ? 'event was' : 'events were' }} not admitted in the last 24 hours: pending capacity or the admission deadline was reached. Other rules kept receiving their events.
@@ -160,6 +161,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
           <span class="shrink-0 text-xs text-muted">{{ relativeTime(triggering.createdAt, now) }}</span>
           <Icon :name="open === triggering.id ? ChevronDown : ChevronRight" :size="16" class="text-muted" />
         </button>
+        <RuleOverlapNotice v-if="triggering.overlap" :overlap="triggering.overlap" :check-only="triggering.actions === 0" />
         <div v-if="open === triggering.id" class="grid gap-3 border-t border-line p-3.5">
           <p v-if="!detail" class="m-0! text-sm text-muted">
             Loading…

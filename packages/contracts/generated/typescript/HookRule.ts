@@ -3,6 +3,7 @@ import type { HookRuleAllowed } from './HookRuleAllowed'
 import type { HookRuleBlock } from './HookRuleBlock'
 import type { HookRuleDefinition } from './HookRuleDefinition'
 import type { HookRuleId } from './HookRuleId'
+import type { HookRuleOverlap } from './HookRuleOverlap'
 import type { HookRuleSource } from './HookRuleSource'
 import type { HookRuleWarning } from './HookRuleWarning'
 
@@ -20,6 +21,10 @@ export interface HookRule {
    */
   blocks: Array<HookRuleBlock>
   allowed: HookRuleAllowed
+  /**
+   * The same conversation still works after three consecutive overlaps. Scheduling continues.
+   */
+  repeatedOverlap?: HookRuleOverlap | null
   warnings: Array<HookRuleWarning>
   /**
    * Whether this version may reach native agents and conversations.

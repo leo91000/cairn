@@ -499,6 +499,7 @@ fn main() {
     export!(Deserialize, ValidateHookRuleInput);
     export!(Serialize, ValidateHookRuleOutput);
     export!(Deserialize, GetHookRuleCatalogInput);
+    export!(Serialize, HookRuleOverlap);
     export!(Serialize, HookRuleTriggering);
     export!(Deserialize, ListHookRuleTriggeringsInput);
     export!(Serialize, ListHookRuleTriggeringsOutput);

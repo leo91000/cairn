@@ -188,6 +188,7 @@ struct Replay<'a> {
     index: usize,
     completed: usize,
     next: Option<(String, Json, String)>,
+    working: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -243,10 +244,12 @@ impl RuleReplay for Replay<'_> {
         let answer = match name.as_str() {
             "ruleConversationWorking" if args == json!({}) => {
                 let rule = self.triggering.rule_id.clone();
-                self.service
+                self.working = self
+                    .service
                     .store
-                    .read(move |db| conversations::rule_has_working_conversation(db, &rule))
-                    .await?
+                    .read(move |db| conversations::working_conversation(db, &rule))
+                    .await?;
+                self.working.is_some()
             }
             "valueEquals" => {
                 let check: ValueEquals = serde_json::from_value(args)
@@ -306,6 +309,7 @@ pub(super) async fn plan(
         index: 0,
         completed: 0,
         next: None,
+        working: None,
     };
     service
         .code_mode
@@ -320,6 +324,11 @@ pub(super) async fn plan(
     let Some((name, args, digest)) = replay.next else {
         if triggering.pending.is_some() {
             return Err(Error::bad("Missing pending tool call."));
+        }
+        if completed == 0
+            && let Some(chat) = replay.working
+        {
+            return Ok(Plan::Overlap(chat));
         }
         return Ok(Plan::Done);
     };

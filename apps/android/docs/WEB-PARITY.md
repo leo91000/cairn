@@ -810,6 +810,11 @@ public MCP and `cairn_installation` operations and authorization are unchanged.
 
 ## JavaScript hook rules (ADR-0075)
 
+Web and Android show skipped launches in history and link to the working conversation
+when authorized. Three consecutive retained overlaps with the same still-working
+conversation flag the agenda and rule detail without stopping the schedule.
+Android uses a Compose button and web uses a link.
+
 Web and Android expose the same rules list, search, creator/stopped filters,
 agent and plugin entry points, rule detail, creator controls, owner emergency
 pause, budget reset, duplication, deletion, immutable versions and triggering

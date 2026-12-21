@@ -242,11 +242,11 @@ fn stop_triggerings(db: &Db<'_>, rule: &str, version: Option<u32>, reason: &str)
         params![rule, version],
     )?;
 
-    // Launches skipped by unlessRuleWorking had no effect either (see save_hook_triggering).
+    // Preserve observed overlaps, including when a rule stops mid-handler.
     let quiet = db.0.execute(
         "DELETE FROM hook_rule_triggerings WHERE rule_id=?1 AND (?2 IS NULL OR version=?2) \
          AND status IN ('running','waiting','retrying') \
-         AND actions=coalesce(json_extract(cursor,'$.skipped'),0)",
+         AND actions=coalesce(json_extract(cursor,'$.skipped'),0) AND json_extract(cursor,'$.overlap') IS NULL",
         params![rule, version],
     )?;
     if quiet > 0 {
@@ -266,7 +266,8 @@ fn stop_triggerings(db: &Db<'_>, rule: &str, version: Option<u32>, reason: &str)
     )?;
     db.0.execute(
         "UPDATE hook_rule_triggerings SET status='stopped',error=?2,in_flight=0,lease_until=NULL, \
-         next_at=NULL,finished_at=?3,updated_at=?3,pending=NULL,cursor=?5 WHERE rule_id=?1 \
+         next_at=NULL,finished_at=?3,updated_at=?3,pending=NULL, \
+         cursor=json_patch(?5,json_object('overlap',json_extract(cursor,'$.overlap'))) WHERE rule_id=?1 \
          AND (?4 IS NULL OR version=?4) AND status IN ('running','waiting','retrying')",
         params![
             rule,
@@ -589,7 +590,7 @@ async fn load(s: &Service, id: &str) -> Result<Option<Loaded>> {
         .await
 }
 
-/// Ends a triggering. One without any action is not kept: only its hour is counted.
+/// Ends a triggering. Only the hour is kept for quiet events without an overlap.
 async fn finish(
     s: &Service,
     t: Triggering,
